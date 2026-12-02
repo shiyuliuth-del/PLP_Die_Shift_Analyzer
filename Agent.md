@@ -36,11 +36,11 @@
 
 ## 验证
 
-`python3 tools/check_contribution.py` 检查文档入口与文件卫生；`python3 tools/package_release.py verify-source` 在干净检出跑当前核心、GUI、两个后端和示例工程。Linux用python3，Windows使用已有解释器，不锁死包版本。
+PR 自动运行一次 `tools/check_contribution.py`，检查文档入口与文件卫生。功能修改按影响范围选取能验证结果的专项测试，记录提交或运行源码摘要、环境和结果。纯文档及测试流程修改只验证对应入口。需要完整调查时再手动运行 Windows 工作流或 `tools/package_release.py verify-source`。
 
 计算改动须有独立期望，不只用实现自证：完整姿态与依赖因子对照、实际铜的原生DRC、实际DXF回读拓扑、旧工程恢复、真实鼠标事件、缓存反向重放及取消。退役功能的测试应在迁移记录说明，不计为通过；不能删除失败断言掩盖缺陷。
 
-每次以实际源码摘要关联验证记录，区分：接口覆盖、几何有效、DRC通过、离散目录通过、连续概率证明、模型良率、生产实测。私有GDS、日志、图片和临时文件不得入Git。Windows托管验证与工厂电脑/显卡验证单列。
+发布前集中验收一轮。复用同一运行源码、环境和测试场景的已有通过记录。修复或合并改变行为时，只补测受影响的路径。涉及 CuPy、KLayout 桌面后端或工厂硬件的改动，按实际受影响的环境验证。私有 GDS、日志、图片和临时文件不得入 Git。
 
 ## 发布
 
@@ -48,7 +48,7 @@
 
 联合发布使用根目录的 DieShiftAnalyze_RUN.bat 和 RealDataAnalyze_RUN.bat。BUILD.bat 一键构建两个 EXE 到同一 dist，并复制两份启动脚本。启动先检查同目录和 dist 中的 EXE，再查找 Python。Release 提供联合源码 ZIP 与 SHA-256，管理员使用根目录的 LicenseManager_BUILD.bat 自行打包 LicenseManager。按用户本轮明确要求，Jobs/GD55中的图纸、工程、三份合成Excel及说明随包公开；此为历史不附GDS规则的特定例外。其他图纸、图片、用户端测试 EXE、密钥、许可证、签发数据库与 Jobs 缓存不得上传。
 
-使用 `python3 tools/package_release.py make-source`，正式包与GitHub自动源码归档均只含运行必需文件。发布前核对最新头Windows clean/with-cupy检查；发布后回下载Release、自动ZIP/tar，逐文件匹配tag、CRC/SHA/7-Zip验证。失败不得覆盖旧交付物，不重写tag来补文档。发布后证据可补在Release说明。
+使用 `tools/package_release.py make-source`，正式包与 GitHub 自动源码归档均只含运行必需文件。候选源码包在 Windows 上联合构建一次并验证两个入口，已有等效通过记录可复用。发布后回下载 Release 和自动 ZIP、tar，检查文件与标签一致并核对 CRC 和 SHA-256。失败不得覆盖旧交付物，不重写标签来补文档。发布后证据可补在 Release 说明。
 
 最终交付说明版本、PR/合并SHA、实际验证、源码下载、未解决边界。详细算法和开发计划写入AI_HANDOFF，不能仅留在聊天上下文。
 

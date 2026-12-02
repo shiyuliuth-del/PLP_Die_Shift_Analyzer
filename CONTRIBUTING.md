@@ -6,5 +6,5 @@
 - 每个任务先同步主线，避免共享工作目录和覆盖其他贡献者的修改。
 - PR按[模板](.github/pull_request_template.md)说明实际行为、验证范围和遗留项。
 - 当前模型、输入口径和已废弃功能见[设计要求](docs/DESIGN_REQUIREMENTS.md)。
-- 本地最低入口：`python3 tools/check_contribution.py`，然后运行与改动相称的核心及GUI测试；完整命令见Agent.md。
+- PR 自动检查文档入口和文件卫生。按改动范围执行必要的专项，并记录可复用的通过结果。发版验证见 [Agent.md](Agent.md)。
 - 合并必须依据用户/维护者授权；合并后删除自己的任务分支，保留历史tag。

@@ -84,4 +84,4 @@ Windows 解压后，用根目录的 `DieShiftAnalyze_RUN.bat` 和 `RealDataAnaly
 
 正式Release为两个软件的联合源码ZIP与SHA-256，不单独发布RealDataAnalyse。随包 `Jobs/GD55` 与 `Jobs/GD55_1119` 提供公开测试案例。新建工程时自动创建主程序的 `Cache/` 和实测客户端的 `RealDataAnalyse/` 目录树。用户把实测输入放入 `RealDataAnalyse/Excel/` 和 `RealDataAnalyse/Template/`，实测结果保存在 `RealDataAnalyse/Output/`。工程JSON引用的.dsresults侧车需随用户项目保留。旧平铺工程可打开并在保存时迁移。
 
-验证入口：`python3 tools/check_contribution.py`、`python3 tools/package_release.py verify-source`。源码验收、Windows托管验证与工厂/GPU设备验收分别记录；完整有限网格不代表连续空间穷尽，模型良率不代表产线实测。
+PR 自动检查文档入口和文件卫生。按改动范围做专项验证，需要完整源码调查时可运行 `tools/package_release.py verify-source`。Windows 托管验证与工厂设备验收分别记录。详见 [Agent.md](Agent.md)。
