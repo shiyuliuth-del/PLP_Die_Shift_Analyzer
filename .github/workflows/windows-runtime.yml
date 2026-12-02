@@ -502,8 +502,19 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - if: matrix.environment == 'with-cupy'
         run: python -m pip install cupy-cuda12x
-      - run: >-
-          python -m unittest -v test_v81_license test_v80_license test_v80_build test_v79.AuthorizationTests
+      - name: Verify source startup diagnostics and licensing
+        run: >-
+          python -m unittest -v test_v86_startup test_v13.V13Tests.test_windows_missing_klayout_actionable_before_worker
+          test_v81_license test_v80_license test_v80_build test_v79.AuthorizationTests
+      - name: Run the source GUI smoke test with native KLayout
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP "source-smoke.json"
+          python main.py --smoke-test $report
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report }
+            exit 1
+          }
 
   v52-scope-followup:
     if: ${{ inputs.resume_v52 == true }}
