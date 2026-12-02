@@ -1,15 +1,18 @@
 """Source and PyInstaller windowed entry point."""
 import argparse
 import multiprocessing
+import os
 import sys
 
 if __name__=='__main__':
     multiprocessing.freeze_support()
+    source_debug = not getattr(sys, 'frozen', False) and os.environ.get('DSA_DEBUG') == '1'
+    console_mode = source_debug or bool({'--smoke-test', '--gpu-info'}.intersection(sys.argv))
     try:
         from die_shift_studio.frozen_support import prepare_runtime,hide_owned_console,smoke
         from die_shift_studio.reconstruction_workers import enable_spawn
         enable_spawn()
-        if not {'--smoke-test','--gpu-info'}.intersection(sys.argv):hide_owned_console()
+        if not console_mode:hide_owned_console()
         prepare_runtime()
         parser=argparse.ArgumentParser(description='Die Shift Analyze')
         parser.add_argument('--project');parser.add_argument('--measured-output',action='store_true');parser.add_argument('--ipc-endpoint');parser.add_argument('--smoke-test',help=argparse.SUPPRESS)
@@ -45,7 +48,7 @@ if __name__=='__main__':
         error=traceback.format_exc()
         try:(installation_root()/'startup-error.log').write_text(error,encoding='utf-8')
         except OSError:pass
-        if sys.platform=='win32' and not {'--smoke-test','--gpu-info'}.intersection(sys.argv):
+        if sys.platform=='win32' and not console_mode:
             import ctypes
             ctypes.windll.user32.MessageBoxW(None,'启动未完成，请查看程序目录 startup-error.log。\n'+str(error[-1800:]),'Die Shift Analyze',16)
         else:print(error,file=sys.stderr)
