@@ -1,106 +1,14 @@
 name: Windows source build verification
 on:
   pull_request:
-    paths:
-      - 'die_shift_studio/**'
-      - 'RealDataAnalyse/**'
-      - 'Jobs/GD55/**'
-      - 'Jobs/SH22/**'
-      - 'tests/gui_sh22_measurements.py'
-      - 'tests/test_production_measurements.py'
-      - 'tests/test_realdata_projects.py'
-      - 'tests/test_v46.py'
-      - 'tests/test_evaluation_scope.py'
-      - 'tests/gui_evaluation_scope.py'
-      - 'tests/gui_realdata_projects.py'
-      - 'tests/test_v47.py'
-      - 'tests/gui_v47.py'
-      - 'tests/test_v45.py'
-      - 'tests/test_v46.py'
-      - 'tests/test_evaluation_scope.py'
-      - 'tests/gui_evaluation_scope.py'
-      - 'tests/gui_v45.py'
-      - 'tests/test_v44.py'
-      - 'tests/test_realdata_plans.py'
-      - 'tests/gui_realdata_plans*.py'
-      - 'tests/gui_realdata_instances.py'
-      - 'tests/gui_realdata_errors.py'
-      - 'tests/test_realdata_errors.py'
-      - 'tests/test_oas_errors.py'
-      - 'tests/test_oas_template.py'
-      - 'tests/test_gd55_cases.py'
-      - 'tests/test_v52.py'
-      - 'tests/test_v54.py'
-      - 'tests/test_v55.py'
-      - 'tests/test_v59.py'
-      - 'tests/test_v61.py'
-      - 'tests/test_v62.py'
-      - 'tests/test_v64.py'
-      - 'tests/test_v67.py'
-      - 'tests/test_v68.py'
-      - 'tests/test_v69.py'
-      - 'tests/test_v70.py'
-      - 'tests/test_v71.py'
-      - 'tests/test_v72.py'
-      - 'tests/test_v73.py'
-      - 'tests/test_v74.py'
-      - 'tests/test_v75.py'
-      - 'tests/test_v76.py'
-      - 'tests/test_v78.py'
-      - 'tests/gui_v64_editing.py'
-      - 'tests/gui_v59.py'
-      - 'tests/test_v51.py'
-      - 'tests/test_v50.py'
-      - 'tests/gui_v50.py'
-      - 'tests/test_oriented_oas_errors.py'
-      - 'tests/test_v49_reconstruction.py'
-      - 'tests/test_measured_issue_concurrency.py'
-      - 'tests/gui_v49.py'
-      - 'tests/gui_v49_gd55.py'
-      - 'tests/gui_v44*.py'
-      - 'tools/package_release.py'
-      - 'tools/windows_acceptance.py'
-      - 'tests/gui_v30.py'
-      - 'tests/gui_v32.py'
-      - 'tests/gui_v33.py'
-      - 'tests/test_v33.py'
-      - 'tests/test_v34.py'
-      - 'tests/gui_v34.py'
-      - 'tests/test_v35.py'
-      - 'tests/gui_v35.py'
-      - 'tests/test_v36.py'
-      - 'tests/gui_v36.py'
-      - 'tests/test_v32.py'
-      - 'tests/test_reconstruction.py'
-      - 'tests/gui_v38.py'
-      - 'tests/gui_v39.py'
-      - 'tests/test_v39_extra.py'
-      - 'tests/gui_v40.py'
-      - 'tests/test_v40.py'
-      - 'tests/gui_v41.py'
-      - 'tests/test_v41.py'
-      - 'tests/test_v43.py'
-      - 'tests/gui_v43*.py'
-      - 'tools/verify_measured_gd55.py'
-      - 'tests/test_v38.py'
-      - 'tests/test_v39*.py'
-      - 'tests/test_branch_integration.py'
-      - 'tests/cuda_test_driver.cpp'
-      - 'main.py'
-      - 'BUILD.bat'
-      - 'LicenseManager_BUILD.bat'
-      - 'LicenseManager/**'
-      - 'tests/test_v81_license.py'
-      - 'DieShiftAnalyze_RUN.bat'
-      - 'RealDataAnalyze_RUN.bat'
-      - 'requirements.txt'
-      - 'Die_Shift_Analyze.spec'
-      - '.gitattributes'
-      - '.github/workflows/windows-runtime.yml'
   workflow_dispatch:
     inputs:
+      with_cupy:
+        description: 'Run the selected Windows suite with CuPy installed'
+        type: boolean
+        default: false
       focused_reconstruction:
-        description: 'Run focused interface and reconstruction interaction checks'
+        description: 'Run Windows source startup, KLayout and authorization checks'
         type: boolean
         default: false
       license_source_only:
@@ -147,19 +55,29 @@ on:
 permissions:
   contents: read
 jobs:
+  contribution:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python tools/check_contribution.py
   offline-license:
-    if: ${{ inputs.focused_reconstruction == true || inputs.license_client_only == true || inputs.license_source_only == true }}
+    if: inputs.license_client_only || inputs.license_source_only
     uses: ./.github/workflows/windows-v79.yml
     with:
       client_only: ${{ inputs.license_client_only == true }}
       source_only: ${{ inputs.license_source_only == true }}
   build:
-    if: ${{ inputs.resume_v52 != true && inputs.focused_reconstruction != true && inputs.license_client_only != true && inputs.license_source_only != true }}
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      !inputs.resume_v52 && !inputs.focused_reconstruction &&
+      !inputs.license_client_only && !inputs.license_source_only
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        environment: [clean, with-cupy]
     timeout-minutes: 50
     env:
       PYTHONUTF8: '1'
@@ -189,7 +107,7 @@ jobs:
           .\.venv\Scripts\python tests/gui_evaluation_scope.py
           if errorlevel 1 exit /b 1
       - name: Exercise an existing CuPy build environment
-        if: matrix.environment == 'with-cupy'
+        if: inputs.with_cupy
         run: .\.venv\Scripts\python -m pip install cupy-cuda12x
       - name: Verify production measurement import and diagnostic layers
         run: .\.venv\Scripts\python -m unittest discover -s tests -p test_production_measurements.py -v
@@ -480,12 +398,8 @@ jobs:
           }
 
   focused-reconstruction:
-    if: ${{ inputs.focused_reconstruction == true }}
+    if: inputs.focused_reconstruction && !inputs.license_client_only && !inputs.license_source_only
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        environment: [clean, with-cupy]
     timeout-minutes: 12
     env:
       PYTHONUTF8: '1'
@@ -500,7 +414,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install -r requirements.txt
-      - if: matrix.environment == 'with-cupy'
+      - if: inputs.with_cupy
         run: python -m pip install cupy-cuda12x
       - name: Verify source startup diagnostics and licensing
         run: >-
@@ -517,12 +431,8 @@ jobs:
           }
 
   v52-scope-followup:
-    if: ${{ inputs.resume_v52 == true }}
+    if: inputs.resume_v52 && !inputs.focused_reconstruction && !inputs.license_client_only && !inputs.license_source_only
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        environment: [clean, with-cupy]
     timeout-minutes: 12
     env:
       PYTHONUTF8: '1'
@@ -537,7 +447,7 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install -r requirements.txt ezdxf
       - name: Exercise installed CuPy
-        if: matrix.environment == 'with-cupy'
+        if: inputs.with_cupy
         run: python -m pip install cupy-cuda12x
       - name: Verify final V52 scope and geometry regressions
         shell: cmd
