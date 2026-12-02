@@ -22,6 +22,12 @@ if not exist "%DSA_PYTHON%" (
     if not defined CI pause
     exit /b 1
 )
+if "%DSA_DEBUG%"=="1" goto debug
 for %%P in ("%DSA_PYTHON%") do if exist "%%~dpPpythonw.exe" set "DSA_PYTHON=%%~dpPpythonw.exe"
 start "" "%DSA_PYTHON%" "%~dp0main.py" %*
 exit /b
+
+:debug
+echo [debug] Python: "%DSA_PYTHON%"
+"%DSA_PYTHON%" "%~dp0main.py" %*
+exit /b %errorlevel%

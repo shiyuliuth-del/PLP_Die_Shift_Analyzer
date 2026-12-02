@@ -1,4 +1,6 @@
-# Die Shift Analyze V85
+# Die Shift Analyze V86
+
+V86 合并三条协作分支，并为 Windows 源码启动增加可选的控制台诊断。设置 `DSA_DEBUG=1` 后，从终端运行 `DieShiftAnalyze_RUN.bat` 可看到解释器、启动异常和退出码。设置桌面版 KLayout 路径仍使用 `DIE_SHIFT_KLAYOUT`。见 [V86 使用说明](docs/V86_使用说明.md)。
 
 V85 打包后的程序只在 `Jobs/` 生成 `SH22` 一个示例（不再自动生成 GD55/GD55_1119 等）；手动拖动或框选动区边界可贴近到与实际过孔相切（自动动区仍从孔盘外缘开始），并随包新增 `XJ88_GDM32311` 验证工程（`(5,-800)`、`(408,-398)` 整块静止已逐姿态核对）；型变失败时仅动区画红色虚线，随动/固定铜仍按真实姿态偏移，不再整块冻结。见 [V85 使用说明](docs/V85_使用说明.md)。
 
@@ -70,7 +72,7 @@ V50：芯片对重点组合、分叉边界修正、当前姿态GDS/OAS与旋转E
 软件分析Die-first封装的DIE平移与旋转，提供三方案初筛、实体覆盖与极端足迹、通道宽度风险、重构动区编辑、规则/联合模型良率、工程结果保存、GDS/OAS导入、实测IPC及批量OAS输出。长度均为μm，GDS/OAS只读，工程节点可编辑。
 
 - [实测IPC接口与注意事项](docs/MEASURED_OUTPUT_API.md) · [GD55-1105独立验证脚本](tools/verify_measured_gd55.py)
-- [用户操作](docs/V85_使用说明.md)
+- [用户操作](docs/V86_使用说明.md)
 - [AI交接：主要功能、代码地图、算法和后续重点](docs/AI_HANDOFF.md)
 - [现行设计合同](docs/DESIGN_REQUIREMENTS.md)
 - [已知边界](docs/KNOWN_ISSUES.md)

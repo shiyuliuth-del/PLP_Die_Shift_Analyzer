@@ -1,3 +1,9 @@
+# V86 协作分支整合与源码启动诊断
+
+- 基线为 `main` 的 `d68aa1d`。通过合并提交保留 `v1126_klayoutpath`（`e61e3e3`）、`v1201_bridgeDRC`（`bb4768f`）和 `v1201_specialDRC&DXFoptim`（`b0779fc`）。12 月两条分支的文件树相同。改动集中在启动和打包入口。
+- `DieShiftAnalyze_RUN.bat` 在正常 EXE 查找和 Python 选择后识别 `DSA_DEBUG=1`。`main.py` 在源码诊断时保留控制台并输出异常，仍写入 `startup-error.log`。KLayout 沿用 `native_backend.executable_candidates()` 与启动预检。整合时移除了上传版本对缺失模块的引用与不支持的预检参数，正式客户端沿用签名授权。
+- RealDataAnalyse 共用 V86 版本号。schema5、项目参数及文件格式沿用 V85，旧版结果侧车按现有版本校验重算。
+
 # V85 示例精简、过孔相切限位、XJ88 静止与失败姿态刚体铜
 
 - `RealDataAnalyse/projects.py` 新增 `CASE_INPUTS` 与 `EXAMPLE_CASES=('SH22',)`；`install_case(destination,cases=EXAMPLE_CASES)` 只复制示例，测试按需指定 `GD55_1119`。`BUILD.bat` 无需改动。
