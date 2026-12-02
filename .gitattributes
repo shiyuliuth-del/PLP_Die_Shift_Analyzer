@@ -1,10 +1,10 @@
-# Automatic GitHub source archives contain the runnable source and its build recipe.
-# Full developer history, documentation and test input remain available in the Git checkout.
+# Automatic GitHub source archives contain the runnable source, build recipes and Agent.md.
+# The Git checkout also contains developer history, supporting documentation and test input.
 .github export-ignore
 .gitattributes export-ignore
 .gitignore export-ignore
 AGENTS.md export-ignore
-Agent.md export-ignore
+Agent.md -export-ignore
 CONTRIBUTING.md export-ignore
 README.md export-ignore
 RealDataAnalyse/README.md -export-ignore
