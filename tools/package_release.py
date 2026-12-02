@@ -51,6 +51,7 @@ def check_source():
     (ROOT/'docs/package_verification.json').write_text(json.dumps(out,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
 
 SOURCE_FILES={'main.py','DieShiftAnalyze_RUN.bat','RealDataAnalyze_RUN.bat','BUILD.bat','LicenseManager_BUILD.bat','Die_Shift_Analyze.spec','requirements.txt'}
+SOURCE_GUIDE='Agent.md'
 
 def tagged_sources(ref):
     # Read Git objects so checkout EOL settings cannot change the tested ZIP.
@@ -64,10 +65,12 @@ def tagged_sources(ref):
     admin_files={'LicenseManager/'+n for n in ('main.py','manager.py','LicenseManager.spec','README.md')}
     from RealDataAnalyse.projects import CASE_INPUTS
     case_files={f'Jobs/{folder}/{name}' for folder, inputs in CASE_INPUTS.items() for name in inputs}
-    if root_files!=SOURCE_FILES or any(
-            name not in SOURCE_FILES|kernels|client_files|case_files|admin_files and not (name.startswith('die_shift_studio/') and name.endswith('.py'))
+    allowed_root=SOURCE_FILES|{SOURCE_GUIDE}
+    allowed_files=allowed_root|kernels|client_files|case_files|admin_files
+    if not SOURCE_FILES <= root_files <= allowed_root or any(
+            name not in allowed_files and not (name.startswith('die_shift_studio/') and name.endswith('.py'))
             for name in files):
-        raise ValueError('The source export must contain only both applications, build recipes and the explicitly requested GD55 case.')
+        raise ValueError('Source export contains unexpected files or is missing required top-level files.')
     required={'die_shift_studio/__init__.py','die_shift_studio/gui.py','die_shift_studio/app_icon.py',
               'die_shift_studio/native_ops.py','die_shift_studio/klayout_worker.py'}
     if not (required|kernels|client_files|case_files|admin_files).issubset(files):raise ValueError('A required runtime module or GD55 case is missing')
@@ -75,6 +78,8 @@ def tagged_sources(ref):
 
 def make_source(out):
     files=tagged_sources('HEAD')
+    if SOURCE_GUIDE not in files:
+        raise ValueError(f'{SOURCE_GUIDE} is missing from the source export.')
     version_file='die_shift_studio/__init__.py'
     if files[version_file].decode().splitlines()!=(ROOT/version_file).read_text(encoding='utf8').splitlines():
         raise ValueError('Source version must be committed before packaging.')

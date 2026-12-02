@@ -1,6 +1,8 @@
 # Die Shift Analyze：协作与交付规则
 
-本文件是后续 AI 的执行入口。先读 [项目交接](docs/AI_HANDOFF.md)、[现行合同](docs/DESIGN_REQUIREMENTS.md)、[已知问题](docs/KNOWN_ISSUES.md) 和 [轮次记录](docs/Agents.md)，再改代码。历史背景见 [1102来源](docs/BASELINE_1102.md)，已发布行为以对应 Git tag 为准。
+本文件是后续 AI 的执行入口。测试与发布规则随联合源码包提供。源码包内的 `docs/` 引用可在对应版本的仓库检出中查阅。[GitHub 版本标签](https://github.com/shiyuliuth-del/PLP_Die_Shift_Analyzer/tags)
+
+先读 [项目交接](docs/AI_HANDOFF.md)、[现行合同](docs/DESIGN_REQUIREMENTS.md)、[已知问题](docs/KNOWN_ISSUES.md) 和 [轮次记录](docs/Agents.md)，再改代码。历史背景见 [1102来源](docs/BASELINE_1102.md)，已发布行为以对应 Git tag 为准。
 
 ## 仓库与授权
 
@@ -36,11 +38,14 @@
 
 ## 验证
 
-PR 自动运行一次 `tools/check_contribution.py`，检查文档入口与文件卫生。功能修改按影响范围选取能验证结果的专项测试，记录提交或运行源码摘要、环境和结果。纯文档及测试流程修改只验证对应入口。需要完整调查时再手动运行 Windows 工作流或 `tools/package_release.py verify-source`。
+- 日常 PR 自动运行一次 `tools/check_contribution.py`，检查文档入口和文件卫生。纯文档及测试流程改动验证对应入口即可。
+- 功能改动只执行能覆盖受影响行为的专项测试。改启动或依赖时，验证实际启动入口一次。改工程、几何或输出时，按受影响路径选择独立期望和代表案例。
+- 同一运行源码、依赖环境和测试场景已有通过记录时直接引用，避免在本机、CI 和发布阶段重复执行。修复失败项或合并改变行为后，只复验受影响的路径。记录提交或源码摘要、环境和实际结果。
+- 完整回归按需手动运行 Windows 工作流或 `tools/package_release.py verify-source`。只有变更影响 CuPy、KLayout 桌面后端或工厂硬件时，才验证相应环境。
 
 计算改动须有独立期望，不只用实现自证：完整姿态与依赖因子对照、实际铜的原生DRC、实际DXF回读拓扑、旧工程恢复、真实鼠标事件、缓存反向重放及取消。退役功能的测试应在迁移记录说明，不计为通过；不能删除失败断言掩盖缺陷。
 
-发布前集中验收一轮。复用同一运行源码、环境和测试场景的已有通过记录。修复或合并改变行为时，只补测受影响的路径。涉及 CuPy、KLayout 桌面后端或工厂硬件的改动，按实际受影响的环境验证。私有 GDS、日志、图片和临时文件不得入 Git。
+私有 GDS、日志、图片和临时文件不得入 Git。
 
 ## 发布
 
@@ -48,7 +53,7 @@ PR 自动运行一次 `tools/check_contribution.py`，检查文档入口与文�
 
 联合发布使用根目录的 DieShiftAnalyze_RUN.bat 和 RealDataAnalyze_RUN.bat。BUILD.bat 一键构建两个 EXE 到同一 dist，并复制两份启动脚本。启动先检查同目录和 dist 中的 EXE，再查找 Python。Release 提供联合源码 ZIP 与 SHA-256，管理员使用根目录的 LicenseManager_BUILD.bat 自行打包 LicenseManager。按用户本轮明确要求，Jobs/GD55中的图纸、工程、三份合成Excel及说明随包公开；此为历史不附GDS规则的特定例外。其他图纸、图片、用户端测试 EXE、密钥、许可证、签发数据库与 Jobs 缓存不得上传。
 
-使用 `tools/package_release.py make-source`，正式包与 GitHub 自动源码归档均只含运行必需文件。候选源码包在 Windows 上联合构建一次并验证两个入口，已有等效通过记录可复用。发布后回下载 Release 和自动 ZIP、tar，检查文件与标签一致并核对 CRC 和 SHA-256。失败不得覆盖旧交付物，不重写标签来补文档。发布后证据可补在 Release 说明。
+使用 `tools/package_release.py make-source`。正式联合源码 ZIP 和 GitHub 自动源码归档均包含 `Agent.md`，其余内容按源码包白名单导出。发布前集中验收一轮，候选源码包在 Windows 联合构建一次并验证两个入口，复用已有等效通过记录。发布后回下载 Release 和自动 ZIP、tar，检查文件与标签一致并核对 CRC 和 SHA-256。失败不得覆盖旧交付物，不重写标签来补文档。发布后证据可补在 Release 说明。
 
 最终交付说明版本、PR/合并SHA、实际验证、源码下载、未解决边界。详细算法和开发计划写入AI_HANDOFF，不能仅留在聊天上下文。
 
