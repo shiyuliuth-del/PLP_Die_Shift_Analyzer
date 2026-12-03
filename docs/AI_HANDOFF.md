@@ -1,3 +1,7 @@
+# V89 启动脚本换行修复
+
+- V88 合并时 `DieShiftAnalyze_RUN.bat` 被写为 LF-only，`cmd.exe` 在括号块/标签处退出。V89 恢复全部 `.bat` 的 CRLF 字节并用 `*.bat -text` 禁止换行转换；`git archive`/Release ZIP 已核对为 CRLF。调试输出改为 ASCII，避免旧代码页控制台异常。回归见 `tests/test_v88.py` 与 `tests/test_v86_startup.py`。
+
 # V88 调试启动、OpenSSL 兼容与 v1203 分支整合
 
 - `die_shift_studio/license_debug.py`：`DSA_DEBUG`/`DIESHIFT_SKIP_LICENSE` 为真时返回调试 `Authorization`（`machine_id='*'`, `payload.debug=True`）；打包环境还需 `DIESHIFT_ALLOW_FROZEN_DEBUG=1`。

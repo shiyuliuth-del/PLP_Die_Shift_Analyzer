@@ -1,4 +1,7 @@
-# Die Shift Analyze V88
+# Die Shift Analyze V89
+
+V89 修复 V88 合并后 `.bat` 仅 LF 换行导致的双击闪退（恢复 CRLF 并固定 `*.bat -text`），其余功能与 V88 相同：`DSA_DEBUG` 调试启动/授权跳过、OpenSSL 3 兼容、KLayout 可选预检；图形右键不再提供特定线宽线距，统一使用 V87 逐网络「修改设计规则」。见 [V89 使用说明](docs/V89_使用说明.md)。
+
 
 V88 合并 `v1203` 协作分支：`DSA_DEBUG=1` 源码调试启动可跳过离线授权并在控制台查看启动错误，打包 EXE 需显式 `DIESHIFT_ALLOW_FROZEN_DEBUG=1` 才允许调试授权；增加 OpenSSL 3 兼容与 KLayout 可选预检。图形右键不再设置特定线宽线距，统一使用 V87 的逐网络「修改设计规则」。见 [V88 使用说明](docs/V88_使用说明.md)。
 
