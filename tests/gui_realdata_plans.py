@@ -29,6 +29,8 @@ with tempfile.TemporaryDirectory(prefix='rda-plans-gui-') as name:
         w.tabs.setCurrentWidget(w.task_tab)
         app.processEvents()
         assert w.create_plan_button.geometry().left()>w.import_button.geometry().left()
+        assert w.compress_output.text() == '结果图纸压缩' and w.compress_output.isChecked()
+        assert w.compress_output.geometry().left() > w.create_cells.geometry().right()
         assert w.plans_button.geometry().left()>w.start_button.geometry().left()
         assert not any(b.text()=='刷新记录' for b in w.findChildren(W.QPushButton))
         tabs=w.findChild(W.QTabWidget);assert [tabs.tabText(i) for i in range(tabs.count())][-2:]==['全部IPC命令调试','实时命令信息']
@@ -40,6 +42,7 @@ with tempfile.TemporaryDirectory(prefix='rda-plans-gui-') as name:
         w.create_plan_button.click();wait(w)
         w.sheet.setText('Measurements');w.workers.setValue(3)
         w.create_cells.setChecked(True)
+        w.compress_output.setChecked(False)
         w.create_plan_button.click();wait(w)
         panel=w.plan_panel;panel.refresh();assert panel.table.rowCount()==2
         assert panel.table.verticalHeaderItem(0).text()=='1'
@@ -48,6 +51,8 @@ with tempfile.TemporaryDirectory(prefix='rda-plans-gui-') as name:
         assert w.plan_store.get(ids[1])['snapshot']['profile']['sheet']=='Measurements'
         assert w.plan_store.get(ids[0])['snapshot']['controls']['create_cells'] is False
         assert w.plan_store.get(ids[1])['snapshot']['controls']['create_cells'] is True
+        assert w.plan_store.get(ids[0])['snapshot']['controls']['compress_output'] is True
+        assert w.plan_store.get(ids[1])['snapshot']['controls']['compress_output'] is False
         assert panel.table.item(0,0).background().color().name()=='#fff1c7'
         w.plan_store.update(ids[0],status='completed',progress=100,started=time.time()-2,ended=time.time())
         w.plan_store.update(ids[1],status='error',severity='error',message='missing file')

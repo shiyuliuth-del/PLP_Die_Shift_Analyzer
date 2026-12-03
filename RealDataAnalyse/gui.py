@@ -28,7 +28,7 @@ COMMANDS = {
     'preview.submit': {'dies': [{'die': 1, 'dx_um': 0, 'dy_um': 0, 'angle_deg': 0}]},
     'export.gds': {'filename': 'measured.gds'},
     'batch.begin': {'filename': 'measured.oas', 'output_policy': 'omit_failed_regions',
-                    'nominal_bypass': False, 'allow_drc_skip': False, 'create_cells': True},
+                    'nominal_bypass': False, 'allow_drc_skip': False, 'create_cells': True, 'compress_output': True},
     'batch.submit': {'batch_id': '', 'cell': 'Package_000001', 'position_um': [0, 0], 'dies': [],
                      'use_nominal': False, 'skip_drc': False},
     'batch.end': {'batch_id': ''}, 'task.get': {'task_id': ''},
@@ -275,10 +275,14 @@ class Window(W.QMainWindow):
         self.ignore_measurement_failure.setEnabled(False)
         self.ignore_measurement_failure.setToolTip('勾选时跳过有芯片测量失败的封装。不勾选时采用失败行填写的 X/Y 偏移与旋转角。')
         self.create_cells = W.QCheckBox('结果自动建Cell')
-        self.create_cells.setToolTip('勾选时为封装及内部内容建立层级。不勾选时直接写入结果顶层。')
+        self.create_cells.setToolTip('勾选时创建封装 Cell。关闭时将各封装图形和公共图形引用放在结果顶层。')
+        self.compress_output = W.QCheckBox('结果图纸压缩')
+        self.compress_output.setChecked(True)
+        self.compress_output.setToolTip('相同的名义图形和可安全分割的固定铜在 OAS 中共用 Cell。')
         task_options = W.QHBoxLayout()
         task_options.addWidget(self.ignore_measurement_failure)
         task_options.addWidget(self.create_cells)
+        task_options.addWidget(self.compress_output)
         task_options.addStretch()
         task_layout.addLayout(task_options)
         controls = W.QHBoxLayout()
@@ -479,7 +483,7 @@ class Window(W.QMainWindow):
                        self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
-                       *self.path_buttons, self.bypass_enabled, self.skip_drc_enabled, self.create_cells):
+                       *self.path_buttons, self.bypass_enabled, self.skip_drc_enabled, self.create_cells, self.compress_output):
             widget.setEnabled(not on)
         self.sync_bypass_fields()
         self.dies.setEnabled(not on and not self.measurement)
@@ -634,6 +638,7 @@ class Window(W.QMainWindow):
                     if meta.get('state') != 'completed' and frozen.get('project') == config['project']:
                         config['resume_endpoint'] = frozen.get('endpoint')
                         config['resume_create_cells'] = frozen.get('create_cells',True)
+                        config['resume_compress_output'] = frozen.get('compress_output',False)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     self.logger.warning('读取任务恢复信息失败：%s', exc)
             if link:
@@ -680,6 +685,8 @@ class Window(W.QMainWindow):
                                                                  config['controls'].get('skip_failed_measurements',True) is True))
             self.create_cells.setChecked(config.get('resume_create_cells',
                                                      config['controls'].get('create_cells') is True))
+            self.compress_output.setChecked(config.get('resume_compress_output',
+                                                        config['controls'].get('compress_output',True) is True))
             self.logger = configure_logging(config['workspace'])
             self.page = 0
             self.table.setRowCount(0)
@@ -794,7 +801,7 @@ class Window(W.QMainWindow):
                 'skip_drc_limits':[field.value() for field in self.skip_drc_limits],
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
                 'skip_failed_measurements':self.ignore_measurement_failure.isChecked(),
-                'create_cells':self.create_cells.isChecked()}
+                'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked()}
 
     def persist(self, *, check_folder=True):
         if self.project_root is None:
@@ -908,7 +915,7 @@ class Window(W.QMainWindow):
                       retries=self.retries.value(), timeout=self.timeout.value(),
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
-                      create_cells=self.create_cells.isChecked())
+                      create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked())
         entries = self.file_entries()
         selected = sorted(p['path'] for p in entries if p['enabled'])
         profile = copy.deepcopy(self.shared_profile)
@@ -931,6 +938,8 @@ class Window(W.QMainWindow):
             frozen = meta.get('config') or {}
             if frozen.get('project') == kwargs['project'] and frozen.get('endpoint'):
                 kwargs['endpoint'] = frozen['endpoint']
+                if 'compress_output' not in frozen and not kwargs['compress_output']:
+                    kwargs['compress_output'] = None
             return Runner(**kwargs, stop=stop, progress=progress, trace=self.conversation).run()
         self_die = self.dies.value()
         measurement = self.measurement

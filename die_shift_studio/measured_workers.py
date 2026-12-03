@@ -19,7 +19,7 @@ def _initialize(inputs, stop, over_budget):
     _session = Session(*inputs)
 
 
-def _compute(rows, policy, skip_drc=False):
+def _compute(rows, policy, skip_drc=False, compress_output=False):
     def budget():
         if _over_budget.is_set():
             raise MemoryError('独立计算进程超过批次共享内存预算')
@@ -27,9 +27,10 @@ def _compute(rows, policy, skip_drc=False):
     with cancellation_scope(_stop), budget_scope(budget), serial_scope():
         from .reconstruction_diagnostic import DiagnosticFailure
         try:
-            _, snapshot, details = _session.run(rows,preview=False,output_policy=policy,skip_drc=skip_drc)
+            _, snapshot, details = _session.run(rows,preview=False,output_policy=policy,skip_drc=skip_drc,
+                                                compress_output=compress_output)
             cancel_check()
-            return True, snapshot.layers, details
+            return True, (snapshot.layers,snapshot.fixed_parts), details
         except DiagnosticFailure as exc:
             return False, str(exc), exc.details
 
@@ -88,10 +89,10 @@ class BatchWorkers:
         finally:
             self.budget_lock.release()
 
-    def solve(self, rows, policy, skip_drc=False):
+    def solve(self, rows, policy, skip_drc=False, compress_output=False):
         pool = self.executor()
         try:
-            future = pool.submit(_compute,rows,policy,skip_drc)
+            future = pool.submit(_compute,rows,policy,skip_drc,compress_output)
             while True:
                 try:
                     ok, payload, details = future.result(timeout=.25)

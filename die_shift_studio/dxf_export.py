@@ -18,6 +18,7 @@ class Snapshot:
     ignored_count: int
     minimum_edge_um: float = 0.
     labels: dict = field(default_factory=dict)
+    fixed_parts: dict = field(default_factory=dict)
 
 
 def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,progress=None,allow_partial=False,selected=None):

@@ -11,6 +11,10 @@ on:
         description: 'Build and smoke-test the two Windows programs using already accepted source regressions'
         type: boolean
         default: false
+      measured_compression:
+        description: 'With drawing_release, exercise both OAS compression settings through packaged named-pipe IPC'
+        type: boolean
+        default: false
       drawing_client_retry:
         description: 'With drawing_release, repeat only the packaged RealDataAnalyse startup and SH22 import'
         type: boolean
@@ -460,6 +464,12 @@ jobs:
             $app = Start-Process "$exe\Die_Shift_Analyze.exe" -ArgumentList '--smoke-test', ('"{0}"' -f $smoke) -PassThru -Wait
             if (Test-Path $smoke) { Get-Content -LiteralPath $smoke }
             if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $smoke | ConvertFrom-Json).status -ne 'PASS') { throw 'Die Shift Analyze startup smoke failed' }
+          }
+          if ('${{ inputs.measured_compression }}' -eq 'true') {
+            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
+            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            python tests/gui_v44_process.py
+            exit $LASTEXITCODE
           }
           @'
           import json,os,subprocess,time
