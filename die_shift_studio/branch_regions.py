@@ -96,7 +96,9 @@ def transition_domains(source,rows,tol,sections=None):
     for row,part in zip(rows,sections):
         if row.get('strict_box') is not None:continue
         plan=row['route_plan'];a,b=row['interval'];eps=min(tol*8,(b-a)*.05)
-        if b-a>tol:intervals.append(substring(plan.route,a+eps,b-eps))
+        if b-a>tol:
+            path,offset=plan.extended_route()
+            intervals.append(substring(path,a+eps-offset,b-eps-offset))
         if part is None:continue
         for name in ('near','far'):
             face=part[name]
@@ -330,7 +332,8 @@ def assemble(r,source,rows,states,reference=None,full_states=None):
     paths=[]
     for q,part in zip(rows,sections):
         left,right=q['interval'];trim=min(r.tol*4,(right-left)*.05)
-        paths.append((q,part,substring(q['route_plan'].route,left+trim,right-trim)))
+        path,offset=q['route_plan'].extended_route()
+        paths.append((q,part,substring(path,left+trim-offset,right-trim-offset)))
     path_tree=shapely.STRtree([line for _,_,line in paths]) if paths else None
     strict_rows=[(idx,q,part) for idx,(q,part,_) in enumerate(paths) if q.get('strict_box') is not None]
     for domain_index,(group,ids,touching) in enumerate(zip(domains,neighbours,contacts)):
@@ -435,7 +438,8 @@ def assemble(r,source,rows,states,reference=None,full_states=None):
         for i in touching:visible_memberships[i]=visible_memberships.get(i,0)+1
         q.update(regions=dict(A=posed,B=b,C=cposed),nominal_regions=dict(A=group,B=b,C=c),
                  bridge=posed,movable=c,moved=cposed,fixed=b,immovable=b,span=group,
-                 moved_cut=transform(nearcut,center,left),cut=nearcut,extra_cut=transform(farcut,center,right),endpoint_weights=(high,low),
+                 moved_cut=transform(nearcut,center,left),cut=nearcut,extra_cut=transform(farcut,center,right),
+                 nominal_extra_cut=farcut,drc_cut_paths=tuple(dict.fromkeys(member['route_plan'].extended_route()[0] for member in members)),endpoint_weights=(high,low),
                  fallback_regions=dict(A=shapely.Polygon(),B=b,C=cposed),connection_failed=not valid,valid=valid,missing_region=group,
                  warning=warning,box_invalid=invalid_box or missing_face,
                  box_groups=tuple(sorted({g for member in members for g in member.get('box_groups',())})),

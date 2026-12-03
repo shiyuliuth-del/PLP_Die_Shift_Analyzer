@@ -41,9 +41,9 @@ def build(w,layout):
         form.addRow(title,row)
     show.valueChanged.connect(w.settings_changed);check.valueChanged.connect(w.settings_changed)
     for key,title,tip in (('drc_cut_edge_um','切口直边最小长度',
-                           '切口两端必须落在足够长的直边上。短于该值时报告“切口位于圆弧或多段线”；设为 0 关闭该项。'),
+                           '按原图铜轮廓检查切口两端的连续直边长度，标记定位到当前预览。设为 0 关闭该项。'),
                           ('drc_cut_bridge_um','补线区切口最小长度',
-                           '两个切口之间的补线区短于该值时报告“切口间补线区过短”；设为 0 关闭该项。')):
+                           '按原图检查同一段补线铜的两个有效切口，标记定位到当前补线区。设为 0 关闭该项。')):
         spin=W.QDoubleSpinBox();spin.setDecimals(3);spin.setRange(0.,10000.)
         spin.setSingleStep(.5);spin.setSuffix(' μm');spin.setKeyboardTracking(False)
         spin.setToolTip(tip)

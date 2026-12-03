@@ -115,8 +115,11 @@ def color_for(q,bank,nominal,*,checked=True):
 
 
 def _compact(q):
-    names=('layer','index','die','net','via_refs','route_identity','regions','nominal_regions','missing_region','moving_terminals','moved_cut','extra_cut','connection_failed','valid','warning','interval','boundary_angles','ignored','ignored_following','orphan','strict_box','box_invalid','relative_pose','branch_rigid','branch_conflict','stationary_regions')
-    return {**{k:q[k] for k in names if k in q},'route_available':q.get('route_plan') is not None}
+    names=('layer','index','die','net','via_refs','route_identity','regions','nominal_regions','missing_region','moving_terminals','cut','nominal_extra_cut','moved_cut','extra_cut','uncropped_cuts','drc_cut_paths','source','connection_failed','valid','warning','interval','boundary_angles','ignored','ignored_following','orphan','strict_box','box_invalid','relative_pose','branch_rigid','branch_conflict','stationary_regions')
+    result={k:q[k] for k in names if k in q}
+    plan=q.get('route_plan')
+    if plan is not None:result.setdefault('drc_cut_paths',(plan.extended_route()[0],))
+    return dict(result,route_available=plan is not None)
 
 
 def _component_groups(r,bundles):

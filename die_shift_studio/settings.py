@@ -322,7 +322,7 @@ class ViewSettings:
     def drc_key(self):
         """Everything that changes the DRC catalogue computed for one pose."""
         return (self.drc_min_angle_deg,self.drc_tolerance_um,self.drc_checks,
-                self.drc_cut_edge_um,self.drc_cut_bridge_um)
+                self.drc_cut_edge_um,self.drc_cut_bridge_um,'nominal-physical-seams-v96')
 
     def numeric_key(self):
         return tuple(getattr(self,k) for k in ('drc_checks','acceleration','probability_method','sample_exponent','random_seed',

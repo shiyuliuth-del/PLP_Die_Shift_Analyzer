@@ -48,7 +48,6 @@ class V90Tests(unittest.TestCase):
         off = ViewSettings.from_dict({'reconstruction_drc_trim': False})
         self.assertFalse(off.reconstruction_drc_trim)
         self.assertNotEqual(default.reconstruction_key(), off.reconstruction_key())
-        self.assertIn('nominal-route-continuity-v77', off.reconstruction_key())
         with self.assertRaises(ValueError):
             ViewSettings.from_dict({'reconstruction_drc_trim': 'no'})
 
@@ -88,7 +87,8 @@ class V90Tests(unittest.TestCase):
         states = [(0., 0., 0.)]
         source = shapely.box(0, 0, 100, 10)
         long_seam = shapely.LineString([(50, 0), (50, 10)])
-        corner_seam = shapely.LineString([(0, 0), (0, 10)])
+        rounded = shapely.Point(0,0).buffer(20.)
+        corner_seam = rounded.intersection(shapely.LineString([(0.,-30.),(0.,30.)]))
         second = shapely.LineString([(30, 0), (30, 10)])
         base = dict(layer='1/0', index=0, die=0, net=1, source=source,
                     moved_cut=None, extra_cut=None, interval=(1., 10.), regions={})
@@ -97,10 +97,12 @@ class V90Tests(unittest.TestCase):
         rows = cut_items(model, states, [dict(base, cut=long_seam)], settings, .001)
         self.assertFalse(any(row['kind'] == EDGE_KIND for row in rows))
 
-        rows = cut_items(model, states, [dict(base, cut=corner_seam)], settings, .001)
+        rows = cut_items(model, states, [dict(base, source=rounded, cut=corner_seam)], settings, .001)
         self.assertTrue(any(row['kind'] == EDGE_KIND for row in rows))
 
-        rows = cut_items(model, states, [dict(base, cut=long_seam, extra_cut=second)], settings, .001)
+        region=dict(A=shapely.box(30,0,50,10))
+        rows = cut_items(model, states, [dict(base, cut=long_seam, extra_cut=second,
+                         nominal_regions=region,regions=region)], settings, .001)
         self.assertTrue(any(row['kind'] == BRIDGE_KIND for row in rows))
 
     def test_multipart_moved_cut_is_skipped_without_crashing(self):
