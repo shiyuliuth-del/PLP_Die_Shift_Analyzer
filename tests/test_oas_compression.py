@@ -28,7 +28,9 @@ class SharedOasTests(unittest.TestCase):
         pad = box(-12, -2, -7, 2).difference(box(-11, -1, -8, 1))
         fixed = box(-10, -1, 0, 1)
         nominal_trace = box(-10, -1, 10, 1)
-        nominal = {'1/0': [board.wkb], '2/0': [pad.wkb], '3/0': statics, '4/0': [nominal_trace.wkb]}
+        other_trace = box(20, 20, 24, 23)
+        nominal = {'1/0': [board.wkb], '2/0': [pad.wkb], '3/0': statics,
+                   '4/0': [nominal_trace.wkb, other_trace.wkb]}
         labels = {'3/0': [('test mark', -4.0005, 9.0005)]}
         template = (polygons({'7/0': [box(-5., -5., 0., 0.).wkb]}, .001), {'7/0': 'Template'})
         with tempfile.TemporaryDirectory() as folder:
@@ -54,7 +56,8 @@ class SharedOasTests(unittest.TestCase):
                         # reference the matching shared copper from the others.
                         if index == 17:
                             copper = box(5, -1, 10, 1)
-                        store.add(f'B{index}', {**nominal, '4/0': [copper.wkb]}, position, (-100, -100),
+                        other = other_trace if index % 2 else box(21, 20, 25, 23)
+                        store.add(f'B{index}', {**nominal, '4/0': [copper.wkb, other.wkb]}, position, (-100, -100),
                                   fixed_parts={('4/0', 0): fixed.wkb}, labels=labels,
                                   errors=[dict(bounds_um=[5, 5, 6, 6], die_ids=[1], severity='serious')],
                                   die_count=1, failure_outline=board.wkb if index == 17 else None)

@@ -80,7 +80,7 @@ class SharedGeometry:
         for key, blobs in sorted(layers.items()):
             if key in self.static_layers:
                 continue
-            stationary, direct, cuts = [], [], bytearray()
+            stationary, direct = [], []
             nominal = self.nominal.get(key, ())
             layer, datatype = map(int, key.split('/'))
             for i, blob in enumerate(blobs):
@@ -94,12 +94,14 @@ class SharedGeometry:
                     direct.append(blob)
                     continue
                 fixed, remaining = split
-                cuts.extend(grid_polygon(layer, datatype, fixed))
+                # A cut is shared independently of neighboring routes. A
+                # changed or missing trace must not invalidate another cut.
+                share('G_FIXED_', grid_polygon(layer, datatype, fixed))
                 for ring in remaining:
                     xy = ring + shift
                     if np.max(abs(xy), initial=0) > 2**52:
                         raise ValueError('Polygon coordinates outside safe range')
                     body.extend(grid_polygon(layer, datatype, xy))
-            share('G_FIXED_', polygons({key: stationary}, self.dbu, stats=stats) + cuts)
+            share('G_FIXED_', polygons({key: stationary}, self.dbu, stats=stats))
             body.extend(polygons({key: direct}, self.dbu, offset=offset, stats=stats))
         return cells, bytes(body)
