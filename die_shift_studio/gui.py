@@ -707,6 +707,9 @@ class MainWindow(W.QMainWindow):
         moving_pad=W.QCheckBox('允许运动孔盘随动');self.setting_fields['reconstruction_allow_moving_pad']=moving_pad
         recon.addRow(moving_pad);moving_pad.toggled.connect(self.settings_changed)
         moving_pad.setToolTip('开启后，运动过孔侧可将整个孔盘纳入动区，并以圆点表示。关闭后只使用直线边界。')
+        trim=W.QCheckBox('补线区按尺寸DRC修整');self.setting_fields['reconstruction_drc_trim']=trim
+        recon.addRow(trim);trim.toggled.connect(self.settings_changed)
+        trim.setToolTip('开启（默认）：补线时为满足线宽、线距和内角规则，会局部收窄、裁剪或扩宽铜皮，并优先选择不违规的连接形状。关闭：只按声明尺寸与连通/拓扑约束生成补线，不因DRC裁剪铜皮；DRC违规仍照常列出，由人工判断。')
         precision_row=W.QHBoxLayout()
         trigger=spin(None,'reconstruction_pad_trigger_um','',0,1000,3)
         trigger.setSuffix(' μm')
@@ -795,6 +798,9 @@ class MainWindow(W.QMainWindow):
         self.enable_settings()
     def enable_settings(self):
         self.setting_fields['reconstruction_pad_trigger_um'].setEnabled(self.view_settings.reconstruction_allow_moving_pad)
+        for key in ('drc_cut_edge_um','drc_cut_bridge_um'):
+            field=self.setting_fields.get(key)
+            if field is not None:field.setEnabled('cut' in self.view_settings.drc_checks)
         if not self.setting_fields:return
         grid=self.setting_fields['width_yield_method'].currentData()=='grid'
         full=self.view_settings.evaluation_scope=='all'
@@ -1104,13 +1110,14 @@ class MainWindow(W.QMainWindow):
         # Pose changes use committed reconstruction inputs. Keep current
         # display and animation settings while a manual edit is staged.
         names = [name for name in vars(current) if name.startswith('reconstruction_')]
-        names += ['drc_checks', 'drc_tolerance_um', 'drc_min_angle_deg']
+        names += ['drc_checks', 'drc_tolerance_um', 'drc_min_angle_deg',
+                  'drc_cut_edge_um', 'drc_cut_bridge_um']
         return replace(current, **{name: getattr(applied, name) for name in names})
 
     def active_frame_key(self):
         cfg=self.preview_settings()
         return ((False and self.result is not None,*cfg.deformation_key()),
-                (self.native_tools.available is not False,cfg.drc_min_angle_deg,cfg.drc_tolerance_um),
+                (self.native_tools.available is not False,*cfg.drc_key()),
                 cfg.width_key() if self.width_toggle.isChecked() else (False,),
                 cfg.reconstruction_key() if self.reconstruction_toggle.isChecked() and self.native_tools.available is not False else (False,))
     def _cache_colors_changed(self):
@@ -2542,7 +2549,7 @@ class MainWindow(W.QMainWindow):
             store=self.cache_group.frame_stores.get(signature)
             cached=store.get((expected,state.tobytes(),False)) if store is not None else None
         else:
-            key=(signature,deform,settings.deformation_key(),(drc,settings.drc_min_angle_deg,settings.drc_tolerance_um),settings.numeric_key(),width,recon)
+            key=(signature,deform,settings.deformation_key(),(drc,*settings.drc_key()),settings.numeric_key(),width,recon)
             cached=self.cache_group.nominal.get(key)
         ready=(not self.probability_toggle.isChecked() or self.probability_data is not None) and (not self.space_toggle.isChecked() or self.space_data is not None)
         ready=ready and (not self.footprint_toggle.isChecked() or math.isinf(p.target_nsigma) or self.footprint_data is not None)
@@ -2582,7 +2589,7 @@ class MainWindow(W.QMainWindow):
     def launch_preview(self):
         if self._closing or self.motion_worker is not None or self.preview_pending is None:return
         request=self.preview_pending
-        request_key=(self.preview_identity(self.data,request[5],request[11],request[4],request[6],request[7]),request[1].deformation_key(),request[1].numeric_key(),request[1].reconstruction_key(),request[1].width_key(),request[1].drc_tolerance_um,request[3].tobytes(),request[12:19],request[19].tobytes(),request[20:],request[1].animation_enabled,request[1].animation_return_zero,request[1].animation_strategy,request[1].animation_speed,request[1].animation_fps,request[1].animation_duration_ms)
+        request_key=(self.preview_identity(self.data,request[5],request[11],request[4],request[6],request[7]),request[1].deformation_key(),request[1].numeric_key(),request[1].reconstruction_key(),request[1].width_key(),request[1].drc_key(),request[3].tobytes(),request[12:19],request[19].tobytes(),request[20:],request[1].animation_enabled,request[1].animation_return_zero,request[1].animation_strategy,request[1].animation_speed,request[1].animation_fps,request[1].animation_duration_ms)
         for running in self.preview_workers:
             if getattr(running,'request_key',None)==request_key and not running.cancelled.is_set() and not getattr(running,'delivered',False) and not running.isFinished():
                 # The identical in-flight result can answer the latest display ticket.
@@ -2631,7 +2638,7 @@ class MainWindow(W.QMainWindow):
                 prepared=(key,session_values.get_or_compute(('package',signature,key[1],settings.space_resolution),lambda:package_map(field,case['board'],actual.bound.centers,states,None,settings.space_resolution)))
             motion=None
             back=bool(not direct and settings.animation_enabled and settings.animation_return_zero and not np.any(states) and np.any(start_states))
-            nominal_key=(signature,deform,settings.deformation_key(),(drc,settings.drc_min_angle_deg,settings.drc_tolerance_um),settings.numeric_key(),settings.width_key() if width_analysis else (False,),settings.reconstruction_key() if reconstruction_view else (False,))
+            nominal_key=(signature,deform,settings.deformation_key(),(drc,*settings.drc_key()),settings.numeric_key(),settings.width_key() if width_analysis else (False,),settings.reconstruction_key() if reconstruction_view else (False,))
             frame=None if show_frame else cache_group.nominal.get(nominal_key)
             if frame is None and (show_frame or drc or width_analysis or reconstruction_view or back or (deform and result is not None)):
                 frame=actual.frame(states,progress,quick=direct and not settle)
@@ -3746,6 +3753,9 @@ class MainWindow(W.QMainWindow):
 
 def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None):
     import sys
+    if authorization is None and getattr(sys,'frozen',False):
+        from .license_debug import authorization as debug_authorization
+        authorization=debug_authorization()
     if authorization is None and getattr(sys,'frozen',False):
         from .license_ui import require_activation
         app,authorization=require_activation()

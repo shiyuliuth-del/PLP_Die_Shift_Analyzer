@@ -151,7 +151,8 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
     if not path.parent.is_dir():raise ValueError('输出目录不存在')
     if progress:progress(0,'准备当前几何DXF')
     polygons=[];names=set();extent=np.array([math.inf,math.inf,-math.inf,-math.inf])
-    prepared,source_count,merged_count=prepare(snapshot,options,progress)
+    stats={}
+    prepared,source_count,merged_count=prepare(snapshot,options,progress,stats)
     for name,p,rings in polygon_entities(prepared):
         names.add(name)
         bounds=np.asarray(p.bounds);extent[:2]=np.minimum(extent[:2],bounds[:2]);extent[2:]=np.maximum(extent[2:],bounds[2:])
@@ -180,4 +181,5 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
         if os.path.exists(temp):os.unlink(temp)
     if progress:progress(100,'DXF输出完成')
     return dict(path=str(path),polygons=len(polygons),layers=output_layer_count,sha256=digest,ignored=snapshot.ignored_count,
-                input_polygons=source_count,merged_polygons=merged_count,flattened=True,merge_layers=options.merge_layers,scale=options.scale)
+                input_polygons=source_count,merged_polygons=merged_count,flattened=True,merge_layers=options.merge_layers,scale=options.scale,
+                straightened=stats.get('straightened',0),straighten_tolerance_deg=float(options.straighten_tolerance_deg))

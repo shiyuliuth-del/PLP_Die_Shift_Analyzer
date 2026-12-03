@@ -1,3 +1,12 @@
+# V90 重构预演、DXF 输出与 DRC 切口设置
+
+- 来源：完整 `v120111/v1201v3` 源码；只合并重构预演、DXF 输出和 DRC 新功能，删除图形右键「特定线宽线距」及其 `drc_specific_rules`/`drc_specific_dialog` 实现。
+- 重构预演：`reconstruction_drc_trim` 默认 True；关闭时 `FixedRules.adjust=False`，线宽/线距/内角不参与补线取舍，`topology_routing.clearances()` 只保留 0 间距，DRC 仍完整报告。
+- DXF：`DxfSettings.straighten_vertices=True`、`straighten_tolerance_deg=1.`；`dxf_straighten.py` 合并近共线折点；普通输出与动静区输出均调用，结果返回 `straightened`。
+- DRC：新增 `cut` 类别、`drc_cut_edge_um=20`、`drc_cut_bridge_um=40`、`drc_cuts.py`；`current_drc.frame(...,pieces=...)` 汇总切口条目。多部件 `moved_cut` 会被跳过，避免 `.coords` 异常。
+- 缓存身份：`ViewSettings.drc_key()` 包含切口阈值；`reconstruction_key()` 升为 v77 并包含 `reconstruction_drc_trim`。
+- 回归：`tests/test_v90.py`；`tests/test_v73.py` 的精确几何断言显式关闭折线修复。V88/V89 启动与 CRLF 行为不变。
+
 # V89 启动脚本换行修复
 
 - V88 合并时 `DieShiftAnalyze_RUN.bat` 被写为 LF-only，`cmd.exe` 在括号块/标签处退出。V89 恢复全部 `.bat` 的 CRLF 字节并用 `*.bat -text` 禁止换行转换；`git archive`/Release ZIP 已核对为 CRLF。调试输出改为 ASCII，避免旧代码页控制台异常。回归见 `tests/test_v88.py` 与 `tests/test_v86_startup.py`。

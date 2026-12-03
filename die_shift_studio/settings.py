@@ -54,6 +54,10 @@ class ViewSettings:
     acceleration:str='auto'
     drc_min_angle_deg:float=90.
     drc_tolerance_um:float=0.1
+    # Cut placement: a seam must meet a straight copper edge at least this long,
+    # and two seams must leave a reconstruction bridge at least this long.
+    drc_cut_edge_um:float=20.
+    drc_cut_bridge_um:float=40.
     probability_method:str='sobol'
     sample_exponent:int=12
     random_seed:int=510
@@ -119,6 +123,7 @@ class ViewSettings:
     reconstruction_auto:bool=True
     reconstruction_live:bool=True
     reconstruction_allow_moving_pad:bool=False
+    reconstruction_drc_trim:bool=True
     reconstruction_style:str="linear"
     reconstruction_boundary_mode:str="perpendicular"
     reconstruction_ignored:tuple=()
@@ -268,7 +273,7 @@ class ViewSettings:
                  'space_scope':('moving','package'),'reconstruction_box_mode':('free','aligned'),'reconstruction_fixed_via_mode':tuple(mode for _,mode in FIXED_VIA_MODES),'reconstruction_between_motion':MODES}
         for key,allowed in choices.items():
             if getattr(q,key) not in allowed:raise ValueError('无效设置：'+key)
-        limits={'width_yield_decimals':(0,12),'width_label_decimals':(0,6),'width_label_font_pt':(6,24),'drc_tolerance_um':(-10000,10000),'probability_gamma':(.1,1.),'contact_marker_size':(.1,10000),'unadapted_marker_size':(.1,10000),'drc_min_angle_deg':(1,179),'sample_exponent':(8,18),'random_seed':(0,2147483647),'quadrature_order':(5,81),
+        limits={'width_yield_decimals':(0,12),'width_label_decimals':(0,6),'width_label_font_pt':(6,24),'drc_tolerance_um':(-10000,10000),'probability_gamma':(.1,1.),'contact_marker_size':(.1,10000),'unadapted_marker_size':(.1,10000),'drc_min_angle_deg':(1,179),'drc_cut_edge_um':(0,10000),'drc_cut_bridge_um':(0,10000),'sample_exponent':(8,18),'random_seed':(0,2147483647),'quadrature_order':(5,81),
                 'tail_sigma':(4,10),'probability_cell_um':(0,1000),'angle_bins':(4,128),
                 'footprint_samples':(1,8),'space_resolution':(31,401),
                 'animation_fps':(10,120),'animation_speed':(1,5),'camera_speed':(1,5),'contact_box_budget':(128,32768),'animation_duration_ms':(80,3000),'animation_steps':(2,60),'probability_alpha':(.05,.95),'space_alpha':(.05,.95),'intrusion_alpha':(.05,.85)}
@@ -294,7 +299,7 @@ class ViewSettings:
             v=getattr(q,key)
             if not isinstance(v,(int,float)) or not math.isfinite(v) or not lo<=v<=hi or (key in integers and int(v)!=v):
                 raise ValueError(f'设置 {key} 超出范围 {lo}—{hi}')
-        for key in ('reconstruction_auto','save_project_results','show_contact_markers','reconstruction_live','reconstruction_allow_moving_pad','width_show_probability','show_annulus_range','show_spacing_range','show_low_contact','show_low_width','animation_enabled','animation_return_zero','probability_show_ranges','contact_marker_absolute','unadapted_marker_absolute'):
+        for key in ('reconstruction_auto','save_project_results','show_contact_markers','reconstruction_live','reconstruction_allow_moving_pad','reconstruction_drc_trim','width_show_probability','show_annulus_range','show_spacing_range','show_low_contact','show_low_width','animation_enabled','animation_return_zero','probability_show_ranges','contact_marker_absolute','unadapted_marker_absolute'):
             if not isinstance(getattr(q,key),bool):raise ValueError(key+'必须为布尔值')
         import re
         color=lambda v:isinstance(v,str) and re.fullmatch(r'#[0-9a-fA-F]{6}',v)
@@ -313,13 +318,18 @@ class ViewSettings:
     def width_key(self):
         return (True,'nominal-physical-throat-v50-pair-focus',self.drc_checks,self.drc_tolerance_um,self.evaluation_scope)
 
+    def drc_key(self):
+        """Everything that changes the DRC catalogue computed for one pose."""
+        return (self.drc_min_angle_deg,self.drc_tolerance_um,self.drc_checks,
+                self.drc_cut_edge_um,self.drc_cut_bridge_um)
+
     def numeric_key(self):
         return tuple(getattr(self,k) for k in ('drc_checks','acceleration','probability_method','sample_exponent','random_seed',
             'quadrature_order','probability_cell_um','angle_bins','space_resolution','contact_box_budget','safe_box_precision','safe_box_budget','safe_box_starts','safe_box_passes','yield_method','yield_sample_exponent','yield_box_budget','yield_tolerance'))
 
     def reconstruction_key(self):
         """Everything the reconstruction result depends on besides the pose."""
-        return (True,'nominal-route-continuity-v76',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,
+        return (True,'nominal-route-continuity-v77',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,
                 tuple(self.reconstruction_intervals),
                 self.reconstruction_forced,self.reconstruction_angles,self.reconstruction_deleted,self.reconstruction_added,
                 tuple(self.reconstruction_regions),tuple(self.reconstruction_boxes),tuple(self.reconstruction_angle_boxes),self.reconstruction_box_order,self.reconstruction_box_starts,tuple(self.reconstruction_cuts),

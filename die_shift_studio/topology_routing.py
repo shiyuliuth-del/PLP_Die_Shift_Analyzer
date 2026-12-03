@@ -248,6 +248,16 @@ def _adopt(rows,geometry,tol,reason):
                  warning=reason,compensation_region=overlay(delta,a.buffer(tol*4),'intersection'))
 
 
+def clearances(r,space):
+    """Spacing values tried when separating actual copper.
+
+    With the optional DRC trim disabled, copper is only kept apart by the grid
+    tolerance instead of being narrowed for the spacing rule.
+    """
+    if not getattr(r.settings,'reconstruction_drc_trim',True):return (0.,)
+    return tuple(dict.fromkeys((space,space*.5,0.)))
+
+
 def resolve(r,replacements,pieces,states,progress=None):
     """Deterministic whole-pose collision resolution; immutable source identities."""
     out={k:[dict(v) for v in values] for k,values in replacements.items()}
@@ -338,12 +348,12 @@ def resolve(r,replacements,pieces,states,progress=None):
             key=tuple(g.wkb for g in targets)
             if key in seen:continue
             seen.add(key)
-            for space in dict.fromkeys((construction_space,construction_space*.5,0.)):
+            for space in clearances(r,construction_space):
                 candidate=cached_connection(r,original[ref],objects[ref],targets,foreign,r.rules.board,construction_width,r.tol,space,True,not pad_only)
                 if candidate is not None and acceptable(ref,candidate):
                     return candidate,reason
         if pad_only:return None
-        for space in dict.fromkeys((construction_space,construction_space*.5,0.)):
+        for space in clearances(r,construction_space):
             candidate=cached_connection(r,original[ref],objects[ref],ports[ref],foreign,r.rules.board,construction_width,r.tol,space)
             if candidate is not None and acceptable(ref,candidate):
                 return candidate,reason
@@ -383,7 +393,7 @@ def resolve(r,replacements,pieces,states,progress=None):
                 edit=sum(objects[ref].symmetric_difference(g).area for ref,g in changes.items())
                 candidates.append(((sum(losses),max(losses),max(0.,r.rule_space-clearance),edit),changes,reason))
             if left in mutable and right in mutable:
-                for space in dict.fromkeys((r.rule_space,r.rule_space*.5,0.)):
+                for space in clearances(r,r.construction(left)[1]):
                     candidate=separate_pair(objects[left],objects[right],original[left],original[right],ports[left],ports[right],
                                             r.tol,space,(protected[left],protected[right]))
                     if candidate is not None and all(acceptable(ref,g) for ref,g in zip((left,right),candidate)):
@@ -399,7 +409,7 @@ def resolve(r,replacements,pieces,states,progress=None):
                 objects[ref]=g;changed.add(ref);repairs[ref]=reason
             progressed=True
         if not progressed:break
-    if np.any(states):
+    if np.any(states) and getattr(r.settings,'reconstruction_drc_trim',True):
         from .drc_policy import enabled
         from .routing_quality import refine,transition_defects
         check_width=enabled(r.settings,'width')

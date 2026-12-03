@@ -234,6 +234,7 @@ class Reconstructor:
             from copy import copy
             self.rules=copy(reference.rules)
             self.rules.cfg=settings;self.rules.contexts={};self.rules.hard_memo={}
+            self.rules.adjust=bool(getattr(settings,'reconstruction_drc_trim',True))
         self.cache=SessionCache(group=cache_group)
         self.block_cache=EphemeralCache(budget=16*1024**2,max_entries=2048)
         self.tol=max(1e-6,model.data.dbu_um)
