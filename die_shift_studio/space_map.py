@@ -3,13 +3,18 @@ import numpy as np
 from shapely.ops import unary_union
 from .core import uncertainty_bound
 from .statistics import statistical_state
+from .network_rules import InterfaceRules, maximum
 
 def space_maps(model,p,resolution=81):
     model.configure_parameters(p)
-    case=model.case;owners={};targets={}
+    case=model.case;owners={};targets={};requirements={}
     for record in model.records:
         owners.setdefault(record['owner'],set()).add(record['key'])
         targets.setdefault(record['owner'],set()).update(record['target_layers'])
+        if p.network_rules_enabled and p.network_rules:
+            rules=InterfaceRules(model,p,record)
+            space=max((rules.space,*(rules.spacing(model.nodes[i]) for i in record['foreign'])))
+            requirements[record['owner']]=max(requirements.get(record['owner'],0.),space)
     maps=[]
     for owner,layers in owners.items():
         die=case['dies'][owner];c=model.bound.centers[owner];local=p.for_die(owner);state=statistical_state(local,len(case['dies']))
@@ -34,9 +39,9 @@ def space_maps(model,p,resolution=81):
                 linear=k*np.sqrt(covariance[2,2])
                 slope=mean_slope+max(hard_slope,linear+linear**2/2)
         maps.append(dict(owner=owner,layers=sorted(layers),x_edges=xe,y_edges=ye,
-                         spacing=extra+p.line_space_um,extra=extra,die=np.asarray(die.exterior.coords),domain=domain,
+                         spacing=extra+requirements.get(owner,p.line_space_um),extra=extra,die=np.asarray(die.exterior.coords),domain=domain,
                          fixed_layers=sorted(targets[owner]),cell_allowance=float(slope*np.hypot(dx/nx,dy/ny)/2)))
-    return dict(maps=maps,base_spacing_um=p.line_space_um,target_sigma=p.target_nsigma,
+    return dict(maps=maps,base_spacing_um=maximum(p,'line_space_um'),target_sigma=p.target_nsigma,
                 definition='S(P)=固定线距+Q(P)；Q为整包目标σ下相对固定层的保守位移；不含孔径或最小包围量',
                 interface_count=len(model.records))
 

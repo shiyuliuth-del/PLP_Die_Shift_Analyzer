@@ -63,6 +63,26 @@ def template_shapes(kdb, path):
             layers.append((info.layer, info.datatype, info.name, geometry, labels))
     return layers
 
+def convert_dxf(kdb, path, output, values):
+    options = kdb.LoadLayoutOptions()
+    for field,value in values.items():
+        setattr(options,'dxf_'+field,value)
+    layout = kdb.Layout()
+    layout.read(path,options)
+    names = {}
+    next_layer = max((layout.get_info(i).layer for i in layout.layer_indexes()),default=0) + 1
+    for index in layout.layer_indexes():
+        info = layout.get_info(index)
+        if info.layer<0:
+            info = kdb.LayerInfo(next_layer,0,info.name)
+            layout.set_info(index,info)
+            next_layer+=1
+        names[f'{info.layer}/{info.datatype}'] = info.name
+    if not layout.top_cells():raise ValueError('DXF 没有可导入的顶层 Cell')
+    layout.write(output)
+    return names
+
+
 def execute(kdb,request):
     op=request['op']
     any_only=op.endswith('_any')
@@ -72,6 +92,7 @@ def execute(kdb,request):
         if check.is_empty():raise RuntimeError('KLayout native DRC self-check failed')
         return dict(version=str(getattr(kdb,'__version__','desktop')),self_check=True)
     if op=='clear':_REGIONS.clear();return {}
+    if op=='dxf_to_oas':return convert_dxf(kdb,request['path'],request['output'],request['options'])
     if op=='template_shapes':return template_shapes(kdb,request['path'])
     if op=='size_groups':
         return [encode(region(kdb,polys,cached=False).sized(request['distance'],2).merged())

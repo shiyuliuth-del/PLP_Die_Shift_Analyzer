@@ -1,4 +1,6 @@
-# Die Shift Analyze V86
+# Die Shift Analyze V87
+
+V87 支持逐网络设置线宽、线距和包围量、通过 KLayout 打开普通 DXF，并支持在软件启动后补配 KLayout 安装位置。拖动吸附距离同时用于捕获和释放。[V87 使用说明](docs/V87_使用说明.md)
 
 V86 合并三条协作分支，并为 Windows 源码启动增加可选的控制台诊断。设置 `DSA_DEBUG=1` 后，从终端运行 `DieShiftAnalyze_RUN.bat` 可看到解释器、启动异常和退出码。设置桌面版 KLayout 路径仍使用 `DIE_SHIFT_KLAYOUT`。见 [V86 使用说明](docs/V86_使用说明.md)。
 

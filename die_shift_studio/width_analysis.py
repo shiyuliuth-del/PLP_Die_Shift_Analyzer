@@ -12,6 +12,7 @@ import shapely
 from shapely.geometry import LineString, Point, Polygon
 from shapely.strtree import STRtree
 from .drc_rules import effective_rules
+from .network_rules import for_net, maximum
 from .session_cache import SessionCache,EphemeralCache
 from .resources import parallel_map,resource_profile,geometry_budget
 from .stack import UnionFind
@@ -310,6 +311,7 @@ class WidthAnalyzer:
     def __init__(self, model, parameters, settings, cache_group=None):
         self.model = model
         self.settings = settings
+        self.parameters=parameters
         self.width, self.space = effective_rules(parameters,settings)
         from .drc_rules import effective_clearances
         clearances=effective_clearances(parameters,settings)
@@ -324,7 +326,8 @@ class WidthAnalyzer:
         if self.catalogue_store is not None:
             self.catalogue_key=('width-catalogue-v36',model.data.geometry_id,model.data.top_name,
                                 tuple(sorted(model.roles.items())),tuple(model.connections.order),
-                                self.width,self.space,self.annulus,self.tol,self.border)
+                                self.width,self.space,self.annulus,self.tol,self.border,parameters.network_rules_enabled,
+                                tuple((k,tuple(sorted(v.items()))) for k,v in sorted(parameters.network_rules.items())))
         self.planes = self._planes()
         from .width_probability import ChannelProbability
         self.probability=ChannelProbability(model,parameters,self.board,self.tol) if 0<parameters.target_nsigma<math.inf else None
@@ -390,7 +393,9 @@ class WidthAnalyzer:
                 n = m.nodes[i]
                 ref = (n['key'],n['index'])
                 via = n['poly']
-                pad = via.buffer(self.annulus,quad_segs=24) if self.annulus else via
+                from .drc_rules import clearance
+                annulus=clearance(for_net(m,self.parameters,n['net']).annulus_um,self.settings)
+                pad=via.buffer(annulus,quad_segs=24) if annulus else via
                 # A separate concentric square/rectangular or round landing is
                 # identifiable in GDS. Never annex an attached track or copper pour.
                 for target in targets:
@@ -678,7 +683,7 @@ class WidthAnalyzer:
         if not gates:
             return [],retained
         orig,pairs,ends,gaps,inside,ref,open_order,sources=self.sections(plane,states,geometries,nominal)
-        half_depth=.65*(self.width+self.space)
+        half_depth=.65*(self.width+maximum(self.parameters,'line_space_um')-self.settings.drc_tolerance_um)
         if 'occupied' not in plane:
             original=np.asarray([w.geometry for w in walls],object)
             plane['occupied']=occupied_batches(orig,pairs,walls,original,half_depth,self.tol)
@@ -709,7 +714,7 @@ class WidthAnalyzer:
             evidence=[locked for other,lanes,locked in splits.get(tuple(sorted(g.pair)),())
                       if now>self.tol and lanes==refs and np.linalg.norm(other-point)<=2*half_depth+self.tol]
             row=self._row(name,plane,a,b,g.nominal_gap,now,point,axis,g.widths,tuple(sorted(refs)),
-                          max(evidence,default=0),any(evidence),not nominal and min(a.owner,b.owner)<-1)
+                          max(evidence,default=0),any(evidence),not nominal and min(a.owner,b.owner)<-1,lanes=g.strand_refs)
             row['witness_um']=ends[k].tolist()
             row['nominal_witness_um']=g.ends.tolist();row['probability_key']=g.event_key
             rows.append((g,row))
@@ -725,27 +730,51 @@ class WidthAnalyzer:
     def margins(self,a,b):
         return tuple(0. if w.kind=='禁布区' else self.border if w.kind=='边框' else self.space for w in (a,b))
 
-    def demand(self,plane,gate):
-        margins=self.margins(*(plane['walls'][i] for i in gate.pair))
-        return sum(max(self.width,v) for v in gate.widths)+(len(gate.widths)-1)*self.space+sum(margins)
+    def rules_for_refs(self,refs):
+        m=self.model
+        dimensions=[effective_rules(for_net(m,self.parameters,m.nodes[m.ids[ref]]['net']),self.settings)
+                    for ref in refs if ref in m.ids]
+        return tuple(max(v) for v in zip(*dimensions)) if dimensions else (self.width,self.space)
 
-    def _row(self,name,plane,a,b,original,gap,point,axis,widths,refs,locked,split,unresolved):
-        required=len(widths);margins=self.margins(a,b);key=(original,widths,margins)
+    def channel_requirements(self,a,b,widths,lanes):
+        if not self.parameters.network_rules_enabled or not self.parameters.network_rules or not lanes:
+            margins=self.margins(a,b)
+            return (self.width,)*len(widths),(self.space,)*max(0,len(widths)-1),margins
+        pairs=[self.rules_for_refs(refs) for refs in lanes]
+        if len(pairs)!=len(widths):raise ValueError('通道线路与网络归属数量不一致')
+        widths0,spaces=zip(*pairs)
+        margins=tuple(0. if w.kind=='禁布区' else self.border if w.kind=='边框'
+                      else max(space,self.rules_for_refs(w.refs)[1]) for w,space in ((a,spaces[0]),(b,spaces[-1])))
+        return widths0,tuple(max(x,y) for x,y in zip(spaces,spaces[1:])),margins
+
+    def demand(self,plane,gate):
+        minimum,gaps,margins=self.channel_requirements(*(plane['walls'][i] for i in gate.pair),gate.widths,gate.strand_refs)
+        return sum(max(u,v) for u,v in zip(minimum,gate.widths))+sum(gaps)+sum(margins)
+
+    def _row(self,name,plane,a,b,original,gap,point,axis,widths,refs,locked,split,unresolved,lanes=()):
+        required=len(widths)
+        minimum,gaps,margins=self.channel_requirements(a,b,widths,lanes)
+        key=(original,widths,minimum,gaps,margins)
         demand=self.demands.get(key)
         if demand is None:
-            keep=tuple(max(self.width,v) for v in widths)
-            keep_um=sum(keep)+(required-1)*self.space+sum(margins)
-            # Match the sequential additions in holds_original, including
-            # its roundoff rule at exact design-rule equality.
+            keep=tuple(max(u,v) for u,v in zip(minimum,widths))
+            keep_um=sum(keep)+sum(gaps)+sum(margins)
+            # Match the sequential additions in holds_original at exact equality.
             used=margins[0];threshold=0.
             for i,w in enumerate(keep):
-                threshold=used+w+(margins[1] if i==required-1 else self.space);used+=w+self.space
-            demand=(capacity(original,self.width,self.space,margins),keep_um,
-                    required*self.width+(required-1)*self.space+sum(margins),threshold)
+                separation=margins[1] if i==required-1 else gaps[i]
+                threshold=used+w+separation;used=threshold
+            min_um=sum(minimum)+sum(gaps)+sum(margins)
+            reference_width=min(minimum,default=self.width)
+            reference_space=min(gaps,default=self.space)
+            before=capacity(original,reference_width,reference_space,margins)
+            if required and original+8*math.ulp(max(1.,original))<min_um:before=min(before,required-1)
+            demand=(before,keep_um,min_um,threshold,reference_width,reference_space)
             self.demands[key]=demand
-        before,keep_um,min_um,threshold=demand
-        current=capacity(gap,self.width,self.space,margins)
-        fits=(gap+self.tol>=self.space if not widths else current>=required)
+        before,keep_um,min_um,threshold,reference_width,reference_space=demand
+        current=capacity(gap,reference_width,reference_space,margins)
+        fits=(gap+self.tol>=self.space if not widths else min_um<=gap+8*math.ulp(max(1.,gap)))
+        if widths:current=max(required,current) if fits else min(current,required-1)
         status=BLOCKED if not fits else ADEQUATE if threshold<=gap+8*math.ulp(max(1.,gap)) else NARROW
         return dict(plane=name,layers=plane['keys'],pair=(a.name,b.name),ends=(a.kind,b.kind),
                     boundary_refs=(a.refs,b.refs),boundary_layers=(a.layers,b.layers),refs=refs,

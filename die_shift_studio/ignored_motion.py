@@ -14,7 +14,9 @@ def fixed_enclosures_safe(r,ref,vias):
     radius=np.linalg.norm(shapely.get_coordinates(source)-r.model.bound.centers[owner],axis=1).max()
     reach=np.linalg.norm(abs(mu[:2])+b[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+b[2])/2)
     inner=source if r.settings.reconstruction_fixed_via_mode=='global' else source.buffer(-reach-4*r.tol)
-    return all(inner.covers(v['poly'].buffer(r.rules.p.annulus_um)) for v in r.stays
+    from .drc_rules import clearance
+    annulus=clearance(r.rules.for_ref(*ref).annulus_um,r.settings)
+    return all(inner.covers(v['poly'].buffer(annulus)) for v in r.stays
                if v['net']==rdl_net and source.intersects(v['poly']))
 
 
@@ -57,7 +59,9 @@ def complex_mode(r,ref,vias,stationary_certificate):
             values.append(np.linalg.norm(abs(mu[:2])+b[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+b[2])/2))
         return max(values)
     owner_set={v['owner'] for v in vias if v['owner']>=0};choices=[]
-    following=len(owner_set)==1 and fixed_enclosures_safe(r,ref,vias) and all(source.covers(v['poly'].buffer(r.rules.p.annulus_um+2*r.tol)) for v in vias)
+    from .drc_rules import clearance
+    annulus=clearance(r.rules.for_ref(*ref).annulus_um,r.settings)
+    following=len(owner_set)==1 and fixed_enclosures_safe(r,ref,vias) and all(source.covers(v['poly'].buffer(annulus+2*r.tol)) for v in vias)
     for mode,valid in ((False,bool(stationary_certificate)),(True,following)):
         if not valid:continue
         amount=reach(source,owner_set) if mode else 0.

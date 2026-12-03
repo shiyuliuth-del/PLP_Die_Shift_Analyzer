@@ -57,6 +57,8 @@ class Parameters:
     via_diameter_um: float = 20.0
     annulus_um: float = 15.0  # fixed RDL, retains the schema-5 field
     moving_annulus_um: float = 15.0
+    network_rules_enabled: bool = False
+    network_rules: dict = field(default_factory=dict)
     residual_budget_um: float = 5.0
     transition_length_um: float = 200.0
     max_route_angle_deg: float = 30.0
@@ -97,6 +99,7 @@ class Parameters:
         from copy import deepcopy
         self.die_bounds=deepcopy(self.die_bounds);self.die_pivots=deepcopy(self.die_pivots)
         self.die_sigmas=deepcopy(self.die_sigmas)
+        self.network_rules=deepcopy(self.network_rules)
         self.input_nsigma=self.target_nsigma
         if 0<self.target_nsigma<math.inf:self.reference_nsigma=self.target_nsigma
 
@@ -139,6 +142,8 @@ class Parameters:
         return 0. if self.target_nsigma==0 else math.erfc(self.target_nsigma/math.sqrt(2))
 
     def validate(self,require_rdl=True):
+        from .network_rules import validate
+        validate(self.network_rules_enabled,self.network_rules)
         if not isinstance(self.per_die_enabled,bool):raise ValueError("逐芯片开关必须为布尔值")
         if not isinstance(self.per_die_sigma_enabled,bool):raise ValueError("逐芯片标准差开关必须为布尔值")
         if not isinstance(self.die_bounds,list):raise ValueError("逐芯片幅度必须为表格")
@@ -157,7 +162,7 @@ class Parameters:
             if not isinstance(row,(list,tuple)) or len(row)!=3 or row[0] not in allowed or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in row[1:]):raise ValueError("逐芯片旋转中心须包含有效选项和有限相对坐标")
         for f in fields(self):
             x = getattr(self, f.name)
-            if f.name in ("per_die_enabled","die_bounds","die_pivots","per_die_sigma_enabled","die_sigmas"):continue
+            if f.name in ("per_die_enabled","die_bounds","die_pivots","per_die_sigma_enabled","die_sigmas","network_rules_enabled","network_rules"):continue
             if f.type == "str":
                 continue
             if f.name in ('input_nsigma','target_nsigma') and x==math.inf:continue
@@ -567,6 +572,7 @@ def evaluate(data,roles,params,geometry=None,progress=lambda *_:None,layer_order
                     recommendation=dict(scheme=None,name='进入结果分析后计算',reason='尚未请求方案比较'),schema_version=3)
     from .statistics import ExtremeCatalog
     grid=ExtremeCatalog(original_case,p)
+    result['networks']=connections.network_catalogue.snapshot()
     result.update(preview_count=grid.total,discrete_states=grid.total+1,die_state_counts=grid.radices)
     if validate_extremes:
         from .extreme_validation import evaluate_states,status_for

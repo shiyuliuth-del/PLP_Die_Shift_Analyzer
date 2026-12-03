@@ -9,7 +9,7 @@ from . import native_ops
 
 _log=logging.getLogger(__name__)
 
-def executable_candidates():
+def executable_candidates(manual=None):
     """PATH, explicit installation variables, App Paths and usual install roots."""
     out=[]
     def add(value):
@@ -18,6 +18,9 @@ def executable_candidates():
         if p.is_dir():
             for name in ('klayout_app.exe','klayout.exe','klayout'):add(p/name)
         elif p.is_file() and str(p) not in out:out.append(str(p))
+    if manual is not None:
+        add(manual)
+        return out
     for key in ('DIE_SHIFT_KLAYOUT','KLAYOUT_EXE','KLAYOUT_BIN','KLAYOUT_INSTALL_DIR'):add(os.environ.get(key))
     for name in ('klayout_app.exe','klayout.exe','klayout'):add(shutil.which(name))
     # Some configurations put the install directory in KLAYOUT_PATH/HOME.
@@ -49,7 +52,7 @@ class DesktopBackend:
         self.log_path=self.directory/'batch.log'
         listener=None
         try:
-            listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(30)
+            listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(.25)
             token=secrets.token_hex(32);config=self.directory/'connection.json'
             config.write_text(json.dumps(dict(port=listener.getsockname()[1],token=token)),encoding='utf-8')
             macro=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent.parent))/'die_shift_studio/klayout_worker.py'
@@ -68,7 +71,13 @@ class DesktopBackend:
             try:self.process=subprocess.Popen([executable,'-b','-r',str(macro),'-rd','dsa_connection='+str(config)],**kwargs)
             finally:
                 if restore_dll is not None:restore_dll(str(sys._MEIPASS))
-            self.sock,_=listener.accept();self.sock.settimeout(120)
+            deadline=time.monotonic()+30
+            while self.sock is None:
+                try:self.sock,_=listener.accept()
+                except socket.timeout:
+                    if self.process.poll() is not None:raise RuntimeError(f'KLayout 提前退出，退出码 {self.process.returncode}')
+                    if time.monotonic()>=deadline:raise RuntimeError('等待 KLayout 批处理启动超时')
+            self.sock.settimeout(120)
             hello=self._receive()
             if hello.pop('token',None)!=token:raise RuntimeError('KLayout IPC authentication failed')
             self.info=dict(hello,backend='installed desktop',executable=executable)
@@ -131,19 +140,61 @@ class ModuleBackend:
         with self.lock:return native_ops.execute(self.kdb,request)
     def close(self):pass
 
+def preference_path():
+    from .license_core import local_directory
+    return local_directory('DieShiftAnalyze')/'klayout.json'
+
+
+def configured_path():
+    try:
+        value=json.loads(preference_path().read_text(encoding='utf8'))
+        return value['path'] if isinstance(value.get('path'),str) else ''
+    except (OSError,ValueError,AttributeError,TypeError):
+        return ''
+
+
+def apply_path(path):
+    """Test the chosen executable before changing machine-wide settings."""
+    from .jobs import atomic_save
+    path=path.strip().strip('"')
+    choices=executable_candidates(path) if path else []
+    if path and not choices:raise ValueError('此位置找不到 KLayout 可执行文件')
+    new=None
+    if choices:
+        for choice in choices:
+            try:new=DesktopBackend(choice);break
+            except RuntimeError as exc:error=exc
+        if new is None:raise error
+    global _backend
+    with _lock:
+        try:
+            target=preference_path();target.parent.mkdir(parents=True,exist_ok=True)
+            atomic_save(target,{'path':path})
+        except Exception:
+            if new is not None:new.close()
+            raise
+        close()
+        _backend=new
+    return backend().info
+
+
 _backend=None;_lock=threading.RLock()
 def backend():
     global _backend
     with _lock:
         if _backend is not None:return _backend
         failures=[]
+        manual=executable_candidates(configured_path())
+        for path in manual:
+            try:_backend=DesktopBackend(path);return _backend
+            except RuntimeError as exc:failures.append(str(exc))
         if os.environ.get('DIE_SHIFT_NATIVE_BACKEND')!='desktop':
             try:_backend=ModuleBackend();return _backend
             except (ImportError,OSError,RuntimeError) as exc:failures.append(str(exc))
         for path in executable_candidates():
             try:_backend=DesktopBackend(path);return _backend
             except Exception as exc:failures.append(str(exc))
-        raise RuntimeError('未能启动 KLayout 几何后端。请将已安装的 klayout_app.exe / klayout.exe 加入 PATH，或设置 DIE_SHIFT_KLAYOUT 为程序完整路径。无需联网，不会安装依赖。\n'+'\n'.join(failures))
+        raise RuntimeError('未能启动 KLayout 几何后端。请在“设置 → 通用 → KLayout 安装位置”填写可执行文件或所在目录。\n'+'\n'.join(failures))
 
 def close():
     global _backend

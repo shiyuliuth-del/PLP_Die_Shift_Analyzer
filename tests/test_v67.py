@@ -118,12 +118,16 @@ class V67Tests(TestCase):
             self.assertTrue(index.zero)
         finally:e.close()
 
-    def test_snap_is_soft_and_ignores_remote_nodes(self):
+    def test_snap_has_exact_capture_and_release_distance(self):
         line=LineString([(0,0),(100,0)])
         g=Polygon([(0,-5),(51,-5),(53,-7),(100,-7),(100,7),(0,7)])
         plan=RoutePlan('5/0',0,0,(),g,line,box(-1,-1,1,1),(box(99,-1,100,1),),.001,0)
         self.assertEqual(node_snap(plan,48,-1,1,{}),48)
         self.assertEqual(node_snap(plan,48,5,0,{}),48)
-        self.assertGreater(node_snap(plan,48,5,.8,{}),48)
-        self.assertLess(node_snap(plan,48,5,.8,{}),51)
-        self.assertEqual(node_snap(plan,40,5,.8,{}),40)
+        cache={}
+        self.assertEqual(node_snap(plan,45.99,5,.8,cache),45.99)
+        self.assertEqual(node_snap(plan,46,5,.8,cache),51)
+        self.assertEqual(node_snap(plan,55.9,5,.8,cache),51)
+        self.assertEqual(node_snap(plan,58.01,5,.8,cache),58.01)
+        self.assertEqual(node_snap(plan,56,5,.8,cache),53)
+        self.assertEqual(node_snap(plan,40,5,.8,cache),40)

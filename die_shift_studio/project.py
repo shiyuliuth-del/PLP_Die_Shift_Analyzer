@@ -105,6 +105,10 @@ def normalize_project(project):
     from .drc_waivers import normalize as normalize_waivers
     p['ignored_drc']=normalize_waivers(p.get('ignored_drc'))
     if not isinstance(p.setdefault('dxf_directory',''),str):raise ValueError('DXF输出目录必须为文本')
+    aliases=p.setdefault('network_names',{})
+    if not isinstance(aliases,dict) or any(not isinstance(k,str) or not isinstance(v,str) or not v.strip() or len(v)>120 for k,v in aliases.items()):
+        raise ValueError('工程网络名格式无效')
+    if not isinstance(p.setdefault('drawing_import_options',{}),dict):raise ValueError('DXF 输入参数必须为对象')
     if not isinstance(p.setdefault('dxf_source',''),str):raise ValueError('DXF 来源路径必须为文本')
     names=p.setdefault('dxf_layer_names',{})
     if not isinstance(names,dict) or any(not isinstance(k,str) or not isinstance(v,str) for k,v in names.items()):

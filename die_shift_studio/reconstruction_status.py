@@ -21,7 +21,7 @@ class ReconstructionYieldDisplay:
         w=self.w
         if w.loading or w._closing or getattr(w,'remote_locked',False):return
         if w.result is None or getattr(w,'_restoring_project',False):self.reset();return
-        if not w.reconstruction_toggle.isChecked() or w.data is None:self.reset();return
+        if not w.reconstruction_toggle.isChecked() or w.data is None or getattr(getattr(w,'native_tools',None),'available',None) is False:self.reset();return
         if getattr(w,'reconstruction_pending',False):
             self.reset(keep_label=True)
             w.width_yield.label.set_extra('重构良率 · 计算中…','已暂存重构编辑；点击“重构计算”后在后台计算重构良率。')

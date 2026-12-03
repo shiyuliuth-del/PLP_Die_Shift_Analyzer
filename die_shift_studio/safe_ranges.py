@@ -14,10 +14,11 @@ from shapely.strtree import STRtree
 from .preview import rigid_transform
 from .statistics import mean_and_bounds
 from .resources import parallel_map
+from .network_rules import InterfaceRules, foreign_groups
 
 class BoxCertificate:
     def __init__(self,model,owner,p,budget=512):
-        self.center=np.asarray(model.bound.centers[owner]);self.radius=p.annulus_um+p.line_space_um
+        self.center=np.asarray(model.bound.centers[owner])
         self.tol=max(1e-9,model.data.dbu_um*1e-3)
         self.budget=budget;self.items=[];self.calls=0;self.boxes=0;self.unresolved=0;self.witnesses=[];self.memo={};self.arc_hulls={}
         mu,b=mean_and_bounds(p.for_die(owner),len(model.bound.centers));self.mean=mu
@@ -27,12 +28,12 @@ class BoxCertificate:
             reach=np.linalg.norm(b[:2])+2*lever*math.sin(min(math.pi,b[2])/2)
             mean=shapely.set_coordinates(shape,rigid_transform(vertices,self.center,mu))
             from .contact import nearby_foreign
-            others=model.node_geometry[nearby_foreign(model,r,mean,self.radius+reach+self.tol)]
-            if len(others):
+            ids=nearby_foreign(model,r,mean,InterfaceRules(model,p,r).maximum+reach+self.tol)
+            for radius,_,others in foreign_groups(model,r,p,ids):
                 tree=STRtree(others);distance=mean.distance(others[tree.nearest(mean)])
-                self.items.append((vertices,lever,others,tree,distance,shape))
-        self.items.sort(key=lambda item:(item[4]-self.radius)/max(np.linalg.norm(b[:2])+item[1]*b[2],1e-12))
-        self.nominal_gap=np.array([item[4] for item in self.items])
+                self.items.append((vertices,lever,others,tree,distance,shape,radius))
+        self.items.sort(key=lambda item:(item[4]-item[6])/max(np.linalg.norm(b[:2])+item[1]*b[2],1e-12))
+        self.nominal_gap=np.array([item[4]-item[6] for item in self.items])
         self.levers=np.array([item[1] for item in self.items])
 
     def swept(self,vertices,lever,lo,hi):
@@ -74,8 +75,8 @@ class BoxCertificate:
         # nominal margin. The exact subdivision below sees all remaining vias.
         reach=np.maximum(np.abs(lo-self.mean),np.abs(hi-self.mean))
         travel=np.linalg.norm(reach[:2])+2*self.levers*math.sin(min(math.pi,reach[2])/2)
-        for index in np.flatnonzero(self.nominal_gap<=self.radius+travel+self.tol):
-            vertices,lever,others,tree,_,shape=self.items[index]
+        for index in np.flatnonzero(self.nominal_gap<=travel+self.tol):
+            vertices,lever,others,tree,_,shape,radius=self.items[index]
             queue=[(lo,hi)]
             while queue:
                 a,b=queue.pop();mid=(a+b)/2;half=(b-a)/2
@@ -83,20 +84,20 @@ class BoxCertificate:
                 via=shapely.set_coordinates(shape,xy) if shape.interiors else Polygon(xy)
                 distance=(via.distance(others[0]) if len(others)==1 else tree.query_nearest(via,all_matches=False,return_distance=True)[1][0])
                 tested+=1;self.boxes+=1
-                if distance<=self.radius+self.tol:
+                if distance<=radius+self.tol:
                     self.witnesses.append(mid);self.memo[key]='contact';return 'contact'
                 delta=np.linalg.norm(half[:2])+2*lever*math.sin(min(math.pi,half[2])/2)
-                if distance>self.radius+delta+self.tol:continue
+                if distance>radius+delta+self.tol:continue
                 if tested==1 or np.array_equal(a,lo) and np.array_equal(b,hi):
                     corners=np.array(list(itertools.product(*zip(a,b))))
                     local=vertices-self.center;co=np.cos(corners[:,2,None]);si=np.sin(corners[:,2,None])
                     xy=np.stack((co*local[:,0]-si*local[:,1],si*local[:,0]+co*local[:,1]),axis=-1)+self.center+corners[:,None,:2]
                     shapes=shapely.set_coordinates(np.full(len(corners),shape,object),xy.reshape(-1,2)) if shape.interiors else shapely.polygons(xy)
-                    hits=tree.query(shapes,predicate='dwithin',distance=self.radius+self.tol)
+                    hits=tree.query(shapes,predicate='dwithin',distance=radius+self.tol)
                     if hits.size:
                         self.witnesses.append(corners[int(hits[0,0])]);self.memo[key]='contact';return 'contact'
                 envelope=self.swept(vertices,lever,a,b)
-                if not len(tree.query(envelope,predicate='dwithin',distance=self.radius+self.tol)):continue
+                if not len(tree.query(envelope,predicate='dwithin',distance=radius+self.tol)):continue
                 if tested>=self.budget or np.max(half*np.array([1.,1.,lever]))<=self.tol:
                     self.unresolved+=1;self.memo[key]='unresolved';return 'unresolved'
                 # Search only unresolved pose boxes; exact midpoint contact above

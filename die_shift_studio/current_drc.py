@@ -10,6 +10,7 @@ import numpy as np
 import shapely
 from .resources import cancel_check
 from .drc_rules import effective_rules
+from .network_rules import for_net, maximum
 
 
 def _matrix(model,owner,states):
@@ -77,7 +78,8 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
                 node=r['node'];ref=node['key'],node['index']
                 r['geometry']=overrides[ref] if ref in overrides else m.moved(node['poly'],node['owner'],states)
         actual=m.moved(original,owner,states) if rigid else shapely.union_all([r['geometry'] for r in rows])
-        rules={role:effective_rules(p,settings,role) for role in {r['role'] for r in rows}}
+        local_p=for_net(m,p,key[1])
+        rules={role:effective_rules(local_p,settings,role) for role in {r['role'] for r in rows}}
         refs=tuple(sorted((r['node']['key'],r['node']['index']) for r in rows))
         net=dict(key=key,rows=rows,original=original,geometry=actual,rigid=rigid,owner=owner,owners=who,
                  matrix=_matrix(m,owner,states) if rigid else None,layers=layers,refs=refs,space=max(s for w,s in rules.values()))
@@ -152,7 +154,9 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
         deps=dependencies({owner,*[proved.get(target,m.nodes[m.ids[target]]['owner']) for target in receivers]})
         if not wanted(deps):continue
         same=all((target not in overrides or target in proved) and proved.get(target,m.nodes[m.ids[target]]['owner'])==owner for target in receivers)
-        enclosure=clearances.moving_annulus_um if role=='运动RDL' else clearances.annulus_um
+        from .drc_rules import clearance
+        local_p=for_net(m,p,node['net'])
+        enclosure=clearance(local_p.moving_annulus_um if role=='运动RDL' else local_p.annulus_um,settings)
         # Buffer BEFORE the rigid transform: rotating the tessellation after
         # buffering preserves a common motion exactly, unlike re-buffering it.
         buf_key=(ref,enclosure)
@@ -278,7 +282,7 @@ def coupled_scopes(model,parameters,settings):
                 reach=np.linalg.norm(np.abs(mean[:2])+bound[:2])+2*radius*min(1.,(abs(mean[2])+bound[2])/2)
             x0,y0,x1,y1=g.bounds;bounds.append(shapely.box(x0-reach,y0-reach,x1+reach,y1+reach))
         nets.append((plane,deps,shapely.union_all(bounds)))
-    margin=max(parameters.line_space_um,parameters.wafer_line_space_um)-settings.drc_tolerance_um+1.
+    margin=max(maximum(parameters,'line_space_um'),maximum(parameters,'wafer_line_space_um'))-settings.drc_tolerance_um+1.
     tree=shapely.STRtree([v[2] for v in nets])
     for i,(plane,deps,envelope) in enumerate(nets):
         for j in tree.query(envelope,predicate='dwithin',distance=margin):

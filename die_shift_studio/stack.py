@@ -144,6 +144,12 @@ class Connections:
             self.outgoing[link['upper']].setdefault(link['upper_index'],[]).append(link)
             self.incoming[link['lower']].setdefault(link['lower_index'],[]).append(link)
         self.ownership=None;self.ownership_notes=[]
+    @property
+    def network_catalogue(self):
+        if not hasattr(self,'_network_catalogue'):
+            from .network_rules import Catalogue
+            self._network_catalogue=Catalogue(self)
+        return self._network_catalogue
     def component(self,key,index):return self.same_plane.find(self.ids[key,index])
     def component_geometry(self,key,index):
         component=self.component(key,index)

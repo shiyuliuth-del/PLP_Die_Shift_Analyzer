@@ -55,12 +55,12 @@ def candidate(base,lines,r):
         plan.pad_trigger=r.settings.reconstruction_pad_trigger_um
         fixed=tuple(v['poly'] for v in r.stays if v['net']==base['net'] and plan.source.intersects(v['poly']))
         plan.terminal_vias=(tuple(v['poly'] for v in base['mine']),fixed)
-        physical=tuple(any(g.buffer(r.p.annulus_um).covers(shapely.Point(route.coords[0 if side==0 else -1])) for g in values) for side,values in enumerate(plan.terminal_vias))
+        physical=tuple(any(g.buffer(r.rules.for_ref(plan.layer,plan.index).annulus_um).covers(shapely.Point(route.coords[0 if side==0 else -1])) for g in values) for side,values in enumerate(plan.terminal_vias))
         plan.pad_modes=(r.settings.reconstruction_allow_moving_pad and physical[0],False)
         for side,values in enumerate(plan.terminal_vias):
             if not values or not physical[side]:continue
             endpoint=shapely.Point(route.coords[-1 if side else 0]);pad=min(values,key=endpoint.distance)
-            marks=terminal_marks(route,pad.buffer(r.p.annulus_um))
+            marks=terminal_marks(route,pad.buffer(r.rules.for_ref(plan.layer,plan.index).annulus_um))
             if len(marks):
                 if side:plan.fixed_start=max(plan.length*.5,float(min(marks)))
                 else:plan.land_end=min(plan.length*.5,float(max(marks)))

@@ -4,6 +4,7 @@ Nets are the NOMINAL electrical identities. Reconstructed copper must never be
 merged with another net before checking shorts. Visibility is not an input.
 """
 from collections import defaultdict
+from .network_rules import for_net, maximum
 from functools import lru_cache
 import math
 import threading
@@ -27,14 +28,17 @@ def intrinsic(wkb,width,space,dbu):
 class FixedRules:
     def __init__(self,model,p,cfg):
         from .drc_rules import effective_clearances
-        p=effective_clearances(p,cfg)
-        self.model=model;self.p=p;self.cfg=cfg;self.width,self.space=effective_rules(p,cfg)
+        self.model=model;self.p=effective_clearances(p,cfg);self.cfg=cfg
+        self.width=maximum(p,'line_width_um')-cfg.drc_tolerance_um
+        self.space=maximum(p,'line_space_um')-cfg.drc_tolerance_um
+        self.parameters=p
         self.dbu=max(model.data.dbu_um,1e-6);self.nets={};self.refnet={};self.vias=defaultdict(list)
         for node in model.nodes:
             layer=node['key']
             if model.roles.get(layer)!='固定RDL':continue
             key=(layer.split('/')[0],node['net']);ref=(layer,node['index'])
             self.nets.setdefault(key,[]).append(ref);self.refnet[ref]=key
+        self._effective={key:effective_rules(for_net(model,p,key[1]),cfg) for key in self.nets}
         self.original={key:shapely.union_all([model.nodes[model.ids[ref]]['poly'] for ref in refs]) for key,refs in self.nets.items()}
         by_plane=defaultdict(list)
         for key,geom in self.original.items():by_plane[key[0]].append((key,geom))
@@ -50,14 +54,26 @@ class FixedRules:
         for ref,keys in links.items():
             node=model.nodes[model.ids[ref]]
             # Circumscribed enclosure: do not silently under-check circle chords.
-            required=node['poly'].buffer(p.annulus_um/math.cos(math.pi/128),quad_segs=32)
-            for key in keys:self.vias[key].append((ref,int(node['owner']),required))
-        self.border=p.package_clearance_um;self.board=model.case.get('board');self.inside=self.board.buffer(-self.border) if self.board is not None else None
+            for key in keys:
+                annulus=effective_clearances(for_net(model,p,key[1]),cfg).annulus_um
+                required=node['poly'].buffer(annulus/math.cos(math.pi/128),quad_segs=32)
+                self.vias[key].append((ref,int(node['owner']),required))
+        self.border=self.p.package_clearance_um;self.board=model.case.get('board');self.inside=self.board.buffer(-self.border) if self.board is not None else None
         from .width_keepout import forbidden
         self.keepout=forbidden(model)
         self.contexts={};self.hard_memo={};self._nominal_rows=None;self._nominal_lock=threading.Lock()
         from .session_cache import logical_fingerprint
-        self.identity=logical_fingerprint((model.data.geometry_id,model.roles,model.connections.order,self.width,self.space,p.annulus_um,p.package_clearance_um,getattr(cfg,'drc_min_angle_deg',0),cfg.drc_checks))
+        self.identity=logical_fingerprint((model.data.geometry_id,model.roles,model.connections.order,self.width,self.space,p.annulus_um,p.network_rules_enabled,p.network_rules,self.border,getattr(cfg,'drc_min_angle_deg',0),cfg.drc_checks))
+
+    def for_ref(self,layer,index):
+        key=self.refnet.get((layer,index))
+        return for_net(self.model,self.parameters,key[1]) if key is not None else self.parameters
+
+    def dimensions(self,key):
+        return self._effective.get(key,(self.width,self.space))
+
+    def separation(self,a,b):
+        return max(self.dimensions(a)[1],self.dimensions(b)[1])
 
     def nominal_check(self):
         if self._nominal_rows is None:
@@ -76,7 +92,8 @@ class FixedRules:
                 if any(ref in changed for ref in refs) else self.original[key] for key,refs in self.nets.items()}
 
     def local(self,key,g,states,vias=None):
-        out=list(intrinsic(g.wkb,self.width if enabled(self.cfg,'width') else 0.,self.space if enabled(self.cfg,'space') else 0.,self.dbu))
+        width,space=self.dimensions(key)
+        out=list(intrinsic(g.wkb,width if enabled(self.cfg,'width') else 0.,space if enabled(self.cfg,'space') else 0.,self.dbu))
         from .geometry_rules import angle_regions
         angle=angle_regions(g,getattr(self.cfg,'drc_min_angle_deg',0),self.dbu) if enabled(self.cfg,'angle') else shapely.Polygon()
         if not angle.is_empty:out.append(('最小内角不足',angle))
@@ -91,19 +108,21 @@ class FixedRules:
             out.append(('进入禁布区',g.intersection(self.keepout)))
         return out
 
-    def pair(self,a,b):
+    def pair(self,a,b,space=None):
+        space=self.space if space is None else space
         if not enabled(self.cfg,'space'):return shapely.Polygon()
-        if a.distance(b)>=self.space:return shapely.Polygon()
-        markers=separation_region(a,b,self.space,self.dbu)
+        if a.distance(b)>=space:return shapely.Polygon()
+        markers=separation_region(a,b,space,self.dbu)
         if a.intersects(b):markers=shapely.union_all([markers,a.intersection(b).buffer(self.dbu)])
         return markers
 
-    def pair_fails(self,a,b):
+    def pair_fails(self,a,b,space=None):
+        space=self.space if space is None else space
         if not enabled(self.cfg,'space'):return False
-        if a.distance(b)>=self.space:return False
+        if a.distance(b)>=space:return False
         if a.intersects(b):return True
         from .native_backend import any_violation
-        return any_violation('separation',a.wkb,self.dbu,self.space,b.wkb)
+        return any_violation('separation',a.wkb,self.dbu,space,b.wkb)
 
     def passes(self,key,g,states,vias=None):
         """Boolean version: cheap exact failures precede native edge-pair work."""
@@ -114,7 +133,8 @@ class FixedRules:
         from .native_backend import any_violation
         from .geometry_rules import has_angle_violation
         if enabled(self.cfg,'angle') and has_angle_violation(g,getattr(self.cfg,'drc_min_angle_deg',0),self.dbu):return False
-        return not ((enabled(self.cfg,'width') and any_violation('width',g.wkb,self.dbu,self.width)) or (enabled(self.cfg,'space') and any_violation('space',g.wkb,self.dbu,self.space)))
+        width,space=self.dimensions(key)
+        return not ((enabled(self.cfg,'width') and any_violation('width',g.wkb,self.dbu,width)) or (enabled(self.cfg,'space') and any_violation('space',g.wkb,self.dbu,space)))
 
     def context(self,plan):
         tag=(plan.key,plan.identity)
@@ -131,34 +151,36 @@ class FixedRules:
         """Actual rule score of one candidate, without recursively optimizing it."""
         from .native_backend import any_violation
         key,rest,vias,plane_keys,plane_geos,tree=self.context(plan)
+        width,space=self.dimensions(key)
         states=np.zeros((len(self.model.bound.centers),3));states[plan.owner]=pose
         parts_list=[g for g in (rest,*candidate.values()) if g is not None and not g.is_empty]
         copper=parts_list[0] if len(parts_list)==1 else shapely.union_all(parts_list)
         kinds=set();amount=0.
         active=candidate['A'].buffer(self.dbu*2)
         ab=active.bounds
-        for op,value in (('width',self.width),('space',self.space)):
+        for op,value in (('width',width),('space',space)):
             if enabled(self.cfg,op) and any_violation(op,copper.wkb,self.dbu,value) and rule_region(copper,value,self.dbu,op).intersects(active):kinds.add(op)
         for ref,owner,required in (vias if enabled(self.cfg,'enclosure') else ()):
             moved_req=self.model.moved(required,owner,states)
             rb=moved_req.bounds
             if rb[0]>ab[2] or rb[2]<ab[0] or rb[1]>ab[3] or rb[3]<ab[1]:continue
             missing=moved_req.difference(copper).intersection(active).area
-            if missing>self.dbu*self.dbu:kinds.add('enclosure');amount+=missing/max(self.width*self.space,1e-12)
+            if missing>self.dbu*self.dbu:kinds.add('enclosure');amount+=missing/max(width*space,1e-12)
         if enabled(self.cfg,'board') and self.board is not None and not self.inside.covers(active):
             outside=copper.difference(self.inside).intersection(active)
             if not outside.is_empty:
-                kinds.add('board');amount+=outside.area/max(self.width*self.space,1e-12)
+                kinds.add('board');amount+=outside.area/max(width*space,1e-12)
         if enabled(self.cfg,'keepout') and not self.keepout.is_empty and shapely.relate_pattern(copper.intersection(active),self.keepout,'T********'):
-            kinds.add('keepout');amount+=copper.intersection(self.keepout).area/max(self.width*self.space,1e-12)
+            kinds.add('keepout');amount+=copper.intersection(self.keepout).area/max(width*space,1e-12)
         for j in tree.query(active,predicate='dwithin',distance=self.space+self.dbu*4):
             j=int(j)
             if plane_keys[j]==key:continue
             other=plane_geos[j]
-            if self.pair_fails(copper,other) and self.pair(copper,other).intersects(active):
+            pair_space=self.separation(key,plane_keys[j])
+            if self.pair_fails(copper,other,pair_space) and self.pair(copper,other,pair_space).intersects(active):
                 kinds.add('foreign');gap=copper.distance(other)
                 if copper.intersects(other):kinds.add('short')
-                amount+=(self.space-gap)/max(self.space,1e-12)+(copper.intersection(other).area/max(self.width*self.space,1e-12) if gap==0 else 0)
+                amount+=(pair_space-gap)/max(pair_space,1e-12)+(copper.intersection(other).area/max(width*space,1e-12) if gap==0 else 0)
         from .geometry_rules import has_angle_violation
         if enabled(self.cfg,'angle') and has_angle_violation(copper,getattr(self.cfg,'drc_min_angle_deg',0),self.dbu,active):kinds.add('angle')
         from .drc_rules import violation_priority
@@ -230,9 +252,9 @@ class FixedRules:
                     x,y=tree.query(values[start:start+128],predicate='dwithin',distance=self.space)
                     x+=start;keep=y>x
                     for i,j in zip(x[keep],y[keep]):
-                        g=self.pair(values[i],values[j])
+                        a,b=selected[i],selected[j]
+                        g=self.pair(values[i],values[j],self.separation(a,b))
                         if not g.is_empty:
-                            a,b=selected[i],selected[j]
                             out.append(dict(kind='异网短接 / 线距不足',geometry=g,layers=tuple(sorted(set(layers[a])|set(layers[b]))),net=(a,b)))
         if progress:progress(100,f'重构约束检查完成 · {len(out)} 组违规')
         return out

@@ -973,13 +973,13 @@ class CutDrag:
                 if angle is not None:
                     from .manual_regions import translated_station
                     target=translated_station(route,origin,cursor-origin,angle,projected)
-                if radius>0 and options.reconstruction_node_snap_strength:
-                    target=node_snap(route,target,radius,options.reconstruction_node_snap_strength,
-                                     state['node_snap_cache'].setdefault(control['identity'],{}),piece.get('boundary_angles',(0.,0.))[side])
+                target=node_snap(route,target,radius,options.reconstruction_node_snap_strength,
+                                 state['node_snap_cache'].setdefault(control['identity'],{}),
+                                 angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side])
                 if item is state['edited_handles'][0] and side and state.get('peer_limit') is not None:
                     target=min(target,state['peer_limit'])
                 part,_=route.edit_pose(*piece['interval'],side,target,*relative_pose(piece,frame),
-                                       options.reconstruction_style,cursor=cursor,corner_snap=radius)
+                                       options.reconstruction_style,cursor=cursor,corner_snap=0.)
                 part=apply_angles(cfg,route,part)
                 if part is None:return
                 updates[control['identity']]=(*control['identity'],part['a'],part['b'])

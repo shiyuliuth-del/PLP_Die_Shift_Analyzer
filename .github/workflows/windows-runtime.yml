@@ -3,6 +3,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      drawing_release:
+        description: 'Validate network rules, DXF and KLayout startup, then build both user programs once'
+        type: boolean
+        default: false
       with_cupy:
         description: 'Run the selected Windows suite with CuPy installed'
         type: boolean
@@ -75,7 +79,7 @@ jobs:
   build:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      !inputs.resume_v52 && !inputs.focused_reconstruction &&
+      !inputs.resume_v52 && !inputs.focused_reconstruction && !inputs.drawing_release &&
       !inputs.license_client_only && !inputs.license_source_only
     runs-on: windows-latest
     timeout-minutes: 50
@@ -397,6 +401,65 @@ jobs:
             Remove-Item -LiteralPath "$env:DSA_TEST_SOURCE\dist" -Recurse -Force -ErrorAction SilentlyContinue
           }
 
+  drawing-release:
+    if: inputs.drawing_release
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      PYTHONPATH: '.;tests'
+      OPENBLAS_NUM_THREADS: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements.txt
+      - name: Check network rules, native import, optional KLayout and snapping
+        run: >-
+          python -m unittest -v test_v87 test_v45 test_v13.V13Tests.test_missing_klayout_does_not_prevent_startup
+          test_v67.V67Tests.test_snap_has_exact_capture_and_release_distance test_v86_startup
+      - name: Build the two user programs from the candidate source archive
+        shell: pwsh
+        run: |
+          python tools/package_release.py make-source --output "$env:RUNNER_TEMP\candidate"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $file = (Get-ChildItem "$env:RUNNER_TEMP\candidate\*.zip").FullName
+          Expand-Archive -LiteralPath $file -DestinationPath "$env:RUNNER_TEMP\extract"
+          $source = (Get-ChildItem "$env:RUNNER_TEMP\extract" -Directory).FullName
+          $env:DIE_SHIFT_PYTHON = (Get-Command python).Source
+          python tools/qa_license.py
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path qa-hardware-valid)) { throw 'Unable to create an isolated Windows test authorization' }
+          Copy-Item public_key.pem "$source\public_key.pem"
+          Push-Location $source
+          try {
+            cmd /d /c BUILD.bat
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          "DSA_CANDIDATE=$source" >> $env:GITHUB_ENV
+      - name: Start the two packaged executables and validate their outputs
+        shell: pwsh
+        run: |
+          $root = $env:DSA_CANDIDATE
+          $exe = Join-Path $root 'dist'
+          $env:DIE_SHIFT_SMOKE_EXAMPLES = Join-Path $env:RUNNER_TEMP 'not-a-fixture-directory'
+          $smoke = Join-Path $env:RUNNER_TEMP 'drawing-smoke.json'
+          $app = Start-Process "$exe\Die_Shift_Analyze.exe" -ArgumentList '--smoke-test', ('"{0}"' -f $smoke) -PassThru -Wait
+          if (Test-Path $smoke) { Get-Content -LiteralPath $smoke }
+          if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $smoke | ConvertFrom-Json).status -ne 'PASS') { throw 'Die Shift Analyze startup smoke failed' }
+          $paths = @(Get-ChildItem "$root\Jobs\SH22\RealDataAnalyse\Excel" -Filter '*.csv' -File -Recurse | ForEach-Object FullName)
+          if ($paths.Count -eq 0) { throw 'Missing SH22 example in the source archive' }
+          $config = Join-Path $env:RUNNER_TEMP 'realdata-input.json'
+          $result = Join-Path $env:RUNNER_TEMP 'realdata-result.json'
+          $input = @{paths=$paths; database=(Join-Path $env:RUNNER_TEMP 'realdata.db'); die_count=2; workers=1}
+          [IO.File]::WriteAllText($config, ($input | ConvertTo-Json))
+          $client = Start-Process "$exe\RealDataAnalyse.exe" -ArgumentList '--import-data', ('"{0}"' -f $config), '--result', ('"{0}"' -f $result) -PassThru -Wait
+          if (Test-Path $result) { Get-Content -LiteralPath $result }
+          if ($client.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $result | ConvertFrom-Json).packages -ne 400) { throw 'RealDataAnalyse SH22 startup import failed' }
+
   focused-reconstruction:
     if: inputs.focused_reconstruction && !inputs.license_client_only && !inputs.license_source_only
     runs-on: windows-latest
@@ -418,7 +481,7 @@ jobs:
         run: python -m pip install cupy-cuda12x
       - name: Verify source startup diagnostics and licensing
         run: >-
-          python -m unittest -v test_v86_startup test_v13.V13Tests.test_windows_missing_klayout_actionable_before_worker
+          python -m unittest -v test_v86_startup test_v13.V13Tests.test_missing_klayout_does_not_prevent_startup
           test_v81_license test_v80_license test_v80_build test_v79.AuthorizationTests
       - name: Run the source GUI smoke test with native KLayout
         shell: pwsh
