@@ -55,7 +55,7 @@ def pose_parameters(case,parameters,rows):
 
 
 class Session:
-    def __init__(self,data,case,roles,motions,parameters,settings,cache,plan_pool=None,compensation=None,compensated_sources=None,export_layers=None):
+    def __init__(self,data,case,roles,motions,parameters,settings,cache,plan_pool=None,compensation=None,compensated_sources=None,export_layers=None,*,private_geometry=False):
         self.data=data;self.case=case;self.roles=dict(roles);self.motions=dict(motions);self.p=pose_parameters(case,parameters,[dict(die=i+1,dx_um=0.,dy_um=0.,angle_deg=0.) for i in range(len(case['dies']))])[1]
         from .pivots import rotation_centers
         centers=rotation_centers(case,self.p)
@@ -66,6 +66,7 @@ class Session:
         self.labels={k:v for k,v in getattr(data,'labels',{}).items() if k in self.export_layers}
         self.compensation=normalize({k:v for k,v in (compensation or {}).items() if k in self.export_layers})
         self._compensated_sources=compensated_sources
+        self.private_geometry=private_geometry
         from .session_cache import logical_fingerprint
         from . import __version__
         self.identity=logical_fingerprint((__version__,data.geometry_id,data.top_name,self.roles,list(cache.layers),self.motions,asdict(self.p),asdict(self.settings),self.compensation,sorted(self.export_layers)))
@@ -98,6 +99,7 @@ class Session:
         full_bound.acceleration=self.settings.acceleration
         with self.lock:plans=clone_plan_pool(self.plan_pool)
         r=Reconstructor(model,p,self.settings,plan_pool=plans,geometry_pool=self.geometry_pool);r.measured_only=True
+        r.private_geometry=self.private_geometry
         self.local.model=(key,model,r,full_bound)
         with self.lock:self.instances.append(r)
         return model,r
@@ -259,6 +261,8 @@ class Session:
         checks=replace(self.settings,drc_checks=('keepout',)) if skip_drc else self.settings
         zero_key=(output_policy,skip_drc)
         self.ensure_plans(r,progress_slice(progress,0,.2))
+        if self.private_geometry:model._pose_memo={}
+        headless=not preview and not diagnostic
         # Measured commands check their own actual-copper DRC; no other poses,
         # probability, width analysis or yield work is started.
         zero_dies={d for d in range(len(states)) if not np.any(states[d])}
@@ -270,14 +274,14 @@ class Session:
             linked_active={ref for ref in ref_owners if any(linked.get((v['key'],v['index']),v['owner']) not in zero_dies for v in r.vias_by_target.get(ref,()))}
             active_refs=set(always_active)|linked_active|{ref for ref,owners in ref_owners.items() if any(o not in zero_dies for o in owners)}
             if not active_refs and not link_failures and len(zero_dies)==len(states):
-                result=r.frame(states,progress=progress_slice(progress,20,.5),targets=set(),diagnostics=False)
+                result=r.frame(states,progress=progress_slice(progress,20,.5),targets=set(),diagnostics=False,statistics_only=headless)
                 if not result.get('hard_failures') and not result.get('replacements') and not result.get('pieces'):
                     cached_zero=self._zero_pose_cache.get(zero_key)
                     if cached_zero is not None:
                         z_frame,z_snap,z_details=cached_zero
                         return dict(z_frame,rotation_centers=model.bound.centers.copy()),z_snap,copy.deepcopy(z_details)
             elif not link_failures and len(active_refs)<len(ref_owners):
-                result=r.frame(states,progress=progress_slice(progress,20,.5),targets=active_refs,diagnostics=False)
+                result=r.frame(states,progress=progress_slice(progress,20,.5),targets=active_refs,diagnostics=False,statistics_only=headless)
                 # Safety guard: if any moving net collided or needed electrical repair near a
                 # skipped stationary zero-die feature, fall back to full reconstruction so
                 # pair separation produces identical results.
@@ -298,11 +302,11 @@ class Session:
                                     need_full=True;break
                             if need_full:break
                         if need_full:
-                            result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=False)
+                            result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=False,statistics_only=headless)
             else:
-                result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=False)
+                result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=False,statistics_only=headless)
         else:
-            result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=preview)
+            result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=preview,statistics_only=headless)
         bound=self._full_bound(p)
         layers=bound.transform(states)
         frame=dict(states=states,layers=layers,rotation_centers=model.bound.centers.copy(),reconstruction=result,
@@ -333,7 +337,8 @@ class Session:
         if result.get('hard_failures') and output_policy=='strict':
             from .reconstruction_diagnostic import display,DiagnosticFailure
             from .topology_routing import failure_message
-            frame['reconstruction']=display(result,frame['rotation_centers'],states);frame['diagnostic_only']=True
+            if preview or diagnostic:frame['reconstruction']=display(result,frame['rotation_centers'],states)
+            frame['diagnostic_only']=True
             details=dict(connection_failure_count=len(result['hard_failures']),connection_failures=[dict(layer=ref[0],index=ref[1],reason=reason) for ref,reason in result['hard_failures']],fixed_rdl_drc_checked=True,diagnostic_only=True,
                          drc_issues=issues,drc_count=len(issues),drc_passed=None if skip_drc else False,coordinate_frame='GDS顶层坐标，单位μm；package_relative_bounds_um以名义封装左下角为原点')
             if skip_drc:details.update(skip_drc=True,fixed_rdl_drc_checked=False)
