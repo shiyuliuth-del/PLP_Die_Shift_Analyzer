@@ -3492,7 +3492,7 @@ class MainWindow(W.QMainWindow):
             point=shapely.Point(ax,ay)
             matches=[b for b in blocks.values() if b['ref']==(layer,index) and b['nominal'].contains(point)]
             if len(matches)==1:block=matches[0]
-        if block is None:
+        if block is None or block.get('locked'):
             reason='当前姿态找不到原名义端点铜区'
             self.log_bus.emit(f'未修改端点随动 · {layer} #{index+1} · {reason}','WARNING')
             self.statusBar().showMessage(reason)

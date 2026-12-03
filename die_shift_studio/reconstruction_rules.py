@@ -168,6 +168,7 @@ class FixedRules:
             moved_req=self.model.moved(required,owner,states)
             rb=moved_req.bounds
             if rb[0]>ab[2] or rb[2]<ab[0] or rb[1]>ab[3] or rb[3]<ab[1]:continue
+            if copper.covers(moved_req):continue
             missing=moved_req.difference(copper).intersection(active).area
             if missing>self.dbu*self.dbu:kinds.add('enclosure');amount+=missing/max(width*space,1e-12)
         if enabled(self.cfg,'board') and self.board is not None and not self.inside.covers(active):

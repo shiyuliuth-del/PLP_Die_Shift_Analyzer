@@ -59,19 +59,23 @@ def _side_tangent(plan,point,direction):
     if meta is None or meta[0] is not source:
         v=ends-starts;length=np.linalg.norm(v,axis=1)
         good=length>tol*.01
-        meta=(source,starts[good],v[good],length[good])
+        meta=(source,starts[good],v[good],length[good],length[good]**2)
         plan._side_meta=meta
-    _,a,v,length=meta
-    t=np.clip(np.sum((point-a)*v,axis=1)/(length*length),0,1)
+    _,a,v,length,squared=meta
+    t=np.clip(np.sum((point-a)*v,axis=1)/squared,0,1)
     distance=np.linalg.norm(a+t[:,None]*v-point,axis=1)
     choices=np.flatnonzero(distance<=max(tol*2,float(distance.min())+tol*.01))
-    i=max(choices,key=lambda j:abs(float(v[j]@direction))/length[j])
+    i=choices[0] if len(choices)==1 else max(choices,key=lambda j:abs(float(v[j]@direction))/length[j])
     tangent=v[i]/length[i]
     return tangent if tangent@direction>=0 else -tangent
 
 
 def connection_data(part,plan,center,state):
     from .preview import rigid_transform
+    key=(np.asarray(center).tobytes(),np.asarray(state).tobytes(),plan.land_end,plan.fixed_start)
+    saved=getattr(plan,'_connection_data',None)
+    if saved is not None and saved[0] is part and saved[1]==key:
+        return saved[2]
     active_part=part;landing=shapely.Polygon();fixed_landing=shapely.Polygon()
     if part['a']==0 or part['far'].geom_type=='Point':
         # The blue point is a UI handle, never a zero-width electrical neck.
@@ -91,7 +95,9 @@ def connection_data(part,plan,center,state):
     moved=rigid_transform(near,center,state)
     co,si=np.cos(state[2]),np.sin(state[2]);t0=plan.tangent(active_part['a'])
     t0=np.array([co*t0[0]-si*t0[1],si*t0[0]+co*t0[1]])
-    return active_part,landing,fixed_landing,near,moved,far,t0,plan.tangent(active_part['b'])
+    value=active_part,landing,fixed_landing,near,moved,far,t0,plan.tangent(active_part['b'])
+    plan._connection_data=(part,key,value)
+    return value
 
 
 def linear_gap(part,plan,center,state):

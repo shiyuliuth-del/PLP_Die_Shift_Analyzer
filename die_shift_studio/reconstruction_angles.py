@@ -50,7 +50,7 @@ def measure(part,plan,center,pose,regions):
     # Union can retain a GeometryCollection after precision reduction.
     # Measure just the physical polygon rings, for which boundary is defined.
     copper=parts(shapely.union_all(body_parts)) if len(body_parts)>1 else body_parts
-    boundary=shapely.union_all([polygon.boundary for polygon in copper])
+    boundary=copper[0].exterior if len(copper)==1 and not copper[0].interiors else shapely.union_all([polygon.boundary for polygon in copper])
     if boundary is None or boundary.is_empty:raise ValueError('连接区无有效边界')
     faces=shapely.union_all([shapely.LineString(moved),shapely.LineString(far)]).buffer(plan.tolerance*4)
     sides=[g for g in shapely.get_parts(boundary.difference(faces)) if g.geom_type=='LineString']

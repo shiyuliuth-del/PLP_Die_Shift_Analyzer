@@ -129,3 +129,78 @@ class ProjectReconcileTests(TestCase):
             self.assertFalse(reconcile(source, project)[0]['settings']['drc_waived_refs'])
             with self.assertRaises(ValueError):
                 normalize_project(dict(project, figure_hashes=[['1/0',0,'b'*64]]*2))
+
+
+class Sh22EndpointTests(TestCase):
+    def test_sh22_both_reported_positions_pick_their_end_copper(self):
+        import json
+        from types import SimpleNamespace
+        from die_shift_studio.contact import ContactModel
+        from die_shift_studio.core import Parameters, build_case
+        from die_shift_studio.fast_preview import GeometryCache
+        from die_shift_studio.reconstruction import Reconstructor
+        from die_shift_studio.selection import GeometrySelection
+        from die_shift_studio.settings import ViewSettings
+
+        job = Path(__file__).resolve().parents[1]/'Jobs'/'SH22'/'SH22.dshift.json'
+        project = normalize_project(json.loads(job.read_text(encoding='utf-8')))
+        raw = read_gds(job.parent/project['gds_path'], project['top_cell'])
+        data, project = restore_project_geometry(raw, project)
+        case = build_case(data, project['roles'], layer_order=project['layer_order'])
+        p = Parameters.from_dict(project['parameters'])
+        cache = GeometryCache(data)
+        model = ContactModel(data, case, project['roles'], case['connections'], cache, parameters=p)
+        solver = Reconstructor(model, p, ViewSettings.from_dict(project['settings']))
+        targets = {}
+        for xy in ((-242332,244932),(-242074,245355)):
+            point = shapely.Point(xy)
+            index, = [i for i,g in enumerate(cache.geometries['2/0']) if g.covers(point)]
+            targets[xy] = ('2/0',index)
+        solver.vias_by_target = {ref:solver.vias_by_target[ref] for ref in targets.values()}
+        on = SimpleNamespace(isChecked=lambda:True)
+        overlay = SimpleNamespace()
+        window = SimpleNamespace(data=data,reconstruction_toggle=on,visible_boxes={'2/0':on},
+                                 selectable_boxes={'2/0':on},ordered_layers=lambda:['2/0'],
+                                 reconstruction_overlay=overlay)
+        picker = SimpleNamespace(w=window)
+
+        def from_frame(frame):
+            overlay.endpoint_views = {block['id']:block for block in frame['endpoint_blocks']}
+            overlay.between_views = {block['id']:block for block in frame['between_blocks']}
+
+        refs = set(targets.values())
+        try:
+            z = np.zeros((len(case['dies']),3))
+            from_frame(solver.frame(z,targets=refs,diagnostics=False,_raw=True))
+            selected = [GeometrySelection.find_subregion(picker,xy) for xy in targets]
+            self.assertEqual([b['ref'] for b in selected],list(targets.values()))
+            self.assertTrue(all('kind' in b and not b['locked'] for b in selected))
+            self.assertEqual((selected[0]['kind'],selected[0]['owner']),('moving',0))
+            z[0]=[15.,-7.,.001]
+            from_frame(solver.frame(z,targets=refs,diagnostics=False,_raw=True))
+            x,y=next(iter(targets))
+            location=model.moved(shapely.Point(x,y),0,z)
+            shifted=GeometrySelection.find_subregion(picker,location.coords[0])
+            self.assertEqual(shifted['id'],selected[0]['id'])
+            self.assertFalse(shifted['geometry'].equals(shifted['nominal']))
+            cfg=replace(solver.settings,reconstruction_endpoint_overrides=((*selected[0]['id'],'static'),))
+            frozen=Reconstructor(model,p,cfg,reference=solver)
+            try:
+                frozen._plans=solver._plans
+                frame=frozen.frame(z,targets={selected[0]['ref']},diagnostics=False,_raw=True)
+                endpoint=next(b for b in frame['endpoint_blocks'] if b['owner']==0)
+                self.assertTrue(endpoint['custom'])
+                self.assertEqual(endpoint['mode'],'static')
+                self.assertTrue(endpoint['geometry'].equals(endpoint['nominal']))
+            finally:frozen.close()
+        finally:solver.close()
+
+
+class NativePadBatchTests(TestCase):
+    def test_native_batch_matches_each_individual_grid_subtraction(self):
+        from die_shift_studio.native_backend import compute, subtract_areas
+        copper=shapely.box(-2.123,-3.01,7.002,5.44)
+        pads=tuple(shapely.Point(x,y).buffer(r).wkb for x,y,r in [(0.,0.,1.),(5.,4.,3.),(-.2,-2.,7.)])
+        for dbu in (.001,.01,.1):
+            expected=tuple(compute('subtract_area',pad,dbu,0.,copper.wkb)[1] for pad in pads)
+            self.assertEqual(subtract_areas(pads,copper.wkb,dbu),expected)

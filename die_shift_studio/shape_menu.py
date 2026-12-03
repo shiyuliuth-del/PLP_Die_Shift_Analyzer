@@ -97,7 +97,7 @@ def show_shape_menu(window,event,point):
             kind_label='固定端铜区' if between['kind']=='fixed' else '运动端铜区'
             policy=ENDPOINT_LABELS.get(cur_mode,cur_mode)+('（强制）' if between.get('custom') else '（默认）')
             menu.addAction(f"{kind_label} · {ref[0]} #{ref[1]+1} · 当前：{policy}").setEnabled(False)
-            if not getattr(window,'remote_locked',False):
+            if not getattr(window,'remote_locked',False) and not between.get('locked'):
                 source_data=window.data;source_group=window.cache_group;block_id=between['id']
                 def set_endpoint(mode):
                     if window.data is source_data and window.cache_group is source_group and window.reconstruction_toggle.isChecked():
