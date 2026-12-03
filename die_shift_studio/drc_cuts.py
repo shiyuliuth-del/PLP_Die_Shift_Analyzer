@@ -92,6 +92,19 @@ def _item(layer, refs, geometry, kind, required, actual, deps, net, dbu):
                 required_um=float(required), actual_um=float(actual), _measurement_dbu=dbu)
 
 
+def _line_segments(geometry, dbu):
+    if geometry is None or geometry.is_empty:
+        return ()
+    if geometry.geom_type in ('LineString', 'LinearRing'):
+        return (geometry,) if geometry.length > dbu else ()
+    if geometry.geom_type == 'MultiLineString':
+        merged=shapely.line_merge(geometry)
+        return (merged,) if merged.geom_type=='LineString' else tuple(g for g in merged.geoms if g.length>dbu)
+    if geometry.geom_type == 'GeometryCollection':
+        return tuple(segment for part in geometry.geoms for segment in _line_segments(part,dbu))
+    return ()
+
+
 def items(model, states, pieces, settings, dbu, wanted=None):
     """Table rows for cuts on curved copper and for short reconstruction bridges."""
     edge = float(getattr(settings, 'drc_cut_edge_um', 20.))
@@ -125,26 +138,26 @@ def items(model, states, pieces, settings, dbu, wanted=None):
         seams = [(piece.get('cut'), piece.get('moved_cut')), (piece.get('extra_cut'), None)]
         cuts = []
         for nominal, line in seams:
-            if nominal is None or nominal.is_empty or nominal.geom_type != 'LineString' or nominal.length <= dbu:
+            if nominal is None or nominal.is_empty or nominal.length <= dbu:
                 continue
             line = line if line is not None and not line.is_empty else posed(nominal)
-            # A curved seam can be transformed into a multi-part line.  Keep the
-            # check single-part rather than crashing on .coords of a collection.
-            if line is None or line.is_empty or line.geom_type != 'LineString':
-                continue
-            cuts.append((nominal, line))
+            segments = _line_segments(line, dbu)
+            if segments:
+                cuts.append((nominal, segments))
         if edge > 0. and copper is not None and not copper.is_empty:
             key = copper.wkb
             prepared = rings.get(key)
             if prepared is None:prepared=rings[key]=_rings(copper)
-            for nominal, line in cuts:
+            for nominal, segments in cuts:
                 radius = max(float(nominal.length) * .1, dbu * 40)
-                for endpoint in (np.asarray(line.coords, float)[0], np.asarray(line.coords, float)[-1]):
-                    run = straight_run(copper, endpoint, max(dbu * 8, 1e-9), prepared)
-                    if run is None or run > edge:
-                        continue
-                    marker = shapely.Point(endpoint).buffer(radius, quad_segs=8)
-                    rows.append(_item(layer, refs, marker, EDGE_KIND, edge, run, deps, net, dbu))
+                for line in segments:
+                    xy=np.asarray(line.coords, float)
+                    for endpoint in (xy[0], xy[-1]):
+                        run = straight_run(copper, endpoint, max(dbu * 8, 1e-9), prepared)
+                        if run is None or run > edge:
+                            continue
+                        marker = shapely.Point(endpoint).buffer(radius, quad_segs=8)
+                        rows.append(_item(layer, refs, marker, EDGE_KIND, edge, run, deps, net, dbu))
         if bridge > 0. and len(cuts) == 2:
             try:
                 a, b = (float(v) for v in (piece.get('interval') or (0., 0.)))
@@ -155,7 +168,7 @@ def items(model, states, pieces, settings, dbu, wanted=None):
                 continue
             region = (piece.get('regions') or {}).get('A')
             if region is None or region.is_empty or region.geom_type not in ('Polygon', 'MultiPolygon'):
-                first, second = (line for _, line in cuts)
+                first, second = (max(lines, key=lambda g:g.length) for _, lines in cuts)
                 middle = shapely.LineString([first.interpolate(.5, normalized=True),
                                              second.interpolate(.5, normalized=True)])
                 region = middle.buffer(max(min(first.length, second.length) * .5, dbu * 40), quad_segs=8)

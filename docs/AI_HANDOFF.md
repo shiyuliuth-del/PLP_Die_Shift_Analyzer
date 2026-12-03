@@ -1,3 +1,11 @@
+# V92 图层导出、网名和重构统计
+
+- `core.read_gds` 扁平读取铜和文字，`Connections.network_catalogue` 从指定层的文字落点为名义连通组命名。若多个平面正好重叠，优先数字层号相同的铜。歧义组用自动名称并记录警告。名称与几何网络指纹分离，用户重命名优先。
+- `layer_exports` 是 schema 5 可选的布尔映射。`dxf_export.snapshot` 预先限制图纸层，动静区导出只拆勾选的固定 RDL。实测 `Session` 冻结选层和补偿，批量平铺及 Cell 模式共享该集合。ERROR、ERROR2、FAIL 和独立模板仍服从既有实测协议。
+- `reconstruction_allow_via_crossing` 纳入路线和结果缓存。关闭时切口不得进入相接端孔的内部，开启时按路径定义直线分区，最终铜仍独立核验。节点吸附排除孔盘顶点，整孔盘圆点仍受专用开关控制。
+- `reconstruction_sampling` 对有界联合正态抽取整包实际姿态。每个姿态通过重构完成后的铜和规则检查归并成一次试验。列出二项置信区间，零次命中仍显示概率上界。极端目录按所选范围核验，画布不再将离散极端代表单元概率当成位置失效概率。
+- 图形规则走 `network_rules.for_net`。两网发生尺寸冲突时取双方较严格的线距。实测端复用 `GlobalDRC.frame` 并传入实际切口。DXF 解析可尝试临时修复拷贝，坐标溢出时逐级调整网格；若铜碎片无法形成单个有效面，保留有效源轮廓和索引。多段切口按物理线段分别检查。
+
 # V91 命令行调试授权
 
 - `die_shift_studio/__main__.py` 使用 `license_debug.enabled()`；调试环境变量为真时跳过 `installed_authorization()`，并向 stderr 打印调试提示；否则保持原授权检查。
@@ -8,7 +16,7 @@
 - 来源：完整 `v120111/v1201v3` 源码；只合并重构预演、DXF 输出和 DRC 新功能，删除图形右键「特定线宽线距」及其 `drc_specific_rules`/`drc_specific_dialog` 实现。
 - 重构预演：`reconstruction_drc_trim` 默认 True；关闭时 `FixedRules.adjust=False`，线宽/线距/内角不参与补线取舍，`topology_routing.clearances()` 只保留 0 间距，DRC 仍完整报告。
 - DXF：`DxfSettings.straighten_vertices=True`、`straighten_tolerance_deg=1.`；`dxf_straighten.py` 合并近共线折点；普通输出与动静区输出均调用，结果返回 `straightened`。
-- DRC：新增 `cut` 类别、`drc_cut_edge_um=20`、`drc_cut_bridge_um=40`、`drc_cuts.py`；`current_drc.frame(...,pieces=...)` 汇总切口条目。多部件 `moved_cut` 会被跳过，避免 `.coords` 异常。
+- DRC：新增 `cut` 类别、`drc_cut_edge_um=20`、`drc_cut_bridge_um=40`、`drc_cuts.py`；`current_drc.frame(...,pieces=...)` 汇总切口条目。V92 起检查其中的有效线段。
 - 缓存身份：`ViewSettings.drc_key()` 包含切口阈值；`reconstruction_key()` 升为 v77 并包含 `reconstruction_drc_trim`。
 - 回归：`tests/test_v90.py`；`tests/test_v73.py` 的精确几何断言显式关闭折线修复。V88/V89 启动与 CRLF 行为不变。
 

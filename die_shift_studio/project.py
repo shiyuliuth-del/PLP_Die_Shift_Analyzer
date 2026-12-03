@@ -38,8 +38,12 @@ def normalize_project(project):
         raise ValueError('不支持此工程版本')
     if p.get('geometry'):
         raise ValueError('旧工程含手动边框。本版本仅支持GDS，请在源GDS补齐边框后重新导入')
-    from .layer_roles import canonical_roles
-    p['roles']=canonical_roles(p.get('roles',{}),p.get('motions'))
+    from .layer_roles import canonical_roles, default_export, EXPORT_ONLY
+    old_roles=p.get('roles',{})
+    p['roles']=canonical_roles(old_roles,p.get('motions'))
+    exports=p.setdefault('layer_exports',{k:default_export(r) or old_roles[k]==EXPORT_ONLY for k,r in p['roles'].items()})
+    if not isinstance(exports,dict) or any(not isinstance(k,str) or type(v) is not bool for k,v in exports.items()):
+        raise ValueError('图层导出状态须为布尔映射')
     pars=p.get('parameters',{})
     if 'bga_assignment' in pars:
         pars['fixed_via_assignment']=pars.pop('bga_assignment')

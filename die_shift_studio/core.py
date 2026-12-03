@@ -211,6 +211,7 @@ class GDSData:
     import_warnings: list = field(default_factory=list)
     node_edits: list = field(default_factory=list)
     edit_digest: str = ''
+    labels: dict = field(default_factory=dict)
 
     @property
     def geometry_id(self):
@@ -272,21 +273,30 @@ def read_gds(path, top_name=None, progress: Callable | None=None):
     if progress:progress(30,"展开层次、阵列、旋转和镜像")
     from .gds_shapes import import_shapes
     layers,shape_info,warnings,ignored=import_shapes(cell,precision/1e-6)
-    if sum(map(len,layers.values()))>500_000:
+    from collections import defaultdict
+    labels=defaultdict(list)
+    layout_labels=cell.get_labels(apply_repetitions=True,depth=None)
+    for label in layout_labels:
+        key=f'{label.layer}/{label.texttype}'
+        labels[key].append((label.text,*label.origin,label.rotation,label.magnification,label.anchor,label.x_reflection))
+    if sum(map(len,layers.values()))+len(layout_labels)>500_000:
         raise ValueError("展开图形数量超限；请裁出单个封装")
     cancel_check()
     if progress:progress(80,"并行识别图层与几何")
+    polygon_keys=tuple(layers)
+    for key in labels:
+        layers.setdefault(key,[]);shape_info.setdefault(key,[])
     data=GDSData(str(path),digest,name,names,precision/1e-6,layers,shape_info=shape_info,import_warnings=warnings)
     data.ignored_geometry=ignored
+    data.labels=dict(labels)
     from .geometry_errors import sanitize_data
     sanitize_data(data)
     from .gds_merge import merge_import
     data=merge_import(data)
     from .recognition import recognize,TAGS
-    from collections import defaultdict
     tags={};ambiguous=set();layer_keys=defaultdict(list)
-    for key in layers:layer_keys[int(key.split('/')[0])].append(key)
-    for label in cell.get_labels(apply_repetitions=True,depth=None):
+    for key in polygon_keys:layer_keys[int(key.split('/')[0])].append(key)
+    for label in layout_labels:
         role=TAGS.get(label.text.strip().upper()) or TAGS.get(label.text.strip())
         if role and len(keys:=layer_keys[label.layer])==1:
             key=keys[0]

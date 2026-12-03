@@ -21,8 +21,8 @@ POLYGON = shapely.Polygon([(0, 0), (5, 0), (10, 0), (10, 10), (0, 10)])
 
 
 class V90Tests(unittest.TestCase):
-    def test_version_is_v91(self):
-        self.assertEqual(__version__, 'V91')
+    def test_version_is_v91_or_newer(self):
+        self.assertGreaterEqual(int(__version__[1:]),91)
 
     def test_drc_cut_category_and_round_trip(self):
         self.assertIn('cut', ALL)

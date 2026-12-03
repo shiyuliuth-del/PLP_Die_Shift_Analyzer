@@ -1,4 +1,4 @@
-"""Bounded-memory OASIS writer for polygon cells and placements only.
+"""Bounded-memory OASIS writer for polygon and text cells and placements.
 
 Uses explicit names, absolute coordinates, general point lists and raw-deflate
 CBLOCKs. No modal geometry, external references, arc recovery or whole-layout
@@ -82,6 +82,23 @@ def polygons(layers,dbu,origin=(0.,0.),*,stats=None,offset=(0.,0.)):
     return bytes(out)
 
 
+def text_records(layers,dbu,offset=(0.,0.)):
+    shift=np.rint(np.asarray(offset)/dbu)
+    body=bytearray()
+    for key,rows in layers.items():
+        layer,texttype=map(int,key.split('/'))
+        for name,x,y,*_ in rows:
+            cancel_check()
+            xy=np.rint(np.array([x,y])/dbu)+shift
+            if not np.isfinite(xy).all() or max(abs(xy))>2**52:
+                raise ValueError('OAS文字位置超出格点范围')
+            # OAS TEXT stores origin and string only. Hierarchical placement
+            # supplies the common package translation in cell mode.
+            data=name.encode('utf-8')
+            body.extend(b'\x13\x5b'+uint(len(data))+data+uint(layer)+uint(texttype)+sint(xy[0])+sint(xy[1]))
+    return bytes(body)
+
+
 class Store:
     """Incremental OAS stream and disk-backed cell index, under caller lock.
 
@@ -124,10 +141,10 @@ class Store:
             self.cell('G_TEMPLATE', body)
         if not self.create_cells:
             self.start_top(self.emit)
-    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None):
-        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline))
+    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None):
+        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels))
 
-    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None):
+    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None):
         """Encode independent geometry before taking the shared stream lock."""
         if not name or len(name)>120 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in name):raise ValueError('Cell name must be 1–120 ASCII letters/digits/_/-')
         if name=='TopCell' or name.startswith('G_'):raise ValueError('Reserved cell name')
@@ -164,6 +181,12 @@ class Store:
                     children.append(placement(child,origin,dbu=self.dbu))
         else:
             children.append(polygons(layers,self.dbu,offset=shift,stats=stats))
+        if labels:
+            text=text_records(labels,self.dbu,offset)
+            if self.create_cells:
+                child='G_'+hashlib.sha256(text).hexdigest();cells.append((child,text))
+                children.append(placement(child,dbu=self.dbu))
+            else:children.append(text)
         if errors is not None:
             if self.error_layer is None:raise ValueError('批次没有配置ERROR图层')
             from .oas_errors import rectangles
@@ -201,7 +224,7 @@ class Store:
         body=b''.join(children)
         return name,cells,body,tuple(shift),marker_count,serious_count,failed,stats
 
-    def add_nominal(self,name,position,board_origin,load_layers):
+    def add_nominal(self,name,position,board_origin,load_layers,*,labels=None):
         cells=[];stats={}
         shift=np.asarray(position,dtype=float)-np.asarray(board_origin)
         if shift.shape!=(2,) or not np.isfinite(shift).all():raise ValueError('Package origin must have two finite coordinates')
@@ -209,10 +232,10 @@ class Store:
         if not self.create_cells:
             if self.nominal_layers is None:
                 self.nominal_layers=load_layers()
-            body=polygons(self.nominal_layers,self.dbu,offset=shift,stats=stats)
+            body=polygons(self.nominal_layers,self.dbu,offset=shift,stats=stats)+text_records(labels or {},self.dbu,shift)
             if not body:raise ValueError('名义封装在输出格点上没有有效图形')
         elif self.nominal_count==0:
-            body=polygons(load_layers(),self.dbu,stats=stats)
+            body=polygons(load_layers(),self.dbu,stats=stats)+text_records(labels or {},self.dbu)
             if not body:raise ValueError('名义封装在输出格点上没有有效图形')
             cells.append(('G_NOMINAL',body))
             body=b''

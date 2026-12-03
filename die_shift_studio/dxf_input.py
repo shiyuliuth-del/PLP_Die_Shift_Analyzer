@@ -71,12 +71,20 @@ def load(path, folder, progress=None):
         progress(10,'展开 DXF 图形与块引用')
     lines = defaultdict(list)
     solids = defaultdict(list)
+    labels = defaultdict(list)
     warnings = Counter()
     supported = {'LINE','LWPOLYLINE','POLYLINE','ARC','CIRCLE','ELLIPSE','SPLINE','SOLID','TRACE','3DFACE'}
     for index,(layer,entity) in enumerate(_entities(doc.modelspace())):
         if index>=500000:
             raise ValueError('DXF 展开超过 500000 个实体，未截断图纸。')
         kind = entity.dxftype()
+        if kind=='TEXT':
+            x,y=entity.dxf.insert.x*scale,entity.dxf.insert.y*scale
+            if np.isfinite([x,y]).all():
+                labels[layer].append((entity.dxf.text,x,y,np.radians(entity.dxf.rotation),
+                                      entity.dxf.height*scale,'o',bool(entity.dxf.get('text_generation_flag',0)&4)))
+            else:warnings['文字坐标无效']+=1
+            continue
         if kind not in supported and kind not in ('HATCH','MPOLYGON'):
             warnings[kind]+=1
             continue
@@ -104,7 +112,7 @@ def load(path, folder, progress=None):
         except (ValueError, TypeError, shapely.errors.GEOSException) as exc:
             raise ValueError(f'DXF 图层 {layer} 的 {kind} 无法读取：{exc}') from exc
 
-    names=sorted(set(lines)|set(solids))
+    names=sorted(set(lines)|set(solids)|set(labels))
     stems=Counter(name[:-2] for name in names if re.search(r'_[ABC]$',name))
     buckets=defaultdict(list);abc_names={}
     for name in names:
@@ -117,7 +125,7 @@ def load(path, folder, progress=None):
         else:
             buckets[name].append(name)
 
-    keys={};roles={};contours={};geometry={};display={}
+    keys={};roles={};contours={};geometry={};display={};layout_labels={}
     def fixed_key(name):
         match=NUMBERED.fullmatch(name)
         if match:
@@ -152,7 +160,9 @@ def load(path, folder, progress=None):
         elif open_lines:
             warnings[f'{base} 未闭合轮廓']+=len(open_lines)
         material=shapely.union_all([*faces,*(g for name in names for g in solids[name])])
-        if material.is_empty:
+        text=[row for name in names for row in labels[name]]
+        if text:layout_labels[key]=text
+        if material.is_empty and not text:
             continue
         geometry[key]=[p for p in shapely.get_parts(material) if p.geom_type=='Polygon']
         roles[key]=role;display[key]=base
@@ -172,6 +182,8 @@ def load(path, folder, progress=None):
     for key,polygons in geometry.items():
         layer,datatype=map(int,key.split('/'))
         top.add(*(gdstk.Polygon(winding_outline(p),layer=layer,datatype=datatype) for p in polygons))
+    from .export_labels import add_layout_labels
+    add_layout_labels(top,layout_labels)
     folder.mkdir(parents=True,exist_ok=True)
     with NamedTemporaryFile(dir=folder,suffix='.oas',delete=False) as stream:
         temp=Path(stream.name)
@@ -196,7 +208,7 @@ def load(path, folder, progress=None):
                  dxf_source=str(path),dxf_layer_names=display,
                  dxf_outlines=[[key,kind,list(map(list,line.coords))] for key,groups in contours.items()
                                for kind,paths in groups.items() for line in paths],
-                 visibility=dict.fromkeys(roles,True),layer_compensation=dict.fromkeys(roles,0.),
+                 visibility=dict.fromkeys(roles,True),layer_exports=dict.fromkeys(roles,True),layer_compensation=dict.fromkeys(roles,0.),
                  settings={'reconstruction_auto':False,'evaluation_scope':'risk'},parameters={'minimum_area_um2':0.})
     data,project=restore_project_geometry(read_gds(target),project)
     # If terminal layers are present, recover editable transitions from the ABC

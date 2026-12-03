@@ -52,7 +52,7 @@ class LayerDrag(QtCore.QObject):
         local=self.table.viewport().mapFromGlobal(pos)
         if event.type()==types.MouseButtonPress and event.button()==left:
             row=self.table.rowAt(local.y());col=self.table.columnAt(local.x())
-            if row<0 or col!=2:return False
+            if row<0 or col!=3:return False
             self.end_drag()
             self.press=(pos,row,col);W.QApplication.instance().installEventFilter(self)
             self.table.setCurrentCell(row,col);return True

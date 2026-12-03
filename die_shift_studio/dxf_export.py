@@ -1,5 +1,5 @@
 """Export the current physical polygons verbatim; never export diagnostic artwork."""
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 import hashlib
 import math
 import os
@@ -17,11 +17,15 @@ class Snapshot:
     states: object
     ignored_count: int
     minimum_edge_um: float = 0.
+    labels: dict = field(default_factory=dict)
 
 
-def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,progress=None,allow_partial=False):
-    if frame and (frame.get('diagnostic_only') or frame.get('reconstruction',{}).get('hard_failures')) and not (allow_partial and frame.get('partial_output_validated')):raise ValueError('当前为重构失败诊断图，不能输出为制造图纸；请修正连接问题。')
-    """Capture all layers, including hidden/unused ones, at one completed pose."""
+def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,progress=None,allow_partial=False,selected=None):
+    """Freeze the selected drawing layers independently of analysis and visibility."""
+    failures=(frame or {}).get('reconstruction',{}).get('hard_failures',())
+    invalid=any(selected is None or ref[0] in selected for ref,_ in failures)
+    if frame and (invalid or (frame.get('diagnostic_only') and not failures)) and not (allow_partial and frame.get('partial_output_validated')):
+        raise ValueError('所选导出层含重构失败诊断，不能作为制造图纸输出')
     replacements={}
     if frame:
         if deformation:replacements=frame.get('deformation',{}).get('replacements',{})
@@ -31,8 +35,9 @@ def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,prog
     from .short_edges import contract
     from .resources import cancel_check
     minimum_edge_um=getattr(data,'minimum_edge_um',0.)
-    layers={};total=max(1,sum(map(len,data.layers.values()))) if progress else 0;done=0
-    for key,values in data.layers.items():
+    keys=data.layers if selected is None else {k:v for k,v in data.layers.items() if k in selected}
+    layers={};total=max(1,sum(map(len,keys.values()))) if progress else 0;done=0
+    for key,values in keys.items():
         current=frame.get('layers',{}).get(key,{}).get('polygons',values) if frame else values
         items=replacements.get(key,())
         hidden={i for q in items for i in q['indices']}
@@ -67,7 +72,8 @@ def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,prog
             raise ValueError(f'图层 {key} 无法安全删除短边：{exc}') from exc
         layers[key]=tuple(g.wkb for g in clean if not g.is_empty)
     return Snapshot(layers,data.top_name,None if frame is None else np.array(frame['states'],copy=True),
-                    len(getattr(data,'ignored_geometry',())),minimum_edge_um)
+                    len(getattr(data,'ignored_geometry',())),minimum_edge_um,
+                    {k:v for k,v in getattr(data,'labels',{}).items() if k in keys})
 
 
 class PairWriter:
@@ -135,7 +141,7 @@ def _verify(path,expected,extents):
             b=f.readline()
             if not b or not a.endswith(b'\r\n') or not b.endswith(b'\r\n'):raise ValueError('DXF记录或换行不完整')
             code=int(a);value=b[:-2].decode('ascii');last=(code,value)
-            if code==0 and value in ('LWPOLYLINE','HATCH'):count+=1
+            if code==0 and value in ('LWPOLYLINE','HATCH','TEXT'):count+=1
             if code==10:nodes+=1
             if len(first)<8:first.append((code,value))
     if last!=(0,'EOF') or count!=expected or not nodes or (9,'$ACADVER') not in first:raise ValueError('DXF输出回读校验失败')
@@ -157,10 +163,14 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
         names.add(name)
         bounds=np.asarray(p.bounds);extent[:2]=np.minimum(extent[:2],bounds[:2]);extent[2:]=np.maximum(extent[2:],bounds[2:])
         polygons.append((name,p,rings))
+    labels=list(text_entities(snapshot,options))
+    for name,_,x,y,*_ in labels:
+        names.add(name)
+        extent[:2]=np.minimum(extent[:2],(x,y));extent[2:]=np.maximum(extent[2:],(x,y))
     output_layer_count=len(names)
-    if not polygons:raise ValueError('当前没有可导出的有效图形')
+    if not polygons and not labels:raise ValueError('当前没有可导出的有效图形')
     names.add('0');layers=[dict(encoded_name=n,color=7) for n in sorted(names)]
-    handles,entity_handles=_handles(layers,len(polygons))
+    handles,entity_handles=_handles(layers,len(polygons)+len(labels))
     fd,temp=tempfile.mkstemp(prefix='.die-shift-',suffix='.dxf',dir=path.parent)
     try:
         with os.fdopen(fd,'w',encoding='ascii',newline='') as f:
@@ -171,15 +181,33 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
             for i,((name,p,rings),handle) in enumerate(zip(polygons,entity_handles)):
                 write_polygon(writer,name,p,rings,handle,handles['block_record_model'],options)
                 if progress and i%64==0:progress(15+round(70*i/len(polygons)),'写出DXF直线轮廓')
+            for label,handle in zip(labels,entity_handles[len(polygons):]):
+                write_text(writer,label,handle,handles['block_record_model'])
             writer.add(0,'ENDSEC');doc._write_objects(writer,handles);f.flush();os.fsync(f.fileno())
         if progress:progress(90,'核对DXF实体与完整性')
-        _verify(temp,len(polygons),extent)
+        _verify(temp,len(polygons)+len(labels),extent)
         digest=hashlib.sha256(Path(temp).read_bytes()).hexdigest()
         if progress:progress(99,'保存已校验的DXF')
         os.replace(temp,path)
     finally:
         if os.path.exists(temp):os.unlink(temp)
     if progress:progress(100,'DXF输出完成')
-    return dict(path=str(path),polygons=len(polygons),layers=output_layer_count,sha256=digest,ignored=snapshot.ignored_count,
+    return dict(path=str(path),polygons=len(polygons),labels=len(labels),layers=output_layer_count,sha256=digest,ignored=snapshot.ignored_count,
                 input_polygons=source_count,merged_polygons=merged_count,flattened=True,merge_layers=options.merge_layers,scale=options.scale,
                 straightened=stats.get('straightened',0),straighten_tolerance_deg=float(options.straighten_tolerance_deg))
+
+
+def text_entities(snapshot,options):
+    for key,rows in snapshot.labels.items():
+        name='L'+key.replace('/','_D')
+        for text,x,y,rotation,magnification,_,reflection in rows:
+            yield name,text,x*options.scale,y*options.scale,math.degrees(rotation),magnification*options.scale,reflection
+
+
+def write_text(writer,row,handle,owner):
+    name,text,x,y,angle,height,reflection=row
+    units=np.frombuffer(text.encode('utf-16-le'),dtype='<u2')
+    text=''.join(chr(n) if 32<=n<127 else f'\\U+{n:04X}' for n in units)
+    writer.extend(((0,'TEXT'),(5,handle),(330,owner),(100,'AcDbEntity'),(8,name),
+                   (100,'AcDbText'),(10,x),(20,y),(30,0.),(40,max(height,1e-6)),(1,text),
+                   (50,angle),(71,4 if reflection else 0),(100,'AcDbText')))

@@ -129,6 +129,7 @@ class V87Tests(unittest.TestCase):
                         self.assertIn('修改设计规则',[action.text() for action in menu.actions()])
                         with patch.object(W.QInputDialog,'getText',return_value=('Trace A',True)):
                             editor.rename(first)
+                        self.assertEqual(editor.combo.currentText(),'Trace A')
                         self.assertEqual(w.project_settings()['network_names'][first],'Trace A')
                         w.fields['line_space_um'].setValue(25)
                         editor.combo.setCurrentIndex(0)

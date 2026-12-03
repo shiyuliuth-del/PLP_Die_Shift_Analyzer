@@ -25,7 +25,7 @@ def independent_components(book,entries,p,style):
     from .statistics import mean_and_bounds
     model=book.model;count=len(model.bound.centers);by_ref=defaultdict(set)
     for q in entries:by_ref[q['layer'],q['index']].add(q['owner'])
-    result=copy(book);result.nets={};result.original={};result.vias=defaultdict(list);result.refnet={}
+    result=copy(book);result.nets={};result.original={};result.vias=defaultdict(list);result.refnet={};result._effective={}
     for key,refs in book.nets.items():
         bounds=[]
         for ref in refs:
@@ -46,7 +46,7 @@ def independent_components(book,entries,p,style):
             groups.append(sorted(group))
         for n,ids in enumerate(groups):
             k=(*key,n);local=[refs[i] for i in ids];g=shapely.union_all([model.nodes[model.ids[r]]['poly'] for r in local])
-            result.nets[k]=local;result.original[k]=g
+            result.nets[k]=local;result.original[k]=g;result._effective[k]=book.dimensions(key)
             for r in local:result.refnet[r]=k
             result.vias[k]=[v for v in book.vias[key] if model.nodes[model.ids[v[0]]]['poly'].intersects(g)]
     return result
@@ -152,7 +152,7 @@ def measure_reconstruction_yield(reconstructor,p,cfg,progress,local_cache=None,p
         done=0;total=math.prod(len(choices[o]) for o in deps)
         for digits in product(*(choices[o] for o in deps)):
             ga,ba=tables[a][tuple(digits[i] for i in ia)];gb,bb=tables[b][tuple(digits[i] for i in ib)]
-            if not ba and not bb and book.pair_fails(ga,gb):clauses.add(clause(deps,digits))
+            if not ba and not bb and book.pair_fails(ga,gb,book.separation(a,b)):clauses.add(clause(deps,digits))
             done+=1;pair_checks+=1
             if done%32==0:progress(75+round(23*(n+done/total)/max(1,len(pairs))),f'重构良率 · 异网组合 {n+1}/{len(pairs)} · {done:,}/{total:,}')
         progress(75+round(23*(n+1)/max(1,len(pairs))),'重构良率 · 合并关联芯片事件')

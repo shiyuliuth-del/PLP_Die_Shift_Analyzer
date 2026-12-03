@@ -70,8 +70,15 @@ def convert_dxf(kdb, path, output, values):
         # The controls use μm. KLayout's two tolerances use drawing units.
         if field in ('circle_accuracy','contour_accuracy'):value=value/scale
         setattr(options,'dxf_'+field,value)
-    layout = kdb.Layout()
-    layout.read(path,options)
+    for attempt in range(7):
+        layout=kdb.Layout()
+        try:
+            layout.read(path,options)
+            break
+        except RuntimeError as exc:
+            if 'coordinate value overflow' not in str(exc).lower() or attempt==6:
+                raise
+            options.dxf_dbu*=10.
     names = {}
     next_layer = max((layout.get_info(i).layer for i in layout.layer_indexes()),default=0) + 1
     for index in layout.layer_indexes():

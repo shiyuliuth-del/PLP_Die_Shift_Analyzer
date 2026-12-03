@@ -1,7 +1,6 @@
 """Native save picker and background export of a frozen completed scene."""
 from pathlib import Path
 from .qt_compat import QtWidgets as W,run_dialog,ACCEPTED
-from .layer_roles import EXPORT_ONLY,NON_PARTICIPATING
 
 
 def import_regions(window):
@@ -32,10 +31,14 @@ def export_dxf(window,regions=False):
         window.error('请先打开GDS');return
     if window.worker is not None or getattr(window,'preview_workers',None) or getattr(window,'preview_pending',None) or getattr(getattr(window,'cut_drag',None),'state',None) or getattr(window,'reconstruction_pending',False) or getattr(window,'pending_layout_ops',None):
         window.error('请先完成当前预演及待应用的重构修改后再输出');return
-    if regions and (window.case is None or window.engine is None):
+    selected=window.export_layers()
+    if not selected:window.error('请在层叠表勾选至少一个导出图层');return
+    roles=window.roles()
+    splits=regions and any(roles.get(k)=='固定RDL' for k in selected)
+    if splits and (window.case is None or window.engine is None):
         window.error('请先设置封装、芯片及金属层用途，并完成一次重构预演');return
-    compensation=window.output_compensation()
-    if getattr(getattr(window,'native_tools',None),'available',None) is False and (regions or compensation):
+    compensation={k:v for k,v in window.output_compensation().items() if k in selected}
+    if getattr(getattr(window,'native_tools',None),'available',None) is False and (splits or compensation):
         window.error('动静区或带轮廓补偿的输出需要 KLayout，请在设置中配置安装位置。');return
     source=getattr(window,'dxf_source','')
     root=Path(window.dxf_directory) if getattr(window,'dxf_directory','') else Path(source or window.data.path).parent
@@ -55,20 +58,13 @@ def export_dxf(window,regions=False):
     window.stop_animation()
     data=window.data;cache=window.geometry_cache;frame=window.current_frame
     options=window.dxf_settings
-    roles=window.roles()
-    selected=set(data.layers) if options.layer_scope=='all' else {k for k,v in window.visible_boxes.items() if v.isChecked()} if options.layer_scope=='visible' else {k for k,v in roles.items() if v not in NON_PARTICIPATING}
     flags=dict(reconstruction=window.reconstruction_toggle.isChecked())
     if frame is not None and getattr(window,'preview_pending',None):
         window.error('当前预演仍在更新，请显示完成后再输出');return
-    if regions:
-        from .region_contract import EXPORT_ROLES
-        selected={k for k in selected if roles.get(k) in EXPORT_ROLES}
-        selected.update(k for k,v in roles.items() if v==EXPORT_ONLY)
-    if not selected:window.error('所选导出范围没有图层');return
-    process=window.params();view=window.view_settings;model=window.engine.contact if regions else None
+    process=window.params();view=window.view_settings;model=window.engine.contact if splits else None
     order=window.ordered_layers() if regions else ()
     export_plans={}
-    if regions and getattr(window.engine,'reconstructor',None) is not None:
+    if splits and getattr(window.engine,'reconstructor',None) is not None:
         from .reconstruction_status import clone_plan_pool
         export_plans=clone_plan_pool(window.engine.reconstructor.plan_pool)
     def work(progress):
@@ -77,7 +73,8 @@ def export_dxf(window,regions=False):
         from .resources import progress_slice
         if progress:progress(0,'冻结当前GDS几何')
         current_frame=frame
-        if regions:
+        split={}
+        if splits:
             split=(frame or {}).get('reconstruction')
             reusable=bool(frame is not None and not __import__('numpy').any(frame['states']) and flags['reconstruction'] and split and split.get('complete') and split.get('constraints_complete') and split.get('configuration')==view.reconstruction_key())
             if reusable:
@@ -88,21 +85,21 @@ def export_dxf(window,regions=False):
                 rebuild=Reconstructor(model,process,view,plan_pool=export_plans)
                 try:
                     states=np.zeros((len(model.case['dies']),3))
-                    split=rebuild.frame(states,progress=progress)
-                    current_frame=dict(states=states,layers=model.bound.transform(states),reconstruction=split)
+                    refs=tuple(ref for ref in rebuild.rules.refnet if ref[0] in selected)
+                    # Nominal ABC needs divisions, not a deformed-copper DRC scan.
+                    split=rebuild.frame(states,progress=progress,targets=refs,diagnostics=False,_raw=True)
                 finally:rebuild.close()
             split=dict(split,pieces=[dict(q,regions=q['nominal_regions']) for q in split['pieces']])
+        if regions:
             flags['reconstruction']=False
-            current_frame=dict(states=__import__('numpy').zeros((len(model.case['dies']),3)))
-        current=snapshot(data,cache or GeometryCache(data),current_frame,progress=progress_slice(progress,0,.2),**flags)
-        from dataclasses import replace
-        current=replace(current,layers={k:v for k,v in current.layers.items() if k in selected})
+            current_frame=None
+        current=snapshot(data,cache or GeometryCache(data),current_frame,progress=progress_slice(progress,0,.2),selected=selected,**flags)
         if regions:
             from .region_export import write_regions
             from .region_import import metadata_for
             result=write_regions(current,split,roles,destination,progress_slice(progress,20,.8),settings=options,
                                  compensation=compensation,dbu=data.dbu_um,
-                                 edit_metadata=metadata_for(data,roles,order,process,view,selected,options,compensation))
+                                 edit_metadata=metadata_for(data,roles,order,process,view,selected,options,compensation),include_other=True)
         else:
             from .output_compensation import compensate_snapshot
             current=compensate_snapshot(current,compensation,data.dbu_um)

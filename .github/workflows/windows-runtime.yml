@@ -7,6 +7,10 @@ on:
         description: 'Validate network rules, DXF and KLayout startup, then build both user programs once'
         type: boolean
         default: false
+      drawing_candidate_only:
+        description: 'Build and smoke-test the two Windows programs using already accepted source regressions'
+        type: boolean
+        default: false
       drawing_client_retry:
         description: 'With drawing_release, repeat only the packaged RealDataAnalyse startup and SH22 import'
         type: boolean
@@ -423,9 +427,9 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install -r requirements.txt
       - name: Check network rules, native import, optional KLayout and snapping
-        if: '!inputs.drawing_client_retry'
+        if: '!inputs.drawing_client_retry && !inputs.drawing_candidate_only'
         run: >-
-          python -m unittest -v test_v87 test_v45 test_v13.V13Tests.test_missing_klayout_does_not_prevent_startup
+          python -m unittest -v test_v92 test_v87 test_v45 test_v13.V13Tests.test_missing_klayout_does_not_prevent_startup
           test_v67.V67Tests.test_snap_has_exact_capture_and_release_distance test_v86_startup
       - name: Build the two user programs from the candidate source archive
         shell: pwsh
