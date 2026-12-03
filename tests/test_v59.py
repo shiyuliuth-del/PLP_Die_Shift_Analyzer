@@ -110,7 +110,8 @@ class V59Tests(unittest.TestCase):
             def shutdown(self, **kwargs):pass
 
         model=SimpleNamespace(data=None,case=None,roles={},connections=SimpleNamespace(order=()),cache=None)
-        solver=SimpleNamespace(model=model,p=None,settings=None,plan_pool={},_plans=[])
+        solver=SimpleNamespace(model=model,p=None,settings=None,plan_pool={},_plans=[],
+                               auto_following=set(),auto_ignored={},safe_vias={})
         with patch('die_shift_studio.reconstruction_workers.ProcessPoolExecutor',side_effect=[Pool(True),Pool(False)]):
             self.assertEqual(sorted(isolated_scenes(solver,None,None,[(0,),(1,),(2,)],1,lambda:None)),[(0,),(1,),(2,)])
         self.assertEqual(retried,[(2,)])

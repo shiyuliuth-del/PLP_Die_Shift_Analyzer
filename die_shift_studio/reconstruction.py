@@ -133,8 +133,12 @@ def _compose_feature(source,ps,tolerance,moving):
         for q in ps:q.update(valid=False,connection_failed=True,warning='独立刚体分支已断开；当前没有可适配动区')
     if not geometry.is_valid:
         for q in ps:
-            if q.get('fallback_regions') is not None:
-                regions=dict(q['fallback_regions']);regions['B']=fixed
+            fallback=q.get('fallback_regions')
+            if fallback is None and q.get('_fallback_recipe') is not None:
+                from .reconstruction_route import failed_connection
+                fallback=failed_connection(*q['_fallback_recipe'])
+            if fallback is not None:
+                regions=dict(fallback);regions['B']=fixed
                 q.update(valid=False,connection_failed=True,warning='组合连接发生冲突，已取消连接段',regions=regions,bridge=regions['A'],moved=regions['C'],fixed=fixed)
             else:
                 q.update(valid=False,connection_failed=True,warning='随动分支连接关系已改变；保留各分支实体并标记')
@@ -891,28 +895,32 @@ class Reconstructor:
         updated=replace(self.settings,reconstruction_intervals=tuple(rows))
         return updated,dict(part,clamped=clamped)
 
-    def complete_copper(self,raw,states,progress=None,*,quick=False,deformation=None):
+    def complete_copper(self,raw,states,progress=None,*,quick=False,deformation=None,statistics_only=False):
         """Validate the supplied raw copper once and reuse it for the fallback decision."""
         from .topology_routing import resolve
         out,pieces,changed,blocked=resolve(self,raw['replacements'],raw['pieces'],states,progress_slice(progress,35,.3))
         if blocked and not quick:
             blocked_refs={tuple(ref) for ref,_ in blocked}
             if any((q['layer'],q['index']) in blocked_refs and not q.get('ignored') and (q.get('route_available') or q.get('route_plan') is not None) for q in pieces):
-                alternate=self._raw_frame(states,deformation,progress_slice(progress,65,.1),True,diagnostics=False)
+                alternate=self._raw_frame(states,deformation,progress_slice(progress,65,.1),True,
+                                          diagnostics=False,statistics_only=statistics_only)
                 ao,ap,ac,ab=resolve(self,alternate['replacements'],alternate['pieces'],states,progress_slice(progress,75,.15))
                 if len(ab)<len(blocked):raw,out,pieces,changed,blocked=alternate,ao,ap,ac,ab
         return raw,out,pieces,changed,blocked
 
-    def frame(self,states,deformation=None,progress=None,quick=False,*,targets=None,diagnostics=True,render_cache=None,_raw=False):
-        if _raw:return self._raw_frame(states,deformation,progress,quick,targets=targets,diagnostics=diagnostics,render_cache=render_cache)
+    def frame(self,states,deformation=None,progress=None,quick=False,*,targets=None,diagnostics=True,render_cache=None,_raw=False,statistics_only=False):
+        if _raw:return self._raw_frame(states,deformation,progress,quick,targets=targets,diagnostics=diagnostics,render_cache=render_cache,statistics_only=statistics_only)
         if targets is not None and len(targets)==0 and not diagnostics and getattr(self,'measured_only',False):
             return dict(complete=True,replacements={},pieces=[],repair_refs=set(),hard_failures=[],violations=[],original_violations=(),electrically_valid=True,constraints_complete=False,
                         summary=dict(pieces=0,bridges=0,conflicts=0,warnings=0,electrical_repairs=0,unroutable=0))
-        states=np.asarray(states,float);key=(states.tobytes(),'electrical-continuity',bool(quick),bool(diagnostics),None if targets is None else tuple(sorted(targets)))
+        states=np.asarray(states,float);key=(states.tobytes(),'electrical-continuity',bool(quick),bool(diagnostics),
+                                            statistics_only,None if targets is None else tuple(sorted(targets)))
         hit=self.cache.get(key) if diagnostics else None
         if hit is not None:return hit
-        raw=self._raw_frame(states,deformation,progress_slice(progress,0,.35),quick,diagnostics=False,render_cache=render_cache)
-        raw,out,pieces,changed,blocked=self.complete_copper(raw,states,progress,quick=quick,deformation=deformation)
+        raw=self._raw_frame(states,deformation,progress_slice(progress,0,.35),quick,diagnostics=False,
+                            render_cache=render_cache,statistics_only=statistics_only)
+        raw,out,pieces,changed,blocked=self.complete_copper(raw,states,progress,quick=quick,deformation=deformation,
+                                                         statistics_only=statistics_only)
         from .topology_routing import spacing
         from .ignored_motion import add_linked_geometry
         out=add_linked_geometry(self,out,states)
@@ -921,7 +929,7 @@ class Reconstructor:
         result['violations']=self.rules.check(out,states,progress_slice(progress,90,.09)) if diagnostics else []
         result['original_violations']=self.rules.nominal_check() if diagnostics else ()
         if diagnostics:spacing(self,out,pieces)
-        decorate_problems(result)
+        if not statistics_only:decorate_problems(result)
         result['summary']=dict(raw['summary'],bridges=sum(not q['bridge'].is_empty for q in pieces),
                                conflicts=sum(bool(q['conflict']) for q in pieces),warnings=sum(bool(q['warning']) for q in pieces),
                                electrical_repairs=len(changed),unroutable=len(blocked))
@@ -938,10 +946,11 @@ class Reconstructor:
         if progress:progress(100,f'重构预演完成；{len(changed)}处电连接补偿，{len(blocked)}处无可用解')
         return result
 
-    def _raw_frame(self,states,deformation=None,progress=None,quick=False,*,targets=None,diagnostics=True,render_cache=None):
+    def _raw_frame(self,states,deformation=None,progress=None,quick=False,*,targets=None,diagnostics=True,render_cache=None,statistics_only=False):
         from .reconstruction_route import warp,EMPTY,failed_connection,missing_area
         states=np.asarray(states,float)
-        key=(states.tobytes(),'shared-route-v42-quick' if quick else 'shared-route-v42',bool(diagnostics),None if targets is None else tuple(sorted(targets)))
+        key=(states.tobytes(),'shared-route-v42-quick' if quick else 'shared-route-v42',bool(diagnostics),
+             statistics_only,None if targets is None else tuple(sorted(targets)))
         hit=self.cache.get(key) if diagnostics else None
         if hit is not None:return hit
         catalogue=self._plans_for_all_poses(progress);pieces=[];features={}
@@ -1061,13 +1070,18 @@ class Reconstructor:
             layer,index,owner=entry['layer'],entry['index'],entry['owner'];source=entry['source'];plan=entry['plan']
             if selected is not None and (layer,index) not in selected:continue
             if (layer,index) not in self.box_refs and self._cover_lookup(self.dropped,None,layer,index,entry['refs']):continue
-            part,manual,regions,error,warning=prepared;valid=True;fallback=None
+            part,manual,regions,error,warning=prepared;valid=True;fallback=None;fallback_recipe=None
             pose=local_states.get((layer,index),states)[owner]
             left,right=serial_boundary_states(entry,pose)
             if part is not None:
-                fallback=dict(A=EMPTY,B=part['B'],C=transform(part['C'],self.model.bound.centers[owner],pose)) if part.get('strict_box') is not None or entry.get('graph_branch') or getattr(plan,'plane_domain',False) else failed_connection(part,plan,self.model.bound.centers[owner],pose)
                 if 'serial_left' in entry:
                     fallback=dict(A=EMPTY,B=entry['serial_fixed'],C=transform(entry['serial_block'],self.model.bound.centers[owner],left))
+                elif part.get('strict_box') is not None or entry.get('graph_branch') or getattr(plan,'plane_domain',False):
+                    fallback=dict(A=EMPTY,B=part['B'],C=transform(part['C'],self.model.bound.centers[owner],pose))
+                elif statistics_only and not error:
+                    fallback_recipe=(part,plan,self.model.bound.centers[owner],pose)
+                else:
+                    fallback=failed_connection(part,plan,self.model.bound.centers[owner],pose)
                 if error:regions=dict(fallback);warning=error+'；已取消连接段';valid=False
                 near=part['near'];moved_cut=transform(near,self.model.bound.centers[owner],left)
                 far=transform(part['far'],self.model.bound.centers[owner],right);a,b=part['a'],part['b']
@@ -1113,6 +1127,7 @@ class Reconstructor:
                        bridge_length_um=0 if near is None else near.length,bridge_area_um2=regions['A'].area,bridge_span_um=b-a,
                        clearance_um=None,conflict=False,conflict_net=None,conflict_link=None,manual=manual,manual_lost=False,
                        cut_clamped=False,cut_window=None,orphan=entry['orphan'],follows=entry.get('following',entry['orphan']),warning=warning,valid=valid,priority_failure_mass=self.manual_masses.get((plan.key,plan.identity,a,b),entry.get('priority_failure_mass')) if plan else None)
+            if fallback_recipe is not None:piece['_fallback_recipe']=fallback_recipe
             if piece['graph_branch']:
                 piece['branch_section']=part if part.get('strict_box') is not None else entry.get('merged_part') if piece['boxed'] else None
                 piece['motion_reversed']=entry.get('motion_reversed',False)
@@ -1217,7 +1232,7 @@ class Reconstructor:
             graph_eps=[b for q in ps for b in q.pop('endpoint_blocks',())]
             if graph_eps:
                 endpoint_blocks.extend(graph_eps)
-            elif any(q.get('route_plan') is not None and not q.get('ignored') for q in ps):
+            elif (not statistics_only or ref_ep_overrides) and any(q.get('route_plan') is not None and not q.get('ignored') for q in ps):
                 from .reconstruction_route import parts
                 mid_union=shapely.union_all([b['nominal'] for b in between_blocks[between_start:]])
                 ep_items=[]
@@ -1322,11 +1337,11 @@ class Reconstructor:
         result['violations']=self.rules.check(out,states,progress_slice(progress,90,.09)) if diagnostics else []
         result['original_violations']=self.rules.nominal_check() if diagnostics else ()
         result['constraints_complete']=bool(diagnostics)
-        decorate_problems(result)
+        if not statistics_only:decorate_problems(result)
         if diagnostics:
             if not np.any(states) and targets is None:self.cache.pin(key)
             self.cache[key]=result
-        if targets is None:
+        if targets is None and not statistics_only:
             self._last_raw_frames[states.tobytes()]=result
             while len(self._last_raw_frames)>4:self._last_raw_frames.pop(next(iter(self._last_raw_frames)))
         if progress:progress(100,f'重构预演：{len(pieces)} 个共用动区')

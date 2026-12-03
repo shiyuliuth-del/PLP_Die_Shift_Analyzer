@@ -42,10 +42,13 @@ class ReconstructionYieldDisplay:
         # its completed plan instead of building the same style a second time.
         if w.preview_workers or w.preview_pending or (getattr(w,'cut_drag',None) and w.cut_drag.state is not None):
             self.timer.start(120);return
-        from .scheduling import admission,job_budget
-        admitted=admission(len(self.w._tasks),256)
+        from .scheduling import admission,job_budget,load_snapshot
+        from .reconstruction_workers import pose_worker_memory
+        key,data,p,cfg,roles,order,cache,group,level,threshold=self.pending
+        memory=pose_worker_memory(cache)
+        admitted=admission(len(w._tasks),memory,snapshot=load_snapshot(process_memory_mb=memory))
         if not admitted['start']:self.timer.start(250);return
-        key,data,p,cfg,roles,order,cache,group,level,threshold=self.pending;self.pending=None
+        self.pending=None
         completed=getattr(getattr(self.w,'engine',None),'reconstructor',None)
         prepared=None
         if completed is not None and completed._plans is not None and not self.w.preview_workers:

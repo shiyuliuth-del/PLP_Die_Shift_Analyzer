@@ -90,8 +90,13 @@ class ContactModel:
     def spacing(self,record,p):return InterfaceRules(self,p,record).space
     def moved(self,poly,owner,states):
         if owner<0:return poly
-        c=self.bound.centers[owner]
-        return shapely.set_coordinates(poly,rigid_transform(shapely.get_coordinates(poly),c,states[owner]))
+        memo=getattr(self,'_pose_memo',None);pose=states[owner]
+        if memo is not None:
+            key=(id(poly),owner,pose.tobytes())
+            if key in memo:return memo[key][1]
+        result=shapely.set_coordinates(poly,rigid_transform(shapely.get_coordinates(poly),self.bound.centers[owner],pose))
+        if memo is not None:memo[key]=(poly,result)
+        return result
     def current(self,states,p,replacements=None,counts_only=False,owners=None):
         self.configure_parameters(p)
         states=np.asarray(states);issues=[];regions=[];intrusions=[];tol=max(1e-9,self.data.dbu_um*1e-6)

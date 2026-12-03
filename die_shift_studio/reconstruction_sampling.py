@@ -74,10 +74,15 @@ class PoseCheck:
         from .drc_waivers import event_id,figure_decision,figure_refs,waivable
         from .reconstruction_events import associate,zone_key
         solver=self.solver
-        result=solver.frame(state,diagnostics=False)
+        private=getattr(solver,'private_geometry',False)
+        if private:solver.model._pose_memo={}
+        try:
+            result=solver.frame(state,diagnostics=False,statistics_only=True)
+            rows=self.checker.frame(state,result['replacements'],solver.settings,electrical=True,pieces=result['pieces'])
+        finally:
+            if private:solver.model._pose_memo=None
         pieces=result['pieces']
         shapes=result['replacements']
-        rows=self.checker.frame(state,shapes,solver.settings,electrical=True,pieces=pieces)
         replacements={(layer,i):row['geometry'] for layer,batch in shapes.items() for row in batch for i in row['indices']}
         events=set();current=[];figures={tuple(ref) for ref,_ in result['hard_failures']};protected=set()
         for row in rows:
@@ -183,7 +188,7 @@ def refinement_bands(bands,threshold,known_risks,cap=3):
 def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
     from contextlib import closing
     from .reconstruction_tail import GaussianStrata,GaussianSupport
-    from .reconstruction_workers import sample_poses,worker_copy
+    from .reconstruction_workers import pose_lanes,pose_worker_memory,worker_copy
 
     base=2**min(11,cfg.reconstruction_grid_nodes+3)
     count=len(solver.model.bound.centers)
@@ -196,8 +201,10 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
     if not bands:raise ArithmeticError('正态分层在输入偏移范围内没有有效概率质量')
     rng=np.random.default_rng(cfg.random_seed)
     solver._plans_for_all_poses(None)
-    profile=resource_profile()
-    memory=max(256,int(solver.model.cache.bytes/1024**2)*12)
+    memory=pose_worker_memory(solver.model.cache)
+    profile=resource_profile(process_memory_mb=memory)
+    workers=min(profile['process_workers'],base,profile['memory_budget_mb']//memory)
+    lanes=pose_lanes(solver,workers) if not deterministic else None
     profile=dict(profile,workers=min(profile['workers'],max(1,int(profile['memory_budget_mb']*.45)//memory)))
     local=threading.local()
     engines=[];protected=set();done=0;total=0
@@ -219,9 +226,7 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
             owners.extend([i]*len(state));samples.append(state)
         states=np.concatenate(samples)
         total+=len(states)
-        process_count=min(profile['workers'],profile['process_workers'],profile['memory_budget_mb']//memory)
-        tasks=sample_poses(solver,states,process_count) if process_count>=2 and len(states)>=32 else None
-        if tasks is None:tasks=parallel_iter(evaluate,enumerate(states),profile,ordered=False)
+        tasks=lanes.run(enumerate(states)) if lanes else parallel_iter(evaluate,enumerate(states),profile,ordered=False)
         with closing(tasks):
             for j,(index,failed,zones,figures,events,hard) in enumerate(tasks,1):
                 cancel_check()
@@ -252,6 +257,7 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
                 if not active:break
                 run({i:max(8,min(bands[i].trials,base//4)) for i in active},stage)
     finally:
+        if lanes:lanes.close()
         for engine in engines:engine.close()
 
     def bounds(key,alpha=.05):

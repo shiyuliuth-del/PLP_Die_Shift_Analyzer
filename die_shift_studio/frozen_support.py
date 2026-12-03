@@ -40,7 +40,7 @@ def _reconstruction_spawn_smoke():
     from .contact import ContactModel
     from .reconstruction import Reconstructor
     from .reconstruction_sampling import PoseCheck
-    from .reconstruction_workers import sample_poses
+    from .reconstruction_workers import pose_lanes
     from .settings import ViewSettings
     roles=dict(zip(('127/0','128/0','3/0','4/0','5/0','6/0'),
                    ('封装边框','芯片边框','运动RDL','运动过孔','固定RDL','固定过孔')))
@@ -54,11 +54,14 @@ def _reconstruction_spawn_smoke():
     solver=Reconstructor(model,p,ViewSettings(drc_checks=('width','space','enclosure')))
     try:
         solver._plans_for_all_poses(None)
-        states=np.array([[[0.,0.,0.]],[[2.,1.,0.]]])
+        states=np.array([[[0.,0.,0.]],[[2.,1.,0.]],[[4.,-2.,.001]],[[-2.,.1,-.001]]])
         checker=PoseCheck(solver)
         expected=[checker.evaluate(i,pose) for i,pose in enumerate(states)]
         assert any(row[1] for row in expected),expected
-        assert sorted(sample_poses(solver,states,2))==expected
+        with pose_lanes(solver,2) as lanes:
+            first=sorted(lanes.run(enumerate(states[:2])))
+            second=sorted(lanes.run(enumerate(states[2:],2)))
+        assert first+second==expected
     finally:solver.close()
 
 

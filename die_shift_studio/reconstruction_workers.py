@@ -10,6 +10,12 @@ _worker = None
 spawn_enabled = False
 
 
+def pose_worker_memory(cache):
+    """Budget an interpreter, a private native engine and decoded geometry."""
+    layout_mb=getattr(cache,'bytes',0)/1024**2
+    return max(256,round(192+layout_mb*12))
+
+
 def enable_spawn():
     """Opt in from an application entry point guarded by __main__."""
     global spawn_enabled
@@ -79,27 +85,29 @@ def worker_copy(solver):
     return copy
 
 
-def _initialize_samples(data,case,roles,order,cache,parameters,settings,prepared,states,stop):
+def _initialize_samples(data,case,roles,order,cache,parameters,settings,prepared,stop):
     _initialize(data,case,roles,order,cache,parameters,settings,{},prepared,None,None,stop)
     from .reconstruction_sampling import PoseCheck
     global _worker
     solver,_,_,_=_worker
-    _worker=PoseCheck(solver),states,stop
+    # The spawned process has no GUI and evaluates one pose at a time.
+    solver.private_geometry=True
+    _worker=PoseCheck(solver),stop
 
 
-def _sample(index,fresh=False):
-    checker,states,stop=_worker
+def _sample(item,fresh=False):
+    checker,stop=_worker
     with cancellation_scope(stop),serial_scope():
         cancel_check()
-        return checker.evaluate(index,states[index])
+        return checker.evaluate(*item)
 
 
-def sample_poses(solver,states,workers):
-    if not spawn_enabled:return None
+def pose_lanes(solver,workers):
+    if not spawn_enabled or workers<2:return None
     model=solver.model
     inputs=(model.data,model.case,model.roles,model.connections.order,model.cache,
-            solver.p,solver.settings,plan_snapshot(solver),states)
-    return _parallel_processes(_initialize_samples,_sample,inputs,range(len(states)),workers,lambda:None)
+            solver.p,solver.settings,plan_snapshot(solver))
+    return _ProcessLanes(_initialize_samples,_sample,inputs,workers)
 
 
 def isolated_scenes(r, grid, bundles, visits, workers, idle):
@@ -110,55 +118,65 @@ def isolated_scenes(r, grid, bundles, visits, workers, idle):
 
 
 def _parallel_processes(initialize,compute,inputs,visits,workers,idle):
-    """Submit bounded jobs and return each real completion independently."""
-    ctx = multiprocessing.get_context('spawn')
-    queue, retries = iter(visits), deque()
-    for restart in range(3):
-        stop = ctx.Event()
-        pending = {}
-        executor = ProcessPoolExecutor(workers, mp_context=ctx, initializer=initialize, initargs=(*inputs, stop))
+    with _ProcessLanes(initialize,compute,inputs,workers) as lanes:
+        yield from lanes.run(visits,idle)
 
-        def submit():
+
+class _ProcessLanes:
+    """Bounded native workers retain their caches across successive batches."""
+    def __init__(self,initialize,compute,inputs,workers):
+        self.initialize=initialize;self.compute=compute;self.inputs=inputs;self.workers=workers
+        self.context=multiprocessing.get_context('spawn')
+        self.executor=None;self.pending={}
+    def __enter__(self):return self
+    def __exit__(self,*_):self.close()
+    def _start(self):
+        self.stop=self.context.Event()
+        self.executor=ProcessPoolExecutor(self.workers,mp_context=self.context,
+                                          initializer=self.initialize,initargs=(*self.inputs,self.stop))
+    def close(self):
+        executor=self.executor
+        if executor is None:return
+        self.stop.set()
+        pending,self.pending=self.pending,{}
+        self.executor=None
+        for future in pending:future.cancel()
+        if pending and wait(pending,timeout=1).not_done:
+            terminate=getattr(executor,'terminate_workers',None)
+            if terminate is not None:terminate()
+            else:
+                for child in tuple((executor._processes or {}).values()):
+                    if child.is_alive():child.terminate()
+        executor.shutdown(wait=True,cancel_futures=True)
+
+    def run(self,visits,idle=lambda:None):
+        queue,retries=iter(visits),deque()
+        for restart in range(3):
+            if self.executor is None:self._start()
+            pending=self.pending
+
+            def submit():
+                try:item,fresh=(retries.popleft(),True) if retries else (next(queue),False)
+                except StopIteration:return
+                try:pending[self.executor.submit(self.compute,item,fresh)]=item
+                except BrokenProcessPool:
+                    retries.appendleft(item)
+                    raise
+
             try:
-                digits, fresh = (retries.popleft(), True) if retries else (next(queue), False)
-            except StopIteration:
+                for _ in range(self.workers*2):submit()
+                while pending:
+                    cancel_check()
+                    ready,_=wait(pending,timeout=.5,return_when=FIRST_COMPLETED)
+                    if not ready:idle()
+                    for future in ready:
+                        value=future.result()
+                        del pending[future]
+                        yield value
+                        submit()
                 return
-            try:
-                pending[executor.submit(compute, digits, fresh)] = digits
-            except BrokenProcessPool:
-                retries.appendleft(digits)
-                raise
-
-        try:
-            for _ in range(workers * 2):
-                submit()
-            while pending:
-                cancel_check()
-                ready, _ = wait(pending, timeout=.5, return_when=FIRST_COMPLETED)
-                if not ready:
-                    idle()
-                for future in ready:
-                    result = future.result()
-                    del pending[future]
-                    yield result
-                    submit()
-            return
-        except BrokenProcessPool as exc:
-            if restart == 2:
-                raise RuntimeError(f'联合核验进程反复退出；未完成的离散姿态：{tuple(pending.values())}') from exc
-            # Retain reduced results. Reassemble only unreturned poses with
-            # private, fresh copper instead of relying on cached scene shapes.
-            retries.extend(pending.values())
-        finally:
-            stop.set()
-            for future in pending:
-                future.cancel()
-            if pending and wait(pending, timeout=1).not_done:
-                terminate = getattr(executor, 'terminate_workers', None)
-                if terminate is not None:
-                    terminate()
-                else:
-                    for child in tuple((executor._processes or {}).values()):
-                        if child.is_alive():
-                            child.terminate()
-            executor.shutdown(wait=True, cancel_futures=True)
+            except BrokenProcessPool as exc:
+                if restart==2:
+                    raise RuntimeError(f'联合核验进程反复退出，仍有 {len(pending)+len(retries)} 个待核验姿态') from exc
+                retries.extend(pending.values())
+                self.close()

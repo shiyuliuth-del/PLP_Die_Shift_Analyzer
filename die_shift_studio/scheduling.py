@@ -9,8 +9,8 @@ from .resources import resource_profile
 _local=threading.local()
 
 
-def load_snapshot():
-    profile=resource_profile()
+def load_snapshot(*,process_memory_mb=768):
+    profile=resource_profile(process_memory_mb=process_memory_mb)
     try:
         import psutil
         cpu=float(psutil.cpu_percent(interval=None))
