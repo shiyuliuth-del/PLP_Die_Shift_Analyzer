@@ -60,6 +60,12 @@ class V93Tests(unittest.TestCase):
                 return actions
             try:
                 wait(lambda:w.native_tools.available is True and not w._tasks)
+                self.assertNotIn('reconstruction_allow_via_crossing',w.setting_fields)
+                rows=w.findChildren(W.QHBoxLayout)
+                for first,second in (('reconstruction_style','reconstruction_boundary_mode'),
+                                     ('reconstruction_allow_moving_pad','reconstruction_drc_trim')):
+                    self.assertTrue(any(layout.indexOf(w.setting_fields[first])>=0
+                                        and layout.indexOf(w.setting_fields[second])>=0 for layout in rows))
                 w.set_data(data,dict(schema_version=5,roles=e.roles,parameters=asdict(p),
                        settings=asdict(cfg),layer_order=case['connections'].order,
                        extreme_view={'mode':'risk','filter_mode':'all'}),request_analysis=False)

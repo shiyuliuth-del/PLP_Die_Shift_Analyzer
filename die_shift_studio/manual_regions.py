@@ -91,7 +91,8 @@ def partition(plan,polygon,span=None):
         return min(edges,key=lambda g:(g.distance(plan.route.interpolate(s)),-g.length)) if edges else shapely.LineString()
     near=seam(c,a) if not c.is_empty else shapely.LineString()
     far=seam(d,b) if not d.is_empty else shapely.LineString()
-    if any(not plan.crosses_vias(side) and plan.intersects_via(face) for side,face in enumerate((near,far))):
+    lo,hi=plan.cut_limits()
+    if a<lo-plan.tolerance or b>hi+plan.tolerance:
         return None
     def blade_angle(edge,s):
         if edge.is_empty or edge.geom_type!='LineString':return 0.
@@ -150,9 +151,10 @@ def translated_station(plan, origin, displacement, angle, hint):
     center=origin+(displacement@normal)*normal
     width=plan.length+np.linalg.norm(center-origin)+plan.tolerance
     blade=shapely.LineString((center-axis*width,center+axis*width))
-    crossing=shapely.get_coordinates(plan.route.intersection(blade))
+    path,offset=plan.extended_route()
+    crossing=shapely.get_coordinates(path.intersection(blade))
     if not len(crossing):return hint
-    marks=shapely.line_locate_point(plan.route,shapely.points(crossing))
+    marks=shapely.line_locate_point(path,shapely.points(crossing))+offset
     best=float(marks[np.argmin(np.abs(marks-hint))])
     # On a return loop, prefer the current station to snapping to another arm
     # when the displaced line no longer cuts this visit.

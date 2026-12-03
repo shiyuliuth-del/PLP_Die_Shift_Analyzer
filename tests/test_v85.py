@@ -54,7 +54,7 @@ class V85Tests(unittest.TestCase):
             install_case(tmp, ('GD55_1119',))
             self.assertTrue((jobs / 'GD55_1119' / 'GD55_1119.dshift.json').is_file())
 
-    def test_boundary_can_reach_via_tangent_not_just_pad_edge(self):
+    def test_boundary_can_reach_the_physical_via_center(self):
         route = LineString([(0, 0), (200, 0)])
         source = route.buffer(8).union(Point(0, 0).buffer(30)).union(Point(200, 0).buffer(30))
         plan = RoutePlan('2/0', 0, 0, (), source, route, Point(0, 0).buffer(30),
@@ -66,14 +66,10 @@ class V85Tests(unittest.TestCase):
         lo, hi = plan.via_limits()
         self.assertAlmostEqual(lo, 10.0)
         self.assertAlmostEqual(hi, 190.0)
-        # An in-annulus drag stays under the cursor. Only an actual attempt
-        # to enter the via is clamped at the tangent.
         self.assertEqual(plan.snap(15.0, 0, 100.0), 15.0)
-        self.assertGreater(plan.snap(5.0, 0, 100.0), 9.9)
-        self.assertLess(plan.snap(5.0, 0, 100.0), 10.01)
-        # Fixed-side drag stops tangent to the fixed via, not at the pad edge.
-        self.assertGreater(plan.snap(195.0, 1, 20.0), 189.9)
-        self.assertLess(plan.snap(195.0, 1, 20.0), 190.0)
+        self.assertEqual(plan.snap(5.0, 0, 100.0), 5.0)
+        self.assertAlmostEqual(plan.snap(-5.0, 0, 100.0), 0.,delta=.001)
+        self.assertEqual(plan.snap(205.0, 1, 20.0), 200.0)
         # A cut through the pad annulus is a valid partition now.
         plan.cut_mode = 'manual'
         part = plan.partition(12.0, 185.0)

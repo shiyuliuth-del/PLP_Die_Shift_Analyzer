@@ -554,7 +554,10 @@ class MainWindow(W.QMainWindow):
         def choice(form,key,title):
             widget=W.QComboBox()
             for name,value in choices[key]:widget.addItem(name,value)
-            self.setting_fields[key]=widget;form.addRow(title,widget);widget.currentIndexChanged.connect(self.settings_changed)
+            self.setting_fields[key]=widget;widget.setAccessibleName(title)
+            if form is not None:form.addRow(title,widget)
+            widget.currentIndexChanged.connect(self.settings_changed)
+            return widget
         def spin(form,key,title,low,high,decimals=0):
             widget=W.QDoubleSpinBox() if decimals else W.QSpinBox();widget.setRange(low,high)
             if decimals:widget.setDecimals(decimals)
@@ -699,19 +702,21 @@ class MainWindow(W.QMainWindow):
         recon.addRow(follow_row)
 
         choices['reconstruction_style']=[('直线','linear'),('一阶','c1'),('二阶','c2'),('圆弧','arc')]
-        choice(recon,'reconstruction_style','连接样式')
+        choices['reconstruction_boundary_mode']=[('垂直','perpendicular'),('重构区优先','wide'),('两侧平均','balanced')]
+        connection_row=W.QHBoxLayout()
+        connection_row.addWidget(choice(None,'reconstruction_style','连接样式'),1)
+        connection_row.addWidget(W.QLabel('边界角度'))
+        connection_row.addWidget(choice(None,'reconstruction_boundary_mode','边界角度'),1)
+        recon.addRow('连接样式',connection_row)
         count=spin(recon,'reconstruction_two_moving_zones','两侧运动动区数量',0,3)
         count.setToolTip('两端均连接运动过孔时自动生成的动区数量。0 关闭该类自动生成，手动动区仍可应用。')
-        choices['reconstruction_boundary_mode']=[('垂直','perpendicular'),('重构区优先','wide'),('两侧平均','balanced')]
-        choice(recon,'reconstruction_boundary_mode','边界角度')
+        reconstruction_checks=W.QHBoxLayout()
         moving_pad=W.QCheckBox('允许运动孔盘随动');self.setting_fields['reconstruction_allow_moving_pad']=moving_pad
-        recon.addRow(moving_pad);moving_pad.toggled.connect(self.settings_changed)
+        reconstruction_checks.addWidget(moving_pad);moving_pad.toggled.connect(self.settings_changed)
         moving_pad.setToolTip('开启后，运动过孔侧可将整个孔盘纳入动区，并以圆点表示。关闭后只使用直线边界。')
-        crossing=W.QCheckBox('允许边界跨过孔');self.setting_fields['reconstruction_allow_via_crossing']=crossing
-        recon.addRow(crossing);crossing.toggled.connect(self.settings_changed)
-        crossing.setToolTip('允许自动和手动直线切口经过运动或固定过孔。最终铜仍检查电连接、包围量和尺寸规则。')
         trim=W.QCheckBox('补线区按尺寸DRC修整');self.setting_fields['reconstruction_drc_trim']=trim
-        recon.addRow(trim);trim.toggled.connect(self.settings_changed)
+        reconstruction_checks.addWidget(trim);trim.toggled.connect(self.settings_changed)
+        recon.addRow(reconstruction_checks)
         trim.setToolTip('开启（默认）：补线时为满足线宽、线距和内角规则，会局部收窄、裁剪或扩宽铜皮，并优先选择不违规的连接形状。关闭：只按声明尺寸与连通/拓扑约束生成补线，不因DRC裁剪铜皮；DRC违规仍照常列出，由人工判断。')
         precision_row=W.QHBoxLayout()
         trigger=spin(None,'reconstruction_pad_trigger_um','',0,1000,3)
@@ -720,7 +725,7 @@ class MainWindow(W.QMainWindow):
         trigger.setToolTip('启用整孔盘圆点时，拖到运动端路径起点附近的触发余量。')
         precision=spin(None,'reconstruction_grid_nodes','',3,9)
         precision.setAccessibleName('积分精度')
-        precision.setToolTip('从 3 到 9 级对应 64 到 2048 个主样本。另在已核验极端附近补充少量加权样本；概率越低越难分辨。')
+        precision.setToolTip('控制基本积分精度。有限良率级别下自动细分正态尾部，追加核验接近门限的分层。')
         precision_row.addWidget(trigger,1)
         precision_row.addWidget(W.QLabel('积分精度'))
         precision_row.addWidget(precision,1)
@@ -3277,8 +3282,8 @@ class MainWindow(W.QMainWindow):
                 else:item.setToolTip('当前姿态实际铜的DRC；显隐不影响检查。')
                 if prob:=row.get('physical_probability'):
                     from .reconstruction_tail import probability_text
-                    value=probability_text(prob,self.view_settings.width_yield_decimals)
-                    item.setToolTip(item.toolTip()+f"\n本规则与来源位置失效概率估计 {value}。")
+                    value=probability_text(prob,self.view_settings.width_yield_decimals,level_filter=True)
+                    item.setToolTip(item.toolTip()+f"\n本规则与来源位置失效概率 · {value}")
                 self.issue_table.setItem(i,j,item)
         self.issue_table.setVerticalHeaderLabels([str(start+i+1) for i in range(len(self.filtered_issues))]);self.issue_table.blockSignals(False)
         self.issue_summary.setText(f'第 {self.issue_page+1}/{pages} 页');self.issue_prev.setEnabled(self.issue_page>0);self.issue_next.setEnabled(self.issue_page+1<pages)

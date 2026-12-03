@@ -12,7 +12,7 @@ from .reconstruction_route import RoutePlan,EMPTY,parts
 class PlaneRoute(RoutePlan):
     plane_domain=True
     def half(self,s,angle):
-        point=np.asarray(self.route.interpolate(s).coords[0]);n=self.tangent(s)
+        point=self._point_at(s);n=self.tangent(s)
         co,si=np.cos(angle),np.sin(angle);n=np.array([co*n[0]-si*n[1],si*n[0]+co*n[1]])
         u=np.array([-n[1],n[0]]);size=self.source.length+self.length+1
         return self.source.intersection(shapely.Polygon([point-u*size,point+u*size,point+u*size-n*size*2,point-u*size-n*size*2]))
@@ -27,7 +27,8 @@ class PlaneRoute(RoutePlan):
     def partition(self,a,b,angles=(0.,0.),*,tight=None):
         if tight is None:tight=getattr(self,'cut_mode','auto')=='manual'
         b=self.fixed_side(b)
-        if not 0<=a<b<=self.length:return None
+        lo,hi=self.cut_limits()
+        if not (a==0. or lo<=a) or not a<b<=hi:return None
         if a==0 and not self.allows_pad_point:return self.moving_line_partition(b,angles,tight=tight)
         c=EMPTY if a==0 else self.half(a,angles[0])
         fixed=self.source.difference(self.half(b,angles[1]))
@@ -40,11 +41,10 @@ class PlaneRoute(RoutePlan):
         f_parts=parts(fixed.difference(overlap));fixed=f_parts[0] if len(f_parts)==1 else shapely.union_all(f_parts) if f_parts else EMPTY
         a_parts=parts(self.source.difference(shapely.union_all([c,fixed])))
         active=a_parts[0] if len(a_parts)==1 else shapely.union_all(a_parts) if a_parts else EMPTY
-        if active.is_empty or fixed.is_empty or (a>0 and c.is_empty):return None
+        if active.is_empty or fixed.is_empty or (a!=0 and c.is_empty):return None
         near=shapely.Point(self.route.coords[0]) if a==0 else active.boundary.intersection(c.boundary)
         far=active.boundary.intersection(fixed.boundary)
-        if near.is_empty or (a>0 and near.length<=self.tolerance) or far.length<=self.tolerance:return None
-        if any(not self.crosses_vias(side) and self.intersects_via(face) for side,face in enumerate((near,far))):return None
+        if near.is_empty or (a!=0 and near.length<=self.tolerance) or far.length<=self.tolerance:return None
         return dict(A=active,B=fixed,C=c,near=near,far=far,a=a,b=b,angles=tuple(angles))
 
 
@@ -54,7 +54,6 @@ def candidate(base,lines,r):
     for route in lines:
         plan=PlaneRoute(base['layer'],base['index'],base['owner'],base['refs'],base['routing_source'],route,base['land'],tuple(base['anchors']),r.tol,0.)
         plan.pad_trigger=r.settings.reconstruction_pad_trigger_um
-        plan.allow_via_crossing=r.settings.reconstruction_allow_via_crossing
         fixed=tuple(v['poly'] for v in r.stays if v['net']==base['net'] and plan.source.intersects(v['poly']))
         plan.terminal_vias=(tuple(v['poly'] for v in base['mine']),fixed)
         physical=tuple(any(g.buffer(r.rules.for_ref(plan.layer,plan.index).annulus_um).covers(shapely.Point(route.coords[0 if side==0 else -1])) for g in values) for side,values in enumerate(plan.terminal_vias))

@@ -18,9 +18,12 @@ def apply_via_crossing(plan,values):
 def toggle_via_crossing(settings,piece,side):
     """Keep the existing nominal line until the chosen constraint requires a move."""
     plan=piece['route_plan'];identity=key(plan);values=via_crossing_map(settings)
-    allowed=not values.get((identity,side),settings.reconstruction_allow_via_crossing)
+    allowed=not values.get((identity,side),False)
     members=(piece,*piece.get('drag_members',()))
-    for member in members:values[key(member['route_plan']),side]=allowed
+    for member in members:
+        ref=(key(member['route_plan']),side)
+        if allowed:values[ref]=True
+        else:values.pop(ref,None)
     updated=replace(settings,reconstruction_via_crossing_overrides=tuple(
         (*ident,edge,state) for (ident,edge),state in sorted(values.items())))
     if allowed:return updated
@@ -30,8 +33,8 @@ def toggle_via_crossing(settings,piece,side):
         a,b=member['interval'];angles=member.get('boundary_angles',(0.,0.))
         if side==0 and a==0. and probe.allows_pad_point:continue
         pos=(a,b)[side];limit=probe.cut_limits()[side]
-        if (pos>=limit if side==0 else pos<=limit) and not probe.intersects_via(probe.section(pos,angles[side])):
-            continue
+        in_range=pos>=limit if side==0 else pos<=limit
+        if in_range:continue
         eps=max(probe.tolerance*16,1.e-4)
         start=probe.snap(pos,side,b if side==0 else a,allow_pad=False,corner_snap=0.)
         end=b-eps if side==0 else a+eps
