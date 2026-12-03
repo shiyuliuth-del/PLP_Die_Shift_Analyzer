@@ -1,14 +1,7 @@
-"""Cut (seam) placement checks that need the reconstructed pieces.
-
-The movable side of a route is separated from the rest with a chord across the
-copper.  A cut that lands on curved boundary (an arc or a chain of short
-segments) is hard to manufacture, and two cuts that leave a very short
-reconstruction bridge are hard to produce as well.  Both conditions depend on
-the reconstruction seams rather than on the copper alone, so they are checked
-here from the pieces the reconstruction already produced.
-"""
+"""Check physical reconstruction seams in their nominal copper coordinates."""
 import numpy as np
 import shapely
+from shapely.ops import nearest_points, substring
 
 from .resources import cancel_check
 
@@ -17,160 +10,189 @@ EDGE_KIND = '切口位于圆弧或多段线'
 BRIDGE_KIND = '切口间补线区过短'
 
 
-def _polygons(geometry):
-    if geometry is None or geometry.is_empty:
-        return []
-    if geometry.geom_type == 'Polygon':
-        return [geometry]
-    if geometry.geom_type == 'MultiPolygon':
-        return list(geometry.geoms)
-    return []
-
-
 def _rings(geometry):
-    """(starts, units, lengths) per boundary ring, ready for nearest-segment work."""
-    out = []
-    for polygon in _polygons(geometry):
-        for ring in (polygon.exterior, *polygon.interiors):
-            xy = np.asarray(ring.coords, float)
-            if len(xy) < 3:
-                continue
-            delta = xy[1:] - xy[:-1]
-            length = np.linalg.norm(delta, axis=1)
-            good = length > 1e-12
-            if not np.any(good):
-                continue
-            out.append((xy[:-1][good], delta[good] / length[good, None], length[good]))
+    """(starts, units, lengths) for the exterior and any holes."""
+    if geometry is None or geometry.is_empty:
+        return ()
+    out=[]
+    for polygon in shapely.get_parts(geometry):
+        if polygon.geom_type!='Polygon':continue
+        for ring in (polygon.exterior,*polygon.interiors):
+            xy=np.asarray(ring.coords,float)
+            delta=np.diff(xy,axis=0);length=np.linalg.norm(delta,axis=1)
+            good=length>1.e-12
+            if np.any(good):
+                out.append((xy[:-1][good],delta[good]/length[good,None],length[good]))
     return out
 
 
-def straight_run(geometry, point, tolerance, rings=None):
-    """Straight boundary length through *point*, or None when it is not there.
-
-    Collinear neighbouring segments are added up, so a straight edge that the
-    input format split into several pieces still counts as one straight line.
-    Curved boundary (arcs approximated by short chords) stops at the first
-    direction change and therefore reports only the local segment length.
-    """
-    limit = np.cos(np.radians(COLLINEAR_DEGREES))
-    target = np.asarray(point, float)
-    best = None
-    for starts, units, length in (_rings(geometry) if rings is None else rings):
-        offset = target - starts
-        along = np.clip(np.sum(offset * units, axis=1), 0., length)
-        distance = np.linalg.norm(starts + units * along[:, None] - target, axis=1)
-        index = int(np.argmin(distance))
-        if distance[index] > tolerance:
-            continue
-        total = float(length[index])
-        direction = units[index]
-        count = len(units)
-        for step in (1, -1):
-            walk = index
-            while True:
-                walk = (walk + step) % count
-                if walk == index or float(np.dot(direction, units[walk])) < limit:
-                    break
-                total += float(length[walk])
-        if best is None or total > best:
-            best = total
+def straight_run(geometry,point,tolerance,rings=None):
+    """Measure the longest usable straight run incident at the actual landing."""
+    target=np.asarray(point,float)
+    limit=np.cos(np.radians(COLLINEAR_DEGREES))
+    candidates=[]
+    nearest=tolerance
+    for starts,units,length in _rings(geometry) if rings is None else rings:
+        offset=target-starts
+        along=np.clip(np.sum(offset*units,axis=1),0.,length)
+        distances=np.linalg.norm(starts+units*along[:,None]-target,axis=1)
+        if distances.min()<=tolerance:
+            candidates.append((units,length,distances))
+            nearest=min(nearest,float(distances.min()))
+    best=None
+    # A grid-rounded vertex can land a fraction of a DBU from two incident
+    # edges. Neither edge may win merely because it is first in the ring.
+    tie=max(tolerance*.125,1.e-9)
+    for units,length,distances in candidates:
+        for i in np.flatnonzero(distances<=min(tolerance,nearest+tie)):
+            visited={int(i)}
+            for stride in (-1,1):
+                j=(i+stride)%len(units)
+                while j not in visited and np.dot(units[i],units[j])>=limit:
+                    visited.add(int(j));j=(j+stride)%len(units)
+            run=sum(float(length[j]) for j in visited)
+            if best is None or run>best:best=run
     return best
 
 
-def _refs(piece):
-    layer = str(piece.get('layer', ''))
-    try:
-        index = int(piece.get('index', 0))
-    except (TypeError, ValueError):
-        index = 0
-    return layer, ((layer, index),)
+def _lines(geometry):
+    """Rigid transforms preserve line order, including disconnected fragments."""
+    if geometry is None or geometry.is_empty:return []
+    if geometry.geom_type in ('LineString','LinearRing'):return [geometry]
+    if geometry.geom_type in ('MultiLineString','GeometryCollection'):
+        return [line for part in geometry.geoms for line in _lines(part)]
+    return []
 
 
-def _item(layer, refs, geometry, kind, required, actual, deps, net, dbu):
-    return dict(layer=layer, layers=(layer,), geometry=geometry, kind=kind, net=net, refs=refs,
-                owner=deps[0] if len(deps) == 1 else -1, dependencies=deps,
-                required_um=float(required), actual_um=float(actual), _measurement_dbu=dbu)
+def _seams(piece,dbu):
+    displayed=piece.get('moved_cut'),piece.get('extra_cut')
+    nominal=piece.get('cut'),piece.get('nominal_extra_cut',piece.get('extra_cut'))
+    posed=piece.get('uncropped_cuts',displayed)
+    result=[]
+    for original,positioned,visible in zip(nominal,posed,displayed):
+        material=visible if 'nominal_extra_cut' in piece or visible is not None else original
+        before=_lines(original);after=_lines(positioned) if positioned is not None else before
+        pairs=tuple((line,actual) for line,actual in zip(before,after) if line.length>dbu)
+        result.append((pairs,material) if len(before)==len(after) else ((),None))
+    return result
 
 
-def _line_segments(geometry, dbu):
-    if geometry is None or geometry.is_empty:
-        return ()
-    if geometry.geom_type in ('LineString', 'LinearRing'):
-        return (geometry,) if geometry.length > dbu else ()
-    if geometry.geom_type == 'MultiLineString':
-        merged=shapely.line_merge(geometry)
-        return (merged,) if merged.geom_type=='LineString' else tuple(g for g in merged.geoms if g.length>dbu)
-    if geometry.geom_type == 'GeometryCollection':
-        return tuple(segment for part in geometry.geoms for segment in _line_segments(part,dbu))
-    return ()
+def _world_point(nominal,posed,shown,point,tolerance):
+    """Map a nominal seam point once, preserving the clipping shown on canvas."""
+    if shown is None or shown.is_empty:return None
+    fraction=nominal.project(point,normalized=True)
+    target=posed.interpolate(fraction,normalized=True)
+    if shown.distance(target)>tolerance:return None
+    return nearest_points(shown,target)[0]
 
 
-def items(model, states, pieces, settings, dbu, wanted=None):
-    """Table rows for cuts on curved copper and for short reconstruction bridges."""
-    edge = float(getattr(settings, 'drc_cut_edge_um', 20.))
-    bridge = float(getattr(settings, 'drc_cut_bridge_um', 40.))
-    if edge <= 0. and bridge <= 0.:
-        return []
-    rows = []
-    rings = {}
+def _trail(source,path,a,b,tolerance):
+    left=[(path.project(g),g) for g in shapely.points(shapely.get_coordinates(path.intersection(a)))]
+    right=[(path.project(g),g) for g in shapely.points(shapely.get_coordinates(path.intersection(b)))]
+    for lo,x in left:
+        for hi,y in right:
+            length=abs(hi-lo)
+            if length>tolerance and source.covers(substring(path,min(lo,hi),max(lo,hi))):
+                yield length,x,y
+
+
+def _nominal_bridge(a,b,area,paths,dbu):
+    """Verify that both cuts bound the same piece of nominal transition copper."""
+    if area is None or area.is_empty:
+        return None
+    tolerance=max(dbu,1.e-8);best=None
+    for polygon in shapely.get_parts(area):
+        if polygon.geom_type!='Polygon':continue
+        cover=polygon.buffer(tolerance*4,quad_segs=2)
+        if not cover.intersects(a) or not cover.intersects(b):continue
+        candidate=min((result for path in paths for result in _trail(cover,path,a,b,tolerance)),
+                      key=lambda result:result[0],default=None)
+        if candidate is None:
+            connector=shapely.shortest_line(a,b)
+            if connector.length>tolerance and cover.covers(connector):
+                candidate=connector.length,shapely.Point(connector.coords[0]),shapely.Point(connector.coords[-1])
+        if candidate is not None and (best is None or candidate[0]<best[0]):best=candidate
+    return best
+
+
+def _bridge_marker(area,a,b,dbu):
+    """Anchor the diagnostic inside the actual A component touching both cuts."""
+    if area is None or area.is_empty:return None
+    tolerance=max(dbu*8,1.e-8)
+    mid=shapely.LineString([a,b]).interpolate(.5,normalized=True)
+    components=[g for g in shapely.get_parts(area) if g.geom_type=='Polygon'
+                and g.dwithin(a,tolerance) and g.dwithin(b,tolerance)]
+    if not components:return None
+    domain=min(components,key=lambda g:g.distance(mid))
+    anchor=nearest_points(domain,mid)[0]
+    radius=max(dbu*40,min(a.distance(b)*.15,12.))
+    # The marker is display geometry. A snapping intersection at the copper
+    # DBU can move marker vertices outside a diagonal edge by part of a DBU.
+    stamp=shapely.set_precision(domain,0).intersection(anchor.buffer(radius,quad_segs=8))
+    components=[g for g in shapely.get_parts(stamp) if g.geom_type=='Polygon']
+    return min(components,key=lambda g:(g.distance(anchor),-g.area),default=None)
+
+
+def _item(piece,geometry,kind,required,actual,deps,dbu):
+    layer=str(piece['layer'])
+    return dict(layer=layer,layers=(layer,),geometry=geometry,kind=kind,net=piece.get('net'),
+                refs=((layer,int(piece['index'])),),owner=deps[0] if len(deps)==1 else -1,
+                dependencies=deps,required_um=float(required),actual_um=float(actual),_measurement_dbu=dbu)
+
+
+def items(model,states,pieces,settings,dbu,wanted=None,cache=None):
+    """Evaluate nominal manufacturability and locate findings on actual seams."""
+    edge=float(getattr(settings,'drc_cut_edge_um',20.))
+    bridge=float(getattr(settings,'drc_cut_bridge_um',40.))
+    if edge<=0. and bridge<=0.:return []
+    rows=[];seen=set();rings={};tol=max(dbu*8,1.e-8);missing=object()
+    cache={} if cache is None else cache
     for piece in pieces or ():
         cancel_check()
-        if piece.get('ignored'):
-            continue
-        try:
-            owner = int(piece.get('die', -1))
-        except (TypeError, ValueError):
-            owner = -1
-        deps = (owner,) if owner >= 0 else ()
-        if wanted is not None and not wanted(deps):
-            continue
-        layer, refs = _refs(piece)
-        net = piece.get('net')
-
-        def posed(geometry):
-            if geometry is None or geometry.is_empty or owner < 0:
-                return geometry
-            return model.moved(geometry, owner, states)
-
-        copper = posed(piece.get('source'))
-        # The near seam is stored already posed; the far seam keeps its nominal
-        # geometry, so pose it the same way the piece itself is posed.
-        seams = [(piece.get('cut'), piece.get('moved_cut')), (piece.get('extra_cut'), None)]
-        cuts = []
-        for nominal, line in seams:
-            if nominal is None or nominal.is_empty or nominal.length <= dbu:
-                continue
-            line = line if line is not None and not line.is_empty else posed(nominal)
-            segments = _line_segments(line, dbu)
-            if segments:
-                cuts.append((nominal, segments))
-        if edge > 0. and copper is not None and not copper.is_empty:
-            key = copper.wkb
-            prepared = rings.get(key)
-            if prepared is None:prepared=rings[key]=_rings(copper)
-            for nominal, segments in cuts:
-                radius = max(float(nominal.length) * .1, dbu * 40)
-                for line in segments:
-                    xy=np.asarray(line.coords, float)
-                    for endpoint in (xy[0], xy[-1]):
-                        run = straight_run(copper, endpoint, max(dbu * 8, 1e-9), prepared)
-                        if run is None or run > edge:
-                            continue
-                        marker = shapely.Point(endpoint).buffer(radius, quad_segs=8)
-                        rows.append(_item(layer, refs, marker, EDGE_KIND, edge, run, deps, net, dbu))
-        if bridge > 0. and len(cuts) == 2:
-            try:
-                a, b = (float(v) for v in (piece.get('interval') or (0., 0.)))
-            except (TypeError, ValueError):
-                continue
-            span = b - a
-            if a <= 0. or not dbu < span < bridge:
-                continue
-            region = (piece.get('regions') or {}).get('A')
-            if region is None or region.is_empty or region.geom_type not in ('Polygon', 'MultiPolygon'):
-                first, second = (max(lines, key=lambda g:g.length) for _, lines in cuts)
-                middle = shapely.LineString([first.interpolate(.5, normalized=True),
-                                             second.interpolate(.5, normalized=True)])
-                region = middle.buffer(max(min(first.length, second.length) * .5, dbu * 40), quad_segs=8)
-            rows.append(_item(layer, refs, region, BRIDGE_KIND, bridge, span, deps, net, dbu))
+        if piece.get('ignored') or piece.get('box_invalid'):continue
+        owner=int(piece.get('die',-1));deps=(owner,) if owner>=0 else ()
+        if wanted is not None and not wanted(deps):continue
+        near,far=_seams(piece,dbu)
+        if edge>0.:
+            copper=piece.get('source')
+            for pairs,shown in (near,far):
+                for nominal,posed in pairs:
+                    key=('edge',dbu,copper,nominal)
+                    runs=cache.get(key)
+                    if runs is None:
+                        prepared=rings.get(copper)
+                        if prepared is None:prepared=rings[copper]=_rings(copper)
+                        runs=tuple(straight_run(copper,xy,tol,prepared) for xy in (nominal.coords[0],nominal.coords[-1]))
+                        cache[key]=runs
+                    for xy,run in zip((nominal.coords[0],nominal.coords[-1]),runs):
+                        if run is None or run>=edge-max(dbu*1.e-6,1.e-9):continue
+                        point=_world_point(nominal,posed,shown,shapely.Point(xy),tol)
+                        if point is None:continue
+                        ref=(piece['layer'],piece['index'],round(point.x/dbu),round(point.y/dbu))
+                        if ref in seen:continue
+                        seen.add(ref)
+                        marker=point.buffer(max(nominal.length*.1,dbu*40),quad_segs=8)
+                        rows.append(_item(piece,marker,EDGE_KIND,edge,run,deps,dbu))
+        if bridge<=0. or not near[0] or not far[0] or piece.get('connection_failed'):continue
+        nominal_area=(piece.get('nominal_regions') or {}).get('A')
+        paths=piece.get('drc_cut_paths',())
+        if not paths and (plan:=piece.get('route_plan')) is not None:paths=(plan.extended_route()[0],)
+        actual_area=(piece.get('regions') or {}).get('A')
+        best=None
+        for a,world_a in near[0]:
+            for b,world_b in far[0]:
+                key=('bridge',dbu,nominal_area,paths,a,b)
+                candidate=cache.get(key,missing)
+                if candidate is missing:
+                    candidate=cache[key]=_nominal_bridge(a,b,nominal_area,paths,dbu)
+                if candidate is None:continue
+                length,xy_a,xy_b=candidate
+                if length>=bridge-max(dbu*1.e-6,1.e-9) or (best and length>=best[0]):continue
+                a_point=_world_point(a,world_a,near[1],xy_a,tol)
+                b_point=_world_point(b,world_b,far[1],xy_b,tol)
+                if a_point is None or b_point is None:continue
+                marker=_bridge_marker(actual_area,a_point,b_point,dbu)
+                if marker is not None and not marker.is_empty:best=(length,marker)
+        if best:rows.append(_item(piece,best[1],BRIDGE_KIND,bridge,best[0],deps,dbu))
+    if len(cache)>8192:cache.clear()
     return rows

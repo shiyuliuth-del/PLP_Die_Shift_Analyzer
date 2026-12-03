@@ -49,7 +49,7 @@ class GlobalDRC:
     """
     def __init__(self,model,parameters):
         self.model=model;self.p=parameters;self.cache=OrderedDict();self.hits=0;self.misses=0
-        self.capacity=max(512,min(8192,len(model.nodes)*3));self.pairs={}
+        self.capacity=max(512,min(8192,len(model.nodes)*3));self.pairs={};self.cut_cache={}
         import threading
         self.lock=threading.RLock()
     def cached(self,geometry,width,space,angle):

@@ -73,6 +73,7 @@ with tempfile.TemporaryDirectory(prefix='rda-project-ui-') as temp:
         assert [w.tabs.tabText(i) for i in range(2)] == ['信息读取','任务运行']
         assert w.ignore_measurement_failure.parentWidget() is w.task_tab
         assert not w.create_cells.isChecked()
+        assert w.compress_output.isChecked()
         assert w.excel_section.isChecked() and w.mark_section.isChecked()
         assert w.mark_table.isVisible() and w.template.isVisible() and w.mark_table.rowCount() == 0
         w.mark_section.click()
@@ -125,7 +126,9 @@ with tempfile.TemporaryDirectory(prefix='rda-project-ui-') as temp:
         w.profile.item(0, 1).setText('SeparatePackage')
         select(0); assert w.sheet.text() == 'Diagnostic' and w.header_row.value() == 1
         select(1); assert w.sheet.text() == 'SeparateSheet' and w.profile.item(0, 1).text() == 'SeparatePackage'
+        w.compress_output.setChecked(False)
         w.persist(); w.open_folder(folder, link=False); wait(w)
+        assert not w.compress_output.isChecked()
         assert not w.mapping_shared.isChecked()
         select(1); assert w.sheet.text() == 'SeparateSheet' and w.header_row.value() == 2
         w.mapping_shared.click(); assert w.sheet.text() == 'Diagnostic' and w.header_row.value() == 1

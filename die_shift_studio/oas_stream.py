@@ -4,7 +4,7 @@ Uses explicit names, absolute coordinates, general point lists and raw-deflate
 CBLOCKs. No modal geometry, external references, arc recovery or whole-layout
 reload. Records are independently read back by gdstk/KLayout in regressions.
 """
-import hashlib,math,os,sqlite3,struct,tempfile,zlib
+import hashlib,math,os,sqlite3,struct,tempfile,threading,zlib
 from pathlib import Path
 import numpy as np
 import shapely
@@ -50,6 +50,14 @@ def placement(name,origin=(0.,0.),angle=0.,dbu=.001):
     return (b'\x12\xb2'+string(name)+real(angle) if angle else b'\x11\xb0'+string(name))+sint(int(xy[0]))+sint(int(xy[1]))
 
 
+def grid_polygon(layer,datatype,xy):
+    out=bytearray(b'\x15\x3b'+uint(layer)+uint(datatype)+b'\x04'+uint(len(xy)-1))
+    for x,y in np.diff(xy,axis=0):
+        out.extend(uint((abs(int(x))<<2)|(3 if x<0 else 1))+sint(int(y)))
+    out.extend(sint(int(xy[0,0]))+sint(int(xy[0,1])))
+    return bytes(out)
+
+
 def polygons(layers,dbu,origin=(0.,0.),*,stats=None,offset=(0.,0.)):
     from .gds_merge import winding_outline
     out=bytearray()
@@ -76,9 +84,7 @@ def polygons(layers,dbu,origin=(0.,0.),*,stats=None,offset=(0.,0.)):
                 if not area2:
                     if stats is not None:stats['discarded_subgrid_fragments']=stats.get('discarded_subgrid_fragments',0)+1
                     continue
-                out.extend(b'\x15\x3b'+uint(layer)+uint(datatype)+b'\x04'+uint(len(xy)-1))
-                for x,y in np.diff(xy,axis=0):out.extend(uint((abs(int(x))<<2)|(3 if x<0 else 1))+sint(int(y)))
-                out.extend(sint(int(xy[0,0]))+sint(int(xy[0,1])))
+                out.extend(grid_polygon(layer,datatype,xy))
     return bytes(out)
 
 
@@ -106,10 +112,16 @@ class Store:
     only the index/placements, never all copper. Flat output streams into the
     TopCell body. Hierarchical output writes package placements last.
     """
-    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True):
+    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None):
         if not math.isfinite(dbu) or dbu<=0:raise ValueError('Output DBU must be finite and positive')
         self.template=template is not None
-        self.create_cells=create_cells;self.nominal_layers=None
+        self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={};self.nominal_refs=()
+        self.compress_output=compress_output
+        self.legacy_hierarchy=create_cells and compress_output is None
+        self.static_layers=frozenset(static_layers)
+        self.load_nominal=load_nominal
+        self.compressor=None
+        self.compressor_lock=threading.Lock()
         self.failure_layer=failure_layer;self.failed_packages=0
         diagnostic_layers=(('ERROR',error_layer),('ERROR2',error2_layer),('FAIL',failure_layer))
         layer_ids=[pair for _,pair in diagnostic_layers if pair is not None]
@@ -124,6 +136,7 @@ class Store:
         self.nominal_count=0
         self.dbu=float(dbu);self.limit=max(1024**2,int(memory_bytes));self.pending=[];self.pending_names=set();self.bytes=0;self.count=0
         self.stage=Path(self.temp.name)/'stage.oas';self.stream=self.stage.open('wb');self.crc=0;self.finished=False
+        self.top_spool=tempfile.TemporaryFile(dir=self.temp.name) if compress_output and not create_cells else None
         self.emit(b'%SEMI-OASIS\r\n\x01'+string('1.0')+real(1/self.dbu)+b'\0'+b'\0'*12)
         for label,pair in diagnostic_layers:
             if pair is None:continue
@@ -139,12 +152,21 @@ class Store:
                     layer, datatype = map(int, key.split('/'))
                     self.emit(b'\x0b' + string(label) + b'\x03' + uint(layer) + b'\x03' + uint(datatype))
             self.cell('G_TEMPLATE', body)
-        if not self.create_cells:
+        if not self.create_cells and self.top_spool is None:
             self.start_top(self.emit)
-    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None):
-        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels))
+    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_parts=None):
+        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels,fixed_parts=fixed_parts))
 
-    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None):
+    def shared_geometry(self):
+        if self.compressor is None:
+            with self.compressor_lock:
+                if self.compressor is None:
+                    from .oas_compression import SharedGeometry
+                    nominal=self.load_nominal() if self.load_nominal else {}
+                    self.compressor=SharedGeometry(nominal,self.static_layers,self.dbu)
+        return self.compressor
+
+    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_parts=None):
         """Encode independent geometry before taking the shared stream lock."""
         if not name or len(name)>120 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in name):raise ValueError('Cell name must be 1–120 ASCII letters/digits/_/-')
         if name=='TopCell' or name.startswith('G_'):raise ValueError('Reserved cell name')
@@ -162,14 +184,18 @@ class Store:
                 raise ValueError('FAIL须使用有效的真实封装边框')
             body=polygons({f'{self.failure_layer[0]}/{self.failure_layer[1]}':[failure_outline]},self.dbu,offset=offset)
             if not body:raise ValueError('FAIL封装边框在输出格点上退化')
-            if self.create_cells:
+            if self.legacy_hierarchy:
                 child='G_FAIL_'+name;cells.append((child,body));children.append(placement(child,dbu=self.dbu))
             else:
                 children.append(body)
             failed=1
-        # Reuse canonical source features, not just whole layers. Changing one
-        # trace must not duplicate all unchanged traces in the same fixed layer.
-        if self.create_cells:
+        if self.compress_output:
+            shared,body=self.shared_geometry().encode(layers,labels or {},fixed_parts or {},offset,stats)
+            cells.extend(shared)
+            children.extend(placement(child,offset,dbu=self.dbu) for child,_ in shared)
+            children.append(body)
+        elif self.legacy_hierarchy:
+            # Legacy IPC clients keep the original feature-level hierarchy.
             for key,blobs in sorted(layers.items()):
                 for blob in blobs:
                     g=shapely.from_wkb(blob)
@@ -180,10 +206,10 @@ class Store:
                     child='G_'+hashlib.sha256(body).hexdigest();cells.append((child,body))
                     children.append(placement(child,origin,dbu=self.dbu))
         else:
-            children.append(polygons(layers,self.dbu,offset=shift,stats=stats))
-        if labels:
+            children.append(polygons(layers,self.dbu,offset=offset,stats=stats))
+        if labels and not self.compress_output:
             text=text_records(labels,self.dbu,offset)
-            if self.create_cells:
+            if self.legacy_hierarchy:
                 child='G_'+hashlib.sha256(text).hexdigest();cells.append((child,text))
                 children.append(placement(child,dbu=self.dbu))
             else:children.append(text)
@@ -196,17 +222,17 @@ class Store:
             for error in errors:
                 target=serious if self.error2_layer and error.get('severity')=='serious' else normal
                 target.append(error)
-            groups=[('ERROR',self.error_layer,rectangles(normal,die_count,self.dbu,with_placements=self.create_cells))]
+            groups=[('ERROR',self.error_layer,rectangles(normal,die_count,self.dbu,with_placements=self.legacy_hierarchy))]
             if self.error2_layer:
-                markers=rectangles(serious,die_count,self.dbu,with_placements=self.create_cells)
+                markers=rectangles(serious,die_count,self.dbu,with_placements=self.legacy_hierarchy)
                 serious_count=sum(map(len,markers.values()))
                 groups.append(('ERROR2',self.error2_layer,markers))
             for label, pair, markers in groups:
                 error_key=f'{pair[0]}/{pair[1]}'
                 marker_count+=sum(map(len,markers.values()))
-                if not self.create_cells:
+                if not self.legacy_hierarchy:
                     children.append(polygons({error_key:[blob for shapes in markers.values() for blob in shapes]},
-                                             self.dbu,offset=shift))
+                                             self.dbu,offset=offset))
                     continue
                 for die,shapes in markers.items():
                     direct=[];refs=[]
@@ -229,17 +255,31 @@ class Store:
         shift=np.asarray(position,dtype=float)-np.asarray(board_origin)
         if shift.shape!=(2,) or not np.isfinite(shift).all():raise ValueError('Package origin must have two finite coordinates')
         body=b''
-        if not self.create_cells:
+        target=None
+        if self.compress_output:
+            if not self.nominal_count:
+                cells,body=self.shared_geometry().encode(load_layers(),labels or {},{},(0.,0.),stats)
+                if body:
+                    cells.append(('G_NOMINAL',body))
+                if not cells:raise ValueError('名义封装在输出格点上没有有效图形')
+                self.nominal_refs=tuple(cell for cell,_ in cells)
+                self.nominal_stats=stats
+            stats=self.nominal_stats
+            offset=(0.,0.) if self.create_cells else shift
+            body=b''.join(placement(cell,offset,dbu=self.dbu) for cell in self.nominal_refs)
+        elif not self.legacy_hierarchy:
             if self.nominal_layers is None:
                 self.nominal_layers=load_layers()
-            body=polygons(self.nominal_layers,self.dbu,offset=shift,stats=stats)+text_records(labels or {},self.dbu,shift)
+            offset=(0.,0.) if self.create_cells else shift
+            body=polygons(self.nominal_layers,self.dbu,offset=offset,stats=stats)+text_records(labels or {},self.dbu,offset)
             if not body:raise ValueError('名义封装在输出格点上没有有效图形')
-        elif self.nominal_count==0:
-            body=polygons(load_layers(),self.dbu,stats=stats)+text_records(labels or {},self.dbu)
-            if not body:raise ValueError('名义封装在输出格点上没有有效图形')
-            cells.append(('G_NOMINAL',body))
-            body=b''
-        markers=self.commit((name,cells,body,tuple(shift),0,0,0,stats),target='G_NOMINAL')
+        else:
+            target='G_NOMINAL'
+            if not self.nominal_count:
+                nominal_body=polygons(load_layers(),self.dbu,stats=stats)+text_records(labels or {},self.dbu)
+                if not nominal_body:raise ValueError('名义封装在输出格点上没有有效图形')
+                cells.append((target,nominal_body))
+        markers=self.commit((name,cells,body,tuple(shift),0,0,0,stats),target=target)
         self.nominal_count+=1
         return markers
 
@@ -258,23 +298,34 @@ class Store:
     def cell(self,name,body):
         self.emit(b'\x0e'+string(name))
         self.block(body)
-    def block(self,body):
+    def block(self,body,emit=None):
         compressor=zlib.compressobj(3,zlib.DEFLATED,-15);compressed=compressor.compress(body)+compressor.flush()
-        self.emit(b'\x22\0'+uint(len(body))+uint(len(compressed))+compressed)
+        (self.emit if emit is None else emit)(b'\x22\0'+uint(len(body))+uint(len(compressed))+compressed)
     def start_top(self,emit):
         emit(b'\x0e'+string('TopCell'))
         if self.template:emit(placement('G_TEMPLATE',dbu=self.dbu))
+    def append_top(self,emit,progress=None):
+        if self.top_spool is not None:
+            self.start_top(emit)
+            self.top_spool.seek(0)
+            while chunk:=self.top_spool.read(1024**2):
+                cancel_check();emit(chunk)
+        elif self.create_cells:
+            self.start_top(emit)
+            for i,(name,x,y) in enumerate(self.db.execute('select target,x,y from packages order by name')):
+                cancel_check();emit(placement(name,(x,y),dbu=self.dbu))
+                if progress and i%256==0:progress(round(90*i/max(self.count,1)),'输出TopCell封装引用')
     def flush(self, *, checkpoint=True):
         for name,target,cells,body,(x,y) in self.pending:
             cancel_check()
+            for child,content in cells:
+                cursor=self.db.execute('insert or ignore into cells values (?)',(child,))
+                if cursor.rowcount:self.cell(child,content)
             if self.create_cells:
-                for child,content in cells:
-                    cursor=self.db.execute('insert or ignore into cells values (?)',(child,))
-                    if cursor.rowcount:self.cell(child,content)
                 if target==name:
                     self.db.execute('insert into cells values (?)',(name,));self.cell(name,body)
             elif body:
-                self.block(body)
+                self.block(body,self.top_spool.write if self.top_spool is not None else None)
             self.db.execute('insert into packages values (?,?,?,?)',(name,target,x,y))
         self.db.commit();self.stream.flush();self.pending.clear();self.pending_names.clear();self.bytes=0
         os.fsync(self.stream.fileno())
@@ -292,11 +343,7 @@ class Store:
                 def emit(data):
                     nonlocal crc
                     out.write(data);crc=zlib.crc32(data,crc)
-                if self.create_cells:
-                    self.start_top(emit)
-                    for cell,x,y in self.db.execute('select target,x,y from packages order by name'):
-                        cancel_check()
-                        emit(placement(cell,(x,y),dbu=self.dbu))
+                self.append_top(emit)
                 emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc));out.flush();os.fsync(out.fileno())
             if not verify_crc(name):raise ValueError('阶段OAS校验失败')
             os.replace(name,target);self.checkpoint_count=self.count
@@ -307,19 +354,16 @@ class Store:
         if self.finished:raise RuntimeError('Batch OAS already finalized')
         if not self.count:raise ValueError('批次没有成功的封装Cell，不替换已有文件')
         self.flush();destination=Path(destination)
-        geometry_cells=0
+        geometry_cells=self.db.execute('select count(*) from cells').fetchone()[0]
         if self.create_cells:
-            self.start_top(self.emit)
-            total=self.db.execute('select count(*) from cells').fetchone()[0]
-            geometry_cells=total-self.count+self.nominal_count
-            for i,(name,x,y) in enumerate(self.db.execute('select target,x,y from packages order by name')):
-                cancel_check();self.emit(placement(name,(x,y),dbu=self.dbu))
-                if progress and i%256==0:progress(round(90*i/max(self.count,1)),'输出TopCell封装引用')
+            geometry_cells-=self.db.execute('select count(*) from packages where name=target').fetchone()[0]
+        self.append_top(self.emit,progress)
         self.emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');self.stream.write(struct.pack('<I',self.crc))
         self.stream.flush();os.fsync(self.stream.fileno());self.stream.close();self.finished=True
         if not verify_crc(self.stage):raise ValueError('OAS checksum validation failed')
         cancel_check();os.replace(self.stage,destination)
-        return dict(path=str(destination.resolve()),cells=self.count,create_cells=self.create_cells,nominal_packages=self.nominal_count,failed_packages=self.failed_packages,failure_layer=(dict(layer=self.failure_layer[0],datatype=self.failure_layer[1],name='FAIL') if self.failure_layer else None),unique_geometry_cells=geometry_cells,bytes=destination.stat().st_size,dbu_um=self.dbu,top_cell='TopCell',error_layer=(dict(layer=self.error_layer[0],datatype=self.error_layer[1],name='ERROR') if self.error_layer else None),error_rectangles=self.error_rectangles,error2_layer=self.serious_layer_receipt(),error2_rectangles=self.error2_rectangles,error_packages=self.error_packages,discarded_subgrid_fragments=self.discarded_subgrid_fragments)
+        return dict(path=str(destination.resolve()),cells=self.count,create_cells=self.create_cells,compress_output=self.compress_output,nominal_packages=self.nominal_count,failed_packages=self.failed_packages,failure_layer=(dict(layer=self.failure_layer[0],datatype=self.failure_layer[1],name='FAIL') if self.failure_layer else None),unique_geometry_cells=geometry_cells,bytes=destination.stat().st_size,dbu_um=self.dbu,top_cell='TopCell',error_layer=(dict(layer=self.error_layer[0],datatype=self.error_layer[1],name='ERROR') if self.error_layer else None),error_rectangles=self.error_rectangles,error2_layer=self.serious_layer_receipt(),error2_rectangles=self.error2_rectangles,error_packages=self.error_packages,discarded_subgrid_fragments=self.discarded_subgrid_fragments)
     def close(self):
         if not self.stream.closed:self.stream.close()
+        if self.top_spool is not None:self.top_spool.close()
         self.db.close();self.temp.cleanup()

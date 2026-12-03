@@ -138,7 +138,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
     # Reconstruction cuts: curved boundary seams and short bridges between two seams.
     if pieces and enabled(settings,'cut'):
         from .drc_cuts import items as cut_items
-        items.extend(cut_items(m,states,pieces,settings,dbu,wanted))
+        items.extend(cut_items(m,states,pieces,settings,dbu,wanted,cache=checker.cut_cache))
     if not hasattr(checker,'enclosures'):
         catalogue={}
         for link in getattr(m.connections,'links',()):

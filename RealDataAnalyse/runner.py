@@ -43,7 +43,7 @@ class Runner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0,
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
-                 create_cells=True):
+                 create_cells=True, compress_output=None):
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
         if self.output.suffix.lower() != '.oas' or self.output.is_symlink():
@@ -74,6 +74,9 @@ class Runner:
         if type(create_cells) is not bool:
             raise ValueError('结果自动建Cell须为布尔值')
         self.create_cells = create_cells
+        if compress_output is not None and type(compress_output) is not bool:
+            raise ValueError('结果图纸压缩须为布尔值')
+        self.compress_output = compress_output
         self.on_launch = on_launch
         self.stop = stop if stop is not None else threading.Event()
         self.progress = progress
@@ -250,6 +253,8 @@ class Runner:
         request = dict(filename=stage_name,client_id=run,output_policy='omit_failed_regions',package_count=ledger.get('count'))
         if not self.create_cells:
             request['create_cells'] = False
+        if self.compress_output is not None:
+            request['compress_output'] = self.compress_output
         if self.bypass_limits:
             request['nominal_bypass'] = True
         if self.skip_drc_limits:
@@ -268,6 +273,8 @@ class Runner:
         ledger.set('batch', batch)
         if begin.get('create_cells',True) is not self.create_cells:
             raise ValueError('配套预演软件未确认所选的结果Cell输出方式')
+        if begin.get('compress_output') is not self.compress_output:
+            raise ValueError('配套预演软件未确认所选的结果图纸压缩方式')
         if self.bypass_limits and begin.get('nominal_bypass') is not True:
             raise ValueError('预演软件不支持原图直出，请使用配套新版本')
         if self.skip_drc_limits and begin.get('allow_drc_skip') is not True:
@@ -397,6 +404,8 @@ class Runner:
             raise ValueError('FAIL任务记录无效；原文件已保留')
         if receipt.get('create_cells',True) is not self.create_cells:
             raise ValueError('OAS的结果Cell输出方式与任务不一致')
+        if receipt.get('compress_output') is not self.compress_output:
+            raise ValueError('OAS的结果图纸压缩方式与任务不一致')
         if type(receipt.get('failed_packages',0)) is not int or receipt.get('failed_packages',0)!=failed:
             raise ValueError('OAS的FAIL封装数量与逐封装回执不一致')
         nominal=receipt.get('nominal_packages',0)
@@ -504,6 +513,8 @@ class Runner:
                 config = dict(endpoint=self.endpoint, project=self.project, output=str(self.output))
                 if not self.create_cells:
                     config['create_cells'] = False
+                if self.compress_output is not None:
+                    config['compress_output'] = self.compress_output
                 if self.bypass_limits:
                     if self.production and not ledger.get('measured_max_available'):
                         raise ValueError('旧实测任务缺少原始偏移摘要，请重新创建任务后使用原图直出')
@@ -519,7 +530,7 @@ class Runner:
                     self.template_sha256 = digest
                     config.update(template=self.template,template_sha256=digest)
                 if ledger.get('config') and ledger.get('config') != config:
-                    raise ValueError('继续任务须使用原入口、工程、输出路径、阈值和结果Cell输出方式')
+                    raise ValueError('继续任务须使用原入口、工程、输出路径、阈值和结果图纸设置')
                 if not ledger.get('config'):
                     ledger.set('previous_output', sha256(self.output, self.stop) if self.output.is_file() else None)
                     # Config is the initialization commit marker; cancellation

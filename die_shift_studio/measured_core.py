@@ -141,7 +141,11 @@ class Session:
     def nominal_snapshot(self):
         return self._fast_snapshot(None)
 
-    def _fast_snapshot(self,frame,*,reconstruction=True,allow_partial=False,progress=None):
+    def static_output_layers(self):
+        roles = NON_PARTICIPATING | {'封装边框', '固定过孔', '禁布区'}
+        return {key for key in self.export_layers if self.roles.get(key, '不参与') in roles}
+
+    def _fast_snapshot(self,frame,*,reconstruction=True,allow_partial=False,progress=None,compress_output=False):
         from .dxf_export import Snapshot
         if frame and (frame.get('diagnostic_only') or frame.get('reconstruction',{}).get('hard_failures')) and not (allow_partial and frame.get('partial_output_validated')):
             raise ValueError('当前为重构失败诊断图，不能输出为制造图纸；请修正连接问题。')
@@ -153,6 +157,15 @@ class Session:
         minimum_edge_um=getattr(self.data,'minimum_edge_um',0.)
         nominal_wkbs=self._nominal_wkbs()
         layers={}
+        fixed_parts={}
+        nominal_sides={}
+        if frame and compress_output:
+            for piece in frame.get('reconstruction',{}).get('pieces',()):
+                if piece.get('connection_failed') or self.roles.get(piece['layer'])!='固定RDL':
+                    continue
+                side=piece['nominal_regions']['B']
+                if not side.is_empty:
+                    nominal_sides.setdefault((piece['layer'],piece['index']),[]).append(side)
         for key,values in self.data.layers.items():
             if key not in self.export_layers:continue
             if self.roles.get(key,'不参与') in NON_PARTICIPATING:
@@ -194,17 +207,20 @@ class Session:
             if changed and compensated is not None:
                 from .output_compensation import sized
                 changed=sized(((g,) for g in changed),self.compensation[key],self.data.dbu_um)
-            for geometry in changed:
+            for item,geometry in zip(items,changed):
                 cancel_check()
                 try:clean=contract(geometry,minimum_edge_um)
                 except ValueError as exc:raise ValueError(f'图层 {key} 无法安全删除短边：{exc}') from exc
                 if not clean.is_empty:
                     if not clean.is_valid or not np.isfinite(shapely.get_coordinates(clean)).all():
                         raise ValueError('重构结果无效，拒绝输出')
+                    sides=[side for index in item['indices'] for side in nominal_sides.get((key,index),())]
+                    if len(sides)==1:
+                        fixed_parts[key,len(out_blobs)]=sides[0].wkb
                     out_blobs.append(clean.wkb)
             layers[key]=tuple(out_blobs)
         return Snapshot(layers,self.data.top_name,None if frame is None else np.array(frame['states'],copy=True),
-                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels)
+                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels,fixed_parts)
     def _zero_die_index(self,r):
         if self._ref_owners is not None:return self._ref_owners,self._always_active_refs
         with self.lock:
@@ -237,7 +253,7 @@ class Session:
             with self.lock:r.plan_pool.update(clone_plan_pool(self.plan_pool))
             r._plans_for_all_poses(progress)
             with self.lock:self.plan_pool.update(clone_plan_pool(r.plan_pool))
-    def run(self,rows,progress=None,*,preview=True,diagnostic=False,output_policy='strict',skip_drc=False):
+    def run(self,rows,progress=None,*,preview=True,diagnostic=False,output_policy='strict',skip_drc=False,compress_output=False):
         if output_policy not in ('strict','omit_failed_regions'):raise ValueError('未知实测输出策略')
         states,p=pose_parameters(self.case,self.p,rows);model,r=self.model(p)
         checks=replace(self.settings,drc_checks=('keepout',)) if skip_drc else self.settings
@@ -325,7 +341,7 @@ class Session:
             raise DiagnosticFailure(failure_message(result['hard_failures']),frame,details)
         failures=[dict(layer=q['layer'],index=q['index'],reason=q.get('warning','无法连接')) for q in result['pieces'] if q.get('connection_failed')]
         if not preview or self.compensation:
-            frozen=self._fast_snapshot(frame,reconstruction=True,progress=progress_slice(progress,95,.04),allow_partial=bool(frame.get('partial_output_validated')))
+            frozen=self._fast_snapshot(frame,reconstruction=True,progress=progress_slice(progress,95,.04),allow_partial=bool(frame.get('partial_output_validated')),compress_output=compress_output)
         if not preview:
             r.cache.clear()  # retain bounded, immutable per-source and nominal DRC caches
         elif not self.compensation:
