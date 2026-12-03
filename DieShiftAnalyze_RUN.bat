@@ -37,7 +37,7 @@ echo [debug] Running main.py in this console; close the window to stop the app.
 "%DSA_PYTHON%" "%~dp0main.py" %*
 if not errorlevel 1 exit /b 0
 echo.
-echo [debug] 启动失败，见上方 Python 报错。
+echo [debug] Startup failed; see the Python output above.
 if exist "%~dp0startup-error.log" (
     echo ---- startup-error.log ----
     type "%~dp0startup-error.log"

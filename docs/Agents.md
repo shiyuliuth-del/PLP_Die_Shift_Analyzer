@@ -6,6 +6,10 @@
 
 基于 V86 后的主线 `e37b06c`。schema5 新增可选网络别名、逐网络规则和 DXF 导入参数。原工程缺省为全局。规则调整参与评估、预演与实测的数值身份。KLayout 路径属于本机设置。节点吸附测试改为验证阈值内捕获及穿过阈值后释放。
 
+## 2026-12-03 V89 启动脚本 CRLF 修复
+
+- V88 合并后 `.bat` 为 LF-only，Windows 双击启动闪退。V89 恢复 CRLF 字节并固定 `*.bat -text`；调试提示改 ASCII。仅验证 `main.py --smoke-test`、`test_v88`、`test_v86_startup`、分支集成与 ZIP 内 CRLF，按用户要求精简回归。见 [V89 使用说明](V89_使用说明.md)。
+
 ## 2026-12-03 V88 v1203 分支整合与调试启动
 
 - 合并 GitHub 子分支 `v1203`（基于 V87）：`DSA_DEBUG` 源码调试启动跳过离线授权、失败打印 `startup-error.log`；打包 EXE 需 `DIESHIFT_ALLOW_FROZEN_DEBUG=1` 才接受调试授权；`openssl_compat` 防御性兼容；KLayout 预检可选。旧「图形右键设置特定线宽线距」不再存在，统一走 V87 逐网络「修改设计规则」。见 [V88 使用说明](V88_使用说明.md) 与 `tests/test_v88.py`。

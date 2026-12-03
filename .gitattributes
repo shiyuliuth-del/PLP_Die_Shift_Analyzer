@@ -1,3 +1,5 @@
+# Batch files keep their CRLF bytes so cmd.exe parses labels and blocks.
+*.bat -text
 # Automatic GitHub source archives contain the runnable source, build recipes and Agent.md.
 # The Git checkout also contains developer history, supporting documentation and test input.
 .github export-ignore
