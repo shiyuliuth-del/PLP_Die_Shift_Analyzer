@@ -53,7 +53,7 @@ def merge_import(data):
     if getattr(data,'geometry_indexing',None)=='merged-v39':return data
     from .fast_preview import compiled_polygons
     raw=copy.copy(data);raw.layers={k:list(v) for k,v in data.layers.items()};raw.shape_info={k:list(v) for k,v in data.shape_info.items()}
-    out=copy.copy(data);out.layers={};out.shape_info={};out.merge_sources={};out.raw_to_merged={};out.merge_notes=[];out._poly_cache={}
+    out=copy.copy(data);out.layers={};out.shape_info={};out.merge_sources={};out.raw_to_merged={};out.merge_notes=[];out.import_warnings=list(data.import_warnings);out._poly_cache={}
     from .resources import parallel_iter,resource_profile,cancel_check
     def merge_layer(item):
         key,arrays=item
@@ -82,35 +82,49 @@ def merge_import(data):
         ordered=sorted(groups.values(),key=lambda v:v[0])
         pairs=np.asarray([ids for ids in ordered if len(ids)==2],dtype=int).reshape(-1,2)
         unions=shapely.union(geos[pairs[:,0]],geos[pairs[:,1]])
-        if np.any(shapely.get_type_id(unions)!=3):raise ValueError(f'图层 {key} 的连接碎片未形成唯一面')
+        failed=0
         exteriors=shapely.get_exterior_ring(unions)
         clockwise=~shapely.is_ccw(exteriors)
         if np.any(clockwise):exteriors[clockwise]=shapely.reverse(exteriors[clockwise])
         counts=shapely.get_num_coordinates(exteriors)
         coordinates=shapely.get_coordinates(exteriors)
         offsets=np.r_[0,np.cumsum(counts)]
-        holes=shapely.get_num_interior_rings(unions);pair_index=0
+        pair_index=0
+
+        def keep(ids):
+            for i in ids:
+                result.append(arrays[i]);metadata.append(source[i] if i<len(source) else None)
+                sources.append((i,));compiled.append(geos[i])
+
         for ids in ordered:
-            if len(ids)==1:points=arrays[ids[0]];meta=source[ids[0]] if ids[0]<len(source) else None;geom=geos[ids[0]]
+            if len(ids)==1:
+                keep(ids)
+                continue
+            if len(ids)==2:
+                pair=pair_index
+                geom=unions[pair];pair_index+=1
             else:
-                if len(ids)==2:
-                    geom=unions[pair_index];rings=holes[pair_index]
-                    points=(winding_outline(geom) if rings else coordinates[offsets[pair_index]:offsets[pair_index+1]-1].copy())
-                    pair_index+=1
-                else:
-                    geom=shapely.union_all(geos[ids])
-                    if geom.geom_type!='Polygon':raise ValueError(f'图层 {key} 的连接碎片未形成唯一面')
-                    rings=len(geom.interiors)
-                    points=winding_outline(geom) if rings else np.asarray(orient(geom,sign=1.).exterior.coords)[:-1].copy()
-                meta=dict(kind='polygon',winding=True,nodes=points.copy()) if rings else None
+                geom=shapely.union_all(geos[ids])
+            try:
+                if geom.geom_type!='Polygon' or not geom.is_valid:
+                    raise ValueError('连接碎片没有形成一个有效铜面')
+                rings=len(geom.interiors)
+                if rings:points=winding_outline(geom)
+                elif len(ids)==2:points=coordinates[offsets[pair]:offsets[pair+1]-1].copy()
+                else:points=np.asarray(orient(geom,sign=1.).exterior.coords)[:-1].copy()
+            except (ValueError, shapely.GEOSException):
+                keep(ids);failed+=1
+                continue
+            meta=dict(kind='polygon',winding=True,nodes=points.copy()) if rings else None
             result.append(points);metadata.append(meta);sources.append(tuple(ids));compiled.append(geom)
-        return key,result,metadata,sources,np.asarray(compiled,object)
+        return key,result,metadata,sources,np.asarray(compiled,object),failed
     profile=resource_profile()
     if sum(map(len,raw.layers.values()))<2000:profile=dict(profile,workers=1)
-    for key,result,metadata,sources,compiled in parallel_iter(merge_layer,raw.layers.items(),profile):
+    for key,result,metadata,sources,compiled,failed in parallel_iter(merge_layer,raw.layers.items(),profile):
         out.layers[key]=result;out.shape_info[key]=metadata;out.merge_sources[key]=sources
         out._poly_cache[(key,id(result),len(result))]=compiled
         out.raw_to_merged.update(((key,old),index) for index,ids in enumerate(sources) for old in ids)
+        if failed:out.import_warnings.append(f'图层 {key}：{failed} 组连接碎片无法无损合为单面，保留源轮廓和源索引。')
         count=len(raw.layers[key])
         if len(result)<count:out.merge_notes.append(f'图层 {key}：{count} 个源片 Merge 为 {len(result)} 个完整图形（点接触不合并）。')
     out._legacy_snapshot=raw;out.geometry_indexing='merged-v39'

@@ -115,7 +115,7 @@ QPushButton, QComboBox, QLineEdit, QDoubleSpinBox {padding: 1px 4px; min-height:
 '''
 
 TABLE_WIDTHS={
-    'layer_table':(38,38,80,128,98), 'per_die_table':(72,72,72,72,190),
+    'layer_table':(38,38,38,80,128,98), 'per_die_table':(72,72,72,72,190),
     'per_die_sigma_table':(72,82,82,82),
     'issue_table':(142,76,90,100,100), 'extreme_table':(99,94,94,81),
     'scheme_table':(230,120,65),
@@ -211,7 +211,7 @@ class MainWindow(W.QMainWindow):
         from .session_cache import EphemeralCache
         self.space_motion_fields=EphemeralCache()
         self.session_values=self.cache_group.values;self.session_engines=self.cache_group.engines;self.retired_sessions=[];self.parked_groups=[];self.cache_clear_worker=None
-        self.fields={};self.role_boxes={};self.stage_hints={};self.visible_boxes={};self.selectable_boxes={}
+        self.fields={};self.role_boxes={};self.stage_hints={};self.visible_boxes={};self.selectable_boxes={};self.export_boxes={}
         self.loading=False;self.revision=0;self.extremes=None;self.active_preview=None;self.owner_cache=None;self.auto_values={}
         self.preview_page=0;self._initial_extreme_page=0;self.page_items=[];self._extreme_paint={};self.state_result=None;self.issue_artists=[];self.shift_artist=None
         self.rendered_layers={};self.layer_artists={};self._layer_keys=[];self.geometry_cache=None;self.connections=None
@@ -332,7 +332,7 @@ class MainWindow(W.QMainWindow):
         row=W.QHBoxLayout();row.addWidget(W.QLabel('顶层Cell'));self.top=W.QComboBox();self.top.currentTextChanged.connect(self.top_changed);row.addWidget(self.top,1);page.addLayout(row)
         self.open_gds_button=W.QPushButton('打开图纸');self.open_gds_button.setStyleSheet('QPushButton {background:#e5f2ee;color:#245e52;border:1px solid #a5c9bd;border-radius:4px;padding:5px;} QPushButton:hover {background:#d3e9e1;}');self.open_gds_button.clicked.connect(self.open_gds);page.addWidget(self.open_gds_button)
         self.layer_split=W.QSplitter(VERTICAL);self.layer_split.setChildrenCollapsible(False);page.addWidget(self.layer_split)
-        self.layer_table=table(['显示','选中','层 / 类型','用途','补偿']);self.layer_table.setMinimumHeight(110);self.layer_split.addWidget(self.layer_table)
+        self.layer_table=table(['显示','选中','导出','层 / 类型','用途','补偿']);self.layer_table.setMinimumHeight(110);self.layer_split.addWidget(self.layer_table)
         self.compensation_boxes={}
         below=W.QWidget();below_layout=W.QVBoxLayout(below);below_layout.setContentsMargins(0,0,0,0);self.layer_split.addWidget(below)
         page=below_layout;self.layer_split.setSizes([300,300])
@@ -707,6 +707,9 @@ class MainWindow(W.QMainWindow):
         moving_pad=W.QCheckBox('允许运动孔盘随动');self.setting_fields['reconstruction_allow_moving_pad']=moving_pad
         recon.addRow(moving_pad);moving_pad.toggled.connect(self.settings_changed)
         moving_pad.setToolTip('开启后，运动过孔侧可将整个孔盘纳入动区，并以圆点表示。关闭后只使用直线边界。')
+        crossing=W.QCheckBox('允许边界跨过孔');self.setting_fields['reconstruction_allow_via_crossing']=crossing
+        recon.addRow(crossing);crossing.toggled.connect(self.settings_changed)
+        crossing.setToolTip('允许自动和手动直线切口经过运动或固定过孔。最终铜仍检查电连接、包围量和尺寸规则。')
         trim=W.QCheckBox('补线区按尺寸DRC修整');self.setting_fields['reconstruction_drc_trim']=trim
         recon.addRow(trim);trim.toggled.connect(self.settings_changed)
         trim.setToolTip('开启（默认）：补线时为满足线宽、线距和内角规则，会局部收窄、裁剪或扩宽铜皮，并优先选择不违规的连接形状。关闭：只按声明尺寸与连通/拓扑约束生成补线，不因DRC裁剪铜皮；DRC违规仍照常列出，由人工判断。')
@@ -714,10 +717,10 @@ class MainWindow(W.QMainWindow):
         trigger=spin(None,'reconstruction_pad_trigger_um','',0,1000,3)
         trigger.setSuffix(' μm')
         trigger.setAccessibleName('孔盘整体触发')
-        trigger.setToolTip('拖过运动孔盘边缘的触发余量。')
+        trigger.setToolTip('启用整孔盘圆点时，拖到运动端路径起点附近的触发余量。')
         precision=spin(None,'reconstruction_grid_nodes','',3,9)
         precision.setAccessibleName('积分精度')
-        precision.setToolTip('完整有限网格的每轴节点数。用区间概率质量积分，增大节点数可检查连续空间误差。')
+        precision.setToolTip('控制实际正态姿态的抽样数。从 3 到 9 级对应 64 到 2048 次，越高越能分辨罕见问题。')
         precision_row.addWidget(trigger,1)
         precision_row.addWidget(W.QLabel('积分精度'))
         precision_row.addWidget(precision,1)
@@ -733,7 +736,7 @@ class MainWindow(W.QMainWindow):
         waiver_row=W.QHBoxLayout()
         auto_waive=W.QCheckBox('自动忽略低概率DRC')
         self.setting_fields['reconstruction_auto_waive_drc']=auto_waive
-        auto_waive.setToolTip('按当前计算范围内同一规则和源对象的联合离散事件概率判断。关闭时清除所有忽略。')
+        auto_waive.setToolTip('按实际正态姿态中同一规则与源对象的联合失效概率上界判断。关闭时清除所有忽略。')
         waiver_row.addWidget(auto_waive)
         mantissa=spin(None,'reconstruction_waiver_mantissa','',1,9)
         mantissa.setAccessibleName('概率系数')
@@ -805,7 +808,6 @@ class MainWindow(W.QMainWindow):
         grid=self.setting_fields['width_yield_method'].currentData()=='grid'
         full=self.view_settings.evaluation_scope=='all'
         self.setting_fields['width_yield_method'].setEnabled(full)
-        self.setting_fields['reconstruction_grid_nodes'].setEnabled(full)
         self.setting_fields['width_grid_nodes'].setEnabled(full and grid)
         for key in ('width_yield_exponent','width_yield_seed'):self.setting_fields[key].setEnabled(full and not grid)
         partition=self.setting_fields['yield_method'].currentData()=='partition'
@@ -971,6 +973,8 @@ class MainWindow(W.QMainWindow):
                         self.role_boxes[key].setCurrentText(role)
                         if key in self.visible_boxes:self.visible_boxes[key].setChecked(role not in NON_PARTICIPATING)
                         if key in self.selectable_boxes:self.selectable_boxes[key].setChecked(role=='固定RDL')
+                        from .layer_roles import default_export
+                        if default_export(role):self.export_boxes[key].setChecked(True)
             if target_compensation:
                 for key,val in target_compensation.items():
                     if key in self.compensation_boxes:self.compensation_boxes[key].setValue(float(val))
@@ -992,6 +996,8 @@ class MainWindow(W.QMainWindow):
     def overlay_widget(self,name):
         return self.show_issues if name=='drc' else getattr(self,name+'_toggle')
     def motions(self):return {key:default_motion(role) for key,role in self.roles().items()}
+    def export_layers(self):
+        return frozenset(key for key,box in self.export_boxes.items() if box.isChecked())
     def output_compensation(self):
         from .output_compensation import normalize
         return normalize({key:box.value() for key,box in self.compensation_boxes.items()})
@@ -1196,7 +1202,7 @@ class MainWindow(W.QMainWindow):
             from .reconstruction_enclosure import reachable_enclosure
             reachable_enclosure.cache_clear()
             from .reconstruction_ownership import divide
-            divide.cache_clear();self.reconstruction_yield.plan_pool.clear();self.reconstruction_yield.factor_pool.clear();self.reconstruction_yield.geometry_pool.clear();self.constraint_feedback.context=None
+            divide.cache_clear();self.reconstruction_yield.plan_pool.clear();self.reconstruction_yield.geometry_pool.clear();self.constraint_feedback.context=None
         for group_ in dict.fromkeys(self.parked_groups):
             if group_ is self.cache_group:continue
             group_.park()
@@ -1363,6 +1369,9 @@ class MainWindow(W.QMainWindow):
         if data.node_edits!=project.get('node_edits',[]):
             data=edited_snapshot(data,project.get('node_edits',[]))
         for message in data.import_warnings:self.log_bus.emit(message,'WARNING')
+        requested_grid=project.get('drawing_import_options',{}).get('dbu')
+        if requested_grid is not None and data.dbu_um>float(requested_grid)*1.000001:
+            self.log_bus.emit(f'DXF 坐标超出所选网格的整数范围，导入采用 {data.dbu_um:g} μm 网格。','WARNING')
         for message in getattr(data,'merge_notes',()):self.log_bus.emit(message)
         cache_settings=ViewSettings.from_dict(project.get('settings')) if project else ViewSettings(reconstruction_auto=False)
         self._applied_preview_settings=cache_settings
@@ -1410,13 +1419,15 @@ class MainWindow(W.QMainWindow):
             selected_roles=project.get('roles',data.auto_roles)
             self.stage_hints=project.get('stage_hints',{})
             self.layer_drag.end_drag()
-            self.role_boxes={};self.visible_boxes={};self.selectable_boxes={};self.compensation_boxes={}
+            self.role_boxes={};self.visible_boxes={};self.selectable_boxes={};self.export_boxes={};self.compensation_boxes={}
             self._layer_keys=stack_order(data,selected_roles,project.get('layer_order'))
             self.layer_table.setUpdatesEnabled(False)
             try:
                 self.layer_table.setRowCount(0);self.layer_table.setRowCount(len(self._layer_keys))
                 header=self.layer_table.verticalHeader()
                 for i in range(header.count()):header.moveSection(header.visualIndex(i),i)
+                from .layer_roles import default_export
+                saved_exports=project.get('layer_exports',{})
                 saved_sel=project.get('selectability',{})
                 from .output_compensation import default_amount
                 saved_compensation=project.get('layer_compensation',{})
@@ -1425,11 +1436,13 @@ class MainWindow(W.QMainWindow):
                     check.toggled.connect(lambda checked,k=key:self.visibility_changed(k));self.visible_boxes[key]=check;self.layer_table.setCellWidget(i,0,check)
                     sel=LayerCheckBox();sel.setChecked(saved_sel.get(key,role=='固定RDL'))
                     sel.toggled.connect(lambda checked,k=key:self.selectability_changed(k));self.selectable_boxes[key]=sel;self.layer_table.setCellWidget(i,1,sel)
+                    export=LayerCheckBox();export.setChecked(saved_exports.get(key,default_export(role)))
+                    self.export_boxes[key]=export;self.layer_table.setCellWidget(i,2,export)
                     layer_item=W.QTableWidgetItem(key)
                     layer_item.setToolTip(self.dxf_layer_names.get(key,key))
-                    self.layer_table.setItem(i,2,layer_item)
+                    self.layer_table.setItem(i,3,layer_item)
                     box=W.QComboBox();box.addItems(ROLES);box.setCurrentText(role)
-                    self.role_boxes[key]=box;self.layer_table.setCellWidget(i,3,box)
+                    self.role_boxes[key]=box;self.layer_table.setCellWidget(i,4,box)
                     box.currentTextChanged.connect(lambda _,k=key:self.role_changed(k))
                     compensation=W.QDoubleSpinBox()
                     compensation.setDecimals(3);compensation.setRange(-1000,1000);compensation.setKeyboardTracking(False)
@@ -1437,8 +1450,8 @@ class MainWindow(W.QMainWindow):
                     default=0. if project else default_amount(role)
                     compensation.setValue(saved_compensation.get(key,default))
                     compensation.setToolTip('输出层轮廓补偿 / μm。负值内缩，正值外扩。')
-                    self.compensation_boxes[key]=compensation;self.layer_table.setCellWidget(i,4,compensation)
-                    for widget in (check,sel,box,compensation):self.layer_drag.watch_context(widget)
+                    self.compensation_boxes[key]=compensation;self.layer_table.setCellWidget(i,5,compensation)
+                    for widget in (check,sel,export,box,compensation):self.layer_drag.watch_context(widget)
                 self.scale_table_columns('layer_table')
                 self.layer_table.horizontalHeader().setStretchLastSection(True)
             finally:
@@ -1493,6 +1506,8 @@ class MainWindow(W.QMainWindow):
         self.stage_hints.pop(key,None)
         role=self.role_boxes[key].currentText()
         self.compensation_boxes[key].setValue(default_amount(role))
+        from .layer_roles import default_export
+        if default_export(role):self.export_boxes[key].setChecked(True)
         self.visible_boxes[key].blockSignals(True);self.visible_boxes[key].setChecked(role not in NON_PARTICIPATING);self.visible_boxes[key].blockSignals(False)
         if key in self.selectable_boxes:
             self.selectable_boxes[key].blockSignals(True);self.selectable_boxes[key].setChecked(role=='固定RDL');self.selectable_boxes[key].blockSignals(False)
@@ -1614,9 +1629,6 @@ class MainWindow(W.QMainWindow):
             ambiguous=(frame.get('reconstruction') or {}).get('summary',{}).get('regions_ambiguous',0)
             if ambiguous:
                 message+=f' · {ambiguous} 处手动动区归属不明确，未应用；请缩小框选范围，避开多个 DIE 的共同区域'
-            is_low,pose_prob,threshold=self.is_low_probability_pose()
-            if is_low:
-                message+=f' · 低概率极端（P≈{pose_prob:.3g} ≤ 门限 {threshold:.3g}，已低亮显示）'
         if frame and frame.get('motion_issues'):message+=f" · {len(frame['motion_issues'])}个运动图形归属待确认，已用橙色虚线标记"
         if frame and frame.get('width_analysis') and self.width_toggle.isChecked():
             q=frame['width_analysis']['counts'];message+=f" · 保宽足够 {q['宽度足够']}，需收窄 {q['需局部收窄']}，宽度不足 {q['宽度不足']}"
@@ -2242,7 +2254,7 @@ class MainWindow(W.QMainWindow):
         if hasattr(self,'width_overlay'):self.width_overlay.draw()
         if not getattr(self,'_in_animation',False) and not getattr(self,'_in_viewport',False):
             for i,key in enumerate(self._layer_keys):
-                sty=self.style_for(key);item=self.layer_table.item(i,2)
+                sty=self.style_for(key);item=self.layer_table.item(i,3)
                 if item:
                     background=QtGui.QColor(sty['color']).lighter(125);item.setForeground(QtGui.QColor('#ffffff' if background.lightnessF()<.55 else '#33465a'));item.setBackground(background);item.setToolTip(self.dxf_layer_names.get(key,sty['label']))
                 self.role_boxes[key].setToolTip(roles[key])
@@ -3062,18 +3074,15 @@ class MainWindow(W.QMainWindow):
                 if zero.get('checked'):check+=' · 零位几何'+('通过' if zero['safe'] else '存在问题')
             if status.get('reason'):check+=' · '+status['reason']
             failed=bool(status.get('connection_failures'));known=bool(status.get('checked'))
-            row_index=self.page_items[row-1][0] if (item and 1<=row<=len(self.page_items)) else None
-            is_low,pose_prob,threshold=self.is_low_probability_pose(row_index) if (row_index is not None and self.reconstruction_toggle.isChecked()) else (False,None,None)
-            signature=(check,safe,failed,known,is_low)
+            signature=(check,safe,failed,known)
             if self._extreme_paint.get(row)==signature:continue
             self._extreme_paint[row]=signature
             if known or failed:
-                color='#f4ecec' if (failed and is_low) else '#fbe7e7' if failed else '#eaf5ed' if safe else '#f6f1e4' if is_low else '#fff3d9'
+                color='#fbe7e7' if failed else '#eaf5ed' if safe else '#fff3d9'
                 brush=QtGui.QBrush(QtGui.QColor(color))
             else:
                 brush=QtGui.QBrush(QtGui.QColor('#f2f3f5')) if not item and self.reconstruction_toggle.isChecked() else QtGui.QBrush()
-            low_note=f'（低概率 P≈{pose_prob:.3g} ≤ 门限 {threshold:.3g}，已低亮）' if is_low else ''
-            detail=f'{check}{low_note}；浅绿：已检查无问题；浅黄：尺寸DRC违规但连通；浅红：重构连接失败。未检查行不着色。'
+            detail=f'{check}；浅绿：已检查无问题；浅黄：尺寸DRC违规但连通；浅红：重构连接失败。未检查行不着色。'
             for col in range(self.extreme_table.columnCount()):
                 cell=self.extreme_table.item(row,col)
                 if cell is not None:
@@ -3081,20 +3090,6 @@ class MainWindow(W.QMainWindow):
                     old=cell.toolTip().split('\n校验：')[0];tip=old+'\n校验：'+detail
                     if cell.toolTip()!=tip:cell.setToolTip(tip)
 
-
-    def is_low_probability_pose(self,index=None):
-        """True when a discrete extreme pose has cell probability <= 2Φ(-target_nsigma)."""
-        if self.data is None or self.extremes is None:return False,None,None
-        if index is None:
-            if self.manual_states is not None or self.active_preview is None:return False,None,None
-            index=self.active_preview
-        try:p=self.params()
-        except ValueError:return False,None,None
-        if not (0<p.target_nsigma<math.inf):return False,None,None
-        threshold=p.failure_threshold
-        from .reconstruction_probability import pose_probability
-        prob=pose_probability(self.extremes,p,index)
-        return (prob is not None and prob<=threshold),prob,threshold
 
     def restore_preview(self):
         if self.data is None:return
@@ -3218,9 +3213,10 @@ class MainWindow(W.QMainWindow):
 
     def fill_issues(self):
         entries=self.contact_entries(self.current_frame);auto=self.drc_waiver_summary()[0]
+        evidence=self.reconstruction_yield.evidence if self.reconstruction_toggle.isChecked() else None
         cfg=self.view_settings
         figures=(cfg.drc_waived_refs,cfg.drc_retained_refs) if self.reconstruction_toggle.isChecked() else ((),())
-        stamp=(id(entries),cfg.drc_checks,cfg.drc_visible,id(self.ignored_drc),auto,figures)
+        stamp=(id(entries),cfg.drc_checks,cfg.drc_visible,id(self.ignored_drc),auto,figures,id(evidence))
         if stamp==self._issue_table_stamp:return
         from .drc_policy import visible
         self._drc_cleared_figures=frozenset()
@@ -3240,6 +3236,10 @@ class MainWindow(W.QMainWindow):
                 display.append(dict(row,ignored=flag,figure_policy=decision) if decision is not None else dict(row,ignored=True) if flag else row)
             self._drc_cleared_figures=cleared_sources(self.current_frame,entries,flags)
             entries=display
+        if evidence and evidence.get('physical_event_probabilities') is not None:
+            from .drc_waivers import event_id
+            probabilities=evidence['physical_event_probabilities'];unseen=evidence.get('no_observed_event')
+            entries=[dict(row,physical_probability=probabilities.get(event_id(row),unseen)) for row in entries]
         self._issue_table_stamp=stamp;self.display_issues=[q for q in entries if visible(self.view_settings,q)]
         self.show_issue_page(self.issue_page)
     def show_issue_page(self,page):
@@ -3255,6 +3255,8 @@ class MainWindow(W.QMainWindow):
                 if row.get('ignored'):
                     item.setBackground(QtGui.QColor('#e4f4e8'));item.setToolTip('已忽略，仍保留原始检查和位置。')
                 else:item.setToolTip('当前姿态实际铜的DRC；显隐不影响检查。')
+                if prob:=row.get('physical_probability'):
+                    item.setToolTip(item.toolTip()+f"\n本规则与来源位置失效概率：{prob['estimate']:.4g}。95%区间：{prob['lower']:.4g}–{prob['upper']:.4g}。")
                 self.issue_table.setItem(i,j,item)
         self.issue_table.setVerticalHeaderLabels([str(start+i+1) for i in range(len(self.filtered_issues))]);self.issue_table.blockSignals(False)
         self.issue_summary.setText(f'第 {self.issue_page+1}/{pages} 页');self.issue_prev.setEnabled(self.issue_page>0);self.issue_next.setEnabled(self.issue_page+1<pages)
@@ -3305,7 +3307,7 @@ class MainWindow(W.QMainWindow):
             self.reconstruction_pending=False;self._reconstruction_apply_once=False
             self._initial_extreme_page=0;self.issue_page=0
             self.layer_drag.end_drag();self.layer_table.setRowCount(0)
-            self._layer_keys=[];self.role_boxes={};self.visible_boxes={};self.selectable_boxes={};self.compensation_boxes={}
+            self._layer_keys=[];self.role_boxes={};self.visible_boxes={};self.selectable_boxes={};self.export_boxes={};self.compensation_boxes={}
             self.gds_label.clear();self.gds_label.setToolTip('');self.top.clear()
             parameters=Parameters()
             for key,field in self.fields.items():field.setValue(getattr(parameters,key))
@@ -3367,7 +3369,7 @@ class MainWindow(W.QMainWindow):
         return dict(schema_version=5,app_version=__version__,rulers=self.rulers.rows,sha256=self.data.sha256,top_cell=self.data.top_name,
                     dxf_source=self.dxf_source,dxf_layer_names=self.dxf_layer_names,dxf_outlines=list(self.dxf_outlines),drawing_import_options=self.drawing_import_options,
                     roles=self.roles(),parameters=asdict(self.params()),settings=asdict(settings),node_edits=list(self.data.node_edits),
-                    network_names=self.network_editor.names,
+                    network_names=self.network_editor.names,layer_exports={k:b.isChecked() for k,b in self.export_boxes.items()},
                     deleted_shapes=list(self._effective_deleted_shapes()),
                     geometry_indexing=getattr(self.data,'geometry_indexing','legacy'),legacy_node_edits=list(getattr(self.data,'legacy_node_edits',[])),
                     layout_output=__import__('die_shift_studio.layout_export',fromlist=['configuration']).configuration(self),

@@ -37,6 +37,9 @@ class NetworkEditor:
         keys=self.catalogue.keys
         self.by_key={key:n for n,key in keys.items()}
         self.default_names=dict(self.catalogue.names)
+        ambiguous,conflicting=getattr(self.catalogue,'label_warnings',(0,0))
+        if ambiguous or conflicting:
+            self.w.log_bus.emit(f'网络标签存在歧义：{ambiguous} 个落在多个网络，{conflicting} 个网络有多个名称。歧义网络保留自动命名。','WARNING')
         self.populate()
 
     def valid(self):
@@ -116,7 +119,9 @@ class NetworkEditor:
         if not value or len(value)>120 or any(value.casefold()==self.name(other).casefold() for other in self.by_key if other!=key):
             self.w.error('网络名须为 1–120 个字符且不可重复');return
         self.names[key]=value
-        self.populate()
+        index=self.combo.findData(key)
+        if index>=0:self.combo.setItemText(index,value)
+        else:self.populate()
 
     def edit_rules(self,key):
         if not self.valid():return

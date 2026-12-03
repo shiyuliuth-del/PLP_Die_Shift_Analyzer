@@ -136,7 +136,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
                 items.append(dict(layer=layers[0],layers=layers,geometry=bad,kind='异网短接 / 线距不足',
                                   nets=(a['key'][1],b['key'][1]),refs=a['refs']+b['refs'],required_um=space,_measurement_pair=(a['geometry'],b['geometry']),dependencies=deps,owner=deps[0] if len(deps)==1 else -1))
     # Reconstruction cuts: curved boundary seams and short bridges between two seams.
-    if pieces and enabled(settings,'cut') and not electrical:
+    if pieces and enabled(settings,'cut'):
         from .drc_cuts import items as cut_items
         items.extend(cut_items(m,states,pieces,settings,dbu,wanted))
     if not hasattr(checker,'enclosures'):

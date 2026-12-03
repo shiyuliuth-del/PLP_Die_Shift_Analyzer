@@ -15,11 +15,12 @@ def export(window):
     from .space_map import space_maps
     data,roles,case=window.data,window.roles(),window.case
     record=case['connections']
+    selected=window.export_layers()
     fixed=sorted({target for layer,role in roles.items() if role=='运动过孔'
                   for index in range(len(data.layers.get(layer,())))
-                  for target,_ in record.fixed_interfaces(layer,index)})
+                  for target,_ in record.fixed_interfaces(layer,index) if target in selected})
     if not fixed:
-        window.error('当前图纸没有连接运动过孔的固定 RDL')
+        window.error('没有勾选导出且连接运动过孔的固定 RDL')
         return
     saved=window.apd_options
     source_path,_=W.QFileDialog.getOpenFileName(window,'选择 APD 23.1 规则模板',

@@ -16,7 +16,6 @@ import numpy as np
 import shapely
 from .dxf_export import PairWriter,_handles,_verify,outline_entity,polygon_entities,write_polygon
 from . import dxf_document as doc
-from .layer_roles import EXPORT_ONLY
 from .region_contract import (EXPORT_ROLES, PUBLIC_KIND, REFERENCE_LAYERS,
                               overlapping_edges, verify_written_contours)
 
@@ -342,7 +341,7 @@ def contours(snapshot,reconstruction,roles,options,progress=lambda *_:None,*,com
     return [(q.layer,xy) for q in groups for xy in q.paths],inputs,merged
 
 
-def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,settings=None,compensation=None,dbu=.001,edit_metadata=None):
+def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,settings=None,compensation=None,dbu=.001,edit_metadata=None,include_other=False):
     from .dxf_settings import DxfSettings
     options=settings or DxfSettings();path=Path(path)
     groups,shared,inputs,merged=_prepare(snapshot,reconstruction,roles,options,progress,compensation,dbu)
@@ -351,7 +350,11 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
     if getattr(options,'straighten_vertices',False) and tolerance>0.:
         from .dxf_straighten import straighten_groups
         groups,straightened=straighten_groups(groups,tolerance)
-    extra_layers={k:v for k,v in snapshot.layers.items() if roles.get(k)==EXPORT_ONLY}
+    from .layer_roles import EXPORT_ONLY
+    extra_layers={k:v for k,v in snapshot.layers.items()
+                  if roles.get(k)==EXPORT_ONLY or (include_other and roles.get(k) not in EXPORT_ROLES)}
+    from .dxf_export import text_entities,write_text
+    labels=list(text_entities(snapshot,options))
     extra=[]
     if extra_layers:
         from .output_compensation import compensate_snapshot
@@ -363,7 +366,7 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
         straightened+=extra_stats.get('straightened',0)
         extra=list(polygon_entities(prepared))
         inputs+=source_count;merged+=merged_count
-    if not groups and not extra:raise ValueError('当前没有可导出的有效轮廓')
+    if not groups and not extra and not labels:raise ValueError('当前没有可导出的有效轮廓')
     blocks=[];references=[];names=set();lo=np.array([np.inf,np.inf]);hi=-lo
     count=0
     for i,(layer,paths,closed) in enumerate(groups):
@@ -378,8 +381,11 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
         bounds=polygon.bounds
         lo=np.minimum(lo,bounds[:2]);hi=np.maximum(hi,bounds[2:])
     standard_entities=Counter((layer,'LWPOLYLINE' if outline_entity(rings,options) else 'HATCH') for layer,_,rings in extra)
+    for layer,_,x,y,*_ in labels:
+        names.add(layer);lo=np.minimum(lo,(x,y));hi=np.maximum(hi,(x,y))
+        standard_entities[layer,'TEXT']+=1
     extent=np.r_[lo,hi];layers=[dict(encoded_name=n,color=7) for n in sorted(names|{'0'})]
-    handles,entities=_handles(layers,len(references)+len(extra),blocks)
+    handles,entities=_handles(layers,len(references)+len(extra)+len(labels),blocks)
     fd,temp=tempfile.mkstemp(prefix='.die-shift-regions-',suffix='.dxf',dir=path.parent)
     try:
         with os.fdopen(fd,'w',encoding='ascii',newline='') as stream:
@@ -396,13 +402,15 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
             for (layer,poly,rings),handle in zip(extra,entities[len(references):]):
                 cancel_check()
                 write_polygon(w,layer,poly,rings,handle,handles['block_record_model'],options)
+            for label,handle in zip(labels,entities[len(references)+len(extra):]):
+                write_text(w,label,handle,handles['block_record_model'])
             for i,block in enumerate(blocks):
                 cancel_check()
                 doc._write_insert(w,block,handles['block_record_model'])
                 if progress and i%128==0:progress(65+round(25*i/len(blocks)),'写出按源图形和图层分组的CAD块')
             w.add(0,'ENDSEC');doc._write_objects(w,handles);stream.flush();os.fsync(stream.fileno())
         count+=len(extra)
-        _verify(temp,count,extent)
+        _verify(temp,count+len(labels),extent)
         if progress:progress(92,'回读核对CAD块、闭合与重复轮廓')
         topology=verify_written_contours(temp,expected_blocks=blocks,expected_references=references,shared_layers=shared,
                                         allow_closed_blocks=bool(getattr(options,'region_auto_join',False)),expected_standard=standard_entities)

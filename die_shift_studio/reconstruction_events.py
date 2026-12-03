@@ -49,9 +49,12 @@ def associate(pieces,violations,tol):
     for row in violations:
         if row.get('phase')=='original' and row['kind']=='最小内角不足':continue
         net=row.get('net')
-        if not net:unscoped.append(row)
-        else:
+        layer=row.get('layer')
+        if isinstance(net,(int,np.integer)) and layer:
+            by_net[layer.split('/')[0],net].append(row)
+        elif net is not None and isinstance(net,tuple) and net:
             for key in ((net,) if isinstance(net[0],str) else set(net)):by_net[key].append(row)
+        else:unscoped.append(row)
     trees=None
     if len(unscoped)>=32 and len(pieces)>=32:
         groups=tuple(tuple(row for row in unscoped if (row.get('phase')=='original')==original) for original in (False,True))

@@ -91,6 +91,8 @@ def partition(plan,polygon,span=None):
         return min(edges,key=lambda g:(g.distance(plan.route.interpolate(s)),-g.length)) if edges else shapely.LineString()
     near=seam(c,a) if not c.is_empty else shapely.LineString()
     far=seam(d,b) if not d.is_empty else shapely.LineString()
+    if not getattr(plan,'allow_via_crossing',False) and (plan.intersects_via(near) or plan.intersects_via(far)):
+        return None
     def blade_angle(edge,s):
         if edge.is_empty or edge.geom_type!='LineString':return 0.
         u=np.asarray(edge.coords[-1])-edge.coords[0];v=plan.tangent(s);normal=np.array([-v[1],v[0]])

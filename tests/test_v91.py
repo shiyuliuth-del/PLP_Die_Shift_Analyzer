@@ -9,8 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class V91Tests(unittest.TestCase):
-    def test_version_is_v91(self):
-        self.assertEqual(__version__, 'V91')
+    def test_version_is_v91_or_newer(self):
+        self.assertGreaterEqual(int(__version__[1:]),91)
 
     def test_cli_entry_honours_debug_licence_bypass(self):
         source = (ROOT / 'die_shift_studio' / '__main__.py').read_text(encoding='utf-8')

@@ -1,5 +1,5 @@
 """Native current-pose GDS/OAS export, separate from nominal ABC DXF."""
-from dataclasses import dataclass,asdict,replace
+from dataclasses import dataclass,asdict
 from pathlib import Path
 import math,os,tempfile
 import numpy as np
@@ -26,9 +26,6 @@ def build_controls(w,layout):
     w.layout_output_button=W.QPushButton('输出GDS/OAS');layout.addWidget(w.layout_output_button)
     _,_,form=w.collapsible(layout,'GDS/OAS输出参数',w.setting_sections)
     fields={};w.layout_output_fields=fields;w.layout_output_directory=''
-    box=W.QComboBox()
-    for title,value in [('全部已导入图层','all'),('当前显示图层','visible'),('参与分析图层','participating')]:box.addItem(title,value)
-    fields['layer_scope']=box;form.addRow('导出图层',box)
     box=W.QCheckBox('Merge 导出层图案');fields['merge_layers']=box;form.addRow(box)
     box=W.QDoubleSpinBox();box.setDecimals(6);box.setRange(0,1000);box.setSpecialValueText('沿用输入格点');box.setKeyboardTracking(False);fields['dbu_um']=box;form.addRow('输出格点 / μm',box)
     box=W.QSpinBox();box.setRange(4,8190);box.setKeyboardTracking(False);fields['max_points']=box;form.addRow('GDS最大节点',box)
@@ -70,7 +67,7 @@ def write(snapshot,destination,dbu,options=None,issues=(),die_count=0,progress=l
         from .oas_stream import Store
         store=Store(path.parent,dbu,error_layer=error_layer)
         try:
-            store.add('CurrentPreview',layers,(0.,0.),(0.,0.),errors=list(issues) if issues else None,die_count=die_count)
+            store.add('CurrentPreview',layers,(0.,0.),(0.,0.),errors=list(issues) if issues else None,die_count=die_count,labels=snapshot.labels)
             if progress:progress(70,'写入当前姿态OAS')
             result=store.write(path,progress)
         finally:store.close()
@@ -92,6 +89,8 @@ def write(snapshot,destination,dbu,options=None,issues=(),die_count=0,progress=l
                 if len(xy)<3 or not area:dropped+=1;continue
                 cell.add(gdstk.Polygon(xy*dbu,layer=layer,datatype=datatype))
     for key,blobs in layers.items():add(top,key,blobs)
+    from .export_labels import add_layout_labels
+    add_layout_labels(top,snapshot.labels)
     if issues:
         cell=lib.new_cell('ERROR');top.add(gdstk.Reference(cell))
         for blobs in rectangles(list(issues),die_count,dbu).values():add(cell,f'{error_layer[0]}/{error_layer[1]}',blobs)
@@ -112,7 +111,9 @@ def export_layout(w):
     if w.data is None:w.error('请先打开GDS/OAS');return
     if w.worker or w.preview_workers or w.preview_pending or w.cut_drag.state or getattr(w,'reconstruction_pending',False) or getattr(w,'pending_layout_ops',None):w.error('请先完成当前预演及待应用的重构修改');return
     native=getattr(getattr(w,'native_tools',None),'available',None) is not False
-    compensation=w.output_compensation()
+    selected=w.export_layers()
+    if not selected:w.error('请在层叠表勾选至少一个导出图层');return
+    compensation={k:v for k,v in w.output_compensation().items() if k in selected}
     if not native and compensation:
         w.error('带轮廓补偿的输出需要 KLayout，请在设置中配置安装位置。');return
     options=OutputOptions.from_dict(configuration(w));root=Path(options.directory) if options.directory else Path(getattr(w,'dxf_source','') or w.data.path).parent
@@ -125,8 +126,6 @@ def export_layout(w):
     if path==Path(w.data.path).resolve():w.error('不能覆盖当前源图纸，请使用新文件名');return
     w.layout_output_directory=str(path.parent);w.stop_animation()
     data=w.data;cache=w.geometry_cache;frame=w.current_frame;roles=w.roles();settings=w.view_settings;p=w.params();case=w.case
-    from .layer_roles import NON_PARTICIPATING
-    selected=set(data.layers) if options.layer_scope=='all' else {k for k,v in w.visible_boxes.items() if v.isChecked()} if options.layer_scope=='visible' else {k for k,v in roles.items() if v not in NON_PARTICIPATING}
     show_drc=native and w.show_issues.isChecked();reconstruction=native and w.reconstruction_toggle.isChecked();motions=w.motions()
     def work(progress):
         from .fast_preview import GeometryCache
@@ -145,8 +144,7 @@ def export_layout(w):
             from .drc_policy import visible
             current['drc']=[q for q in current['drc'] if visible(settings,q)]
             issues=catalogue(current,case,model)
-        frozen=snapshot(data,gc,current,reconstruction=reconstruction,progress=progress_slice(progress,35,.2))
-        frozen=replace(frozen,layers={k:v for k,v in frozen.layers.items() if k in selected})
+        frozen=snapshot(data,gc,current,reconstruction=reconstruction,selected=selected,progress=progress_slice(progress,35,.2))
         from .output_compensation import compensate_snapshot
         frozen=compensate_snapshot(frozen,compensation,data.dbu_um)
         if not frozen.layers:raise ValueError('导出范围没有图形层')

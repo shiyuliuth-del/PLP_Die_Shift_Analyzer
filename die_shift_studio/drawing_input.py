@@ -11,10 +11,11 @@ UNITS = {1:25400.,2:304800.,4:1000.,5:10000.,6:1e6,8:.0254,9:25.4,
 
 def options_dialog(window,path):
     from ezdxf.lldxf.validator import dxf_info
+    from ezdxf.lldxf.const import DXFError
     try:
         with open(path,encoding='latin1',errors='replace') as stream:
             scale=UNITS.get(dxf_info(stream).insert_units,1.)
-    except (OSError,ValueError,AttributeError):
+    except (OSError,ValueError,AttributeError,DXFError):
         scale=1.
     dialog=W.QDialog(window);dialog.setWindowTitle('DXF 导入参数 · KLayout')
     form=W.QFormLayout(dialog)
@@ -55,19 +56,37 @@ def open_dxf(window,path):
         output=folder/(source.stem+'.oas')
         try:
             progress(10,'KLayout 正在将 DXF 转换为 OAS')
-            names=backend().execute(dict(op='dxf_to_oas',path=str(source),output=str(output),options=options))
+            request=dict(op='dxf_to_oas',path=str(source),output=str(output),options=options)
+            recovered=False
+            try:
+                names=backend().execute(request)
+            except RuntimeError as original:
+                # A native parse error may be repairable as DXF structure.
+                # Retry from a temporary copy and never rewrite the user's drawing.
+                from ezdxf import recover
+                from ezdxf.lldxf.const import DXFError
+                try:
+                    drawing,audit=recover.readfile(source)
+                    if audit.has_errors:raise original
+                    repaired=folder/'recovered.dxf'
+                    drawing.saveas(repaired)
+                    names=backend().execute(dict(request,path=str(repaired)))
+                    recovered=True
+                except (DXFError,OSError,ValueError):
+                    raise original from None
             cancel_check()
-            return output,names
+            return output,names,recovered
         except BaseException:
             shutil.rmtree(folder,ignore_errors=True);raise
     def opened(result):
-        output,names=result
+        output,names,recovered=result
         if window._closing:
             shutil.rmtree(output.parent,ignore_errors=True);return
         if window.worker is not None:
             from .qt_compat import QtCore
             QtCore.QTimer.singleShot(20,lambda:opened(result));return
         window._drawing_temp_dirs.append(output.parent)
+        if recovered:window.log_bus.emit('已从临时修复副本读取 DXF。','WARNING')
         from .layer_roles import ROLES
         from .recognition import TAGS
         outline={'PKG_REF':'封装边框','RKG_REF':'封装边框','DIE_REF':'芯片边框'}

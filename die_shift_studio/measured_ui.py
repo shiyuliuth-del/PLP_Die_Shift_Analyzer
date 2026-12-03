@@ -248,7 +248,7 @@ class MeasuredOutput(QtCore.QObject):
                 self.transition=t;self.fail_transition('工程未能打开');return
             try:
                 data,roles,motions,p,settings,cache=w.data,w.roles(),w.motions(),w.params(),w.view_settings,w.geometry_cache
-                compensation=w.output_compensation()
+                compensation=w.output_compensation();selected=w.export_layers()
                 existing_case=w.case
             except Exception as exc:
                 self.transition=t;self.fail_transition(str(exc));return
@@ -257,7 +257,7 @@ class MeasuredOutput(QtCore.QObject):
                 from .fast_preview import GeometryCache
                 actual_cache=cache or GeometryCache(data)
                 case=existing_case or build_case(data,roles,layer_order=t['order'])
-                session=Session(data,case,roles,motions,p,settings,actual_cache,compensation=compensation)
+                session=Session(data,case,roles,motions,p,settings,actual_cache,compensation=compensation,export_layers=selected)
                 try:
                     session.prepare_output()
                     if t.get('plan'):session.prepare()
@@ -456,7 +456,7 @@ class MeasuredOutput(QtCore.QObject):
                 origin=session.case['board'].bounds[:2]
                 if use_nominal:
                     receipt=commit(store,lambda:store.add_nominal(
-                        name,position,origin,lambda:session.nominal_snapshot().layers))
+                        name,position,origin,lambda:session.nominal_snapshot().layers,labels=session.labels))
                     self.check_batch_memory(batch)
                     return dict(receipt,use_nominal=True,fixed_rdl_drc_checked=False,drc_passed=None,
                                 position_um=position.tolist(),output_policy=batch['output_policy'])
@@ -483,7 +483,7 @@ class MeasuredOutput(QtCore.QObject):
                 if details['connection_failure_count'] and not (batch['output_policy']=='omit_failed_regions' and details.get('partial_output') and details.get('omitted_region_count',0)>0):raise ValueError('存在未处理的连接失败，拒绝输出')
                 cancel_check()
                 packet=store.prepare(name,layers,position,origin,
-                                     errors=details['drc_issues'],die_count=len(session.case['dies']),
+                                     errors=details['drc_issues'],die_count=len(session.case['dies']),labels=session.labels,
                                      failure_outline=session.case['board'].wkb if details.get('connection_failure_count',0)>0 else None)
                 cancel_check()
                 return dict(commit(store,lambda:store.commit(packet)),**details)

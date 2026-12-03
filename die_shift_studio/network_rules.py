@@ -64,7 +64,38 @@ class Catalogue:
     @cached_property
     def names(self):
         order=sorted(self.groups,key=lambda net:self.groups[net][0])
-        return {self.keys[net]:f'NET-{i:04d}' for i,net in enumerate(order,1)}
+        labels=self.label_names
+        reserved={name.casefold() for name in labels.values()}
+        result={}
+        number=1
+        for net in order:
+            name=labels.get(net)
+            if name is None:
+                while f'net-{number:04d}' in reserved:number+=1
+                name=f'NET-{number:04d}';number+=1
+            result[self.keys[net]]=name
+        return result
+
+    @cached_property
+    def label_names(self):
+        import shapely
+        from .layer_roles import NETWORK_INFO
+        con=self.connections
+        labels=[(layer,row) for layer,rows in getattr(con.data,'labels',{}).items()
+                if con.roles.get(layer)==NETWORK_INFO for row in rows if row[0].strip()]
+        if not labels or not con.nodes:return {}
+        tree=shapely.STRtree([q[2] for q in con.nodes])
+        candidates=defaultdict(set);ambiguous=0
+        for layer,(text,x,y,*_) in labels:
+            indices=tree.query(shapely.Point(x,y),predicate='intersects')
+            plane=layer.split('/')[0]
+            same=[i for i in indices if con.nodes[i][0].split('/')[0]==plane]
+            nets={self.by_ref[con.nodes[i][:2]] for i in (same if same else indices)}
+            if len(nets)==1:
+                candidates[nets.pop()].add(text.strip())
+            elif nets:ambiguous+=1
+        self.label_warnings=(ambiguous,sum(len(names)>1 for names in candidates.values()))
+        return {net:next(iter(names)) for net,names in candidates.items() if len(names)==1}
 
     def snapshot(self):
         """JSON-safe memberships for saved assessments, including singleton nets."""

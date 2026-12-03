@@ -4,7 +4,7 @@ import copy,math,os,tempfile,threading
 from pathlib import Path
 import numpy as np
 import shapely
-from .layer_roles import EXPORT_ONLY
+from .layer_roles import NON_PARTICIPATING
 from .core import Parameters
 from .resources import cancel_check,resource_profile,progress_slice
 
@@ -55,18 +55,20 @@ def pose_parameters(case,parameters,rows):
 
 
 class Session:
-    def __init__(self,data,case,roles,motions,parameters,settings,cache,plan_pool=None,compensation=None,compensated_sources=None):
+    def __init__(self,data,case,roles,motions,parameters,settings,cache,plan_pool=None,compensation=None,compensated_sources=None,export_layers=None):
         self.data=data;self.case=case;self.roles=dict(roles);self.motions=dict(motions);self.p=pose_parameters(case,parameters,[dict(die=i+1,dx_um=0.,dy_um=0.,angle_deg=0.) for i in range(len(case['dies']))])[1]
         from .pivots import rotation_centers
         centers=rotation_centers(case,self.p)
         self.p=replace(self.p,die_pivots=[['custom',*(c-np.asarray(d.centroid.coords[0]))] for c,d in zip(centers,case['dies'])])
         self.settings=copy.deepcopy(settings);self.cache=cache;self.plan_pool=plan_pool or {}
         from .output_compensation import normalize
-        self.compensation=normalize(compensation)
+        self.export_layers=frozenset(data.layers if export_layers is None else export_layers).intersection(data.layers)
+        self.labels={k:v for k,v in getattr(data,'labels',{}).items() if k in self.export_layers}
+        self.compensation=normalize({k:v for k,v in (compensation or {}).items() if k in self.export_layers})
         self._compensated_sources=compensated_sources
         from .session_cache import logical_fingerprint
         from . import __version__
-        self.identity=logical_fingerprint((__version__,data.geometry_id,data.top_name,self.roles,list(cache.layers),self.motions,asdict(self.p),asdict(self.settings),self.compensation))
+        self.identity=logical_fingerprint((__version__,data.geometry_id,data.top_name,self.roles,list(cache.layers),self.motions,asdict(self.p),asdict(self.settings),self.compensation,sorted(self.export_layers)))
         self.lock=threading.Lock();self.plan_lock=threading.Lock();self.local=threading.local();self.instances=[]
         from .session_cache import EphemeralCache
         self.geometry_pool=EphemeralCache(budget=64*1024**2,max_entries=4096)
@@ -115,6 +117,7 @@ class Session:
             cached={}
             compensated=self.prepare_output()
             for key,values in self.data.layers.items():
+                if key not in self.export_layers:continue
                 geoms=compensated.get(key,self.cache.layers[key]['geometry'])
                 blobs=[]
                 for i in range(len(values)):
@@ -126,7 +129,7 @@ class Session:
                     if not clean.is_valid or not np.isfinite(shapely.get_coordinates(clean)).all():
                         raise ValueError('重构结果无效，拒绝输出')
                     blobs.append(clean.wkb)
-                cached[key]=tuple(b for b in blobs if b is not None) if self.roles.get(key)==EXPORT_ONLY else tuple(blobs)
+                cached[key]=tuple(b for b in blobs if b is not None) if self.roles.get(key,'不参与') in NON_PARTICIPATING else tuple(blobs)
             self._nominal_wkb=cached
             return cached
     def prepare_output(self):
@@ -151,7 +154,8 @@ class Session:
         nominal_wkbs=self._nominal_wkbs()
         layers={}
         for key,values in self.data.layers.items():
-            if self.roles.get(key)==EXPORT_ONLY:
+            if key not in self.export_layers:continue
+            if self.roles.get(key,'不参与') in NON_PARTICIPATING:
                 layers[key]=nominal_wkbs[key]
                 continue
             current=frame.get('layers',{}).get(key,{}).get('polygons',values) if frame else values
@@ -200,7 +204,7 @@ class Session:
                     out_blobs.append(clean.wkb)
             layers[key]=tuple(out_blobs)
         return Snapshot(layers,self.data.top_name,None if frame is None else np.array(frame['states'],copy=True),
-                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um)
+                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels)
     def _zero_die_index(self,r):
         if self._ref_owners is not None:return self._ref_owners,self._always_active_refs
         with self.lock:
@@ -294,7 +298,7 @@ class Session:
         from .measured_issues import catalogue
         from .reconstruction_diagnostic import markers
         if not hasattr(r,'display_drc'):r.display_drc=GlobalDRC(model,p)
-        frame['drc']=r.display_drc.frame(states,result['replacements'],checks,progress_slice(progress,70,.15),electrical=True)
+        frame['drc']=r.display_drc.frame(states,result['replacements'],checks,progress_slice(progress,70,.15),electrical=True,pieces=result.get('pieces',()))
         if skip_drc:
             from .drc_policy import category
             frame['drc']=[dict(q,serious=True) if category(q['kind'])=='keepout' else q for q in frame['drc']]
@@ -303,7 +307,8 @@ class Session:
         if original_failures and output_policy=='omit_failed_regions':
             from .partial_output import omit
             frame,omissions=omit(model,frame)
-            after=r.display_drc.frame(states,frame['reconstruction']['replacements'],checks,progress_slice(progress,85,.1),electrical=True)
+            after=r.display_drc.frame(states,frame['reconstruction']['replacements'],checks,progress_slice(progress,85,.1),electrical=True,
+                                      pieces=frame['reconstruction'].get('pieces',()))
             frame['drc'].extend(dict(q,serious=True) if skip_drc and category(q['kind'])=='keepout' else q for q in after)
             for q in omissions:
                 if q.get('quantization'):frame['drc'].append(dict(layer=q['layer'],layers=(q['layer'],),refs=((q['layer'],q['index']),),kind=q['reason'],geometry=shapely.box(*q['bounds_um']),connection_failure=True))
@@ -325,7 +330,7 @@ class Session:
             r.cache.clear()  # retain bounded, immutable per-source and nominal DRC caches
         elif not self.compensation:
             from .dxf_export import snapshot
-            frozen=snapshot(self.data,self.cache,frame,reconstruction=True,progress=progress_slice(progress,95,.04),allow_partial=bool(frame.get('partial_output_validated')))
+            frozen=snapshot(self.data,self.cache,frame,reconstruction=True,selected=self.export_layers,progress=progress_slice(progress,95,.04),allow_partial=bool(frame.get('partial_output_validated')))
             for blobs in frozen.layers.values():
                 for b in blobs:
                     cancel_check()
@@ -368,10 +373,12 @@ def write_gds(snapshot,destination,dbu):
                     area2=sum(int(a[0])*int(b[1])-int(a[1])*int(b[0]) for a,b in zip(integer,np.roll(integer,-1,axis=0)))
                     if len(integer)<3 or area2==0:discarded+=1;continue
                     top.add(gdstk.Polygon(points,layer=layer,datatype=datatype))
+    from .export_labels import add_layout_labels
+    add_layout_labels(top,snapshot.labels)
     fd,temp=tempfile.mkstemp(prefix='.dsa-measured-',suffix='.gds',dir=path.parent);os.close(fd)
     try:
         lib.write_gds(temp,max_points=8190);check=gdstk.read_gds(temp)
-        if not check.top_level() or not check.top_level()[0].get_polygons():raise ValueError('GDS回读无有效图形')
+        if not check.top_level() or not (check.top_level()[0].get_polygons() or check.top_level()[0].get_labels()):raise ValueError('GDS回读无有效图形')
         cancel_check();os.replace(temp,path)
         return dict(path=str(path),bytes=path.stat().st_size,dbu_um=dbu,discarded_subgrid_fragments=discarded)
     finally:

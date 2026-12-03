@@ -175,7 +175,7 @@ class ReconstructionOverlay:
                         tuple(r for r in cfg.reconstruction_box_starts if (r[0],r[1])==target),
                         cfg.reconstruction_between_motion,
                         cfg.reconstruction_boxes,cfg.reconstruction_angle_boxes,cfg.reconstruction_box_order,cfg.reconstruction_regions,
-                        cfg.reconstruction_style,cfg.reconstruction_boundary_mode,cfg.reconstruction_allow_moving_pad)
+                        cfg.reconstruction_style,cfg.reconstruction_boundary_mode,cfg.reconstruction_allow_moving_pad,cfg.reconstruction_allow_via_crossing)
             reuse_draft=(self.draft_frame is frame and self.draft_data is not None and self._stage_ref_keys.keys()<=rdl_refs)
             base_frame=dict(frame,reconstruction=self.draft_data) if reuse_draft else frame
             prev_sigs=self._stage_ref_keys if reuse_draft else {}
@@ -420,7 +420,7 @@ class ReconstructionOverlay:
         data=self.data() if self.active() else None;bank=self.risk_bank() if self.active() else None
         vis=tuple(k for k,v in w.visible_boxes.items() if v.isChecked());order=tuple(w.ordered_layers())
         nominal=bool((w.current_frame or {}).get('nominal_global'))
-        pose_low,pose_prob,threshold=w.is_low_probability_pose() if hasattr(w,'is_low_probability_pose') else (False,None,None)
+        threshold=w.params().failure_threshold if self.active() else None
         edit=self.dragged_handle() if data else None
         # During the gesture the moving handle is a single animated artist.
         # After release it is painted once in the static collection until the
@@ -438,7 +438,7 @@ class ReconstructionOverlay:
         if getattr(self,'waiver_stamp',None)!=waiver_stamp:
             self.waiver_stamp=waiver_stamp;self._nominal_waiver_cache={}
         viewport=(max(1.,w.ax.bbox.width),max(1.,w.ax.bbox.height),w.ax.figure.dpi)
-        stamp=(id(data),id(bank),vis,w.view_bounds,order,nominal,pose_low,threshold,edit_stamp,repr(w.layer_styles),id(staged_info),allow_pad,tuple(sorted(deleted)) if deleted else (),tuple(sorted(restored)) if restored else (),id(nodes),waiver_stamp,viewport)
+        stamp=(id(data),id(bank),vis,w.view_bounds,order,nominal,threshold,edit_stamp,repr(w.layer_styles),id(staged_info),allow_pad,tuple(sorted(deleted)) if deleted else (),tuple(sorted(restored)) if restored else (),id(nodes),waiver_stamp,viewport)
         if stamp==self.stamp:self.draw_labels();return
         if self.stamp is not None and self.stamp[0]!=id(data) and edit is None:
             if self.hover is not None:self.hover.set_visible(False)
@@ -478,11 +478,9 @@ class ReconstructionOverlay:
                 if waived:status='green'
             if ref in unchecked or (edited and (dragging or not verified)):status='pending'
             is_low=False
-            if status in ('red','yellow'):
-                if not nominal and pose_low:is_low=True
-                elif bank and threshold:
-                    prob=(bank.get('zones',{}).get(zone_key(q)) or {}).get('probability')
-                    if prob and prob.get('certified') and prob.get('upper',1.)<=threshold:is_low=True
+            if status in ('red','yellow') and bank and 0<threshold<1:
+                prob=(bank.get('zones',{}).get(zone_key(q)) or {}).get('probability')
+                is_low=bool(prob and prob.get('upper',1.)<=threshold)
             gactive=active_region(q)
             material=copper.get(ref)
             if material is not None and not gactive.is_empty and not q.get('connection_failed'):
@@ -703,8 +701,8 @@ class ReconstructionOverlay:
                 angles=q.get('boundary_angles',(0.,0.));text+=f"\n边界角度 {math.degrees(angles[0]):.1f}° / {math.degrees(angles[1]):.1f}°"
                 probability=row.get('probability')
                 if probability:
-                    if probability.get('certified'):text+=f"\n失效概率 ≤ {probability['upper']*100:.{places}g}%（保守界限）"
-                    else:text+=f"\n极端代表网格估计≈{probability.get('estimate',0)*100:.{places}g}% · 连续概率待定"
+                    if probability.get('certified'):text+=f"\n失效概率 {probability['estimate']*100:.{places}g}%（确定姿态）"
+                    else:text+=f"\n失效概率 {probability['estimate']*100:.{places}g}% · 95%区间 {probability['lower']*100:.{places}g}%–{probability['upper']*100:.{places}g}%"
                 witness=row.get('witness')
                 if witness and (nominal or not q.get('problem_reasons')):text+='\n代表工况：'+pose_text(bank['grid_key'],witness['index'])
                 else:

@@ -22,6 +22,14 @@ def node_snap(plan, target, radius, strength, cache, angle=0.):
             if abs(scale)<.1:continue
             positions=a+(vertices-plan.xy[segment])@normal/scale
             mask=(positions>=a)&(positions<=b)
+            if hasattr(plan,'via_geometry'):
+                import shapely
+                if 'pad_vertices' not in cache:
+                    vias=plan.via_geometry()
+                    landing=shapely.union_all([*vias,plan.land,
+                            *(g for g in plan.anchors if any(g.intersects(v) for v in vias))]) if vias else None
+                    cache['pad_vertices']=shapely.intersects_xy(landing,vertices[:,0],vertices[:,1])
+                mask &= ~cache['pad_vertices']
             order=np.argsort(positions[mask])
             cache[key]=(positions[mask][order],vertices[mask][order])
         positions,vertices=cache[key]

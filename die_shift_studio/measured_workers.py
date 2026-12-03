@@ -62,7 +62,7 @@ class BatchWorkers:
                 cancel_check()
                 s = self.session
                 inputs = (s.data,s.case,s.roles,s.motions,s.p,s.settings,s.cache,s.plan_pool,
-                          s.compensation,s.prepare_output())
+                          s.compensation,s.prepare_output(),s.export_layers)
                 self.pool = ProcessPoolExecutor(self.count,mp_context=self.context,initializer=_initialize,
                                                 initargs=(inputs,self.stop,self.over_budget))
             return self.pool

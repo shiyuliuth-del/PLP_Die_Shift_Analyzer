@@ -44,6 +44,7 @@ class PlaneRoute(RoutePlan):
         near=shapely.Point(self.route.coords[0]) if a==0 else active.boundary.intersection(c.boundary)
         far=active.boundary.intersection(fixed.boundary)
         if near.is_empty or (a>0 and near.length<=self.tolerance) or far.length<=self.tolerance:return None
+        if not getattr(self,'allow_via_crossing',False) and (self.intersects_via(near) or self.intersects_via(far)):return None
         return dict(A=active,B=fixed,C=c,near=near,far=far,a=a,b=b,angles=tuple(angles))
 
 
@@ -53,6 +54,7 @@ def candidate(base,lines,r):
     for route in lines:
         plan=PlaneRoute(base['layer'],base['index'],base['owner'],base['refs'],base['routing_source'],route,base['land'],tuple(base['anchors']),r.tol,0.)
         plan.pad_trigger=r.settings.reconstruction_pad_trigger_um
+        plan.allow_via_crossing=r.settings.reconstruction_allow_via_crossing
         fixed=tuple(v['poly'] for v in r.stays if v['net']==base['net'] and plan.source.intersects(v['poly']))
         plan.terminal_vias=(tuple(v['poly'] for v in base['mine']),fixed)
         physical=tuple(any(g.buffer(r.rules.for_ref(plan.layer,plan.index).annulus_um).covers(shapely.Point(route.coords[0 if side==0 else -1])) for g in values) for side,values in enumerate(plan.terminal_vias))
