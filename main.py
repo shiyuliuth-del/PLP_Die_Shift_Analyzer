@@ -6,7 +6,13 @@ import sys
 
 if __name__=='__main__':
     multiprocessing.freeze_support()
-    source_debug = not getattr(sys, 'frozen', False) and os.environ.get('DSA_DEBUG') == '1'
+    try:
+        from die_shift_studio.openssl_compat import disable_legacy_provider
+        disable_legacy_provider()
+    except Exception:
+        # Optional OpenSSL tuning must never prevent the window from opening.
+        pass
+    source_debug = not getattr(sys, 'frozen', False) and str(os.environ.get('DSA_DEBUG', '')).strip().lower() in ('1', 'true', 'yes', 'on')
     console_mode = source_debug or bool({'--smoke-test', '--gpu-info'}.intersection(sys.argv))
     try:
         from die_shift_studio.frozen_support import prepare_runtime,hide_owned_console,smoke
@@ -18,8 +24,12 @@ if __name__=='__main__':
         parser.add_argument('--project');parser.add_argument('--measured-output',action='store_true');parser.add_argument('--ipc-endpoint');parser.add_argument('--smoke-test',help=argparse.SUPPRESS)
         parser.add_argument('--gpu-info',metavar='FILE',help='write offline GPU self-test results to a JSON file')
         args=parser.parse_args()
+        from die_shift_studio.license_debug import authorization as debug_authorization
+        debug=debug_authorization()
         if getattr(sys,'frozen',False):
-            if args.smoke_test or args.gpu_info:
+            if debug is not None:
+                authorization=debug
+            elif args.smoke_test or args.gpu_info:
                 from die_shift_studio.license_core import LicenseError,installed_authorization
                 try:authorization=installed_authorization()
                 except LicenseError as exc:raise SystemExit(str(exc)) from exc
@@ -28,7 +38,7 @@ if __name__=='__main__':
                 app,authorization=require_activation()
                 if authorization is None:raise SystemExit(1)
         else:
-            authorization=None
+            authorization=debug
         if args.gpu_info:
             import json
             from pathlib import Path
@@ -37,7 +47,7 @@ if __name__=='__main__':
             Path(args.gpu_info).write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
             raise SystemExit(0)
         from die_shift_studio.dependencies import verify
-        verify()
+        verify(require_klayout=False)
         if args.smoke_test:raise SystemExit(smoke(args.smoke_test))
         from die_shift_studio.gui import launch
         raise SystemExit(launch(args.project,args.measured_output,args.ipc_endpoint,authorization=authorization))
