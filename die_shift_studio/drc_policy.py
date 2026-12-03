@@ -1,8 +1,9 @@
 """Global per-rule calculation and presentation policy (independent switches)."""
-CATEGORIES=(('width','线宽'),('space','线距 / 异网接触'),('enclosure','过孔包围量'),('angle','最小内角'),('board','图形距封装边框'),('die_gap','芯片间机械净距'),('die_edge','芯片距封装边框'),('keepout','禁布区'))
+CATEGORIES=(('width','线宽'),('space','线距 / 异网接触'),('enclosure','过孔包围量'),('angle','最小内角'),('cut','切口位置 / 切口间距'),('board','图形距封装边框'),('die_gap','芯片间机械净距'),('die_edge','芯片距封装边框'),('keepout','禁布区'))
 ALL=tuple(k for k,_ in CATEGORIES)
 def enabled(settings,key):return key in getattr(settings,'drc_checks',ALL)
 def category(kind):
+    if kind.startswith('切口'):return 'cut'
     if '芯片间' in kind:return 'die_gap'
     if '芯片到封装' in kind:return 'die_edge'
     if '包围' in kind:return 'enclosure'
@@ -39,6 +40,16 @@ def build(w,layout):
             b=W.QCheckBox(label);b.setChecked(True);editor.boxes[key]=b;box.addWidget(b);b.toggled.connect(editor.valueChanged)
         form.addRow(title,row)
     show.valueChanged.connect(w.settings_changed);check.valueChanged.connect(w.settings_changed)
+    for key,title,tip in (('drc_cut_edge_um','切口直边最小长度',
+                           '切口两端必须落在足够长的直边上。短于该值时报告“切口位于圆弧或多段线”；设为 0 关闭该项。'),
+                          ('drc_cut_bridge_um','补线区切口最小长度',
+                           '两个切口之间的补线区短于该值时报告“切口间补线区过短”；设为 0 关闭该项。')):
+        spin=W.QDoubleSpinBox();spin.setDecimals(3);spin.setRange(0.,10000.)
+        spin.setSingleStep(.5);spin.setSuffix(' μm');spin.setKeyboardTracking(False)
+        spin.setToolTip(tip)
+        spin.setValue(float(getattr(w.view_settings,key,20. if key=='drc_cut_edge_um' else 40.)))
+        form.addRow(title,spin);w.setting_fields[key]=spin
+        spin.valueChanged.connect(w.settings_changed)
     return form
 
 

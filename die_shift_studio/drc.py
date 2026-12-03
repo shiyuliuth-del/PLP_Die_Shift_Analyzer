@@ -67,6 +67,6 @@ class GlobalDRC:
             self.cache[key]=out
             while len(self.cache)>self.capacity:self.cache.popitem(last=False)
         return out
-    def frame(self,states,replacements=None,settings=None,progress=None,owners=None,scopes=None,*,electrical=False):
+    def frame(self,states,replacements=None,settings=None,progress=None,owners=None,scopes=None,*,electrical=False,pieces=()):
         from .current_drc import frame
-        return frame(self,states,replacements,settings,progress,owners,scopes,electrical=electrical)
+        return frame(self,states,replacements,settings,progress,owners,scopes,electrical=electrical,pieces=pieces)

@@ -1,8 +1,11 @@
 """Flattened top-cell export copy, per-layer union and optional CAD representation."""
 import shapely
 
-def prepare(snapshot,options,progress):
-    layers=[];source_count=0;merged_count=0
+def prepare(snapshot,options,progress,stats=None):
+    layers=[];source_count=0;merged_count=0;straightened=0
+    from .dxf_straighten import node_count,straighten_polygon
+    tolerance=float(getattr(options,'straighten_tolerance_deg',0.) or 0.)
+    straighten=bool(getattr(options,'straighten_vertices',False)) and tolerance>0.
     keys=sorted(snapshot.layers,key=lambda key:tuple(map(int,key.split('/'))))
     for j,key in enumerate(keys):
         polygons=[]
@@ -26,9 +29,13 @@ def prepare(snapshot,options,progress):
         for polygon in polygons:
             if options.scale!=1:
                 polygon=shapely.transform(polygon,lambda xy:xy*options.scale)
+            if straighten:
+                before=node_count(polygon);polygon=straighten_polygon(polygon,tolerance)
+                straightened+=max(0,before-node_count(polygon))
             if options.separate_holes:
                 layers.append((name,shapely.Polygon(polygon.exterior)))
                 layers.extend((name+'_holes',shapely.Polygon(ring)) for ring in polygon.interiors)
             else:layers.append((name,polygon))
         if progress:progress(round(12*(j+1)/max(1,len(keys))),f'准备展开图层 {key}')
+    if stats is not None:stats['straightened']=straightened
     return layers,source_count,merged_count

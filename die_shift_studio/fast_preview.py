@@ -174,7 +174,7 @@ class PreviewEngine:
         self.bound.acceleration=self.contact.bound.acceleration=settings.acceleration
         self.deformer=None;self.deformation_key=(False,'retired-v38')
     def configure_drc(self,enabled,settings):
-        key=(bool(enabled),settings.drc_min_angle_deg,settings.drc_tolerance_um,settings.drc_checks)
+        key=(bool(enabled),*settings.drc_key())
         if enabled and not hasattr(self,'global_drc'):
             from .drc import GlobalDRC
             self.global_drc=GlobalDRC(self.contact,self.p)
@@ -276,7 +276,8 @@ class PreviewEngine:
                 check['failures']=list(mechanical['failures'])+[dict(kind=q['kind'],point=q['point']) for q in current['issues'] if q['scheme']==scheme]
                 check['problem_percent']=100 if check['failures'] else 0
         if getattr(self,'drc_enabled',False):
-            frame['drc']=self.global_drc.frame(states,frame.get('reconstruction',{}).get('replacements'),settings=self.drc_settings,progress=progress)
+            frame['drc']=self.global_drc.frame(states,frame.get('reconstruction',{}).get('replacements'),settings=self.drc_settings,progress=progress,
+                                              pieces=frame.get('reconstruction',{}).get('pieces',()))
             from .current_drc import locations
             from .reconstruction_diagnostic import markers
             frame['drc'].extend(markers(frame.get('reconstruction',{}),self.cache.data.dbu_um) if hasattr(self,'cache') else markers(frame.get('reconstruction',{}),self.bound.cache.data.dbu_um))

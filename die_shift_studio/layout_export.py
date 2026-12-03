@@ -140,7 +140,8 @@ def export_layout(w):
             model=ContactModel(data,case,roles,case['connections'],gc,motions,p)
             current=dict(frame or dict(states=np.zeros((len(case['dies']),3))))
             replacements=current.get('reconstruction',{}).get('replacements',{}) if reconstruction else {}
-            current['drc']=GlobalDRC(model,p).frame(current['states'],replacements,settings,progress_slice(progress,0,.35))
+            pieces=current.get('reconstruction',{}).get('pieces',()) if reconstruction else ()
+            current['drc']=GlobalDRC(model,p).frame(current['states'],replacements,settings,progress_slice(progress,0,.35),pieces=pieces)
             from .drc_policy import visible
             current['drc']=[q for q in current['drc'] if visible(settings,q)]
             issues=catalogue(current,case,model)

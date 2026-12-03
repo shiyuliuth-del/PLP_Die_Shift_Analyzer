@@ -157,7 +157,7 @@ class V73Tests(unittest.TestCase):
             layout = replace(layout, layers={layer: tuple(srcs[i].wkb for _, i in (seam, fork))})
             with TemporaryDirectory() as tmp:
                 target = Path(tmp)/'sh22-regions.dxf'
-                result = write_regions(layout, export_frame, roles, target, settings=DxfSettings())
+                result = write_regions(layout, export_frame, roles, target, settings=DxfSettings(straighten_vertices=False))
                 self.assertTrue(result['topology']['L2_D0']['closed'])
                 contours = read(target)[layer]
                 union = shapely.union_all([line for lines in contours.values() for line in lines])

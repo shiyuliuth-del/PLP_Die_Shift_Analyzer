@@ -32,6 +32,9 @@ class FixedRules:
         self.width=maximum(p,'line_width_um')-cfg.drc_tolerance_um
         self.space=maximum(p,'line_space_um')-cfg.drc_tolerance_um
         self.parameters=p
+        # 关闭“补线区按尺寸DRC修整”时，线宽/线距/内角不再参与补线形状的取舍；
+        # 短路、包围量、封装边缘和禁布区仍是硬约束，DRC 报告照常执行。
+        self.adjust=bool(getattr(cfg,'reconstruction_drc_trim',True))
         self.dbu=max(model.data.dbu_um,1e-6);self.nets={};self.refnet={};self.vias=defaultdict(list)
         for node in model.nodes:
             layer=node['key']
@@ -63,7 +66,7 @@ class FixedRules:
         self.keepout=forbidden(model)
         self.contexts={};self.hard_memo={};self._nominal_rows=None;self._nominal_lock=threading.Lock()
         from .session_cache import logical_fingerprint
-        self.identity=logical_fingerprint((model.data.geometry_id,model.roles,model.connections.order,self.width,self.space,p.annulus_um,p.network_rules_enabled,p.network_rules,self.border,getattr(cfg,'drc_min_angle_deg',0),cfg.drc_checks))
+        self.identity=logical_fingerprint((model.data.geometry_id,model.roles,model.connections.order,self.width,self.space,p.annulus_um,p.network_rules_enabled,p.network_rules,self.border,getattr(cfg,'drc_min_angle_deg',0),cfg.drc_checks,self.adjust))
 
     def for_ref(self,layer,index):
         key=self.refnet.get((layer,index))
@@ -130,6 +133,7 @@ class FixedRules:
             if self.model.moved(required,owner,states).difference(g).area>self.dbu*self.dbu:return False
         if enabled(self.cfg,'board') and self.board is not None and (not self.board.covers(g) or g.distance(self.board.boundary)<self.border-self.dbu*.001):return False
         if enabled(self.cfg,'keepout') and not self.keepout.is_empty and shapely.relate_pattern(g,self.keepout,'T********'):return False
+        if not self.adjust:return True
         from .native_backend import any_violation
         from .geometry_rules import has_angle_violation
         if enabled(self.cfg,'angle') and has_angle_violation(g,getattr(self.cfg,'drc_min_angle_deg',0),self.dbu):return False
@@ -159,7 +163,7 @@ class FixedRules:
         active=candidate['A'].buffer(self.dbu*2)
         ab=active.bounds
         for op,value in (('width',width),('space',space)):
-            if enabled(self.cfg,op) and any_violation(op,copper.wkb,self.dbu,value) and rule_region(copper,value,self.dbu,op).intersects(active):kinds.add(op)
+            if self.adjust and enabled(self.cfg,op) and any_violation(op,copper.wkb,self.dbu,value) and rule_region(copper,value,self.dbu,op).intersects(active):kinds.add(op)
         for ref,owner,required in (vias if enabled(self.cfg,'enclosure') else ()):
             moved_req=self.model.moved(required,owner,states)
             rb=moved_req.bounds
@@ -176,13 +180,17 @@ class FixedRules:
             j=int(j)
             if plane_keys[j]==key:continue
             other=plane_geos[j]
+            if not self.adjust:
+                # 不做DRC修整时仍把真正的异网接触当成硬错误，但不再按线距扣分。
+                if copper.intersects(other):kinds.add('short')
+                continue
             pair_space=self.separation(key,plane_keys[j])
             if self.pair_fails(copper,other,pair_space) and self.pair(copper,other,pair_space).intersects(active):
                 kinds.add('foreign');gap=copper.distance(other)
                 if copper.intersects(other):kinds.add('short')
                 amount+=(pair_space-gap)/max(pair_space,1e-12)+(copper.intersection(other).area/max(width*space,1e-12) if gap==0 else 0)
         from .geometry_rules import has_angle_violation
-        if enabled(self.cfg,'angle') and has_angle_violation(copper,getattr(self.cfg,'drc_min_angle_deg',0),self.dbu,active):kinds.add('angle')
+        if self.adjust and enabled(self.cfg,'angle') and has_angle_violation(copper,getattr(self.cfg,'drc_min_angle_deg',0),self.dbu,active):kinds.add('angle')
         from .drc_rules import violation_priority
         return (*violation_priority(kinds),amount)
 
@@ -204,16 +212,20 @@ class FixedRules:
         def quality(candidate):return self.quality(plan,candidate,pose)
         score=quality(regions);best=regions;best_score=score
         hard_key=(plan.key,plan.identity,part_key(part))
-        if hard_key not in self.hard_memo:
+        # 关闭DRC修整时不再为规避线宽/线距而搜索其他连接曲线。
+        permanent=not self.adjust
+        width,space=self.dimensions(self.refnet[plan.layer,plan.index])
+        if not permanent and hard_key not in self.hard_memo:
             seam=shapely.union_all([part['near'],part['far']]);permanent=False
             for g in (part['B'],part['C']):
                 if g.is_empty:continue
-                for op,value in (('width',self.width),('space',self.space)):
+                for op,value in (('width',width),('space',space)):
                     if not enabled(self.cfg,op):continue
                     bad=rule_region(g,max(self.dbu,value-4*self.dbu),self.dbu,op)
-                    if not bad.is_empty and bad.distance(seam)>max(self.width,self.space)*2:permanent=True
+                    if not bad.is_empty and bad.distance(seam)>max(width,space)*2:permanent=True
             self.hard_memo[hard_key]=permanent
-        permanent=self.hard_memo[hard_key]
+        elif not permanent:
+            permanent=self.hard_memo[hard_key]
         if any(score[:-1]) and style!='linear' and np.any(pose) and not permanent:
             for v in (-1,*range(1,len(VARIANTS)+1)):
                 cancel_check();alternate,reason=warp(part,plan,center,pose,style,v)

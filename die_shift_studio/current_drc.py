@@ -20,7 +20,7 @@ def _matrix(model,owner,states):
     return np.r_[rotation.ravel(),c-rotation@c+[dx,dy]]
 
 
-def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,*,electrical=False):
+def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,*,electrical=False,pieces=()):
     from .drc_policy import enabled,ALL
     if not electrical and not getattr(settings,'drc_checks',ALL):
         if progress:progress(100,'所有尺寸DRC类别均未启用')
@@ -135,6 +135,10 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
                 layers=tuple(sorted(set(a['layers']+b['layers'])))
                 items.append(dict(layer=layers[0],layers=layers,geometry=bad,kind='异网短接 / 线距不足',
                                   nets=(a['key'][1],b['key'][1]),refs=a['refs']+b['refs'],required_um=space,_measurement_pair=(a['geometry'],b['geometry']),dependencies=deps,owner=deps[0] if len(deps)==1 else -1))
+    # Reconstruction cuts: curved boundary seams and short bridges between two seams.
+    if pieces and enabled(settings,'cut') and not electrical:
+        from .drc_cuts import items as cut_items
+        items.extend(cut_items(m,states,pieces,settings,dbu,wanted))
     if not hasattr(checker,'enclosures'):
         catalogue={}
         for link in getattr(m.connections,'links',()):

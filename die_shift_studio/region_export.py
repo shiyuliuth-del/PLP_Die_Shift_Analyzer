@@ -346,6 +346,11 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
     from .dxf_settings import DxfSettings
     options=settings or DxfSettings();path=Path(path)
     groups,shared,inputs,merged=_prepare(snapshot,reconstruction,roles,options,progress,compensation,dbu)
+    tolerance=float(getattr(options,'straighten_tolerance_deg',0.) or 0.)
+    straightened=0
+    if getattr(options,'straighten_vertices',False) and tolerance>0.:
+        from .dxf_straighten import straighten_groups
+        groups,straightened=straighten_groups(groups,tolerance)
     extra_layers={k:v for k,v in snapshot.layers.items() if roles.get(k)==EXPORT_ONLY}
     extra=[]
     if extra_layers:
@@ -353,7 +358,9 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
         from .dxf_prepare import prepare
         if progress:progress(58,'准备一并导出的DXF图层')
         extra_snapshot=compensate_snapshot(replace(snapshot,layers=extra_layers),compensation or {},dbu)
-        prepared,source_count,merged_count=prepare(extra_snapshot,options,None)
+        extra_stats={}
+        prepared,source_count,merged_count=prepare(extra_snapshot,options,None,extra_stats)
+        straightened+=extra_stats.get('straightened',0)
         extra=list(polygon_entities(prepared))
         inputs+=source_count;merged+=merged_count
     if not groups and not extra:raise ValueError('当前没有可导出的有效轮廓')
@@ -409,5 +416,6 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
     if progress:progress(100,'动静区DXF输出完成')
     return dict(path=str(path),polygons=count,layers=len(names),sha256=digest.hexdigest(),ignored=snapshot.ignored_count,
                 input_polygons=inputs,merged_polygons=merged,flattened=True,merge_layers=True,scale=options.scale,regions=True,topology=topology,
+                straightened=straightened,straighten_tolerance_deg=tolerance,
                 extra_layers=len({row[0] for row in extra}),
                 unresolved_regions=sum(not q.get('valid',True) for q in reconstruction.get('pieces',())))

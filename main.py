@@ -24,8 +24,11 @@ if __name__=='__main__':
         parser.add_argument('--project');parser.add_argument('--measured-output',action='store_true');parser.add_argument('--ipc-endpoint');parser.add_argument('--smoke-test',help=argparse.SUPPRESS)
         parser.add_argument('--gpu-info',metavar='FILE',help='write offline GPU self-test results to a JSON file')
         args=parser.parse_args()
-        from die_shift_studio.license_debug import authorization as debug_authorization
-        debug=debug_authorization()
+        debug=None
+        if any(str(os.environ.get(name,'')).strip().lower() in ('1','true','yes','on')
+               for name in ('DSA_DEBUG','DIESHIFT_SKIP_LICENSE')):
+            from die_shift_studio.license_debug import authorization as debug_authorization
+            debug=debug_authorization()
         if getattr(sys,'frozen',False):
             if debug is not None:
                 authorization=debug

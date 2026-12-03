@@ -161,7 +161,8 @@ def scene_events(solver,states,reconstruction):
     """Collect compact source/rule events from the same copper as the table."""
     from .drc import GlobalDRC
     if not hasattr(solver,'_waiver_drc'):solver._waiver_drc=GlobalDRC(solver.model,solver.p)
-    rows=solver._waiver_drc.frame(states,reconstruction['replacements'],solver.settings)
+    rows=solver._waiver_drc.frame(states,reconstruction['replacements'],solver.settings,
+                                  pieces=reconstruction.get('pieces',()))
     keys=[event_id(row) for row in rows]
     hard=bool(reconstruction.get('hard_failures'))
     protected={key for row,key in zip(rows,keys) if not waivable(row)}
