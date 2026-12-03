@@ -238,6 +238,7 @@ def _adopt(rows,geometry,tol,reason):
         else:extras[index].append(g)
     regions=[shapely.union_all([g,*items]) if items else g for g,items in zip(regions,extras)]
     for q,a in zip(rows,regions):
+        q.setdefault('uncropped_cuts',(q.get('moved_cut'),q.get('extra_cut')))
         for name in ('moved_cut','extra_cut'):
             cut=q.get(name)
             if cut is not None and cut.geom_type not in ('Point','MultiPoint'):

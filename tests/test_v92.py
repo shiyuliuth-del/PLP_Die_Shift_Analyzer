@@ -108,7 +108,8 @@ class V92Tests(unittest.TestCase):
         seam=shapely.MultiLineString([[(5,0),(5,3)],[(5,7),(5,10)]])
         piece=dict(layer='5/0',index=0,die=0,net=0,source=shapely.box(0,0,40,10),
                    cut=seam,moved_cut=seam,extra_cut=shapely.LineString([(20,0),(20,10)]),
-                   interval=(5.,20.),regions={})
+                   interval=(5.,20.),regions={'A':shapely.box(5,0,20,10)},
+                   nominal_regions={'A':shapely.box(5,0,20,10)})
         rows=items(model,np.zeros((1,3)),[piece],ViewSettings(),.001)
         self.assertEqual([r['actual_um'] for r in rows if r['kind']==BRIDGE_KIND],[15.])
 
