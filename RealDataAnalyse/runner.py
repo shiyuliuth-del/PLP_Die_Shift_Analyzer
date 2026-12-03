@@ -376,12 +376,11 @@ class Runner:
         self.validate_failure_receipt(receipt)
         if self.template and receipt.get('template_sha256')!=self.template_sha256:
             raise ValueError('最终OAS缺少匹配的模板回执')
-        from die_shift_studio.oas_validation import verify_crc
-        self.note('OAS验证 · 流式CRC校验')
-        if not verify_crc(stage, stop=self.stop):
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
+        self.note('OAS验证 · 流式CRC与SHA-256校验')
+        digest = verify_crc_and_sha256(stage, stop=self.stop)
+        if digest is None:
             raise ValueError('实际OAS的CRC校验失败')
-        self.note('OAS验证 · 流式SHA-256校验')
-        digest = sha256(stage, self.stop)
         # Write-ahead commit record: recover a crash between rename and DB update.
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
         self.publish()
