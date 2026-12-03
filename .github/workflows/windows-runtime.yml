@@ -429,7 +429,7 @@ jobs:
       - name: Check network rules, native import, optional KLayout and snapping
         if: '!inputs.drawing_client_retry && !inputs.drawing_candidate_only'
         run: >-
-          python -m unittest -v test_v92 test_v87 test_v45 test_v13.V13Tests.test_missing_klayout_does_not_prevent_startup
+          python -m unittest -v test_v93 test_v92 test_v87 test_v45 test_v13.V13Tests.test_missing_klayout_does_not_prevent_startup
           test_v67.V67Tests.test_snap_has_exact_capture_and_release_distance test_v86_startup
       - name: Build the two user programs from the candidate source archive
         shell: pwsh

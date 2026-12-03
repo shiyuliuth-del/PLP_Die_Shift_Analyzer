@@ -42,7 +42,8 @@ def child(mode,folder):
     w.load_project(saved);wait()
     assert w.result is not None and w.current_frame is not None
     assert copper()==expected['copper'];np.testing.assert_array_equal(w.current_frame['states'],expected['states'])
-    assert w.width_yield.bank is not None and w.reconstruction_yield.evidence is not None
+    assert not w.width_toggle.isChecked() and w.width_yield.bank is None
+    assert w.reconstruction_yield.evidence is not None
   print('FRESH_PROCESS_'+mode.upper()+'_PASS')
  finally:w.close();wait();app.processEvents()
 
