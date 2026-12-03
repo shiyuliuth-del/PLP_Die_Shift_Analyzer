@@ -62,11 +62,13 @@ def issue_refs(window):
 def show_shape_menu(window,event,point):
     if window.data is None:return
     selection=window.selection
-    picked=None;between=None
+    picked=None;between=None;handle=None
     if window.reconstruction_toggle.isChecked():
         between=getattr(selection,'selected_between',None)
+        if hasattr(window.reconstruction_overlay,'hit_geometry'):
+            handle=window.reconstruction_overlay.pick(*point,window.cut_drag._tolerance(),handles_only=True)
         if between is None:
-            picked=window.reconstruction_overlay.pick(*point,window.cut_drag._tolerance())
+            picked=handle or window.reconstruction_overlay.pick(*point,window.cut_drag._tolerance())
             if selection.selected:
                 # The right-click target may offer handle actions for a selected
                 # figure. It never replaces the existing selection.
@@ -166,12 +168,21 @@ def show_shape_menu(window,event,point):
         displayed=(window.reconstruction_overlay.data() if getattr(window,'reconstruction_overlay',None) else None) or frame.get('reconstruction') or {}
         pieces=displayed.get('pieces',())
         zoned={(q['layer'],q['index']) for q in pieces if q.get('route_plan') is not None}
+        cut=handle or (picked if picked and picked[2] in ('moved','extra') else None)
+        if cut is not None:
+            piece,_,kind=cut
+            from .branch_regions import editable_piece
+            from .reconstruction_edits import key as route_key,via_crossing_map
+            member=editable_piece(piece,point,kind)
+            side=1 if kind=='extra' else 0
+            menu.addAction('撤销旋转',lambda:edit_zone('rotate_reset',piece=member,side=side))
+            if (plan:=member.get('route_plan')) is not None:
+                cfg=window.view_settings
+                allowed=via_crossing_map(cfg).get((route_key(plan),side),cfg.reconstruction_allow_via_crossing)
+                menu.addAction('启用过孔位置限制' if allowed else '禁用过孔位置限制',
+                               lambda:edit_zone('via_crossing',piece=member,side=side))
         if picked:
             piece,_,kind=picked
-            if kind in ('moved','extra'):
-                from .branch_regions import editable_piece
-                member=editable_piece(piece,point,kind)
-                menu.addAction('撤销旋转',lambda:edit_zone('rotate_reset',piece=member,side=1 if kind=='extra' else 0))
             overlay=getattr(window,'reconstruction_overlay',None)
             if piece.get('box_groups') and hasattr(overlay,'linked_regions'):
                 linked,groups=overlay.linked_regions(piece)

@@ -195,6 +195,17 @@ def remember(r,states,frame):
     return value
 
 
+def failure_refs(r,frame):
+    """Compact source identities for finding potential tails outside the A regions."""
+    refs={tuple(ref) for ref,_ in frame['hard_failures']}
+    for row in frame['violations']:
+        key=row.get('net')
+        if key is None:continue
+        for net in key if isinstance(key[0],tuple) else (key,):
+            refs.update(r.rules.nets.get(net,()))
+    return refs
+
+
 def scan(r,grid,bundles,progress=lambda *_:None,indices=None):
     from .drc_waivers import needs_events
     from .reconstruction_events import zone_key,active_region,current_failures,zone_severity,RANK
@@ -203,6 +214,7 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None):
     from .width_witness import edge_witness
     from .width_analysis import BLOCKED
     records=defaultdict(set);reasons=defaultdict(set);severity={};witnesses={};zones_seen=set();scene_records=set();connection_records=set()
+    figure_witnesses={}
     routing_lines={};routing_witnesses={};routing_factors=[];binary=r.p.target_nsigma in (0.,math.inf);repairs=0
     from .evaluation_scope import digits_for
     visits=(digits_for(grid,i) for i in indices) if indices is not None else product(*(range(n) for n in grid.radices))
@@ -286,6 +298,17 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None):
         repairs+=bool(frame['repair_refs'])
         remember(r,states,frame)
         clause=PoseClause(tuple((o,(int(d),)) for o,d in enumerate(digits)));index=grid.index(digits)
+        moving=tuple(i for i,d in enumerate(digits) if d)
+        if moving and (frame['violations'] or frame['hard_failures']):
+            for ref in frame['failure_refs'] if 'failure_refs' in frame else failure_refs(r,frame):
+                # The compact witnesses supplement, but never substitute for,
+                # physical DRC. Keep only the simplest witness per DIE/sign.
+                for owner in moving:
+                    key=(*ref,owner,digits[owner])
+                    score=(len(moving),index)
+                    previous=figure_witnesses.get(key)
+                    if previous is None or score<previous['score']:
+                        figure_witnesses[key]=dict(index=index,choices=tuple(digits),score=score)
         if 'waiver_events' in frame:
             events,unsafe,sources,hard,sources_by_event=frame['waiver_events']
             if events:
@@ -322,7 +345,7 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None):
     waiver_data=dict(drc_event_poses=waiver_poses,drc_event_sources=source_events,drc_event_refs=event_refs) if collect_events else {}
     if r.settings.reconstruction_auto_waive_drc:
         waiver_data['drc_event_probability']={key:min(1.,value+error) for key,value in mass.items() if key not in protected}
-    return dict(complete=True,grid=grid,grid_key=tuple(v.tobytes() for v in grid.locals),zones=zones,
+    return dict(complete=True,grid=grid,grid_key=tuple(v.tobytes() for v in grid.locals),zones=zones,figure_witnesses=figure_witnesses,
                 routing_summary=dict(lines=routing_lines,witnesses=routing_witnesses,red_factors=sorted(routing_factors,key=lambda q:q.allowed)),
                 connection_factors=tuple(sorted(connection_records,key=lambda q:q.allowed)),red_factors=tuple(sorted(scene_records,key=lambda q:q.allowed)),package_states=total,selected_indices=tuple(indices) if indices is not None else None,
                 geometry_checks=sum(len(b['values']) for b in bundles.values()) if bundles is not None else total,local_checks=total,pair_checks=total,

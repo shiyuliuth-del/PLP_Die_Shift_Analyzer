@@ -35,7 +35,7 @@ class V93Tests(unittest.TestCase):
             errors=[];w.error=lambda msg:errors.append(str(msg))
             e,data,case=fixture();e.close()
             p=replace(e.p,single_bound_x_um=5.,single_bound_y_um=0.,bound_angle_deg=0.,
-                      sigma_x_um=3.,sigma_y_um=0.,sigma_angle_deg=0.)
+                      sigma_x_um=3.,sigma_y_um=0.,sigma_angle_deg=0.,line_width_um=36.)
             cfg=ViewSettings(reconstruction_auto=False,drc_checks=('width','space','enclosure'),
                              animation_enabled=False,reconstruction_grid_nodes=3,
                              reconstruction_forced=(('5/0',0),))
@@ -117,9 +117,25 @@ class V93Tests(unittest.TestCase):
                 if pos.is_empty:pos=q['source'].representative_point()
                 click(pos.coords[0],1)
                 texts=[a.get_text() for a in w.reconstruction_overlay.labels if a.get_visible()]
-                self.assertTrue(any('失效概率' in text and '%' in text for text in texts),texts)
+                self.assertTrue(any('图形失效概率 ≈ 100.' in text and '%' in text for text in texts),texts)
                 self.assertFalse(any('区间' in text for text in texts))
                 self.assertNotIn('区间',w.width_yield.label.toolTip())
+
+                from die_shift_studio.reconstruction_overlay import CUT_COLOR,FREE_CUT_COLOR
+                boundary=q['extra_cut'].interpolate(.5,normalized=True).coords[0]
+                def via_menu(text):
+                    menus=[]
+                    with patch.object(W.QMenu,'popup',lambda menu,*_:menus.append(menu)):
+                        click(boundary,3)
+                    self.assertEqual(len(menus),1)
+                    action=next(a for a in menus[0].actions() if a.text()==text)
+                    action.trigger();menus[0].deleteLater()
+                    wait(lambda:not w._tasks)
+                via_menu('禁用过孔位置限制')
+                self.assertEqual(w.reconstruction_overlay.handle_color(q,'extra'),FREE_CUT_COLOR)
+                self.assertEqual(w.reconstruction_overlay.handle_color(q,'moved'),CUT_COLOR)
+                via_menu('启用过孔位置限制')
+                self.assertEqual(w.reconstruction_overlay.handle_color(q,'extra'),CUT_COLOR)
 
                 w.width_toggle.setChecked(True)
                 self.assertFalse(w.reconstruction_toggle.isChecked())
