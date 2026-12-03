@@ -1,3 +1,13 @@
+# V88 调试启动、OpenSSL 兼容与 v1203 分支整合
+
+- `die_shift_studio/license_debug.py`：`DSA_DEBUG`/`DIESHIFT_SKIP_LICENSE` 为真时返回调试 `Authorization`（`machine_id='*'`, `payload.debug=True`）；打包环境还需 `DIESHIFT_ALLOW_FROZEN_DEBUG=1`。
+- `die_shift_studio/openssl_compat.py`：`disable_legacy_provider()` 只清理无效 `OPENSSL_CONF` 并验证默认 SSL 上下文，永不抛出。
+- `dependencies.verify(require_klayout=False)`：KLayout 延迟检查；`main.py` 采用 v1203 的调试授权顺序，同时保留 V86 的 `console_mode` 启动错误输出。
+- `DieShiftAnalyze_RUN.bat`：`DSA_DEBUG` 控制台模式、许可跳过提示、失败时打印 `startup-error.log` 并等待按键。
+- `Die_Shift_Analyze.spec`：v1203 的 `klayout_setup/klayout_ui` 隐藏导入在本主线不存在，改用实际存在的 `native_ui/network_ui`。
+- 图形右键的「设置特定线宽线距」旧入口不再提供；V87 的逐网络「修改设计规则」保留。回归见 `tests/test_v88.py`。
+
+# V87 逐网络工艺与 DXF 导入
 # V87 逐网络规则、图纸打开与 KLayout 运行时设置
 
 `Connections.network_catalogue` 合并同平面交叠和实际上下层连接。成员的层和归一化名义铜指纹定义身份。工程保存名称及逐项覆盖，方案评估快照保存连通成员与自动名。拓扑变化不把旧覆盖误赋给不同的网络。异网线距取双方较大值；接口窗口另加本网络本侧包围量。宽度分析以通道实际线宽与相邻线距优先，避让空间按局部涉及网络的较严条件显示。

@@ -23,7 +23,8 @@ class SourceEntryTests(unittest.TestCase):
         gate=types.ModuleType('die_shift_studio.license_ui');gate.require_activation=Mock(return_value=(None,True if authorized else None))
         core=types.ModuleType('die_shift_studio.license_core');core.LicenseError=LicenseError
         core.installed_authorization=Mock(return_value=True,side_effect=None if authorized else LicenseError('No license'))
-        modules={m.__name__:m for m in (frozen,deps,gui,gpu,gate,core)}
+        debug=types.ModuleType('die_shift_studio.license_debug');debug.authorization=Mock(return_value=None)
+        modules={m.__name__:m for m in (frozen,deps,gui,gpu,gate,core,debug)}
         with patch.dict(sys.modules,modules),patch.object(sys,'argv',[str(ROOT/'main.py'),*args]), \
              patch.object(sys,'frozen',True,create=True):
             with self.assertRaises(SystemExit) as result:runpy.run_path(str(ROOT/'main.py'),run_name='__main__')
@@ -32,7 +33,7 @@ class SourceEntryTests(unittest.TestCase):
 
     def test_source_launch_checks_dependencies_before_gui(self):
         order=[]
-        verify=Mock(side_effect=lambda:order.append('verify'))
+        verify=Mock(side_effect=lambda **_:order.append('verify'))
         launch=Mock(side_effect=lambda *a,**k:order.append('launch') or 0)
         self.run_entry(['--project','example.dshift.json'],verify,launch)
         self.assertEqual(order,['verify','launch'])
@@ -47,7 +48,7 @@ class SourceEntryTests(unittest.TestCase):
     def test_smoke_retains_preflight_and_console_output(self):
         verify=Mock()
         frozen,_=self.run_entry(['--smoke-test','out.json'],verify)
-        verify.assert_called_once_with();frozen.smoke.assert_called_once_with('out.json')
+        verify.assert_called_once_with(require_klayout=False);frozen.smoke.assert_called_once_with('out.json')
         frozen.hide_owned_console.assert_not_called()
 
     def test_gpu_info_stays_available_without_gui_preflight(self):

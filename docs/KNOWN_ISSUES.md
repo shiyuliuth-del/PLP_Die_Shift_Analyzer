@@ -1,5 +1,6 @@
 # 已知边界与后续重点
 
+- V88 的 `DSA_DEBUG` 调试授权只面向开发机：源码运行直接生效，打包 EXE 必须额外设置 `DIESHIFT_ALLOW_FROZEN_DEBUG=1`；普通分发不得设置该变量。`openssl_compat` 仅清理无效 `OPENSSL_CONF`，不会修复系统 OpenSSL 安装损坏。
 - V87 逐网络规则绑定名义成员轮廓；同网络几何或连接发生变化后，新身份需重新确认。DXF 的无宽开放线无法直接作为有效铜面，导入时通过 KLayout 的多段线、闭合容差或原图线宽确定面。无 KLayout 时原生 DRC、重构、普通 DXF 导入、动静区和实测暂不可用。
 
 - V86 控制台诊断用于源码启动。若同目录或 `dist` 已有 EXE，启动脚本优先启动 EXE。已有 Python KLayout 模块通常优先使用。排查桌面后端时可设置 `DIE_SHIFT_NATIVE_BACKEND=desktop` 和 `DIE_SHIFT_KLAYOUT`。
