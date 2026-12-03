@@ -28,11 +28,11 @@ class ReconstructionYieldDisplay:
         except ValueError:self.reset();return
         cfg=settings or w.view_settings
         from .drc_waivers import needs_events
-        token=('reconstruction-analysis-continuous-v94',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
+        token=('reconstruction-analysis-continuous-v95',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
         key=(id(w.cache_group),token)
         if key==self.key:self.render();return
         self.reset(keep_label=True);self.key=key
-        self.pending=(key,w.data,p,cfg,w.roles(),w.ordered_layers(),w.geometry_cache,w.cache_group,current.failure_threshold)
+        self.pending=(key,w.data,p,cfg,w.roles(),w.ordered_layers(),w.geometry_cache,w.cache_group,current.target_nsigma,current.failure_threshold)
         w.width_yield.label.set_extra('重构良率 · 计算中…','按完整输入偏移分布检查最终固定RDL；结果未完成。')
         self.timer.start()
     def start(self):
@@ -42,10 +42,13 @@ class ReconstructionYieldDisplay:
         # its completed plan instead of building the same style a second time.
         if w.preview_workers or w.preview_pending or (getattr(w,'cut_drag',None) and w.cut_drag.state is not None):
             self.timer.start(120);return
-        from .scheduling import admission,job_budget
-        admitted=admission(len(self.w._tasks),256)
+        from .scheduling import admission,job_budget,load_snapshot
+        from .reconstruction_workers import pose_worker_memory
+        key,data,p,cfg,roles,order,cache,group,level,threshold=self.pending
+        memory=pose_worker_memory(cache)
+        admitted=admission(len(w._tasks),memory,snapshot=load_snapshot(process_memory_mb=memory))
         if not admitted['start']:self.timer.start(250);return
-        key,data,p,cfg,roles,order,cache,group,threshold=self.pending;self.pending=None
+        self.pending=None
         completed=getattr(getattr(self.w,'engine',None),'reconstructor',None)
         prepared=None
         if completed is not None and completed._plans is not None and not self.w.preview_workers:
@@ -80,9 +83,9 @@ class ReconstructionYieldDisplay:
                     from .reconstruction_events import scan
                     from .drc_waivers import needs_events
                     evidence_key=('reconstruction-extreme-events-v94',logical_fingerprint((data.geometry_id,data.top_name,roles,order,asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc)))
-                    physical_key=('reconstruction-physical-v94',logical_fingerprint((data.geometry_id,data.top_name,
+                    physical_key=('reconstruction-physical-v95',logical_fingerprint((data.geometry_id,data.top_name,
                         roles,order,asdict(p),cfg.reconstruction_key(),cfg.drc_key(),cfg.reconstruction_grid_nodes,cfg.random_seed,
-                        cfg.drc_waived_refs,cfg.drc_retained_refs)))
+                        cfg.drc_waived_refs,cfg.drc_retained_refs,level)))
                     if cfg.evaluation_scope!='all':
                         from .evaluation_scope import focused_catalog
                         grid,indices=focused_catalog(model,p,scope=cfg.evaluation_scope)
@@ -98,7 +101,7 @@ class ReconstructionYieldDisplay:
                     evidence.pop('drc_event_probability',None)
                     worker.publish({'evidence':evidence})
                     bank=group.values.get_or_compute(physical_key,lambda:measure(
-                        engine,p,cfg,lambda n,t:progress(45+round(n*.55),t),evidence=evidence))
+                        engine,p,cfg,lambda n,t:progress(45+round(n*.55),t),evidence=evidence,target_level=level))
                     return {'yield':bank,'evidence':attach_probabilities(evidence,bank,threshold)}
                 finally:engine.close()
             with job_budget(admitted['threads'],admitted['processes']):return group.values.get_or_compute(key[1],calculate)
@@ -128,11 +131,15 @@ class ReconstructionYieldDisplay:
         from .width_yield import percentage_text
         from .reconstruction_tail import probability_text
         b=self.bank;decimals=self.w.view_settings.width_yield_decimals
-        text='重构良率 '+('' if b['deterministic'] else '≈')+percentage_text(b['value'],b['failure'],decimals)
+        value='待分辨' if b['value'] is None else (' ' if b['deterministic'] else '≈')+percentage_text(b['value'],b['failure'],decimals)
+        text='重构良率 '+value
+        lo,hi=b['failure_interval']
+        level=b['scale_nsigma']
+        from math import erfc,inf,sqrt
+        threshold=erfc(level/sqrt(2.)) if 0.<level<inf else 0.
+        if threshold and lo<threshold<=hi:text+=' · 门限待确认'
         failure=probability_text(dict(estimate=b['failure'] if b['failure'] or b['deterministic'] else None,log_estimate=b['failure_log']),decimals)
-        if b['failure_log'] is not None and b['failure']==0.:
-            text='重构良率 ≈100%−'+failure
-        tip=f"{b['scope']}\n联合检查 {b['total']:,} 个姿态。失效概率估计 {failure}。"
+        tip=f"{b['scope']}\n联合检查 {b['total']:,} 个姿态。失效概率估计 {failure}。\n统计置信界 {percentage_text(lo,0.,decimals)} ～ {percentage_text(hi,0.,decimals)}。"
         self.w.width_yield.label.set_extra(text,tip)
         if self.w.result is not None:self.w.result['reconstruction_yield']=b
 

@@ -178,7 +178,7 @@ def show_shape_menu(window,event,point):
             menu.addAction('撤销旋转',lambda:edit_zone('rotate_reset',piece=member,side=side))
             if (plan:=member.get('route_plan')) is not None:
                 cfg=window.view_settings
-                allowed=via_crossing_map(cfg).get((route_key(plan),side),cfg.reconstruction_allow_via_crossing)
+                allowed=via_crossing_map(cfg).get((route_key(plan),side),False)
                 menu.addAction('启用过孔位置限制' if allowed else '禁用过孔位置限制',
                                lambda:edit_zone('via_crossing',piece=member,side=side))
         if picked:

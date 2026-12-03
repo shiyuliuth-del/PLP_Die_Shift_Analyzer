@@ -90,21 +90,18 @@ class V92Tests(unittest.TestCase):
                                  {(30.,45.),(90.,115.)})
             finally:session.close()
 
-    def test_boundary_can_cross_either_physical_via_only_when_enabled(self):
+    def test_boundary_can_enter_both_vias_with_center_limits(self):
         copper=shapely.box(0,0,100,20)
         moving=shapely.box(5,5,15,15);fixed=shapely.box(85,5,95,15)
         route=RoutePlan('5/0',0,0,(),copper,shapely.LineString([(10,10),(90,10)]),shapely.box(2,2,18,18), (shapely.box(82,2,98,18),),
                         .001,0.)
         route.terminal_vias=((moving,),(fixed,));route.pad_modes=(False,False)
-        self.assertIsNone(route.partition(2.,77.))
-        safe,_=route.edit(20.,60.,0,2.)
-        self.assertGreaterEqual(safe['a'],5.)
-        route.allow_via_crossing=True;route.cache.clear()
-        crossing=route.partition(2.,77.)
+        crossing=route.partition(2.,77.,tight=True)
         self.assertIsNotNone(crossing)
         self.assertAlmostEqual(sum(crossing[k].area for k in 'ABC'),copper.area)
         self.assertTrue(route.intersects_via(crossing['near']))
         self.assertTrue(route.intersects_via(crossing['far']))
+        self.assertEqual(route.cut_limits(),(0.,80.))
 
     def test_cut_drc_keeps_both_logical_seams_with_multipart_geometry(self):
         model=SimpleNamespace(moved=lambda g,owner,states:g)

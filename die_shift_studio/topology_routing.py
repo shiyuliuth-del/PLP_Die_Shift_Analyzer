@@ -283,8 +283,9 @@ def resolve(r,replacements,pieces,states,progress=None):
     # GEOS prepared predicates have mutable native indexes. Frame geometries
     # can also have been prepared by a different overlay/worker; keep native
     # query operands private to this invocation, including nominal copper.
-    def private(g):return shapely.from_wkb(g.wkb)
-    objects=dict(zip(original,shapely.from_wkb(shapely.to_wkb(list(original.values())))))
+    def private(g):return g if private_geometry else shapely.from_wkb(g.wkb)
+    private_geometry=getattr(r,'private_geometry',False)
+    objects=dict(original) if private_geometry else dict(zip(original,shapely.from_wkb(shapely.to_wkb(list(original.values())))))
     for layer,rows in out.items():
         for row in rows:
             for i in row['indices']:objects[layer,i]=private(row['geometry'])
@@ -311,6 +312,7 @@ def resolve(r,replacements,pieces,states,progress=None):
         fixed=stationary.get(ref)
         return fixed is None or g.covers(fixed) or fixed.difference(g.buffer(r.tol)).area<=r.tol*r.tol
     changed=set();repairs={};blocked=list(link_failures);external={};immutable={}
+    indexed_refs=tuple(objects);indexed_order={ref:i for i,ref in enumerate(indexed_refs)};copper_index=None
     for ref,values in ports.items():
         external.setdefault(nets[ref][0],[]).extend((nets[ref],g) for g in values)
     for node in r.model.nodes:
@@ -324,12 +326,23 @@ def resolve(r,replacements,pieces,states,progress=None):
         values,tree=table
         return [values[int(i)][1] for i in tree.query(g,predicate='intersects') if values[int(i)][0]!=nets[ref]]
     def obstacles(ref):
-        b=shapely.union_all([original[ref],objects[ref]]).bounds;pad=r.construction(ref)[0]*8+r.rule_space+r.tol*32
+        nonlocal copper_index
+        nominal,current=original[ref],objects[ref]
+        b=shapely.total_bounds([nominal,current]);pad=r.construction(ref)[0]*8+r.rule_space+r.tol*32
         box=shapely.box(b[0]-pad,b[1]-pad,b[2]+pad,b[3]+pad)
         # The search cannot leave its width*8 window; retain an extra
         # spacing+DBU halo before clipping. Remote parts of a long neighbour
         # then cannot invalidate an otherwise identical local repair cache.
-        return shapely.union_all([g.intersection(box) for other,g in objects.items() if nets[other][0]==nets[ref][0] and nets[other]!=nets[ref] and g.intersects(box)]+[r.rules.keepout.intersection(box),*[g.intersection(box) for g in foreign_hits(ref,box)]])
+        if copper_index is None:
+            copper_index=shapely.STRtree([objects[k] for k in indexed_refs])
+        # An edited outline may now enter a window its old bounds did not
+        # meet. Include all changed sources then test their current geometry.
+        nearby={indexed_refs[int(i)] for i in copper_index.query(box)}|changed
+        key=nets[ref]
+        obstacles_now=[objects[k].intersection(box) for k in sorted(nearby,key=indexed_order.__getitem__)
+                       if nets[k][0]==key[0] and nets[k]!=key and objects[k].intersects(box)]
+        return shapely.union_all([*obstacles_now,r.rules.keepout.intersection(box),
+                                  *(g.intersection(box) for g in foreign_hits(ref,box))])
     def enters_keepout(g):return not r.rules.keepout.is_empty and shapely.relate_pattern(g,r.rules.keepout,'T********')
     def acceptable(ref,candidate):
         branch=branches.get(ref)

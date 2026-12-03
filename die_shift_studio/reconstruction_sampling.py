@@ -74,10 +74,15 @@ class PoseCheck:
         from .drc_waivers import event_id,figure_decision,figure_refs,waivable
         from .reconstruction_events import associate,zone_key
         solver=self.solver
-        result=solver.frame(state,diagnostics=False)
+        private=getattr(solver,'private_geometry',False)
+        if private:solver.model._pose_memo={}
+        try:
+            result=solver.frame(state,diagnostics=False,statistics_only=True)
+            rows=self.checker.frame(state,result['replacements'],solver.settings,electrical=True,pieces=result['pieces'])
+        finally:
+            if private:solver.model._pose_memo=None
         pieces=result['pieces']
         shapes=result['replacements']
-        rows=self.checker.frame(state,shapes,solver.settings,electrical=True,pieces=pieces)
         replacements={(layer,i):row['geometry'] for layer,batch in shapes.items() for row in batch for i in row['indices']}
         events=set();current=[];figures={tuple(ref) for ref,_ in result['hard_failures']};protected=set()
         for row in rows:
@@ -122,24 +127,88 @@ class PoseCheck:
         return found
 
 
-def measure(solver,p,cfg,progress,*,evidence=None):
-    from .reconstruction_tail import weighted_poses
-    from .reconstruction_workers import sample_poses,worker_copy
+class StratumCounts:
+    """One conditional Bernoulli experiment per Gaussian shell."""
+    def __init__(self,mass):
+        self.mass=mass;self.trials=0;self.accepted=0;self.hits=Counter()
 
-    samples=2**min(11,cfg.reconstruction_grid_nodes+3)
+    def add(self,failed,zones,figures,events):
+        self.accepted+=1
+        if failed:self.hits['package',None]+=1
+        for kind,keys in (('zones',zones),('figures',figures),('events',events)):
+            self.hits.update((kind,key) for key in keys)
+
+
+def stratified_probability(bands,key,alpha=.05,looks=1):
+    """Point estimate and simultaneous shell bounds for one fixed event.
+
+    Unchecked out-of-support draws contribute zero. Confidence bounds use
+    the exact joint normalization, rather than treating the weights as IID.
+    """
+    accepted=math.fsum(b.mass*b.accepted/b.trials for b in bands if b.trials)
+    event=math.fsum(b.mass*b.hits[key]/b.trials for b in bands if b.trials)
+    per_band=alpha/(len(bands)*looks)
+    intervals=[confidence(b.hits[key],b.trials,per_band) if b.trials else (0.,1.) for b in bands]
+    lower=max(0.,math.fsum(b.mass*q[0] for b,q in zip(bands,intervals)))
+    upper=min(1.,math.fsum(b.mass*q[1] for b,q in zip(bands,intervals)))
+    estimate=min(1.,event/accepted) if accepted and event else None
+    return dict(estimate=estimate,lower=min(estimate,lower) if estimate is not None else lower,
+                upper=max(estimate or 0.,upper))
+
+
+def refinement_bands(bands,threshold,known_risks,cap=3):
+    """Prefer unresolved, observed events and strata near the decision scale."""
+    evaluated=[b for b in bands if b.trials]
+    keys=set().union(*(b.hits for b in evaluated))
+    keys.add(('package',None))
+    relevant=[]
+    for key in keys:
+        point=math.fsum(b.mass*b.hits[key]/b.trials for b in evaluated)
+        if not point:continue
+        interval=stratified_probability(bands,key,looks=3)
+        if interval['upper']<threshold or interval['lower']>=threshold:continue
+        if point>=threshold*.1:relevant.append(key)
+    ranked=[]
+    for i,b in enumerate(bands):
+        if not b.trials:continue
+        score=0.
+        for key in relevant:
+            hits=b.hits[key]
+            if not hits:continue
+            f=hits/b.trials
+            score=max(score,b.mass*math.sqrt(max(f*(1.-f),.25/b.trials)/b.trials))
+        if known_risks and threshold/32.<=b.mass<=threshold*32.:
+            # Also inspect unexplored tails close to the selected level.
+            proximity=1.+abs(math.log(max(b.mass,1e-300)/threshold))
+            score=max(score,min(b.mass,threshold*4.)/(proximity*math.sqrt(b.trials)))
+        if score:ranked.append((score,i))
+    return [i for _,i in sorted(ranked,reverse=True)[:cap]]
+
+
+def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
+    from contextlib import closing
+    from .reconstruction_tail import GaussianStrata,GaussianSupport
+    from .reconstruction_workers import pose_lanes,pose_worker_memory,worker_copy
+
+    base=2**min(11,cfg.reconstruction_grid_nodes+3)
     count=len(solver.model.bound.centers)
-    states=package_poses(p,count,samples,cfg.random_seed)
-    deterministic=bool(np.all(states==states[0]))
-    if deterministic:states=states[:1]
-    central=len(states)
-    states,weights=weighted_poses(p,states,evidence,cfg.random_seed+1,0 if deterministic else min(24,central//4))
-    total=len(states)
+    level=p.target_nsigma if target_level is None else target_level
+    threshold=math.erfc(level/math.sqrt(2.)) if 0.<level<math.inf else 0.
+    support=GaussianSupport(p,count)
+    deterministic=not support.dimension
+    strata=GaussianStrata(support,level) if not deterministic else None
+    bands=[StratumCounts(b[3]) for b in strata.bands] if strata else [StratumCounts(1.)]
+    if not bands:raise ArithmeticError('正态分层在输入偏移范围内没有有效概率质量')
+    rng=np.random.default_rng(cfg.random_seed)
     solver._plans_for_all_poses(None)
-    profile=resource_profile()
-    memory=max(256,int(solver.model.cache.bytes/1024**2)*12)
-    profile=dict(profile,workers=min(total,profile['workers'],max(1,int(profile['memory_budget_mb']*.45)//memory)))
+    memory=pose_worker_memory(solver.model.cache)
+    profile=resource_profile(process_memory_mb=memory)
+    workers=min(profile['process_workers'],base,profile['memory_budget_mb']//memory)
+    lanes=pose_lanes(solver,workers) if not deterministic else None
+    profile=dict(profile,workers=min(profile['workers'],max(1,int(profile['memory_budget_mb']*.45)//memory)))
     local=threading.local()
-    engines=[]
+    engines=[];protected=set();done=0;total=0
+    looks=3 if threshold else 1
 
     def evaluate(item):
         if not hasattr(local,'checker'):
@@ -147,74 +216,87 @@ def measure(solver,p,cfg,progress,*,evidence=None):
             local.checker=PoseCheck(engine)
         return local.checker.evaluate(*item)
 
-    central_failures=0;failure_log=-math.inf;protected=set()
-    weighted_zones={};weighted_figures={};weighted_events={}
-    central_zones=Counter();central_figures=Counter();central_events=Counter()
-    def accumulate(bucket,keys,weight):
-        for key in keys:bucket[key]=float(np.logaddexp(bucket.get(key,-math.inf),weight))
-
-    try:
-        process_count=min(profile['workers'],profile['process_workers'],profile['memory_budget_mb']//memory)
-        tasks=sample_poses(solver,states,process_count) if process_count>=2 and total>=32 else None
-        if tasks is None:tasks=parallel_iter(evaluate,enumerate(states),profile,ordered=False)
-        from contextlib import closing
+    def run(allocations,stage):
+        nonlocal done,total
+        samples=[];owners=[]
+        for i,n in allocations.items():
+            cancel_check()
+            state=strata.draw(i,n,rng) if strata else support.means[None,:,:]
+            bands[i].trials+=n
+            owners.extend([i]*len(state));samples.append(state)
+        states=np.concatenate(samples)
+        total+=len(states)
+        tasks=lanes.run(enumerate(states)) if lanes else parallel_iter(evaluate,enumerate(states),profile,ordered=False)
         with closing(tasks):
-            for done,(index,failed,zone_ids,figure_ids,event_ids,hard) in enumerate(tasks,1):
-                weight=float(weights[index])
-                if failed:failure_log=float(np.logaddexp(failure_log,weight))
-                accumulate(weighted_zones,zone_ids,weight)
-                accumulate(weighted_figures,figure_ids,weight)
-                accumulate(weighted_events,event_ids,weight)
-                protected.update(hard)
-                if index<central:
-                    central_failures+=failed
-                    central_zones.update(zone_ids);central_figures.update(figure_ids);central_events.update(event_ids)
-                if done%4==1 or done==total:
-                    progress(round(100*done/total),f'实际正态姿态联合DRC {done:,}/{total:,}')
+            for j,(index,failed,zones,figures,events,hard) in enumerate(tasks,1):
+                cancel_check()
+                bands[owners[index]].add(failed,zones,figures,events);protected.update(hard)
+                done+=1
+                if j%8==1 or j==len(states):
+                    percent=round(100*(stage+j/len(states))/looks)
+                    progress(percent,f'正态分层联合DRC · 第 {stage+1} 轮 · 已核验 {done:,} 个姿态')
+
+    known_risks=bool(evidence and (evidence.get('figure_witnesses') or
+                                   any(q.get('has_failure') for q in evidence.get('zones',{}).values())))
+    try:
+        if deterministic:run({0:1},0)
+        else:
+            # Purely unresolved tail mass smaller than 0.5% of the threshold
+            # cannot materially change a resolved measurement. Keep its full
+            # probability in the upper bound instead of spending geometry.
+            omitted=0.;skip=set()
+            for i,b in sorted(enumerate(bands),key=lambda item:item[1].mass):
+                if omitted+b.mass>threshold*.005 or i==0:break
+                omitted+=b.mass;skip.add(i)
+            initial=max(8,min(48,base//8))
+            finer=max(12,min(64,base//4))
+            run({i:base if i==0 else finer if threshold/32.<=band.mass<=threshold*32. else initial
+                 for i,band in enumerate(bands) if i not in skip},0)
+            for stage in range(1,looks):
+                active=refinement_bands(bands,threshold,known_risks)
+                if not active:break
+                run({i:max(8,min(bands[i].trials,base//4)) for i in active},stage)
     finally:
+        if lanes:lanes.close()
         for engine in engines:engine.close()
 
-    def interval(hits):
-        if deterministic:return (float(bool(hits)),)*2
-        return confidence(hits,central)
+    def bounds(key,alpha=.05):
+        if deterministic:
+            result=float(bool(bands[0].hits[key]))
+            return dict(estimate=result,lower=result,upper=result)
+        return stratified_probability(bands,key,alpha,looks)
 
-    lower,upper=interval(central_failures);failure=min(1.,math.exp(failure_log))
-    # Keep exact iid binomial bounds for automatic waivers. Importance draws
-    # improve the point estimates and never supply a false confidence proof.
-    all_events=max(1,len(weighted_events))
-    waiver_upper={key:max(math.exp(value),interval(hits)[1] if deterministic else confidence(hits,central,.01/all_events)[1])
-                  for key,value in weighted_events.items() if key not in protected
-                  for hits in (central_events[key],)}
-    return dict(method='continuous',value=max(0.,-math.expm1(min(0.,failure_log))),failure=failure,
-                failure_log=failure_log if math.isfinite(failure_log) else None,
-                failure_interval=(lower,upper),total=total,central_samples=central,grid_nodes=cfg.reconstruction_grid_nodes,
-                local_checks=total,pair_checks=total,scale_nsigma=p.scale_nsigma,deterministic=deterministic,
-                scope='按输入均值、标准差及XY相关性构建有界联合正态分布，主样本和极端附近样本按物理密度加权。',
-                limitation='统计估计。自动忽略仍使用独立主样本的二项上界。',
-                zone_logs=weighted_zones,figure_logs=weighted_figures,event_logs=weighted_events,
-                central_zones=dict(central_zones),central_figures=dict(central_figures),
-                central_events=dict(central_events),drc_event_probability=waiver_upper)
+    events=set().union(*(b.hits for b in bands))
+    catalogs={kind:{key:bounds((kind,key)) for label,key in events if label==kind}
+              for kind in ('figures','zones','events')}
+    event_alpha=.01/max(1,len(catalogs['events']))
+    waiver_upper={key:bounds(('events',key),event_alpha)['upper']
+                  for key in catalogs['events'] if key not in protected}
+    package=bounds(('package',None))
+    observed=math.fsum(b.mass*b.accepted/b.trials for b in bands if b.trials)
+    clear=math.fsum(b.mass*(b.accepted-b.hits['package',None])/b.trials for b in bands if b.trials)
+    failure=package['estimate'] or 0.
+    progress(100,f'正态分层联合DRC完成 · {total:,} 个姿态')
+    return dict(method='continuous',value=clear/observed if observed else None,failure=failure,
+                failure_log=math.log(failure) if failure else None,
+                failure_interval=(package['lower'],package['upper']),observed=observed,
+                total=total,central_samples=bands[0].trials,grid_nodes=cfg.reconstruction_grid_nodes,
+                local_checks=total,pair_checks=total,scale_nsigma=level,deterministic=deterministic,
+                scope='按输入均值、标准差与 XY 相关性构建有界联合正态，通过自适应分层核验计算失效概率。',
+                limitation='区间为有限样本的统计置信界。极少发生、未解析的违规仍保留实际 DRC。',
+                strata=[(b.mass,b.trials,b.accepted) for b in bands],
+                catalogs=catalogs,unobserved=bounds(('none',None)),drc_event_probability=waiver_upper)
 
 
-def attach_probabilities(evidence, result, threshold):
-    n=result['central_samples'];deterministic=result['deterministic']
-    unseen=0. if deterministic else confidence(0,n)[1]
-    def upper(count):
-        return float(bool(count)) if deterministic else confidence(count,n)[1]
-    def estimate(log_mass,upper=1.):
-        if log_mass is None:
-            return dict(estimate=0. if deterministic else None,upper=unseen,
-                        threshold=threshold,certified=deterministic)
-        value=min(1.,math.exp(log_mass))
-        return dict(estimate=value,log_estimate=min(0.,log_mass),
-                    upper=max(value,upper),threshold=threshold,certified=deterministic)
-    zones=result['zone_logs']
+def attach_probabilities(evidence,result,threshold):
+    catalogs=result['catalogs']
+    def decorate(row):
+        pending=bool(threshold and row['lower']<threshold<=row['upper'])
+        return dict(row,threshold=threshold,certified=result['deterministic'],precision_pending=pending)
+    unseen=decorate(result['unobserved'])
     return dict(evidence,
-                zones={k:dict(row,probability=estimate(zones.get(k),upper(result['central_zones'].get(k,0))))
-                       for k,row in evidence['zones'].items()},
-                figure_probabilities={k:estimate(v,upper(result['central_figures'].get(k,0)))
-                                      for k,v in result['figure_logs'].items()},
-                physical_event_probabilities={k:estimate(v,result['drc_event_probability'].get(k,1.))
-                                              for k,v in result['event_logs'].items()},
-                no_observed_event=estimate(None),
-                drc_event_probability=result['drc_event_probability'])
+                zones={key:dict(row,probability=decorate(catalogs['zones'][key]) if key in catalogs['zones'] else unseen)
+                       for key,row in evidence['zones'].items()},
+                figure_probabilities={key:decorate(row) for key,row in catalogs['figures'].items()},
+                physical_event_probabilities={key:decorate(row) for key,row in catalogs['events'].items()},
+                no_observed_event=unseen,drc_event_probability=result['drc_event_probability'])

@@ -218,18 +218,6 @@ class RoutePlan:
                 radius=min(max(self.guard,float(shapely.Point(self.xy[i]).distance(self.source.boundary))*.65),.3*min(self.lengths[i-1],self.lengths[i]))
                 self.corners.append((float(self.marks[i]),radius))
 
-    def _moving_cover(self):
-        """Physical moving terminals (vias), the hard requirement for the C side."""
-        tv=getattr(self,'terminal_vias',None)
-        cached=getattr(self,'_moving_cover_cache',None)
-        if cached is not None and cached[0] is tv:return cached[1],cached[2],cached[3]
-        geom=self.land
-        if tv and tv[0]:
-            polys=[g for g in tv[0] if g is not None and not g.is_empty]
-            if polys:geom=shapely.union_all(polys) if len(polys)>1 else polys[0]
-        self._moving_cover_cache=(tv,geom,float(geom.area),geom.bounds)
-        return self._moving_cover_cache[1:]
-
     def via_limits(self):
         """Cut limits tangent to the actual terminal vias, not the enclosing pad.
 
@@ -262,7 +250,7 @@ class RoutePlan:
 
     def __getstate__(self):
         state=dict(self.__dict__);state['cache']={};state['pose_memo']=OrderedDict();state['memo_bytes']=0
-        for name in ('_ring_cache','_land_cache','_anchor_cache','_source_meta','_side_meta','_via_limits_cache','_moving_cover_cache'):state.pop(name,None)
+        for name in ('_ring_cache','_land_cache','_anchor_cache','_source_meta','_side_meta','_via_limits_cache'):state.pop(name,None)
         return state
 
     def _source_info(self):
@@ -293,8 +281,8 @@ class RoutePlan:
         return bounds
 
     def _point_at(self,s):
-        if s<=0.:return self.xy[0]
-        if s>=self.length:return self.xy[-1]
+        if s<=0.:return self.xy[0]+s*self.tangent(0.)
+        if s>=self.length:return self.xy[-1]+(s-self.length)*self.tangent(self.length)
         i=min(len(self.lengths)-1,max(0,int(np.searchsorted(self.marks,s,side='right')-1)))
         length=self.lengths[i]
         if length<=1e-12:return self.xy[i]
@@ -333,12 +321,14 @@ class RoutePlan:
         landing=self.land if which==0 else shapely.union_all([a for a in self.anchors if any(a.intersects(g) for g in targets)])
         return not landing.is_empty and landing.buffer(self.tolerance*4).covers(point)
 
-    def drag_projection(self,cursor,previous,previous_cursor):
+    def drag_projection(self,cursor,previous,previous_cursor,side=None):
         """Continuous local arclength projection; close return legs cannot steal it."""
         cursor=np.asarray(cursor,float);travel=float(np.linalg.norm(cursor-np.asarray(previous_cursor,float)))
         if travel<=self.tolerance*1e-6:return float(previous)
         reach=max(travel*3,self.guard*2,self.tolerance*32)
-        lo=max(0.,previous-reach);hi=min(self.length,previous+reach)
+        left,right=self.cut_limits()
+        lo=max(min(0.,left) if side in (None,0) else 0.,previous-reach)
+        hi=min(max(self.length,right) if side in (None,1) else self.length,previous+reach)
         indices=np.flatnonzero((self.marks[:-1]<=hi)&(self.marks[1:]>=lo))
         best=None
         for i in indices:
@@ -348,6 +338,12 @@ class RoutePlan:
             s=float(np.clip(self.marks[i]+(cursor-self.xy[i])@unit,max(lo,self.marks[i]),min(hi,self.marks[i+1])))
             projected=self.xy[i]+(s-self.marks[i])*unit
             score=(float(np.linalg.norm(cursor-projected)),abs(s-previous))
+            if best is None or score<best[0]:best=(score,s)
+        for endpoint,first,last in ((0.,lo,min(hi,0.)),(self.length,max(lo,self.length),hi)):
+            if first>=last:continue
+            unit=self.tangent(endpoint);origin=self._point_at(endpoint)
+            s=float(np.clip(endpoint+(cursor-origin)@unit,first,last))
+            score=(float(np.linalg.norm(cursor-self._point_at(s))),abs(s-previous))
             if best is None or score<best[0]:best=(score,s)
         return float(previous) if best is None else best[1]
 
@@ -359,8 +355,7 @@ class RoutePlan:
         return any(shapely.relate_pattern(face,g,'T********') for g in self.via_geometry())
 
     def crosses_vias(self,side):
-        override=getattr(self,'via_crossing_overrides',(None,None))[side]
-        return getattr(self,'allow_via_crossing',False) if override is None else override
+        return getattr(self,'via_crossing_overrides',(None,None))[side] is True
 
     def with_via_crossing(self,overrides):
         if overrides==getattr(self,'via_crossing_overrides',(None,None)):return self
@@ -370,24 +365,58 @@ class RoutePlan:
         return plan
 
     def cut_limits(self):
-        near,far=self.crosses_vias(0),self.crosses_vias(1)
-        if near and far:return 0.,self.length
-        lo,hi=self.via_limits()
-        return 0. if near else lo,self.length if far else hi
+        saved=self.cache.get('terminal_center_limits')
+        if saved is None:
+            saved=[0.,self.length]
+            for side,group in enumerate(getattr(self,'terminal_vias',())):
+                hits=[g for g in group if not g.is_empty and self.route.intersects(g)]
+                if hits:
+                    endpoint=shapely.Point(self.xy[-1 if side else 0])
+                    via=min(hits,key=lambda g:g.centroid.distance(endpoint))
+                    saved[side]=float(self.route.project(via.centroid))
+            self.cache['terminal_center_limits']=saved
+        return tuple(self._terminal_tail(side) if self.crosses_vias(side) else saved[side] for side in (0,1))
+
+    def _terminal_tail(self,side):
+        key=('terminal_tail',side)
+        if key not in self.cache:
+            end=self.length if side else 0.
+            origin=self._point_at(end)
+            xmin,ymin,xmax,ymax=self.source.bounds
+            reach=float(np.hypot(xmax-xmin,ymax-ymin))
+            direction=self.tangent(end)*(1 if side else -1)
+            ray=shapely.LineString([origin,origin+direction*reach])
+            start=shapely.Point(origin)
+            parts=shapely.get_parts(self.source.intersection(ray))
+            length=max((g.length for g in parts if g.geom_type=='LineString' and g.distance(start)<=self.tolerance),default=0.)
+            last=max(0.,length-max(self.tolerance*8,1.e-4))
+            self.cache[key]=end+last if side else -last
+        return self.cache[key]
+
+    def extended_route(self):
+        lo,hi=self.cut_limits()
+        lo,hi=min(lo,0.),max(hi,self.length)
+        key=('extended_route',lo,hi)
+        if key not in self.cache:
+            self.cache[key]=shapely.LineString([*([self._point_at(lo)] if lo<0 else []),
+                                                *self.xy,*([self._point_at(hi)] if hi>self.length else [])]) if lo<0 or hi>self.length else self.route
+        return self.cache[key],lo
+
+    def stations(self,points):
+        path,offset=self.extended_route()
+        return project(path,points)+offset
 
     def snap(self,s,which,other,allow_pad=True,corner_snap=None):
         eps=max(self.tolerance*8,1e-4);cut_lo,cut_hi=self.cut_limits()
-        lo=cut_lo+eps if which==0 else max(other+eps,cut_lo+eps)
-        hi=min(other-eps,cut_hi-eps) if which==0 else cut_hi-eps
+        lo=cut_lo if which==0 else other+eps
+        hi=other-eps if which==0 else cut_hi
         if hi<lo:return lo
         requested=s
         s=float(np.clip(s,lo,hi))
         margin=getattr(self,'pad_trigger',0.)
         if which==0 and allow_pad and self.allows_pad_point and s<=self.land_end+eps:
-            # Grabbing the pad itself still collapses the boundary to a point
-            # when that mode is enabled. Otherwise the closest straight cut is
-            # tangent to the via, leaving only the pad annulus in the transition.
-            if requested<=max(eps,margin):return 0.
+            if -max(eps,margin)<=requested<=max(eps,margin):return 0.
+        if which==0 and s==0.:s=min(eps*.01,hi)  # 0 is the saved round-handle sentinel.
         for corner,radius in self.corners:
             if corner_snap is not None:
                 if corner_snap<=0:break
@@ -436,11 +465,10 @@ class RoutePlan:
         self.cache[key]=result
         return result
 
-    def prefix(self,s,angle=0.,*,tight=None,side=1):
+    def prefix(self,s,angle=0.,*,tight=None):
         """Connected source portion on the moving-terminal side of a local cut."""
         if tight is None:tight=getattr(self,'cut_mode','auto')=='manual'
-        crossing=self.crosses_vias(side)
-        key=('prefix',round(float(s),8),round(float(angle),10),bool(tight),crossing)
+        key=('prefix',round(float(s),8),round(float(angle),10),bool(tight))
         if key in self.cache:return self.cache[key]
         face=self.section(s,angle)
         if face is None:return None
@@ -448,38 +476,22 @@ class RoutePlan:
         blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
         try:pieces=parts(split(self.source,blade))
         except (ValueError,shapely.errors.GEOSException):return None
-        if crossing:
-            start=shapely.Point(self.xy[0])
-            candidates=[g for g in pieces if g.covers(start)]
-            if len(pieces)<2 or len(candidates)!=1:return None
-            upstream=candidates[0]
-            result=upstream,face,shapely.union_all([g for g in pieces if g is not upstream])
-            if len(self.cache)>4096:self.cache.clear()
-            self.cache[key]=result
-            return result
-        if self.intersects_via(face):return None
-        land_area,land_bounds=self._land_info();anchor_bounds=self._anchor_info()
-        if tight:target,cover_area,cover_bounds=self._moving_cover()
-        else:target,cover_area,cover_bounds=self.land,land_area,land_bounds
-        eps=max(self.tolerance**2,land_area*1e-7)
-        candidates=[g for g in pieces if self._bounds_overlap(g.bounds,cover_bounds) and (g.covers(target) or g.intersection(target).area>=cover_area-eps)]
-        tv=getattr(self,'terminal_vias',None)
-        if tight and tv and tv[1]:
-            # The transition may cut through the fixed pad annulus, but never
-            # through a fixed via: exclude only the actual fixed via bodies.
-            fixed_targets=[g for g in tv[1] if g is not None and not g.is_empty]
-            fixed_bounds=[g.bounds for g in fixed_targets]
+        if tight:candidates=self._upstream(pieces,s)
         else:
-            fixed_targets=list(self.anchors);fixed_bounds=list(anchor_bounds)
-        candidates=[g for g in candidates if all(not self._bounds_overlap(g.bounds,ab) or not g.intersects(a) or g.intersection(a).area<=eps for a,ab in zip(fixed_targets,fixed_bounds))]
-        extra_fixed=getattr(self,'cluster_fixed',None)
-        if candidates and extra_fixed is not None and not extra_fixed.is_empty:
-            feps=max(self.tolerance**2,1e-8)
-            candidates=[g for g in candidates if g.intersection(extra_fixed).area<=feps]
-        extra_moving=getattr(self,'cluster_moving',None)
-        if candidates and extra_moving is not None and not extra_moving.is_empty:
-            meps=max(self.tolerance**2,1e-8)
-            candidates=[g for g in candidates if extra_moving.difference(g).area<=meps]
+            land_area,land_bounds=self._land_info();anchor_bounds=self._anchor_info()
+            eps=max(self.tolerance**2,land_area*1e-7)
+            candidates=[g for g in pieces if self._bounds_overlap(g.bounds,land_bounds)
+                        and (g.covers(self.land) or g.intersection(self.land).area>=land_area-eps)
+                        and all(not self._bounds_overlap(g.bounds,ab) or not g.intersects(anchor)
+                                or g.intersection(anchor).area<=eps for anchor,ab in zip(self.anchors,anchor_bounds))]
+            extra_fixed=getattr(self,'cluster_fixed',None)
+            if candidates and extra_fixed is not None and not extra_fixed.is_empty:
+                feps=max(self.tolerance**2,1e-8)
+                candidates=[g for g in candidates if g.intersection(extra_fixed).area<=feps]
+            extra_moving=getattr(self,'cluster_moving',None)
+            if candidates and extra_moving is not None and not extra_moving.is_empty:
+                meps=max(self.tolerance**2,1e-8)
+                candidates=[g for g in candidates if extra_moving.difference(g).area<=meps]
         if len(pieces)<2 or len(candidates)!=1:result=None
         else:result=candidates[0],face,shapely.union_all([g for g in pieces if g is not candidates[0]])
         if len(self.cache)>4096:
@@ -487,9 +499,15 @@ class RoutePlan:
         self.cache[key]=result
         return result
 
+    def _upstream(self,pieces,station):
+        probe=0. if station>0. else (station+self.cut_limits()[0])/2
+        if probe==station:return []
+        point=shapely.Point(self._point_at(probe))
+        return [g for g in pieces if g.covers(point)]
+
     def fixed_side(self,s):
         # Convert legacy saved whole-fixed paths to the last real line cut.
-        return min(float(s),self.cut_limits()[1]-max(self.tolerance*8,1e-4))
+        return min(float(s),self.cut_limits()[1])
 
     def moving_line_partition(self,b,angles=(0.,0.),*,tight=None):
         """Find the first usable straight moving-side section beyond the pad."""
@@ -501,7 +519,7 @@ class RoutePlan:
             cached=self.cache[mkey]
             return None if cached is None else dict(cached)
         step=max(self.tolerance*8,1e-4)
-        lo=(self.cut_limits()[0] if tight or self.crosses_vias(0) else self.land_end)+step
+        lo=(max(0.,self.via_limits()[0]) if tight else self.land_end)+step
         hi=b-step
         if hi<lo or self.prefix(b,angles[1],tight=tight) is None:
             self.cache[mkey]=None;return None
@@ -531,7 +549,7 @@ class RoutePlan:
         """Return disjoint A/B/C and their real shared boundaries, or no partition."""
         if tight is None:tight=getattr(self,'cut_mode','auto')=='manual'
         b=self.fixed_side(b)
-        if a>=b:return None
+        if a>=b or (a!=0. and a<self.cut_limits()[0]-self.tolerance*1e-6):return None
         if a==0 and not self.allows_pad_point:return self.moving_line_partition(b,angles,tight=tight)
         angles=tuple(map(float,angles))
         key=('partition',float(a),b,angles,bool(tight))
@@ -545,24 +563,18 @@ class RoutePlan:
         else:
             near=self.section(a,angles[0])
             if near is None:return None
-            crossing=self.crosses_vias(0)
-            if not crossing and self.intersects_via(near):return None
             xy=np.asarray(near.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
             blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
             try:pieces=parts(split(moving_plus,blade))
             except (ValueError,shapely.errors.GEOSException):return None
-            land_area,land_bounds=self._land_info()
-            if tight:target,cover_area,cover_bounds=self._moving_cover()
-            else:target,cover_area,cover_bounds=self.land,land_area,land_bounds
-            epsilon=max(self.tolerance**2,land_area*1e-7)
-            if crossing:
-                movable=[g for g in pieces if g.covers(shapely.Point(self.xy[0]))]
-            else:
-                movable=[g for g in pieces if self._bounds_overlap(g.bounds,cover_bounds) and (g.covers(target) or g.intersection(target).area>=cover_area-epsilon)]
-            extra_moving=None if crossing else getattr(self,'cluster_moving',None)
-            if len(movable)==1 and extra_moving is not None and not extra_moving.is_empty:
-                meps=max(self.tolerance**2,1e-8)
-                if extra_moving.difference(movable[0]).area>meps:movable=[]
+            movable=self._upstream(pieces,a)
+            if not tight:
+                land_area,land_bounds=self._land_info()
+                eps=max(self.tolerance**2,land_area*1.e-7)
+                extra=getattr(self,'cluster_moving',None)
+                movable=[g for g in pieces if self._bounds_overlap(g.bounds,land_bounds)
+                         and (g.covers(self.land) or g.intersection(self.land).area>=land_area-eps)
+                         and (extra is None or extra.difference(g).area<=max(self.tolerance**2,1.e-8))]
             if len(movable)!=1 or len(pieces)<2:return None
             c=movable[0];a_shape=shapely.union_all([g for g in pieces if g is not c])
         if a_shape.is_empty:return None
@@ -628,7 +640,7 @@ class RoutePlan:
             # Width changes at pads may occupy the beginning/end of a segment.
             # Search inward only until a genuine separating section is found.
             for a in np.linspace(lo,min(hi,lo+max(2*self.guard,(hi-lo)*.15)),5):
-                if self.prefix(a,tight=False,side=0) is not None:break
+                if self.prefix(a,tight=False) is not None:break
             else:continue
             for b in np.linspace(hi,max(a,hi-max(2*self.guard,(hi-a)*.15)),5):
                 part=self.partition(float(a),float(b),tight=False)
@@ -641,10 +653,10 @@ class RoutePlan:
                 part=self.partition(0.,float(b),tight=False)
                 if part is not None:
                     candidates.append((part['b']-part['a'],part['a'],part['b'],part));break
-        if not candidates and getattr(self,'allow_via_crossing',False):
+        if not candidates:
             for fraction in (.1,.2,.3,.4):
                 a,b=self.length*fraction,self.length*(1.-fraction)
-                part=self.partition(a,b)
+                part=self.partition(a,b,tight=True)
                 if part is not None:
                     candidates.append((b-a,a,b,part));break
         if not candidates:return None
@@ -729,7 +741,7 @@ def taper_mesh(part,plan,start,end):
     """
     faces=[g.buffer(plan.tolerance*.05) for g in (part['near'],part['far']) if g.geom_type=='LineString']
     def ring(r):
-        xy=np.asarray(r.coords);s=project(plan.route,xy);out=[]
+        xy=np.asarray(r.coords);s=plan.stations(xy);out=[]
         for p,q,u,v in zip(xy[:-1],xy[1:],s[:-1],s[1:]):
             out.append(p)
             if abs(v-u)<plan.tolerance*.01:continue
@@ -751,7 +763,7 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
     if memo_key in plan.pose_memo:
         saved=plan.pose_memo[memo_key];plan.pose_memo.move_to_end(memo_key)
         return dict(saved[0]),saved[1]
-    a,b=part['a'],part['b'];start=a if a>0 else plan.land_end
+    a,b=part['a'],part['b'];start=plan.land_end if a==0 else a
     end=plan.fixed_start if part['far'].geom_type=='Point' else b
     span=end-start
     if span<=plan.tolerance:return None,'动区过短'
@@ -759,7 +771,7 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
     def move(points):
         saved=plan.cache.get(field_key)
         if saved is None:
-            s=project(plan.route,points);t=np.clip((s-start)/span,0,1)
+            s=plan.stations(points);t=np.clip((s-start)/span,0,1)
             if any(abs(v)>1e-10 for v in part.get('angles',(0.,0.))):
                 faces=[]
                 for face,pos in ((part['near'],start),(part['far'],end)):
@@ -774,7 +786,7 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
                 t=np.clip(left/denominator,0,1)
             w=1-(3*t**2-2*t**3) if style=="c1" else 1-(10*t**3-15*t**4+6*t**5)
             pt=shapely.points(points)
-            if a>0:w=np.where(shapely.distance(pt,part['near'])<plan.tolerance*.1,1.,w)
+            if a!=0:w=np.where(shapely.distance(pt,part['near'])<plan.tolerance*.1,1.,w)
             w=np.where(shapely.distance(pt,part['far'])<plan.tolerance*.1,0.,w)
             saved=points.copy(),w[:,None];plan.cache[field_key]=saved
         xy,weight=saved

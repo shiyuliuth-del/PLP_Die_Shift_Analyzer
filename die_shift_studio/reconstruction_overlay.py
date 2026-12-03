@@ -178,7 +178,7 @@ class ReconstructionOverlay:
                         tuple(r for r in cfg.reconstruction_box_starts if (r[0],r[1])==target),
                         cfg.reconstruction_between_motion,
                         cfg.reconstruction_boxes,cfg.reconstruction_angle_boxes,cfg.reconstruction_box_order,cfg.reconstruction_regions,
-                        cfg.reconstruction_style,cfg.reconstruction_boundary_mode,cfg.reconstruction_allow_moving_pad,cfg.reconstruction_allow_via_crossing)
+                        cfg.reconstruction_style,cfg.reconstruction_boundary_mode,cfg.reconstruction_allow_moving_pad)
             reuse_draft=(self.draft_frame is frame and self.draft_data is not None and self._stage_ref_keys.keys()<=rdl_refs)
             base_frame=dict(frame,reconstruction=self.draft_data) if reuse_draft else frame
             prev_sigs=self._stage_ref_keys if reuse_draft else {}
@@ -415,7 +415,7 @@ class ReconstructionOverlay:
         if policies is None:policies=via_crossing_map(cfg)
         side=1 if kind=='extra' else 0
         plan=piece.get('route_plan')
-        allowed=policies.get((key(plan),side),cfg.reconstruction_allow_via_crossing) if plan is not None else cfg.reconstruction_allow_via_crossing
+        allowed=policies.get((key(plan),side),False) if plan is not None else False
         return FREE_CUT_COLOR if allowed else SECOND_CUT_COLOR if side else CUT_COLOR
 
     def draw(self):
@@ -456,7 +456,7 @@ class ReconstructionOverlay:
             self.waiver_stamp=waiver_stamp;self._nominal_waiver_cache={}
         viewport=(max(1.,w.ax.bbox.width),max(1.,w.ax.bbox.height),w.ax.figure.dpi)
         cfg=w.view_settings
-        stamp=(id(data),id(bank),vis,w.view_bounds,order,nominal,threshold,edit_stamp,repr(w.layer_styles),id(staged_info),allow_pad,tuple(sorted(deleted)) if deleted else (),tuple(sorted(restored)) if restored else (),id(nodes),waiver_stamp,viewport,cfg.reconstruction_allow_via_crossing,cfg.reconstruction_via_crossing_overrides)
+        stamp=(id(data),id(bank),vis,w.view_bounds,order,nominal,threshold,edit_stamp,repr(w.layer_styles),id(staged_info),allow_pad,tuple(sorted(deleted)) if deleted else (),tuple(sorted(restored)) if restored else (),id(nodes),waiver_stamp,viewport,cfg.reconstruction_via_crossing_overrides)
         if stamp==self.stamp:self.draw_labels();return
         if self.stamp is not None and self.stamp[0]!=id(data) and edit is None:
             if self.hover is not None:self.hover.set_visible(False)
@@ -728,7 +728,7 @@ class ReconstructionOverlay:
             figure_probabilities=(bank or {}).get('figure_probabilities',{})
             unobserved=(bank or {}).get('no_observed_event')
             def probability_line(probability):
-                value=probability_text(probability,places)
+                value=probability_text(probability,places,level_filter=True)
                 prefix='≈ ' if value.endswith('%') and not probability['certified'] else ''
                 return prefix+value
             shown=set()
@@ -958,7 +958,7 @@ class CutDrag:
                 if identity in seen:continue
                 seen.add(identity)
                 station=member['interval'][other_side]
-                origin=np.asarray(route.route.interpolate(station).coords[0])
+                origin=np.asarray(route._point_at(station))
                 controls.append(dict(piece=member,identity=identity,press=station,origin=origin,
                                      projection=station,cursor=origin.copy()))
             if controls:
@@ -1013,7 +1013,7 @@ class CutDrag:
                 origin=control['origin']
                 basis=transform(shapely.Point(origin),center,pose)
                 cursor=np.asarray(inverse_geometry(shapely.Point(np.asarray(basis.coords[0])+displacement),center,pose).coords[0])
-                projected=route.drag_projection(cursor,control['projection'],control['cursor'])
+                projected=route.drag_projection(cursor,control['projection'],control['cursor'],side)
                 control.update(projection=projected,cursor=cursor)
                 target=projected
                 # Free boxes retain their two nominal blade orientations. The
@@ -1260,10 +1260,12 @@ def _buttons(window,enabled):
 
 
 def _store_cut(settings,piece,normal,origin,kind='cut'):
+    from .reconstruction_edits import apply_via_crossing,via_crossing_map
     plan=piece.get('route_plan')
     if plan is None:return settings
+    plan=apply_via_crossing(plan,via_crossing_map(settings))
     a,b=piece['interval'];which=1 if kind=='extra' else 0
-    part,_=plan.edit(a,b,which,float(plan.route.project(shapely.Point(origin))))
+    part,_=plan.edit(a,b,which,float(plan.stations([origin])[0]))
     if part is None:return settings
     rows=[r for r in settings.reconstruction_intervals if (r[0],r[1],r[2],normalize_via_refs(r[3]),r[4])!=(*plan.key,plan.identity)]
     rows.append((*plan.key,plan.identity,part['a'],part['b']))
@@ -1274,7 +1276,7 @@ def nudge_cut(settings,piece,step,kind='cut'):
     plan=piece.get('route_plan')
     if plan is None:return settings
     value=piece['interval'][1 if kind=='extra' else 0]+step
-    return _store_cut(settings,piece,None,plan.route.interpolate(max(0.,min(plan.length,value))).coords[0],kind)
+    return _store_cut(settings,piece,None,plan._point_at(value),kind)
 class RegionSelect:
     """Draw an oriented selection and seed cuts on the intersected sources."""
     def __init__(self,window):
