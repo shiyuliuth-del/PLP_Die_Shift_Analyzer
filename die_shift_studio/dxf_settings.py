@@ -14,12 +14,15 @@ class DxfSettings:
     # Merge AB+BC style runs whose interior angle is within the tolerance of 180°.
     straighten_vertices:bool=True
     straighten_tolerance_deg:float=1.
+    # Write a full 360° circle (sampled as a regular polygon) as
+    # a real CIRCLE entity instead of dozens of short chords.
+    circle_arcs:bool=True
 
     @classmethod
     def from_dict(cls,values=None):
         if values is not None and not isinstance(values,dict):raise ValueError('DXF输出参数必须是对象')
         names={f.name for f in fields(cls)};q=cls(**{k:v for k,v in (values or {}).items() if k in names})
-        for key in ('merge_layers','separate_holes','show_fill','region_auto_join','straighten_vertices'):
+        for key in ('merge_layers','separate_holes','show_fill','region_auto_join','straighten_vertices','circle_arcs'):
             if type(getattr(q,key)) is not bool:raise ValueError('DXF '+key+'必须为布尔值')
         if q.layer_scope not in ('all','visible','participating'):raise ValueError('无效DXF导出图层范围')
         if q.polygon_mode not in ('outline','hatch'):raise ValueError('无效DXF实体类型')

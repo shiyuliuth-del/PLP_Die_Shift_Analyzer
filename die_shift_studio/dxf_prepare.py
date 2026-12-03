@@ -3,6 +3,7 @@ import shapely
 
 def prepare(snapshot,options,progress,stats=None):
     layers=[];source_count=0;merged_count=0;straightened=0
+    from .dxf_circles import arc_loops
     from .dxf_straighten import node_count,straighten_polygon
     tolerance=float(getattr(options,'straighten_tolerance_deg',0.) or 0.)
     straighten=bool(getattr(options,'straighten_vertices',False)) and tolerance>0.
@@ -30,7 +31,11 @@ def prepare(snapshot,options,progress,stats=None):
             if options.scale!=1:
                 polygon=shapely.transform(polygon,lambda xy:xy*options.scale)
             if straighten:
-                before=node_count(polygon);polygon=straighten_polygon(polygon,tolerance)
+                preserved=()
+                if options.circle_arcs:
+                    rings=[shapely.get_coordinates(r)[:-1] for r in (polygon.exterior,*polygon.interiors)]
+                    preserved=tuple(i for i,arc in enumerate(arc_loops(polygon,rings)) if arc is not None)
+                before=node_count(polygon);polygon=straighten_polygon(polygon,tolerance,preserve_rings=preserved)
                 straightened+=max(0,before-node_count(polygon))
             if options.separate_holes:
                 layers.append((name,shapely.Polygon(polygon.exterior)))

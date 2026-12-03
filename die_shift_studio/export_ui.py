@@ -109,6 +109,7 @@ def export_dxf(window,regions=False):
     def complete(result):
         message=f"DXF已输出：{result['path']} · {result['polygons']}个图形，{result['layers']}层；Flatten已完成，Merge {'开启' if result['merge_layers'] else '关闭'}（{result['input_polygons']}→{result['merged_polygons']}）；比例{result['scale']:g}，单位μm。"
         if result.get('straightened'):message+=f" 已将{result['straightened']}个接近180°的折点合并为直线（阈值{result.get('straighten_tolerance_deg',1.):g}°）。"
+        if result.get('arcs'):message+=f" 其中{result['arcs']}个闭合圆轮廓已按圆弧输出。"
         if result.get('regions'):
             message+=' 固定RDL按 _A 运动侧、_B 固定侧、_C 动区输出CAD块；封装和芯片完整轮廓分别在 PKG_REF、DIE_REF。'
             if result['extra_layers']:message+=f" 已附带 {result['extra_layers']} 个标准DXF图层。"

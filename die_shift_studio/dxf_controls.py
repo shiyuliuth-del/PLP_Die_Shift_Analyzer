@@ -11,7 +11,7 @@ def build(window,layout):
     box.addItem('闭合轮廓；含孔图形保留HATCH','outline')
     box.addItem('全部使用HATCH面','hatch')
     fields['polygon_mode']=box;form.addRow('DXF实体',box)
-    for key,title in (('merge_layers','Merge 导出层图案'),('separate_holes','孔洞单独输出到 _holes 图层'),('show_fill','显示 HATCH 填充'),('region_auto_join','动静区自动JOIN'),('straighten_vertices','修复接近180°的折线')):
+    for key,title in (('merge_layers','Merge 导出层图案'),('separate_holes','孔洞单独输出到 _holes 图层'),('show_fill','显示 HATCH 填充'),('region_auto_join','动静区自动JOIN'),('straighten_vertices','修复接近180°的折线'),('circle_arcs','整圆导出为圆弧')):
         box=W.QCheckBox(title);fields[key]=box;form.addRow(box)
     angle=W.QDoubleSpinBox();angle.setDecimals(2);angle.setRange(0.,45.);angle.setSingleStep(.1);angle.setSuffix(' °');angle.setKeyboardTracking(False)
     fields['straighten_tolerance_deg']=angle;form.addRow('折线合并阈值',angle)
@@ -20,6 +20,7 @@ def build(window,layout):
     fields['show_fill'].setToolTip('只改变DXF的FILLMODE显示偏好；仍保留HATCH实体与孔洞。')
     fields['region_auto_join'].setToolTip('默认开启。勾选后，动静区DXF中每个块内首尾相接的线段将自动合并为一条长多段线，闭合环以闭合多段线输出。')
     fields['straighten_vertices'].setToolTip('默认开启。把夹角在180°±阈值以内的相邻边合并成一条直线，消除GDS把直线AC拆成AB+BC造成的多余折点；只删除近共线的中间点，铜皮形状变化不超过阈值。')
+    fields['circle_arcs'].setToolTip('默认开启。KLayout没有圆弧，整圆通常存成正n边形多段线；勾选后，符合整圈圆周采样条件的图形将输出为CIRCLE实体（HATCH模式下用两段180°圆弧作边界）。只对360°整圆生效，局部圆弧、椭圆和带缺口的圆仍按多段线输出。')
     angle.setToolTip('默认1°。例如1°表示夹角在179°—180°之间的折点会被合并为直线；设为0等效于不修复，最大45°。')
     scale=W.QDoubleSpinBox();scale.setDecimals(6);scale.setRange(1e-6,1e6);scale.setKeyboardTracking(False)
     fields['scale']=scale;form.addRow('输出比例',scale)

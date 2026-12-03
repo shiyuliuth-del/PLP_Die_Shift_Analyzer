@@ -1,4 +1,4 @@
-"""Export the current physical polygons verbatim; never export diagnostic artwork."""
+"""Export current physical polygons with the configured CAD representation."""
 from dataclasses import dataclass,field
 import hashlib
 import math
@@ -95,25 +95,48 @@ def _vertices(ring):
     return xy
 
 
-def outline_entity(rings,options):
-    return len(rings)==1 and options.polygon_mode=='outline'
+@dataclass(frozen=True)
+class PolygonEntity:
+    layer: str
+    polygon: object
+    rings: tuple
+    arcs: tuple
+    kind: str
+
+    @property
+    def bounds(self):
+        x0,y0,x1,y1=self.polygon.bounds
+        for arc in self.arcs:
+            if arc is not None:
+                x,y,r=arc
+                x0,y0,x1,y1=min(x0,x-r),min(y0,y-r),max(x1,x+r),max(y1,y+r)
+        return x0,y0,x1,y1
 
 
-def write_polygon(writer,name,polygon,rings,handle,owner,options):
-    if outline_entity(rings,options):
-        doc._write_outline(writer,dict(vertices=rings[0]),name,handle,owner)
+def write_polygon(writer,entity,handle,owner):
+    if entity.kind=='CIRCLE':
+        doc._write_circle(writer,entity.arcs[0],entity.layer,handle,owner)
+    elif entity.kind=='LWPOLYLINE':
+        doc._write_outline(writer,dict(vertices=entity.rings[0]),entity.layer,handle,owner)
     else:
-        # Straight edge loops retain holes without bridges or fitting.
-        hatch=dict(handle=handle,encoded_layer=name,seed=polygon.representative_point().coords[0],
-                   loops=[dict(vertices=xy,flags=1 if j==0 else 0) for j,xy in enumerate(rings)])
+        hatch=dict(handle=handle,encoded_layer=entity.layer,seed=entity.polygon.representative_point().coords[0],
+                   loops=[dict(circle=arc,vertices=xy,flags=1 if j==0 else 0)
+                          for j,(arc,xy) in enumerate(zip(entity.arcs,entity.rings))])
         doc._write_hatch(writer,hatch,owner)
 
 
-def polygon_entities(prepared):
+def polygon_entities(prepared,options):
+    from .dxf_circles import arc_loops
+    from .resources import cancel_check
     for name,polygon in prepared:
+        cancel_check()
         if not polygon.is_valid or not np.isfinite(polygon.bounds).all():
             raise ValueError(f'图层 {name} 的合并/缩放结果无效')
-        yield name,polygon,[_vertices(polygon.exterior),*[_vertices(r) for r in polygon.interiors]]
+        rings=tuple(_vertices(r) for r in (polygon.exterior,*polygon.interiors))
+        arcs=arc_loops(polygon,rings) if options.circle_arcs else (None,)*len(rings)
+        kind='HATCH'
+        if len(rings)==1 and options.polygon_mode=='outline':kind='CIRCLE' if arcs[0] else 'LWPOLYLINE'
+        yield PolygonEntity(name,polygon,rings,arcs,kind)
 
 
 def _handles(layers,count,blocks=()):
@@ -142,7 +165,7 @@ def _verify(path,expected,extents):
             b=f.readline()
             if not b or not a.endswith(b'\r\n') or not b.endswith(b'\r\n'):raise ValueError('DXF记录或换行不完整')
             code=int(a);value=b[:-2].decode('ascii');last=(code,value)
-            if code==0 and value in ('LWPOLYLINE','HATCH','TEXT'):count+=1
+            if code==0 and value in ('LWPOLYLINE','HATCH','TEXT','CIRCLE'):count+=1
             if code==10:nodes+=1
             if len(first)<8:first.append((code,value))
     if last!=(0,'EOF') or count!=expected or not nodes or (9,'$ACADVER') not in first:raise ValueError('DXF输出回读校验失败')
@@ -160,10 +183,10 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
     polygons=[];names=set();extent=np.array([math.inf,math.inf,-math.inf,-math.inf])
     stats={}
     prepared,source_count,merged_count=prepare(snapshot,options,progress,stats)
-    for name,p,rings in polygon_entities(prepared):
-        names.add(name)
-        bounds=np.asarray(p.bounds);extent[:2]=np.minimum(extent[:2],bounds[:2]);extent[2:]=np.maximum(extent[2:],bounds[2:])
-        polygons.append((name,p,rings))
+    for entity in polygon_entities(prepared,options):
+        names.add(entity.layer)
+        bounds=np.asarray(entity.bounds);extent[:2]=np.minimum(extent[:2],bounds[:2]);extent[2:]=np.maximum(extent[2:],bounds[2:])
+        polygons.append(entity)
     labels=list(text_entities(snapshot,options))
     for name,_,x,y,*_ in labels:
         names.add(name)
@@ -179,9 +202,9 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
             doc._write_header(writer,handles,extent,int(options.show_fill))
             doc._write_classes(writer);doc._write_tables(writer,handles,layers,extent);doc._write_blocks(writer,handles)
             writer.extend(((0,'SECTION'),(2,'ENTITIES')))
-            for i,((name,p,rings),handle) in enumerate(zip(polygons,entity_handles)):
-                write_polygon(writer,name,p,rings,handle,handles['block_record_model'],options)
-                if progress and i%64==0:progress(15+round(70*i/len(polygons)),'写出DXF直线轮廓')
+            for i,(entity,handle) in enumerate(zip(polygons,entity_handles)):
+                write_polygon(writer,entity,handle,handles['block_record_model'])
+                if progress and i%64==0:progress(15+round(70*i/len(polygons)),'写出DXF轮廓')
             for label,handle in zip(labels,entity_handles[len(polygons):]):
                 write_text(writer,label,handle,handles['block_record_model'])
             writer.add(0,'ENDSEC');doc._write_objects(writer,handles);f.flush();os.fsync(f.fileno())
@@ -195,6 +218,7 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
     if progress:progress(100,'DXF输出完成')
     return dict(path=str(path),polygons=len(polygons),labels=len(labels),layers=output_layer_count,sha256=digest,ignored=snapshot.ignored_count,
                 input_polygons=source_count,merged_polygons=merged_count,flattened=True,merge_layers=options.merge_layers,scale=options.scale,
+                arcs=sum(arc is not None for entity in polygons for arc in entity.arcs),
                 straightened=stats.get('straightened',0),straighten_tolerance_deg=float(options.straighten_tolerance_deg))
 
 

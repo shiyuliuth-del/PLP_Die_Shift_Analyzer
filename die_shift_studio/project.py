@@ -128,6 +128,8 @@ def normalize_project(project):
         for _,_,vertices in paths:
             xy=np.asarray(vertices,dtype=float)
             if xy.shape!=(len(vertices),2) or not np.isfinite(xy).all():raise ValueError('DXF 动静区轮廓坐标无效')
+    from .project_reconcile import validate_hashes
+    validate_hashes(p)
     view=p.get('extreme_view',{})
     if not isinstance(view,dict):raise ValueError('工程极端情况视图必须是对象')
     view={'mode':'risk','page':1,'page_size':64,**view}
