@@ -85,12 +85,11 @@ def main():
                 Runner(**kwargs, transport=t).run()
             layout = gdstk.read_oas(out)
             top = layout.top_level()[0]
-            common = [cell.name for cell in layout.cells if cell.name.startswith('G_STATIC_')]
-            assert len(common) == 1 and len(top.references) == 5
+            assert {cell.name for cell in layout.cells if not cell.name.startswith('Package_')} == {'TopCell','G_COMMON'}
+            assert len(top.references) == 5
             for ref in top.references:
-                children = {child.cell_name for child in ref.cell.references}
-                assert ref.cell_name.startswith('Package_') and common[0] in children
-                assert all(name.startswith(('G_STATIC_', 'G_FIXED_')) for name in children)
+                assert ref.cell_name.startswith('Package_')
+                assert [child.cell_name for child in ref.cell.references] == ['G_COMMON']
             assert len({tuple(p.bounding_box()[0]) for p in top.get_polygons()}) >= 5
             kwargs['compress_output'] = False
             identity = t.request('info')['result']['session_identity']
