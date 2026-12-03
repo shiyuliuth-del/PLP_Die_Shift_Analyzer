@@ -441,11 +441,7 @@ jobs:
           Copy-Item public_key.pem "$source\public_key.pem"
           Push-Location $source
           try {
-            if ('${{ inputs.drawing_client_retry }}' -eq 'true') {
-              python -m PyInstaller --clean --noconfirm RealDataAnalyse/RealDataAnalyse.spec
-            } else {
-              cmd /d /c BUILD.bat
-            }
+            cmd /d /c BUILD.bat
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally { Pop-Location }
           "DSA_CANDIDATE=$source" >> $env:GITHUB_ENV
@@ -461,22 +457,36 @@ jobs:
             if (Test-Path $smoke) { Get-Content -LiteralPath $smoke }
             if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $smoke | ConvertFrom-Json).status -ne 'PASS') { throw 'Die Shift Analyze startup smoke failed' }
           }
-          $config = Join-Path $env:RUNNER_TEMP 'realdata-input.json'
-          $result = Join-Path $env:RUNNER_TEMP 'realdata-result.json'
           @'
-          import json,os
+          import json,os,subprocess,time
           from pathlib import Path
           from RealDataAnalyse.projects import load_folder
-          case=load_folder(Path(os.environ['DSA_CANDIDATE'])/'Jobs'/'SH22')
+          from RealDataAnalyse.transport import Transport
+          source=Path(os.environ['DSA_CANDIDATE'])
+          case=load_folder(source/'Jobs'/'SH22')
           temporary=Path(os.environ['RUNNER_TEMP'])
+          config=temporary/'realdata-input.json'
+          result=temporary/'realdata-result.json'
+          endpoint=temporary/'dsa-verification'/'endpoint.json'
           payload=dict(paths=[r['path'] for r in case['files']],database=str(temporary/'realdata.db'),
-                       die_count=2,workers=1,measurement=case['measurement'],project=case['project'])
-          (temporary/'realdata-input.json').write_text(json.dumps(payload),encoding='utf8')
+                       die_count=2,workers=1,measurement=case['measurement'],project=case['project'],endpoint=str(endpoint))
+          config.write_text(json.dumps(payload),encoding='utf8')
+          try:
+              app=source/'dist'/'RealDataAnalyse.exe'
+              process=subprocess.run([str(app),'--import-data',str(config),'--result',str(result)],timeout=180)
+              outcome=json.loads(result.read_text(encoding='utf8'))
+              print(outcome)
+              assert process.returncode==0 and outcome['packages']==400 and outcome['skipped_packages']==0, outcome
+          finally:
+              if endpoint.is_file():
+                  Transport(endpoint).request('app.shutdown',retries=0)
+                  deadline=time.monotonic()+20
+                  while endpoint.exists() and time.monotonic()<deadline:
+                      time.sleep(.1)
+                  assert not endpoint.exists(), 'Dedicated preview service did not exit'
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $client = Start-Process "$exe\RealDataAnalyse.exe" -ArgumentList '--import-data', ('"{0}"' -f $config), '--result', ('"{0}"' -f $result) -PassThru -Wait
-          if (Test-Path $result) { Get-Content -LiteralPath $result }
-          if ($client.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $result | ConvertFrom-Json).packages -ne 400) { throw 'RealDataAnalyse SH22 startup import failed' }
+
 
   focused-reconstruction:
     if: inputs.focused_reconstruction && !inputs.license_client_only && !inputs.license_source_only
