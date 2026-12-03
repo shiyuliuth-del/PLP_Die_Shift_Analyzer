@@ -74,7 +74,7 @@ def main():
             import_files(files, database, 1, 2, threading.Event())
             out = folder / 'lot.oas'
             kwargs = dict(database=str(database), endpoint=str(endpoint), project=str(project), output=str(out),
-                          workers=2, retries=2, timeout=120, create_cells=False, compress_output=True)
+                          workers=2, retries=2, timeout=120, create_cells=True, compress_output=True)
             if os.environ.get('REALDATA_TEST_EXE'):
                 config = folder / 'run.json'
                 config.write_text(json.dumps(kwargs), encoding='utf8')
@@ -86,10 +86,13 @@ def main():
             layout = gdstk.read_oas(out)
             top = layout.top_level()[0]
             common = [cell.name for cell in layout.cells if cell.name.startswith('G_STATIC_')]
-            assert len(common) == 1 and sum(ref.cell_name == common[0] for ref in top.references) == 5
-            assert not any(cell.name.startswith('Package_') for cell in layout.cells)
+            assert len(common) == 1 and len(top.references) == 5
+            for ref in top.references:
+                children = {child.cell_name for child in ref.cell.references}
+                assert ref.cell_name.startswith('Package_') and common[0] in children
+                assert all(name.startswith(('G_STATIC_', 'G_FIXED_')) for name in children)
             assert len({tuple(p.bounding_box()[0]) for p in top.get_polygons()}) >= 5
-            kwargs.update(create_cells=True, compress_output=False)
+            kwargs['compress_output'] = False
             identity = t.request('info')['result']['session_identity']
             if not os.environ.get('REALDATA_TEST_EXE'):
                 # Abruptly exit the isolated client after a durable receipt,
@@ -161,7 +164,8 @@ Runner(**json.loads(sys.argv[1]), progress=crash).run()
                 kwargs.update(database=str(database2), output=str(folder / 'restart.oas'))
                 config.write_text(json.dumps(kwargs), encoding='utf8')
                 frozen_run([os.environ['REALDATA_TEST_EXE'], '--run', str(config), '--result', str(result)], result, folder, cwd=folder)
-                assert len(gdstk.read_oas(folder / 'restart.oas').top_level()[0].references) == 5
+                packages = gdstk.read_oas(folder / 'restart.oas').top_level()[0].references
+                assert len(packages) == 5 and all(not ref.cell.references for ref in packages)
                 # app.shutdown acknowledges cancellation, not process exit.
                 # Wait for both onefile processes before removing their EXEs/logs.
                 import psutil

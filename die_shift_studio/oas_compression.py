@@ -4,7 +4,7 @@ import hashlib
 import numpy as np
 import shapely
 
-from .oas_stream import grid_polygon, placement, polygons, text_records
+from .oas_stream import grid_polygon, polygons, text_records
 from .resources import cancel_check
 
 
@@ -66,7 +66,6 @@ class SharedGeometry:
             if records:
                 name = prefix + hashlib.sha256(records).hexdigest()
                 cells.append((name, records))
-                body.extend(placement(name, offset, dbu=self.dbu))
 
         static = {key: tuple(blobs) for key, blobs in layers.items() if key in self.static_layers}
         if static == self.static_source:

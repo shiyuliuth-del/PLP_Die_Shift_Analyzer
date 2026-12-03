@@ -84,10 +84,25 @@ class SharedOasTests(unittest.TestCase):
                 if not create_cells:
                     self.assertFalse(any(name.startswith('B') for name in names))
                     if compress_output:
-                        self.assertEqual(sum(ref.cell_name == common[0].name for ref in top.references), 18)
+                        self.assertEqual(sum(ref.cell_name == common[0].name for ref in top.references), 20)
                         self.assertEqual(sum(ref.cell_name == fixed_cells[0].name for ref in top.references), 17)
                     else:
                         self.assertEqual(names, {'TopCell', 'G_TEMPLATE'})
+                else:
+                    packages = [ref.cell for ref in top.references if ref.cell_name.startswith('B')]
+                    self.assertEqual({cell.name for cell in packages}, {f'B{i}' for i in range(20)})
+                    if compress_output:
+                        for package in packages:
+                            refs = [ref.cell_name for ref in package.references]
+                            self.assertIn(common[0].name, refs)
+                            self.assertTrue(all(name.startswith(('G_STATIC_', 'G_FIXED_')) for name in refs))
+                        self.assertEqual(sum(package.get_polygons(layer=65534, datatype=0) != []
+                                             for package in packages), 18)
+                    else:
+                        self.assertEqual(len(names), 22)  # TopCell, template and 20 packages.
+                        self.assertTrue(all(not cell.references for cell in packages))
+                    failed = next(cell for cell in packages if cell.name == 'B17')
+                    self.assertTrue(any(poly.layer == 65533 for poly in failed.polygons))
                 outputs[key] = (read_regions(final), read_regions(stage), final.stat().st_size,
                                 sorted((label.text, tuple(label.origin)) for label in top.get_labels()))
             flat = outputs[False, False]

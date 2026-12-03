@@ -275,7 +275,7 @@ class Window(W.QMainWindow):
         self.ignore_measurement_failure.setEnabled(False)
         self.ignore_measurement_failure.setToolTip('勾选时跳过有芯片测量失败的封装。不勾选时采用失败行填写的 X/Y 偏移与旋转角。')
         self.create_cells = W.QCheckBox('结果自动建Cell')
-        self.create_cells.setToolTip('勾选时创建封装 Cell。关闭时将各封装图形和公共图形引用放在结果顶层。')
+        self.create_cells.setToolTip('勾选时每个封装建一个 Cell，并在其中引用已压缩的公共图形。关闭时直接输出到结果顶层。')
         self.compress_output = W.QCheckBox('结果图纸压缩')
         self.compress_output.setChecked(True)
         self.compress_output.setToolTip('相同的名义图形和可安全分割的固定铜在 OAS 中共用 Cell。')

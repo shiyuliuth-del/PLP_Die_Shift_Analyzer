@@ -115,8 +115,9 @@ class Store:
     def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None):
         if not math.isfinite(dbu) or dbu<=0:raise ValueError('Output DBU must be finite and positive')
         self.template=template is not None
-        self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={}
+        self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={};self.nominal_refs=()
         self.compress_output=compress_output
+        self.legacy_hierarchy=create_cells and compress_output is None
         self.static_layers=frozenset(static_layers)
         self.load_nominal=load_nominal
         self.compressor=None
@@ -183,15 +184,17 @@ class Store:
                 raise ValueError('FAIL须使用有效的真实封装边框')
             body=polygons({f'{self.failure_layer[0]}/{self.failure_layer[1]}':[failure_outline]},self.dbu,offset=offset)
             if not body:raise ValueError('FAIL封装边框在输出格点上退化')
-            if self.create_cells:
+            if self.legacy_hierarchy:
                 child='G_FAIL_'+name;cells.append((child,body));children.append(placement(child,dbu=self.dbu))
             else:
                 children.append(body)
             failed=1
         if self.compress_output:
             shared,body=self.shared_geometry().encode(layers,labels or {},fixed_parts or {},offset,stats)
-            cells.extend(shared);children.append(body)
-        elif self.create_cells and self.compress_output is None:
+            cells.extend(shared)
+            children.extend(placement(child,offset,dbu=self.dbu) for child,_ in shared)
+            children.append(body)
+        elif self.legacy_hierarchy:
             # Legacy IPC clients keep the original feature-level hierarchy.
             for key,blobs in sorted(layers.items()):
                 for blob in blobs:
@@ -206,7 +209,7 @@ class Store:
             children.append(polygons(layers,self.dbu,offset=offset,stats=stats))
         if labels and not self.compress_output:
             text=text_records(labels,self.dbu,offset)
-            if self.create_cells and self.compress_output is None:
+            if self.legacy_hierarchy:
                 child='G_'+hashlib.sha256(text).hexdigest();cells.append((child,text))
                 children.append(placement(child,dbu=self.dbu))
             else:children.append(text)
@@ -219,17 +222,17 @@ class Store:
             for error in errors:
                 target=serious if self.error2_layer and error.get('severity')=='serious' else normal
                 target.append(error)
-            groups=[('ERROR',self.error_layer,rectangles(normal,die_count,self.dbu,with_placements=self.create_cells))]
+            groups=[('ERROR',self.error_layer,rectangles(normal,die_count,self.dbu,with_placements=self.legacy_hierarchy))]
             if self.error2_layer:
-                markers=rectangles(serious,die_count,self.dbu,with_placements=self.create_cells)
+                markers=rectangles(serious,die_count,self.dbu,with_placements=self.legacy_hierarchy)
                 serious_count=sum(map(len,markers.values()))
                 groups.append(('ERROR2',self.error2_layer,markers))
             for label, pair, markers in groups:
                 error_key=f'{pair[0]}/{pair[1]}'
                 marker_count+=sum(map(len,markers.values()))
-                if not self.create_cells:
+                if not self.legacy_hierarchy:
                     children.append(polygons({error_key:[blob for shapes in markers.values() for blob in shapes]},
-                                             self.dbu,offset=shift))
+                                             self.dbu,offset=offset))
                     continue
                 for die,shapes in markers.items():
                     direct=[];refs=[]
@@ -256,13 +259,15 @@ class Store:
         if self.compress_output:
             if not self.nominal_count:
                 cells,body=self.shared_geometry().encode(load_layers(),labels or {},{},(0.,0.),stats)
-                if not body:raise ValueError('名义封装在输出格点上没有有效图形')
-                cells.append(('G_NOMINAL',body))
+                if body:
+                    cells.append(('G_NOMINAL',body))
+                if not cells:raise ValueError('名义封装在输出格点上没有有效图形')
+                self.nominal_refs=tuple(cell for cell,_ in cells)
                 self.nominal_stats=stats
             stats=self.nominal_stats
-            target='G_NOMINAL' if self.create_cells else None
-            body=b'' if self.create_cells else placement('G_NOMINAL',shift,dbu=self.dbu)
-        elif not self.create_cells or self.compress_output is False:
+            offset=(0.,0.) if self.create_cells else shift
+            body=b''.join(placement(cell,offset,dbu=self.dbu) for cell in self.nominal_refs)
+        elif not self.legacy_hierarchy:
             if self.nominal_layers is None:
                 self.nominal_layers=load_layers()
             offset=(0.,0.) if self.create_cells else shift
