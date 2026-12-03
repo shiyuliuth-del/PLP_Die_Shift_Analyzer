@@ -55,13 +55,22 @@ class V59Tests(unittest.TestCase):
         name=('2/0',0)
         current=dict(replacements={},pieces=[dict(layer=name[0],index=name[1],route_available=True)])
         alternate=dict(replacements={},pieces=[])
-        solver=SimpleNamespace(_raw_frame=Mock(return_value=alternate))
+        solver=SimpleNamespace(_raw_frame=Mock(return_value=alternate),
+                               settings=SimpleNamespace(reconstruction_style='linear',reconstruction_boundary_mode='wide'))
         blocked=[(name,'open')]
         with patch('die_shift_studio.topology_routing.resolve',side_effect=[({},current['pieces'],(),blocked),({},[],(),())]) as resolve:
             raw,_,_,_,problems=Reconstructor.complete_copper(solver,current,np.zeros((1,3)))
         self.assertIs(raw,alternate)
         self.assertFalse(problems)
         self.assertEqual(resolve.call_count,2)
+        solver.settings.reconstruction_boundary_mode='perpendicular'
+        solver._raw_frame.reset_mock()
+        with patch('die_shift_studio.topology_routing.resolve',return_value=({},current['pieces'],(),blocked)) as resolve:
+            raw,_,_,_,problems=Reconstructor.complete_copper(solver,current,np.zeros((1,3)))
+        self.assertIs(raw,current)
+        self.assertEqual(problems,blocked)
+        resolve.assert_called_once()
+        solver._raw_frame.assert_not_called()
 
     def test_triangulated_path_runs_around_an_interior_blockage(self):
         if not hasattr(shapely,'constrained_delaunay_triangles'):
