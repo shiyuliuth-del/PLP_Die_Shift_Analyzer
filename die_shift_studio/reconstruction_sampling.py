@@ -140,10 +140,10 @@ def stratified_probability(bands,key,alpha=.05,looks=1):
     Unchecked out-of-support draws contribute zero. Confidence bounds use
     the exact joint normalization, rather than treating the weights as IID.
     """
-    accepted=math.fsum(b.mass*b.accepted/b.trials for b in bands)
-    event=math.fsum(b.mass*b.hits[key]/b.trials for b in bands)
+    accepted=math.fsum(b.mass*b.accepted/b.trials for b in bands if b.trials)
+    event=math.fsum(b.mass*b.hits[key]/b.trials for b in bands if b.trials)
     per_band=alpha/(len(bands)*looks)
-    intervals=[confidence(b.hits[key],b.trials,per_band) for b in bands]
+    intervals=[confidence(b.hits[key],b.trials,per_band) if b.trials else (0.,1.) for b in bands]
     lower=max(0.,math.fsum(b.mass*q[0] for b,q in zip(bands,intervals)))
     upper=min(1.,math.fsum(b.mass*q[1] for b,q in zip(bands,intervals)))
     estimate=min(1.,event/accepted) if accepted and event else None
@@ -153,26 +153,26 @@ def stratified_probability(bands,key,alpha=.05,looks=1):
 
 def refinement_bands(bands,threshold,known_risks,cap=3):
     """Prefer unresolved, observed events and strata near the decision scale."""
-    keys=set().union(*(b.hits for b in bands))
+    evaluated=[b for b in bands if b.trials]
+    keys=set().union(*(b.hits for b in evaluated))
     keys.add(('package',None))
     relevant=[]
     for key in keys:
-        point=math.fsum(b.mass*b.hits[key]/b.trials for b in bands)
+        point=math.fsum(b.mass*b.hits[key]/b.trials for b in evaluated)
         if not point:continue
         interval=stratified_probability(bands,key,looks=3)
-        width=interval['upper']-interval['lower']
-        if interval['upper']<threshold:continue
-        if width<=max(point*.35,threshold*.15) and interval['lower']>=threshold:continue
+        if interval['upper']<threshold or interval['lower']>=threshold:continue
         if point>=threshold*.1:relevant.append(key)
     ranked=[]
     for i,b in enumerate(bands):
+        if not b.trials:continue
         score=0.
         for key in relevant:
             hits=b.hits[key]
             if not hits:continue
             f=hits/b.trials
             score=max(score,b.mass*math.sqrt(max(f*(1.-f),.25/b.trials)/b.trials))
-        if known_risks and b.mass>=threshold*.04:
+        if known_risks and threshold/32.<=b.mass<=threshold*32.:
             # Also inspect unexplored tails close to the selected level.
             proximity=1.+abs(math.log(max(b.mass,1e-300)/threshold))
             score=max(score,min(b.mass,threshold*4.)/(proximity*math.sqrt(b.trials)))
@@ -236,12 +236,21 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
     try:
         if deterministic:run({0:1},0)
         else:
-            initial=max(12,min(64,base//4))
-            run({i:base if i==0 else initial for i in range(len(bands))},0)
+            # Purely unresolved tail mass smaller than 0.5% of the threshold
+            # cannot materially change a resolved measurement. Keep its full
+            # probability in the upper bound instead of spending geometry.
+            omitted=0.;skip=set()
+            for i,b in sorted(enumerate(bands),key=lambda item:item[1].mass):
+                if omitted+b.mass>threshold*.005 or i==0:break
+                omitted+=b.mass;skip.add(i)
+            initial=max(8,min(48,base//8))
+            finer=max(12,min(64,base//4))
+            run({i:base if i==0 else finer if threshold/32.<=band.mass<=threshold*32. else initial
+                 for i,band in enumerate(bands) if i not in skip},0)
             for stage in range(1,looks):
                 active=refinement_bands(bands,threshold,known_risks)
                 if not active:break
-                run({i:max(12,min(bands[i].trials,base)) for i in active},stage)
+                run({i:max(8,min(bands[i].trials,base//4)) for i in active},stage)
     finally:
         for engine in engines:engine.close()
 
@@ -258,8 +267,8 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
     waiver_upper={key:bounds(('events',key),event_alpha)['upper']
                   for key in catalogs['events'] if key not in protected}
     package=bounds(('package',None))
-    observed=math.fsum(b.mass*b.accepted/b.trials for b in bands)
-    clear=math.fsum(b.mass*(b.accepted-b.hits['package',None])/b.trials for b in bands)
+    observed=math.fsum(b.mass*b.accepted/b.trials for b in bands if b.trials)
+    clear=math.fsum(b.mass*(b.accepted-b.hits['package',None])/b.trials for b in bands if b.trials)
     failure=package['estimate'] or 0.
     progress(100,f'正态分层联合DRC完成 · {total:,} 个姿态')
     return dict(method='continuous',value=clear/observed if observed else None,failure=failure,

@@ -147,3 +147,14 @@ class V94Tests(unittest.TestCase):
         self.assertEqual(probability_text(bank['figure_probabilities']['5/0',0],2),'1.00e-8%')
         self.assertEqual(probability_text(bank['figure_probabilities']['5/0',0],2,level_filter=True),'低于良率门限')
         self.assertEqual(probability_text(bank['no_observed_event'],2,level_filter=True),'门限附近，精度待确认')
+
+    def test_refinement_preserves_unchecked_mass_and_skips_decided_events(self):
+        from die_shift_studio.reconstruction_sampling import refinement_bands
+        central=StratumCounts(.999);central.trials=64;central.accepted=64
+        central.hits['package',None]=64
+        tail=StratumCounts(.001)
+        bounds=stratified_probability([central,tail],('package',None),looks=3)
+        self.assertEqual(bounds['upper'],1.)
+        self.assertGreater(bounds['lower'],.8)
+        self.assertEqual(refinement_bands([central,tail],1.e-6,False),[])
+        self.assertGreaterEqual(stratified_probability([central,tail],'unseen')['upper'],tail.mass)
