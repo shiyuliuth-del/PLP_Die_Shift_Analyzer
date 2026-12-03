@@ -95,18 +95,18 @@ def node_count(geometry):
     return len(geometry.exterior.coords) + sum(len(ring.coords) for ring in geometry.interiors)
 
 
-def straighten_polygon(polygon, tolerance_deg):
+def straighten_polygon(polygon, tolerance_deg, *, preserve_rings=()):
     """Straighten every ring; keep the original whenever the result is not clean."""
     tolerance = float(tolerance_deg)
     if not 0. < tolerance <= LIMIT_DEGREES or polygon.is_empty:
         return polygon
 
-    def ring(coordinates):
-        reduced = straighten_path(coordinates, tolerance, closed=True)
+    def ring(index, coordinates):
+        reduced = coordinates if index in preserve_rings else straighten_path(coordinates, tolerance, closed=True)
         return [tuple(point) for point in np.asarray(reduced, dtype=float)[:-1]]
 
-    exterior = ring(polygon.exterior.coords)
-    holes = [ring(interior.coords) for interior in polygon.interiors]
+    exterior = ring(0, polygon.exterior.coords)
+    holes = [ring(index, interior.coords) for index, interior in enumerate(polygon.interiors, 1)]
     if len(exterior) < 3 or any(len(hole) < 3 for hole in holes):
         return polygon
     candidate = shapely.Polygon(exterior, holes)

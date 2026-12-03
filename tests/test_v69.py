@@ -70,12 +70,13 @@ class V69Tests(TestCase):
             return shapely.union_all([shapely.Polygon(poly.points) for poly in cell.get_polygons(layer=90,datatype=7)])
         try:
             self.assertNotIn((tag,0),case['connections'].ids)
-            self.assertNotIn(tag,preview.bound.transform(np.array([[4.,2.,0.]])))
+            static=preview.bound.transform(np.array([[4.,2.,0.]]))[tag]['polygons'][0]
+            np.testing.assert_array_equal(static,data.layers[tag][0])
             with patch.object(output_compensation,'sized',wraps=output_compensation.sized) as sizing, TemporaryDirectory() as tmp:
                 session.prepare_output()
                 nominal=session.nominal_snapshot()
                 _,actual,_=session.run([dict(die=1,dx_um=4.,dy_um=2.,angle_deg=0.5)],preview=False)
-                self.assertIs(nominal.layers[tag],actual.layers[tag])
+                self.assertEqual(nominal.layers[tag],actual.layers[tag])
                 self.assertEqual(sizing.call_count,1)
                 expected=box(-17,-17,17,17)
                 dest=Path(tmp)/'pose.gds'

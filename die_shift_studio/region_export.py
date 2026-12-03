@@ -14,7 +14,7 @@ from typing import NamedTuple
 from .resources import cancel_check,parallel_iter,resource_profile,geometry_budget
 import numpy as np
 import shapely
-from .dxf_export import PairWriter,_handles,_verify,outline_entity,polygon_entities,write_polygon
+from .dxf_export import PairWriter,_handles,_verify,polygon_entities,write_polygon
 from . import dxf_document as doc
 from .region_contract import (EXPORT_ROLES, PUBLIC_KIND, REFERENCE_LAYERS,
                               overlapping_edges, verify_written_contours)
@@ -364,7 +364,7 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
         extra_stats={}
         prepared,source_count,merged_count=prepare(extra_snapshot,options,None,extra_stats)
         straightened+=extra_stats.get('straightened',0)
-        extra=list(polygon_entities(prepared))
+        extra=list(polygon_entities(prepared,options))
         inputs+=source_count;merged+=merged_count
     if not groups and not extra and not labels:raise ValueError('当前没有可导出的有效轮廓')
     blocks=[];references=[];names=set();lo=np.array([np.inf,np.inf]);hi=-lo
@@ -376,11 +376,11 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
             count+=1
         if closed:references.extend((layer,xy[:-1]) for xy in paths)
         else:blocks.append(dict(name=f'RDL_{i+1}',layer=layer,outlines=paths))
-    for layer,polygon,_ in extra:
-        names.add(layer)
-        bounds=polygon.bounds
+    for entity in extra:
+        names.add(entity.layer)
+        bounds=entity.bounds
         lo=np.minimum(lo,bounds[:2]);hi=np.maximum(hi,bounds[2:])
-    standard_entities=Counter((layer,'LWPOLYLINE' if outline_entity(rings,options) else 'HATCH') for layer,_,rings in extra)
+    standard_entities=Counter((entity.layer,entity.kind) for entity in extra)
     for layer,_,x,y,*_ in labels:
         names.add(layer);lo=np.minimum(lo,(x,y));hi=np.maximum(hi,(x,y))
         standard_entities[layer,'TEXT']+=1
@@ -399,9 +399,9 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
             for (layer,xy),handle in zip(references,entities):
                 cancel_check()
                 doc._write_outline(w,dict(vertices=xy),layer,handle,handles['block_record_model'])
-            for (layer,poly,rings),handle in zip(extra,entities[len(references):]):
+            for entity,handle in zip(extra,entities[len(references):]):
                 cancel_check()
-                write_polygon(w,layer,poly,rings,handle,handles['block_record_model'],options)
+                write_polygon(w,entity,handle,handles['block_record_model'])
             for label,handle in zip(labels,entities[len(references)+len(extra):]):
                 write_text(w,label,handle,handles['block_record_model'])
             for i,block in enumerate(blocks):
@@ -425,5 +425,6 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
     return dict(path=str(path),polygons=count,layers=len(names),sha256=digest.hexdigest(),ignored=snapshot.ignored_count,
                 input_polygons=inputs,merged_polygons=merged,flattened=True,merge_layers=True,scale=options.scale,regions=True,topology=topology,
                 straightened=straightened,straighten_tolerance_deg=tolerance,
-                extra_layers=len({row[0] for row in extra}),
+                extra_layers=len({entity.layer for entity in extra}),
+                arcs=sum(arc is not None for entity in extra for arc in entity.arcs),
                 unresolved_regions=sum(not q.get('valid',True) for q in reconstruction.get('pieces',())))

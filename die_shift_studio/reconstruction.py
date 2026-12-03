@@ -899,7 +899,8 @@ class Reconstructor:
         """Validate the supplied raw copper once and reuse it for the fallback decision."""
         from .topology_routing import resolve
         out,pieces,changed,blocked=resolve(self,raw['replacements'],raw['pieces'],states,progress_slice(progress,35,.3))
-        if blocked and not quick:
+        same_linear=(self.settings.reconstruction_style=='linear' and self.settings.reconstruction_boundary_mode=='perpendicular')
+        if blocked and not quick and not same_linear:
             blocked_refs={tuple(ref) for ref,_ in blocked}
             if any((q['layer'],q['index']) in blocked_refs and not q.get('ignored') and (q.get('route_available') or q.get('route_plan') is not None) for q in pieces):
                 alternate=self._raw_frame(states,deformation,progress_slice(progress,65,.1),True,
@@ -1038,7 +1039,9 @@ class Reconstructor:
             if part is None:return part,manual,None,None,entry['warning']
             from .reconstruction_route import part_key
             block=entry.get('serial_block',EMPTY)
-            local_key=(entry['plan'].key,entry['plan'].identity,part_key(part),part.get('manual_angles'),bool(manual),bool(diagnostics),bool(quick),self.rules.identity,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,tuple(self.model.bound.centers[entry['owner']]),token[1],entry.get('serial_left'),entry.get('serial_right'),serial_states,block.wkb,
+            same_candidate=(part.get('box_invalid') or part.get('box_complex') or entry.get('graph_branch')
+                            or getattr(entry['plan'],'plane_domain',False) or 'serial_left' in entry or not np.any(pose))
+            local_key=(entry['plan'].key,entry['plan'].identity,part_key(part),part.get('manual_angles'),bool(manual),bool(diagnostics),bool(quick and not same_candidate),self.rules.identity,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,tuple(self.model.bound.centers[entry['owner']]),token[1],entry.get('serial_left'),entry.get('serial_right'),serial_states,block.wkb,
                        getattr(entry['plan'],'via_crossing_overrides',None))
             cached=self.geometry_pool.get(local_key)
             if cached is not None:
@@ -1285,6 +1288,21 @@ class Reconstructor:
                             nominal=ep_nom,geometry=ep_geom,owner=ep_owner,
                             moves=(ep_mode=='follow' and ep_owner in self.active_dies),locked=False,
                         ))
+            if not statistics_only and ref_pose is not None and not isinstance(ref_pose,MultiPairFrame):
+                base_owner=ref_pose.base_owner
+                other_vias=[v['poly'] for v in self.vias_by_target.get((layer,index),()) if v['owner']==base_owner]
+                if other_vias and base_owner not in {q['die'] for q in ps}:
+                    from .reconstruction_route import parts
+                    nominal=shapely.union_all([q['nominal_regions']['B'] for q in ps])
+                    blocks=parts(nominal)
+                    for block in blocks:
+                        if not any(block.intersection(via).area>self.tol**2 for via in other_vias):continue
+                        posed=transform(block,ref_pose.center,ref_pose.base) if np.any(ref_pose.base) else block
+                        ax,ay=anchor_of(block)
+                        endpoint_blocks.append(dict(ref=(layer,index),id=(layer,index,ax,ay),kind='moving',
+                            default_mode='follow',mode=ref_pose.base_mode,custom=ref_pose.base_custom,
+                            nominal=block,geometry=posed,owner=base_owner,locked=len(blocks)!=1,
+                            moves=ref_pose.base_mode=='follow' and base_owner in self.active_dies))
             out.setdefault(layer,[]).append(dict(indices=(index,),geometry=geometry,net=feature['net'],movable=occupied,moved=shapely.union_all([q['moved'] for q in ps])))
         for layer,rows in retained.items():out.setdefault(layer,[]).extend(rows)
         pieces.extend(retained_pieces)

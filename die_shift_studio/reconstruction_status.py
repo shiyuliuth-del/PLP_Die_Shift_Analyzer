@@ -237,6 +237,7 @@ def clone_plan_pool(pool,*,memo=True):
             if plan is not None:
                 if id(plan) not in clones:
                     clone=object.__new__(type(plan));clone.__dict__=dict(plan.__dict__)
+                    clone.__dict__.pop('_connection_data',None)
                     clone.cache=dict(plan.cache) if memo else {}
                     clone.pose_memo=OrderedDict(plan.pose_memo) if memo else OrderedDict()
                     if not memo:clone.memo_bytes=0

@@ -200,7 +200,7 @@ def close():
     global _backend
     with _lock:
         if _backend is not None:_backend.close();_backend=None
-    compute.cache_clear();any_violation.cache_clear();encoded.cache_clear();native_ops._REGIONS.clear()
+    compute.cache_clear();subtract_areas.cache_clear();any_violation.cache_clear();encoded.cache_clear();native_ops._REGIONS.clear()
 atexit.register(close)
 
 def _encode(geometry,dbu):
@@ -246,6 +246,14 @@ def compute(op,wkb,dbu,distance=0.,other=None):
 
 def geometry(op,poly,dbu,distance=0.,other=None):
     return compute(op,poly.wkb,float(dbu),float(distance),other.wkb if other is not None else None)[0]
+
+
+@lru_cache(maxsize=1024)
+def subtract_areas(pads,copper,dbu):
+    """Exact KLayout pad differences, with one copy of the copper per call."""
+    other,key=packed(copper,dbu)
+    request=dict(op='subtract_areas',pads=[packed(blob,dbu) for blob in pads],b=other,bkey=key)
+    return tuple(area*dbu*dbu for area in backend().execute(request))
 
 @lru_cache(maxsize=2048)
 def any_violation(op,wkb,dbu,distance,other=None):

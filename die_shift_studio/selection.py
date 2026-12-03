@@ -117,7 +117,7 @@ class GeometrySelection:
         def selectable(k):return True if not select_boxes else (k in select_boxes and select_boxes[k].isChecked())
         x,y=float(point[0]),float(point[1]);pt=Point(x,y)
         matches=[]
-        for block in views.values():
+        for block in views:
             layer=block['ref'][0]
             if not w.visible_boxes.get(layer) or not w.visible_boxes[layer].isChecked() or not selectable(layer):continue
             g=block['geometry']
@@ -131,16 +131,19 @@ class GeometrySelection:
         # blocks take precedence over a larger reference-frame core.
         order={layer:i for i,layer in enumerate(w.ordered_layers())}
         return min(matches,key=lambda b: (not b['geometry'].contains(pt),order.get(b['ref'][0],0),
-                                          bool(b.get('locked')),b['geometry'].area,b['id']))
+                                          bool(b.get('locked')),'kind' not in b,b['geometry'].area,b['id']))
 
     def find_between_block(self,point):
-        return GeometrySelection._find_block_in(self.w,self.w.reconstruction_overlay.between_views,point)
+        return GeometrySelection._find_block_in(self.w,self.w.reconstruction_overlay.between_views.values(),point)
 
     def find_endpoint_block(self,point):
-        return GeometrySelection._find_block_in(self.w,getattr(self.w.reconstruction_overlay,'endpoint_views',{}),point)
+        return GeometrySelection._find_block_in(self.w,getattr(self.w.reconstruction_overlay,'endpoint_views',{}).values(),point)
 
     def find_subregion(self,point):
-        return GeometrySelection.find_between_block(self,point) or GeometrySelection.find_endpoint_block(self,point)
+        from itertools import chain
+        overlay=self.w.reconstruction_overlay
+        return GeometrySelection._find_block_in(self.w,chain(overlay.between_views.values(),
+                                                             getattr(overlay,'endpoint_views',{}).values()),point)
 
     def apply_hits(self,hits,mode):
         self.selected_between=None

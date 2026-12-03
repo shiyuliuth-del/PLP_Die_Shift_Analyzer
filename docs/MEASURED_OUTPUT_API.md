@@ -117,6 +117,7 @@ result = wait(endpoint, end["task_id"])
 - V68 客户端可在 `batch.begin` 协商 `allow_drc_skip: true`，并对符合阈值且仍须重构的封装发送 `skip_drc: true`。实测重构、连通、异网接触和禁布区检查继续执行。回执包含 `skip_drc: true`、`fixed_rdl_drc_checked: false` 和 `drc_passed: null`。已检测的问题仍进入诊断目录和相应 OAS 层。
 - V70 调用方可在 `batch.begin` 指定 `create_cells: false` 以直接写入 TopCell。封装名继续用于逐包回执和重复检测，`batch.end.cells` 继续统计封装次数。阶段文件与最终文件使用同样结构。模板独立保留。begin/end 回执都返回 `create_cells`。旧调用缺省保留层级。
 - V96 `batch.begin.compress_output` 为可选布尔值。true 复用实际相同的公共几何，false 直接写几何。显式传入时，`create_cells: true` 为每个封装建立一个 Cell，压缩公共 Cell 由封装直接引用。平铺模式由 TopCell 引用公共 Cell。省略压缩参数时采用旧客户端输出策略。begin/end 回执返回请求的布尔值，省略时返回 null。GUI 新任务默认发送 true。
+- V97 压缩以批次为整体，按 OAS 格点和封装相对位置提取全部封装共有的记录（保留重复数）。有公共图形时只创建一个 `G_COMMON`，每个封装引用一次。`batch.end.unique_geometry_cells` 对此模式为 0 或 1。阶段文件以当前已完成的封装为范围，随后若有封装缺少某图形，最终文件会将该图形写回原有封装的位置。模板和诊断层独立于公共图形。
 - batch.end 停止接收新任务，等已接收任务结束。若任何项失败/取消，最终文件不替换；先查错误，修正后新开批次。不要重复使用已经占用的 Cell 名试图覆盖失败项。
 - 内存MB按2²⁰字节计。最大内存是**批量计算的增量预算**，不含程序/原工程的基础占用。估算控制并发；进度安全点检查 RSS，超预算先暂存并报错。原生函数单次调用可能短暂超过预算，Python 不能安全强杀它；不是操作系统硬内存隔离。
 - 几何结果按块流式写入同一个临时 OAS，达到预算时刷盘；私有 SQLite 仅保存去重索引与封装位置。结束时补齐 TopCell 和校验尾记录，而非逐姿态重复写整个图纸。相同的量化图形（含平移等价图形）复用内容寻址 Cell，避免重复不动铜/孔盘。这里复用的是物理几何，不保留原设计的 Cell 名称、文本、属性或历史层级。

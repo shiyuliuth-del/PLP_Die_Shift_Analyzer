@@ -21,9 +21,11 @@ class Landing:
 
 def pad_loss(copper, pads, tol):
     """Ignore area changes below the possible one-grid rounding strip."""
-    from .native_backend import compute
-    return sum(max(0., compute('subtract_area',pad.wkb,tol,0.,copper.wkb)[1] - pad.length * tol)
-               for pad in pads if not copper.covers(pad))
+    from .native_backend import subtract_areas
+    affected=[pad for pad in pads if not copper.covers(pad)]
+    if not affected:return 0.
+    areas=subtract_areas(tuple(pad.wkb for pad in affected),copper.wkb,tol)
+    return sum(max(0.,area-pad.length*tol) for pad,area in zip(affected,areas))
 
 
 def transition_defects(geometry,zones,width_rule,min_angle,tol):

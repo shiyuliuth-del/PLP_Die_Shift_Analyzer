@@ -107,6 +107,9 @@ def execute(kdb,request):
     if op=='size_groups':
         return [encode(region(kdb,polys,cached=False).sized(request['distance'],2).merged())
                 for polys in request['groups']]
+    if op=='subtract_areas':
+        other=region(kdb,request['b'],request.get('bkey'))
+        return [float((region(kdb,polys,key)-other).area()) for polys,key in request['pads']]
     a=region(kdb,request['a'],request.get('akey'))
     if op in ('width','space','notch','separation'):
         options=dict(whole_edges=False,ignore_angle=5.+1e-8,metrics=kdb.Region.Projection,shielded=False)

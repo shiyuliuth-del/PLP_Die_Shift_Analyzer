@@ -326,6 +326,15 @@ def resolve(r,replacements,pieces,states,progress=None):
         if table is None:return []
         values,tree=table
         return [values[int(i)][1] for i in tree.query(g,predicate='intersects') if values[int(i)][0]!=nets[ref]]
+    loss_memo={}
+    def protected_loss(ref,g):
+        # The same current copper is inspected during pad recovery, conflict
+        # ranking and final local trimming. Keep its witnesses within this pose.
+        saved=loss_memo.get(ref)
+        if saved is not None and saved[0] is g:return saved[1]
+        value=pad_loss(g,protected[ref],r.tol)
+        if g is objects[ref]:loss_memo[ref]=(g,value)
+        return value
     def obstacles(ref):
         nonlocal copper_index
         nominal,current=original[ref],objects[ref]
@@ -376,17 +385,18 @@ def resolve(r,replacements,pieces,states,progress=None):
     checked=inspect_many(r,objects,original,ports,manual_masks,manual_before,terminals)
     # Recover electrical discontinuities first; the actual posed foreign copper
     # is an obstacle even when full native DRC artwork was not requested.
+    shifted=bool(np.any(states))
     for number,ref in enumerate(sorted(mutable)):
         cancel_check()
         if progress:progress(round(40*number/max(1,len(mutable))),f'核验实际连接 {number+1}/{len(mutable)} · {ref[0]} #{ref[1]+1}')
         current=objects[ref]
         collided=foreign_hits(ref,current)
-        missing=bool(np.any(states) and pad_loss(current,protected[ref],r.tol)>0.)
+        missing=bool(shifted and protected_loss(ref,current)>0.)
         already_connected=checked[ref][0] and not checked[ref][1] and not collided and not any(q.get('connection_failed') for q in by_ref[ref])
         if already_connected and not missing:continue
         candidate=attempt(ref,'保连通补偿：已调整连接轮廓，工艺规则另检',pad_only=already_connected)
         if candidate is not None and (not checked[ref][0] or collided or checked[ref][1] or
-                pad_loss(candidate[0],protected[ref],r.tol)<pad_loss(current,protected[ref],r.tol) or
+                protected_loss(ref,candidate[0])<protected_loss(ref,current) or
                 any(q.get('connection_failed') for q in by_ref[ref])):
             objects[ref]=candidate[0];changed.add(ref);repairs[ref]=candidate[1]
     # Removing one side of an overlap cannot create a new foreign contact.
@@ -402,7 +412,7 @@ def resolve(r,replacements,pieces,states,progress=None):
             if not objects[left].intersects(objects[right]):continue
             candidates=[]
             def offer(changes,reason):
-                losses=[pad_loss(changes.get(ref,objects[ref]),protected[ref],r.tol) for ref in (left,right)]
+                losses=[protected_loss(ref,changes.get(ref,objects[ref])) for ref in (left,right)]
                 clearance=changes.get(left,objects[left]).distance(changes.get(right,objects[right]))
                 edit=sum(objects[ref].symmetric_difference(g).area for ref,g in changes.items())
                 candidates.append(((sum(losses),max(losses),max(0.,r.rule_space-clearance),edit),changes,reason))
@@ -423,7 +433,7 @@ def resolve(r,replacements,pieces,states,progress=None):
                 objects[ref]=g;changed.add(ref);repairs[ref]=reason
             progressed=True
         if not progressed:break
-    if np.any(states) and getattr(r.settings,'reconstruction_drc_trim',True):
+    if shifted and getattr(r.settings,'reconstruction_drc_trim',True):
         from .drc_policy import enabled
         from .routing_quality import refine,transition_defects
         check_width=enabled(r.settings,'width')
@@ -443,13 +453,13 @@ def resolve(r,replacements,pieces,states,progress=None):
             keep=shapely.union_all(protected[ref])
             free=active.buffer(construction_width,quad_segs=4).difference(foreign.buffer(max(r.tol*4,gap-r.tol)))
             if r.rules.board is not None:free=free.intersection(r.rules.board)
-            loss=pad_loss(current,protected[ref],r.tol)
+            loss=protected_loss(ref,current)
             def valid(candidate):
                 return (candidate.is_valid and acceptable(ref,candidate) and
                         not candidate.intersects(foreign) and not enters_keepout(candidate) and
                         (r.rules.board is None or r.rules.board.buffer(r.tol).covers(candidate)) and
                         candidate.distance(foreign)>=gap-r.tol*2 and
-                        pad_loss(candidate,protected[ref],r.tol)<=loss+r.tol*r.tol)
+                        protected_loss(ref,candidate)<=loss+r.tol*r.tol)
             candidate=refine(current,active,keep,free,construction_width,width,angle,r.tol,valid,defects)
             if candidate is not current:
                 objects[ref]=candidate;changed.add(ref)

@@ -1319,11 +1319,16 @@ class MainWindow(W.QMainWindow):
         def read_and_prepare(progress):
             data=read_gds(path,top,progress_slice(progress,0,.7))
             if isinstance(data,dict):return data
-            settings=project if project and (not project.get('sha256') or project['sha256']==data.sha256) else {'schema_version':5,'parameters':{'minimum_area_um2':current_area,'minimum_edge_um':current_edge},'settings':{'reconstruction_auto':False,'ui_scale_percent':ui_scale}}
+            source=project;report=None
+            if project and project.get('sha256') and project['sha256']!=data.sha256:
+                from .project_reconcile import reconcile
+                source,report=reconcile(data,project)
+            settings=source if source and (not source.get('sha256') or source['sha256']==data.sha256) else {'schema_version':5,'parameters':{'minimum_area_um2':current_area,'minimum_edge_um':current_edge},'settings':{'reconstruction_auto':False,'ui_scale_percent':ui_scale}}
             if source_metadata:settings=dict(settings,**source_metadata)
             if layer_role_hints:settings=dict(settings,roles=dict(data.auto_roles,**{k:v for k,v in layer_role_hints.items() if k in data.layers}))
             from .gds_merge import restore_project_geometry
             data,settings=restore_project_geometry(data,settings);data.restored_project=settings
+            if report is not None:data.reconcile_report=report
             roles=settings.get('roles',data.auto_roles)
             cancel_check()
             if progress:progress(73,'构建几何索引与图层缓存')
@@ -1338,7 +1343,7 @@ class MainWindow(W.QMainWindow):
                 else:data.prepared_case=None
             except ValueError:data.prepared_case=None
             data.preloaded_results=None
-            if project and project_path is not None and settings.get('saved_results'):
+            if project_path is not None and settings.get('saved_results'):
                 from .project_results import preload
                 data.preloaded_results=preload(settings,project_path,progress=progress)
             if progress:progress(100,'导入完成')
@@ -1351,7 +1356,13 @@ class MainWindow(W.QMainWindow):
                 name,ok=W.QInputDialog.getItem(self,'选择顶层Cell','待评估顶层：',data['top_names'],0,False)
                 if ok:QtCore.QTimer.singleShot(10,lambda:self.load_gds(path,name,project,project_path,source_metadata=source_metadata,layer_role_hints=layer_role_hints))
                 return
-            if settings and settings.get('sha256') and settings['sha256']!=data.sha256:
+            report=getattr(data,'reconcile_report',None)
+            if report is not None:
+                self.log_bus.emit(f"源图已更新：{report['figures_kept']} 个引用图形与原图一致，"
+                                  f"{report['figures_changed']} 个无法匹配。已清除 {report['rows_dropped']} 条图形设置、"
+                                  f"{report['node_edits_dropped'] + report['legacy_edits_dropped']} 条节点编辑及 "
+                                  f"{report['deletions_dropped']} 条删除记录中的失效项；请重新核验。",'WARNING')
+            elif settings and settings.get('sha256') and settings['sha256']!=data.sha256:
                 self.error('GDS已改变，请重新设置图层。');settings=None
             settings=getattr(data,'restored_project',settings)
             self.set_data(data,settings,project_path=project_path)
@@ -3481,7 +3492,7 @@ class MainWindow(W.QMainWindow):
             point=shapely.Point(ax,ay)
             matches=[b for b in blocks.values() if b['ref']==(layer,index) and b['nominal'].contains(point)]
             if len(matches)==1:block=matches[0]
-        if block is None:
+        if block is None or block.get('locked'):
             reason='当前姿态找不到原名义端点铜区'
             self.log_bus.emit(f'未修改端点随动 · {layer} #{index+1} · {reason}','WARNING')
             self.statusBar().showMessage(reason)
@@ -3707,6 +3718,9 @@ class MainWindow(W.QMainWindow):
         project=dict(canonical_project(self.data,self.project_settings()),gds_path=source)
         project=self._merge_staged_restored_edits(project)
         if self._staged_node_edits is not None:project['node_edits']=list(self._staged_node_edits)
+        from .project_reconcile import HASH_VERSION,figure_hashes
+        project['figure_hash_version']=HASH_VERSION
+        project['figure_hashes']=figure_hashes(self.data,project)
         if self.remote_locked or getattr(self,'requested_measured',False):
             for name,value in self.measured_output.saved_overlays.items():
                 project['overlays']['footprint' if name=='probability' else name]=value

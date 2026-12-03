@@ -1,6 +1,6 @@
 """Straight-contour AC1015 records adapted from user-supplied File Bridge 1.16.2.
 
-Only the database scaffold and straight HATCH/LWPOLYLINE writers are retained.
+Database scaffold and HATCH, CIRCLE and LWPOLYLINE writers.
 There is no KLayout runtime, curve fitting, polyline arc restoration or repair.
 Reference SHA-256: d85bd2017cf79398ae10dd78da28c445c3aaed18239d3793100807746964ae2e
 """
@@ -244,15 +244,26 @@ def _write_hatch(writer, hatch, owner):
         (2, "SOLID"), (70, 1), (71, 0), (91, len(hatch["loops"])),
     ))
     for loop in hatch["loops"]:
-        vertices = loop["vertices"]
         writer.add(92, int(loop["flags"]) & ~2)
-        writer.add(93, len(vertices))
-        for index, first in enumerate(vertices):
-            second = vertices[(index + 1) % len(vertices)]
-            writer.extend((
-                (72, 1), (10, first[0]), (20, first[1]),
-                (11, second[0]), (21, second[1]),
-            ))
+        loop_circle = loop.get("circle")
+        if loop_circle:
+            # One full circle = two 180° arc edges, still closed and exact.
+            cx, cy, radius = loop_circle
+            writer.add(93, 2)
+            for start, end in ((0.0, 180.0), (180.0, 360.0)):
+                writer.extend((
+                    (72, 2), (10, cx), (20, cy), (40, radius),
+                    (50, start), (51, end), (73, 1),
+                ))
+        else:
+            vertices = loop["vertices"]
+            writer.add(93, len(vertices))
+            for index, first in enumerate(vertices):
+                second = vertices[(index + 1) % len(vertices)]
+                writer.extend((
+                    (72, 1), (10, first[0]), (20, first[1]),
+                    (11, second[0]), (21, second[1]),
+                ))
         writer.extend(((97, 0),))
     writer.extend((
         (75, 0), (76, 1), (98, 1),
@@ -273,6 +284,17 @@ def _write_outline(writer, loop, layer, handle, owner, *, model=True):
     for point in vertices:
         writer.extend(((10, point[0]), (20, point[1])))
     writer.extend(((210, 0.0), (220, 0.0), (230, 1.0)))
+
+def _write_circle(writer, circle, layer, handle, owner):
+    cx, cy, radius = circle
+    writer.extend((
+        (0, "CIRCLE"), (5, handle), (330, owner),
+        (100, "AcDbEntity"), (8, layer), (410, "Model"),
+        (100, "AcDbCircle"),
+        (10, cx), (20, cy), (30, 0.0), (40, radius),
+        (210, 0.0), (220, 0.0), (230, 1.0),
+    ))
+
 
 def _write_objects(writer, handles):
     writer.extend(((0, "SECTION"), (2, "OBJECTS")))

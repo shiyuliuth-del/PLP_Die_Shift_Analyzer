@@ -17,15 +17,18 @@ class PairFrame:
     center: np.ndarray
     base: np.ndarray
     relative: np.ndarray
+    base_owner: int = -1
+    base_mode: str = 'follow'
+    base_custom: bool = False
 
     @classmethod
-    def from_endpoints(cls, center, state, other_center, other_state):
+    def from_endpoints(cls, center, state, other_center, other_state, *, base_owner=-1,base_mode='follow',base_custom=False):
         # Express both transforms about the same origin, then evaluate the
         # moving terminal in the coordinate system rigidly attached to the other.
         delta = rigid_transform(np.asarray([center]), other_center, other_state)[0] - center
         base = np.r_[delta, other_state[2]]
         xy = rotate(state[:2] - delta, -base[2])
-        return cls(center, base, np.r_[xy, state[2] - base[2]])
+        return cls(center, base, np.r_[xy, state[2] - base[2]],base_owner,base_mode,base_custom)
 
     def boundary_state(self, fraction):
         return self.world_pose(self.relative*fraction)
@@ -89,8 +92,27 @@ def frames(entries, centers, states, *, settings=None, interval_fn=None):
             continue
         owner = rows[0]['owner']
         other = next((o for via, o in endpoints if via not in active), owner)
-        result[ref] = (PairFrame(centers[owner], states[owner], np.zeros(3)) if other == owner else
-                       PairFrame.from_endpoints(centers[owner], states[owner], centers[other], states[other]))
+        if other == owner:
+            result[ref] = PairFrame(centers[owner], states[owner], np.zeros(3), base_owner=owner)
+            continue
+        mode, custom = 'follow', False
+        if interval_fn is not None and settings is not None and any(row[:2]==ref for row in settings.reconstruction_endpoint_overrides):
+            # The terminal outside the edited route lives in the reference
+            # frame. An override must change that frame before shaping A.
+            import shapely
+            from .between_motion import endpoint_modes
+            from .reconstruction_route import parts
+            intervals = [part for entry in rows if (part:=interval_fn(entry)[0]) is not None]
+            if intervals:
+                source = rows[0]['source']
+                nominal = source.difference(shapely.union_all([part[k] for part in intervals for k in 'AC']))
+                blocks = {i:g for i,g in enumerate(parts(nominal))}
+                matched = endpoint_modes(settings,ref,blocks,dict.fromkeys(blocks,'follow'),rows[0]['plan'].tolerance)
+                if len(blocks)==1:
+                    mode,custom = matched[0]
+        result[ref] = PairFrame.from_endpoints(centers[owner], states[owner], centers[other],
+                                               states[other] if mode=='follow' else np.zeros(3),
+                                               base_owner=other,base_mode=mode,base_custom=custom)
     return result
 
 
