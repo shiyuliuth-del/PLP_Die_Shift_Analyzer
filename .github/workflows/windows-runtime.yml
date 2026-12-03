@@ -454,8 +454,8 @@ jobs:
           if ($paths.Count -eq 0) { throw 'Missing SH22 example in the source archive' }
           $config = Join-Path $env:RUNNER_TEMP 'realdata-input.json'
           $result = Join-Path $env:RUNNER_TEMP 'realdata-result.json'
-          $input = @{paths=$paths; database=(Join-Path $env:RUNNER_TEMP 'realdata.db'); die_count=2; workers=1}
-          [IO.File]::WriteAllText($config, ($input | ConvertTo-Json))
+          $payload = @{paths=$paths; database=(Join-Path $env:RUNNER_TEMP 'realdata.db'); die_count=2; workers=1}
+          [IO.File]::WriteAllText($config, ($payload | ConvertTo-Json))
           $client = Start-Process "$exe\RealDataAnalyse.exe" -ArgumentList '--import-data', ('"{0}"' -f $config), '--result', ('"{0}"' -f $result) -PassThru -Wait
           if (Test-Path $result) { Get-Content -LiteralPath $result }
           if ($client.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $result | ConvertFrom-Json).packages -ne 400) { throw 'RealDataAnalyse SH22 startup import failed' }

@@ -62,6 +62,11 @@ def open_dxf(window,path):
             shutil.rmtree(folder,ignore_errors=True);raise
     def opened(result):
         output,names=result
+        if window._closing:
+            shutil.rmtree(output.parent,ignore_errors=True);return
+        if window.worker is not None:
+            from .qt_compat import QtCore
+            QtCore.QTimer.singleShot(20,lambda:opened(result));return
         window._drawing_temp_dirs.append(output.parent)
         from .layer_roles import ROLES
         from .recognition import TAGS
