@@ -1,3 +1,8 @@
+# V91 命令行调试授权
+
+- `die_shift_studio/__main__.py` 使用 `license_debug.enabled()`；调试环境变量为真时跳过 `installed_authorization()`，并向 stderr 打印调试提示；否则保持原授权检查。
+- 这是 V90 发布后发现的唯一遗漏入口；GUI `main.py`、`gui.launch` 与启动脚本的调试逻辑已在 V88/V90 中。回归见 `tests/test_v91.py` 与 `tests/test_v88.py`。
+
 # V90 重构预演、DXF 输出与 DRC 切口设置
 
 - 来源：完整 `v120111/v1201v3` 源码；只合并重构预演、DXF 输出和 DRC 新功能，删除图形右键「特定线宽线距」及其 `drc_specific_rules`/`drc_specific_dialog` 实现。
