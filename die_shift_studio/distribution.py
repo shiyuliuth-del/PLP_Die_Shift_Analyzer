@@ -1,12 +1,12 @@
 """One bounded-normal model for statistical contact and via occupancy.
 
-B is a hard half-range. B/k is the pre-truncation normal scale, not the
-standard deviation after conditioning on |Z_j-mu_j| <= B_j.
+B is a hard half-range. The input normal scale is specified before
+conditioning on |Z_j-mu_j| <= B_j.
 """
 from functools import lru_cache
 import math
 import numpy as np
-from scipy.special import ndtr,ndtri
+from scipy.special import erf,ndtr,ndtri
 from scipy.integrate import quad
 from scipy.stats import qmc
 from .statistics import mean_and_bounds,std_devs
@@ -14,7 +14,9 @@ from .statistics import mean_and_bounds,std_devs
 
 def normal_interval(lo,hi):
     lo=np.asarray(lo);hi=np.asarray(hi)
-    return np.maximum(0,np.where(lo>=0,ndtr(-lo)-ndtr(-hi),ndtr(hi)-ndtr(lo)))
+    crossing=(lo<=0)&(hi>=0)
+    return np.maximum(0,np.where(crossing,(erf(hi/math.sqrt(2))-erf(lo/math.sqrt(2)))*.5,
+                                 np.where(lo>=0,ndtr(-lo)-ndtr(-hi),ndtr(hi)-ndtr(lo))))
 
 
 @lru_cache(maxsize=256)
@@ -35,7 +37,7 @@ def normalization_axes(kx,ky,kt,rho,has_x=True,has_y=True,has_angle=True):
             else:
                 # If kx is infinite and ky is finite, swap roles so the finite bound is the outer integral.
                 a_k,b_k=(ky,kx) if math.isinf(kx) else (kx,ky)
-                scale=math.sqrt(1-rho*rho)
+                scale=math.sqrt((1-rho)*(1+rho))
                 if math.isinf(b_k):
                     xy=float(normal_interval(-a_k,a_k))
                 else:

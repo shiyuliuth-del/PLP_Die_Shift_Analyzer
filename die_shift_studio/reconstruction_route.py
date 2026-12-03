@@ -358,10 +358,22 @@ class RoutePlan:
     def intersects_via(self, face):
         return any(shapely.relate_pattern(face,g,'T********') for g in self.via_geometry())
 
+    def crosses_vias(self,side):
+        override=getattr(self,'via_crossing_overrides',(None,None))[side]
+        return getattr(self,'allow_via_crossing',False) if override is None else override
+
+    def with_via_crossing(self,overrides):
+        if overrides==getattr(self,'via_crossing_overrides',(None,None)):return self
+        from copy import copy
+        plan=copy(self);plan.via_crossing_overrides=overrides
+        plan.cache={};plan.pose_memo=OrderedDict();plan.memo_bytes=0
+        return plan
+
     def cut_limits(self):
-        if getattr(self,'allow_via_crossing',False):
-            return 0.,self.length
-        return self.via_limits()
+        near,far=self.crosses_vias(0),self.crosses_vias(1)
+        if near and far:return 0.,self.length
+        lo,hi=self.via_limits()
+        return 0. if near else lo,self.length if far else hi
 
     def snap(self,s,which,other,allow_pad=True,corner_snap=None):
         eps=max(self.tolerance*8,1e-4);cut_lo,cut_hi=self.cut_limits()
@@ -424,10 +436,11 @@ class RoutePlan:
         self.cache[key]=result
         return result
 
-    def prefix(self,s,angle=0.,*,tight=None):
+    def prefix(self,s,angle=0.,*,tight=None,side=1):
         """Connected source portion on the moving-terminal side of a local cut."""
         if tight is None:tight=getattr(self,'cut_mode','auto')=='manual'
-        key=('prefix',round(float(s),8),round(float(angle),10),bool(tight))
+        crossing=self.crosses_vias(side)
+        key=('prefix',round(float(s),8),round(float(angle),10),bool(tight),crossing)
         if key in self.cache:return self.cache[key]
         face=self.section(s,angle)
         if face is None:return None
@@ -435,7 +448,7 @@ class RoutePlan:
         blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
         try:pieces=parts(split(self.source,blade))
         except (ValueError,shapely.errors.GEOSException):return None
-        if getattr(self,'allow_via_crossing',False):
+        if crossing:
             start=shapely.Point(self.xy[0])
             candidates=[g for g in pieces if g.covers(start)]
             if len(pieces)<2 or len(candidates)!=1:return None
@@ -488,7 +501,7 @@ class RoutePlan:
             cached=self.cache[mkey]
             return None if cached is None else dict(cached)
         step=max(self.tolerance*8,1e-4)
-        lo=(self.cut_limits()[0] if tight or getattr(self,'allow_via_crossing',False) else self.land_end)+step
+        lo=(self.cut_limits()[0] if tight or self.crosses_vias(0) else self.land_end)+step
         hi=b-step
         if hi<lo or self.prefix(b,angles[1],tight=tight) is None:
             self.cache[mkey]=None;return None
@@ -532,7 +545,7 @@ class RoutePlan:
         else:
             near=self.section(a,angles[0])
             if near is None:return None
-            crossing=getattr(self,'allow_via_crossing',False)
+            crossing=self.crosses_vias(0)
             if not crossing and self.intersects_via(near):return None
             xy=np.asarray(near.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
             blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
@@ -615,7 +628,7 @@ class RoutePlan:
             # Width changes at pads may occupy the beginning/end of a segment.
             # Search inward only until a genuine separating section is found.
             for a in np.linspace(lo,min(hi,lo+max(2*self.guard,(hi-lo)*.15)),5):
-                if self.prefix(a,tight=False) is not None:break
+                if self.prefix(a,tight=False,side=0) is not None:break
             else:continue
             for b in np.linspace(hi,max(a,hi-max(2*self.guard,(hi-a)*.15)),5):
                 part=self.partition(float(a),float(b),tight=False)

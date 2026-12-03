@@ -20,6 +20,7 @@ from .edit_history import record
 
 CUT_COLOR='#237ab9'
 SECOND_CUT_COLOR=CUT_COLOR
+FREE_CUT_COLOR='#008c99'
 WARNING_COLOR='#b570b8'
 FOLLOW_COLOR='#c9b3eb'
 FOLLOW_ALPHA=.45
@@ -127,7 +128,7 @@ class ReconstructionOverlay:
             else:
                 _,layer,vertices=row
                 staged_boxes.append((layer,shapely.Polygon(vertices)))
-        for name in ('ignored','following','forced','angles','intervals','added','deleted','regions','boxes','angle_boxes','box_starts','box_excluded','cuts','extra_cuts','second_cuts','dropped_cuts','fixed_via_follows','between_overrides','endpoint_overrides'):
+        for name in ('ignored','following','forced','angles','intervals','added','deleted','regions','boxes','angle_boxes','box_starts','box_excluded','cuts','extra_cuts','second_cuts','dropped_cuts','fixed_via_follows','between_overrides','endpoint_overrides','via_crossing_overrides'):
             field='reconstruction_'+name
             cur=set(getattr(cfg,field));prev=set(getattr(previous,field))
             for row in cur^prev:
@@ -147,6 +148,7 @@ class ReconstructionOverlay:
                     if name=='deleted' and row in cur:tag(ref,'删除动区')
                     elif name=='added' and row in cur:tag(ref,'新增动区')
                     elif name=='angles':tag(ref,'旋转边界')
+                    elif name=='via_crossing_overrides':tag(ref,'边界过孔位置限制')
                     elif name in ('intervals','cuts','extra_cuts','second_cuts'):tag(ref,'调整动区')
                     elif name=='box_excluded' and row in cur:tag(ref,'删除动区')
         if cfg.reconstruction_two_moving_zones!=previous.reconstruction_two_moving_zones and solver is not None:
@@ -164,6 +166,7 @@ class ReconstructionOverlay:
                 return (target in cfg.reconstruction_ignored,target in cfg.reconstruction_following,target in cfg.reconstruction_forced,target in cfg.reconstruction_box_excluded,
                         tuple(r for r in cfg.reconstruction_intervals if (r[0],r[1])==target),
                         tuple(r for r in cfg.reconstruction_angles if (r[0],r[1])==target),
+                        tuple(r for r in cfg.reconstruction_via_crossing_overrides if r[:2]==target),
                         tuple(r for r in cfg.reconstruction_added if (r[0],r[1])==target),
                         tuple(r for r in cfg.reconstruction_deleted if (r[0],r[1])==target),
                         tuple(r for r in cfg.reconstruction_cuts if (r[0],r[1])==target),
@@ -406,6 +409,15 @@ class ReconstructionOverlay:
         for layer,artist in self.stationary_artists.items():
             if layer not in clips:artist.set_visible(False)
 
+    def handle_color(self,piece,kind,policies=None):
+        from .reconstruction_edits import key,via_crossing_map
+        cfg=self.w.view_settings
+        if policies is None:policies=via_crossing_map(cfg)
+        side=1 if kind=='extra' else 0
+        plan=piece.get('route_plan')
+        allowed=policies.get((key(plan),side),cfg.reconstruction_allow_via_crossing) if plan is not None else cfg.reconstruction_allow_via_crossing
+        return FREE_CUT_COLOR if allowed else SECOND_CUT_COLOR if side else CUT_COLOR
+
     def draw(self):
         w=self.w
         if self.cuts is None or self.cuts.axes is not w.ax:
@@ -418,6 +430,7 @@ class ReconstructionOverlay:
             self.second_cuts=LineCollection([],colors=SECOND_CUT_COLOR,linewidths=2.2,zorder=11.6);w.ax.add_collection(self.second_cuts)
             self.points=Line2D([],[],ls='none',marker='o',markersize=8,color=CUT_COLOR,markeredgecolor='white',markeredgewidth=.8,zorder=12);w.ax.add_line(self.points)
             self.second_points=Line2D([],[],ls='none',marker='o',markersize=8,color=SECOND_CUT_COLOR,markeredgecolor='white',markeredgewidth=.8,zorder=12);w.ax.add_line(self.second_points)
+            self.free_points=Line2D([],[],ls='none',marker='o',markersize=8,color=FREE_CUT_COLOR,markeredgecolor='white',markeredgewidth=.8,zorder=12);w.ax.add_line(self.free_points)
             self.stamp=None
         if self.active() and getattr(w,'reconstruction_pending',False) and self._stage_frame is not w.current_frame:
             self.stage()
@@ -442,13 +455,28 @@ class ReconstructionOverlay:
         if getattr(self,'waiver_stamp',None)!=waiver_stamp:
             self.waiver_stamp=waiver_stamp;self._nominal_waiver_cache={}
         viewport=(max(1.,w.ax.bbox.width),max(1.,w.ax.bbox.height),w.ax.figure.dpi)
-        stamp=(id(data),id(bank),vis,w.view_bounds,order,nominal,threshold,edit_stamp,repr(w.layer_styles),id(staged_info),allow_pad,tuple(sorted(deleted)) if deleted else (),tuple(sorted(restored)) if restored else (),id(nodes),waiver_stamp,viewport)
+        cfg=w.view_settings
+        stamp=(id(data),id(bank),vis,w.view_bounds,order,nominal,threshold,edit_stamp,repr(w.layer_styles),id(staged_info),allow_pad,tuple(sorted(deleted)) if deleted else (),tuple(sorted(restored)) if restored else (),id(nodes),waiver_stamp,viewport,cfg.reconstruction_allow_via_crossing,cfg.reconstruction_via_crossing_overrides)
         if stamp==self.stamp:self.draw_labels();return
         if self.stamp is not None and self.stamp[0]!=id(data) and edit is None:
             if self.hover is not None:self.hover.set_visible(False)
             self.pulse_timer.stop();self.hover_key=None
         w.scene_renderer.feedback_background=None
         self.stamp=stamp;paths={};colors={};first=[];second=[];dots=[];far_dots=[];warnings=[];region_groups={};red=[];low_red=[]
+        from .reconstruction_edits import via_crossing_map
+        from .branch_regions import editable_piece
+        policies=via_crossing_map(cfg);first_colors=[];second_colors=[];free_dots=[]
+        def add_handle(piece,kind,component):
+            if policies and piece.get('graph_members'):
+                piece=editable_piece(piece,component.centroid.coords[0],kind)
+            color=self.handle_color(piece,kind,policies)
+            if component.geom_type in ('Point','MultiPoint'):
+                dots_for_cut=free_dots if color==FREE_CUT_COLOR else far_dots if kind=='extra' else dots
+                dots_for_cut.extend(shapely.get_coordinates(component))
+            else:
+                lines=_lines(component)
+                segments,palette=(second,second_colors) if kind=='extra' else (first,first_colors)
+                segments.extend(lines);palette.extend([color]*len(lines))
         self.between_views={};self.endpoint_views={};active_by_ref=defaultdict(list)
         old_unions=self.union_cache;self.union_cache={};old_cache=self.path_cache;self.path_cache={};self.zone_views={};self.zone_low={}
         old_clips=self.zone_clips;self.zone_clips={}
@@ -502,7 +530,7 @@ class ReconstructionOverlay:
                     (low_red if is_low else red).extend(_lines(gactive.boundary if outline is None else outline))
                 if q.get('routing_recovered') and not waived:warnings.append(patch(gactive))
             if q.get('box_invalid'):continue
-            for kind,target,dot_list,line_list in (('moved','moved_cut',dots,first),('extra','extra_cut',far_dots,second)):
+            for kind,target in (('moved','moved_cut'),('extra','extra_cut')):
                 face=self.handles.get((self._key(q),kind),q.get(target))
                 if face is not None and not allow_pad:
                     if face.geom_type in ('Point','MultiPoint'):continue
@@ -519,16 +547,13 @@ class ReconstructionOverlay:
                     face=shapely.GeometryCollection(components)
                 if face is not None and not face.is_empty:
                     if q.get('route_plan') is not None:self.hit_items.append((q,kind,face))
-                    for component in shapely.get_parts(face):
-                        if component.geom_type in ('Point','MultiPoint'):dot_list.extend(shapely.get_coordinates(component))
-                        else:line_list.extend(_lines(component))
+                    for component in shapely.get_parts(face):add_handle(q,kind,component)
         if edit is not None and not dragging:
             for handle in edit['edited_handles']:
                 face=handle.get('marker');kind=handle['kind']
                 if face is None:continue
                 self.hit_items.append((handle['piece'],kind,face))
-                if face.geom_type=='Point':(far_dots if kind=='extra' else dots).append(face.coords[0])
-                else:(second if kind=='extra' else first).extend(_lines(face))
+                add_handle(handle['piece'],kind,face)
         self.hit_geometry=shapely.STRtree([g for _,_,g in self.hit_items])
         paint_by_ref=defaultdict(list);staged_between=[]
         previous=(staged_info or {}).get('previous')
@@ -667,8 +692,10 @@ class ReconstructionOverlay:
         self.low_problems.set_segments(low_red);self.low_problems.set_visible(bool(low_red))
         self.warning.set_paths(warnings);self.warning.set_visible(bool(warnings))
         self.cuts.set_segments(first);self.cuts.set_visible(bool(first));self.second_cuts.set_segments(second);self.second_cuts.set_visible(bool(second))
+        self.cuts.set_colors(first_colors);self.second_cuts.set_colors(second_colors)
         self.points.set_data(np.array(dots).T if dots else [[],[]]);self.points.set_visible(bool(dots))
         self.second_points.set_data(np.array(far_dots).T if far_dots else [[],[]]);self.second_points.set_visible(bool(far_dots))
+        self.free_points.set_data(np.array(free_dots).T if free_dots else [[],[]]);self.free_points.set_visible(bool(free_dots))
         self.draw_labels()
 
     def draw_labels(self):
@@ -680,7 +707,8 @@ class ReconstructionOverlay:
         hidden_outside=0
         if self.active() and selected:
             from .width_witness import pose_text
-            from .width_yield import percentage_text
+            from .reconstruction_tail import probability_text
+            from .drc_waivers import refs
             labels={'red':'线路无法保持连通','yellow':'线路连通，有 DRC 违例','green':'通过检查','pending':'核验尚未完成'}
             vx0,vy0,vx1,vy1=w.view_bounds
             vcx,vcy=(vx0+vx1)*.5,(vy0+vy1)*.5
@@ -697,6 +725,13 @@ class ReconstructionOverlay:
             visible_zones.sort(key=lambda item:item[0])
             rules=(self.data() or {}).get('rules',{})
             places=w.view_settings.width_yield_decimals
+            figure_probabilities=(bank or {}).get('figure_probabilities',{})
+            unobserved=(bank or {}).get('no_observed_event')
+            def probability_line(probability):
+                value=probability_text(probability,places)
+                prefix='≈ ' if value.endswith('%') and not probability['certified'] else ''
+                return prefix+value
+            shown=set()
             for _,key,q,status,g,gb in visible_zones[:32]:
                 row=(bank or {}).get('zones',{}).get(key,{})
                 kinds=q.get('problem_reasons',()) if not nominal else row.get('kinds',q.get('problem_reasons',()))
@@ -707,10 +742,9 @@ class ReconstructionOverlay:
                 if q.get('routing_note') and kinds:text+='\n'+q['routing_note']
                 if rules:text+=f"\n要求线宽≥{rules['width_um']:g} μm，线距≥{rules['space_um']:g} μm"
                 angles=q.get('boundary_angles',(0.,0.));text+=f"\n边界角度 {math.degrees(angles[0]):.1f}° / {math.degrees(angles[1]):.1f}°"
-                probability=row.get('probability')
-                if probability and probability.get('estimate') is not None:
-                    value=percentage_text(probability['estimate'],0.,places)
-                    text+=f"\n失效概率 {'≈ ' if not probability['certified'] else ''}{value}"
+                ref=q['layer'],q['index'];shown.add(ref)
+                if unobserved is not None:
+                    text+=f"\n图形失效概率 {probability_line(figure_probabilities.get(ref,unobserved))}"
                 witness=row.get('witness')
                 if witness and (nominal or not q.get('problem_reasons')):text+='\n代表工况：'+pose_text(bank['grid_key'],witness['index'])
                 else:
@@ -718,6 +752,19 @@ class ReconstructionOverlay:
                 if self.zone_low.get(key):
                     text+='\n低概率工况（低于良率级别要求，已低亮显示）'
                 candidates.append((status,text));boxes.append(shapely.box(*gb))
+            # A fixed end or rigid figure can violate DRC without having an A region.
+            remaining=selected-shown
+            for issue in w.contact_entries(w.current_frame) if remaining else ():
+                g=issue['geometry']
+                if g.is_empty or not _in_view(g.bounds,w.view_bounds):continue
+                for ref in sorted(remaining.intersection(refs(issue))):
+                    remaining.remove(ref)
+                    text=f"{ref[0]} #{ref[1]+1} · {issue['kind']}"
+                    if unobserved is not None:
+                        text+=f"\n图形失效概率 {probability_line(figure_probabilities.get(ref,unobserved))}"
+                    status='green' if issue.get('ignored') else 'red' if issue.get('connection_failure') else 'yellow'
+                    candidates.append((status,text));boxes.append(shapely.box(*g.bounds))
+                if not remaining:break
         from .width_labels import LabelLayout
         from .canvas_callouts import put
         from matplotlib.colors import to_rgb
@@ -773,7 +820,10 @@ class ReconstructionOverlay:
         xys=[xy,*linked]
         self.hover.set_data(np.concatenate([np.vstack((segment,[np.nan,np.nan])) for segment in xys]).T if linked else xy.T)
         self.hover.set_visible(True)
-        self.hover.set_color(SECOND_CUT_COLOR if kind=='extra' else CUT_COLOR)
+        if q.get('graph_members'):
+            from .branch_regions import editable_piece
+            q=editable_piece(q,np.mean(xy,axis=0),kind)
+        self.hover.set_color(self.handle_color(q,kind))
         points=[];offset=0
         for segment in xys:
             if np.linalg.norm(segment[-1]-segment[0])<1e-8:points.append(offset)
@@ -795,7 +845,7 @@ class ReconstructionOverlay:
         self.w.cut_drag.retained=None
         self.staged_overlay=None;self._stage_frame=None;self.between_views={}
         self.clear_hover();self.stamp=None;self.handles={};self.zone_views={};self.zone_clips={};self.hit_items=[];self.hit_geometry=None
-        for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points')]]:
+        for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points','free_points')]]:
             if artist is not None:artist.set_visible(False)
         self.w.scene_renderer.external_draw(None)
 
@@ -804,7 +854,7 @@ class ReconstructionOverlay:
         self.draft_frame=self.draft_data=self.draft_key=None
         self.artists.clear();self.stationary_artists.clear();self.path_cache.clear();self.union_cache.clear()
         for items in (self.labels,self.staged_tags,self.end_artists,self.region_artists,self.arrow_artists):items.clear()
-        self.cuts=self.second_cuts=self.points=self.second_points=self.warning=self.problems=self.low_problems=self.staged=self.hover=None
+        self.cuts=self.second_cuts=self.points=self.second_points=self.free_points=self.warning=self.problems=self.low_problems=self.staged=self.hover=None
 
 
 class CutDrag:
@@ -946,7 +996,7 @@ class CutDrag:
             self.w.error('本次拖动未完成，已恢复操作前状态。详情见运行信息。')
 
     def _move_boundaries(self,state,world):
-        from .reconstruction_edits import apply_angles,rotate
+        from .reconstruction_edits import apply_angles,apply_via_crossing,rotate,via_crossing_map
         from .reconstruction_snap import node_snap
         from .selection import inverse_geometry
         options=state['settings'];frame=state['frame'];cfg=state['updated']
@@ -954,11 +1004,11 @@ class CutDrag:
         pixel_um=abs(self.w.ax.get_xlim()[1]-self.w.ax.get_xlim()[0])/max(1.,self.w.ax.bbox.width)
         radius=options.reconstruction_node_snap_um
         if radius==0:radius=5*pixel_um
-        preview=[];updates={}
+        preview=[];updates={};policies=via_crossing_map(cfg)
         for item in state['edited_handles']:
             side=item['side'];primary_part=None
             for control in item['controls']:
-                piece=control['piece'];route=piece['route_plan']
+                piece=control['piece'];route=apply_via_crossing(piece['route_plan'],policies)
                 center,pose=boundary_pose(piece,frame,side)
                 origin=control['origin']
                 basis=transform(shapely.Point(origin),center,pose)
@@ -1027,14 +1077,15 @@ class CutDrag:
         if self.latest is not None:self._tick()
         if self.state is None:return
         state=self.state
-        from .reconstruction_edits import rotate,apply_angles,blade_angles
+        from .reconstruction_edits import rotate,apply_angles,apply_via_crossing,blade_angles,via_crossing_map
         updated=state['updated'];preview=[];changed=[]
+        policies=via_crossing_map(updated)
         intervals={row[:5]:row for row in updated.reconstruction_intervals}
         for item in state['edited_handles']:
             primary=None
             side=item['side']
             for control in item['controls']:
-                piece=control['piece'];plan=piece['route_plan']
+                piece=control['piece'];plan=apply_via_crossing(piece['route_plan'],policies)
                 part=control.get('part') or plan.partition(*piece['interval'],piece.get('boundary_angles',(0.,0.)))
                 if part is None:return
                 current=dict(piece,interval=(part['a'],part['b']),boundary_angles=part.get('angles',(0.,0.)))

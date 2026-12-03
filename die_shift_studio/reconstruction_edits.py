@@ -6,6 +6,55 @@ from dataclasses import replace
 def key(plan):return (*plan.key,plan.identity)
 
 
+def via_crossing_map(settings):
+    return {(row[:5],row[5]):row[6] for row in settings.reconstruction_via_crossing_overrides}
+
+
+def apply_via_crossing(plan,values):
+    ident=key(plan)
+    return plan.with_via_crossing(tuple(values.get((ident,side)) for side in (0,1)))
+
+
+def toggle_via_crossing(settings,piece,side):
+    """Keep the existing nominal line until the chosen constraint requires a move."""
+    plan=piece['route_plan'];identity=key(plan);values=via_crossing_map(settings)
+    allowed=not values.get((identity,side),settings.reconstruction_allow_via_crossing)
+    members=(piece,*piece.get('drag_members',()))
+    for member in members:values[key(member['route_plan']),side]=allowed
+    updated=replace(settings,reconstruction_via_crossing_overrides=tuple(
+        (*ident,edge,state) for (ident,edge),state in sorted(values.items())))
+    if allowed:return updated
+    from numpy import linspace
+    for member in members:
+        plan=member['route_plan'];probe=apply_via_crossing(plan,values)
+        a,b=member['interval'];angles=member.get('boundary_angles',(0.,0.))
+        if side==0 and a==0. and probe.allows_pad_point:continue
+        pos=(a,b)[side];limit=probe.cut_limits()[side]
+        if (pos>=limit if side==0 else pos<=limit) and not probe.intersects_via(probe.section(pos,angles[side])):
+            continue
+        eps=max(probe.tolerance*16,1.e-4)
+        start=probe.snap(pos,side,b if side==0 else a,allow_pad=False,corner_snap=0.)
+        end=b-eps if side==0 else a+eps
+        for candidate in linspace(start,end,33):
+            candidate=probe.snap(candidate,side,b if side==0 else a,allow_pad=False,corner_snap=0.)
+            placed=probe.partition(a,candidate,angles,tight=True) if side else probe.partition(candidate,b,angles,tight=True)
+            if placed is None:continue
+            if member.get('strict_box') is not None:
+                for edge in (0,1):
+                    if not any(row[:5]==key(plan) and row[5]==edge for row in updated.reconstruction_angles):
+                        updated=rotate(updated,member,edge,0.)
+            updated=replace_interval(updated,plan,placed)
+            break
+        else:return None
+    return updated
+
+
+def replace_interval(settings,plan,part):
+    ident=key(plan)
+    rows=[row for row in settings.reconstruction_intervals if row[:5]!=ident]
+    return replace(settings,reconstruction_intervals=(*rows,(*ident,part['a'],part['b'])))
+
+
 def retire_pad_intervals(settings,solver,pieces=()):
     """Keep the far end of each existing point-mode zone when closing the mode."""
     if settings.reconstruction_allow_moving_pad or solver is None:
@@ -87,12 +136,19 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
     overlay=getattr(window,'reconstruction_overlay',None)
     displayed=(overlay.data() if overlay else (window.current_frame or {}).get('reconstruction')) or {}
     ignored=set(cfg.reconstruction_ignored);forced=set(cfg.reconstruction_forced)
+    if action=='via_crossing':
+        updated=toggle_via_crossing(cfg,piece,side)
+        if updated is None:
+            window.statusBar().showMessage('当前动区没有符合过孔位置限制的直线截面')
+            return
+        window.apply_reconstruction_edit(updated,'切换边界过孔位置限制')
+        return
     if action=='rotate_reset':
         updated=rotate(cfg,piece,side,None)
     elif action=='delete_all':
         refs={tuple(ref) for ref in refs}
         if not refs:return
-        fields=('reconstruction_intervals','reconstruction_angles','reconstruction_deleted','reconstruction_added',
+        fields=('reconstruction_intervals','reconstruction_angles','reconstruction_deleted','reconstruction_added','reconstruction_via_crossing_overrides',
                 'reconstruction_cuts','reconstruction_extra_cuts','reconstruction_second_cuts','reconstruction_dropped_cuts','reconstruction_between_overrides','reconstruction_endpoint_overrides')
         edits={name:tuple(row for row in getattr(cfg,name) if row[:2] not in refs) for name in fields}
         updated=replace(cfg,**edits,reconstruction_ignored=tuple(sorted(ignored|refs)),
@@ -207,7 +263,7 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
 
 
 def normalize_edits(values):
-    result={name:[] for name in ('reconstruction_forced','reconstruction_angles','reconstruction_deleted','reconstruction_added')}
+    result={name:[] for name in ('reconstruction_forced','reconstruction_angles','reconstruction_deleted','reconstruction_added','reconstruction_via_crossing_overrides')}
     for name in result:
         for raw in values.get(name,()) or ():
             try:
@@ -231,6 +287,10 @@ def normalize_edits(values):
                         side,angle=rest;angle=float(angle)
                         if int(side) not in (0,1) or not math.isfinite(angle):continue
                         row+=int(side),angle
+                    if name=='reconstruction_via_crossing_overrides':
+                        side,allowed=rest
+                        if int(side) not in (0,1) or type(allowed) is not bool:continue
+                        row+=int(side),allowed
                 if row not in result[name]:result[name].append(row)
             except (ValueError,TypeError,IndexError):continue
     return {k:tuple(v) for k,v in result.items()}
@@ -240,6 +300,7 @@ def commit_merges(settings,frame,ref=None,*,refs=None):
     """Absorbed serial zones must not reappear on later edits or Job reload."""
     rows={row[:5]:row for row in settings.reconstruction_intervals};deleted=set(settings.reconstruction_deleted)
     angles={(row[:5],row[5]):row for row in settings.reconstruction_angles}
+    overrides=via_crossing_map(settings)
     for q in (frame or {}).get('reconstruction',{}).get('pieces',()):
         source=(q['layer'],q['index'])
         if (ref is not None and source!=ref) or (refs is not None and source not in refs):continue
@@ -251,12 +312,17 @@ def commit_merges(settings,frame,ref=None,*,refs=None):
             deleted.update(absorbed)
             for old in absorbed:
                 rows.pop(old,None)
-                for side in (0,1):angles.pop((old,side),None)
+                for side in (0,1):
+                    angles.pop((old,side),None);overrides.pop((old,side),None)
             rows[identity]=(*identity,*member['interval'])
+            for side,value in enumerate(getattr(plan,'via_crossing_overrides',(None,None))):
+                if value is None:overrides.pop((identity,side),None)
+                else:overrides[identity,side]=value
             for side,manual in enumerate(member.get('manual_angles',(False,False))):
                 if manual:
                     tangent=plan.tangent(member['interval'][side])
                     absolute=math.atan2(tangent[1],tangent[0])+math.pi/2+member['boundary_angles'][side]
                     angles[identity,side]=(*identity,side,absolute)
     return replace(settings,reconstruction_intervals=tuple(rows.values()),reconstruction_angles=tuple(angles.values()),
+                   reconstruction_via_crossing_overrides=tuple((*ident,side,value) for (ident,side),value in sorted(overrides.items())),
                    reconstruction_deleted=tuple(sorted(deleted)))

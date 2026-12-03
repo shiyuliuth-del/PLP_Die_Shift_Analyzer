@@ -16,7 +16,7 @@ def enable_spawn():
     spawn_enabled = True
 
 
-def _initialize(data, case, roles, order, cache, parameters, settings, plans, active, grid, bundles, stop):
+def _initialize(data, case, roles, order, cache, parameters, settings, plans, prepared, grid, bundles, stop):
     global _worker
     from .contact import ContactModel
     from .reconstruction import Reconstructor
@@ -26,12 +26,12 @@ def _initialize(data, case, roles, order, cache, parameters, settings, plans, ac
         connections = Connections(data, roles, order, cache.geometries)
         model = ContactModel(data, case, roles, connections, cache, parameters=parameters)
         solver = Reconstructor(model, parameters, settings, plan_pool=plans)
-        solver._plans = active
+        apply_plan_snapshot(solver,prepared)
     _worker = solver, grid, bundles, stop
 
 
 def _verify(digits, fresh=False):
-    from .reconstruction_joint import scene
+    from .reconstruction_joint import failure_refs,scene
     from .width_keepout import routing_violations
 
     solver, grid, bundles, stop = _worker
@@ -53,24 +53,70 @@ def _verify(digits, fresh=False):
             if 'nominal_regions' in q:
                 item['nominal_regions'] = {'A': q['nominal_regions']['A']}
             pieces.append(item)
-        summary = dict(pieces=pieces, repair_refs=frame['repair_refs'], hard_failures=frame['hard_failures'], violations=bool(frame['violations']))
+        summary = dict(pieces=pieces, repair_refs=frame['repair_refs'], hard_failures=frame['hard_failures'],
+                       violations=bool(frame['violations']),failure_refs=failure_refs(solver,frame))
         from .drc_waivers import needs_events,scene_events
         if needs_events(solver.settings):
             summary['waiver_events']=scene_events(solver,states,frame)
         return digits, states, summary, edges
 
 
+def plan_snapshot(solver):
+    """Capture only nominal state; never share mutable route caches with the GUI."""
+    from .reconstruction_status import clone_plan_pool
+    plans=clone_plan_pool({'active':solver._plans},memo=False)['active']
+    return plans,set(solver.auto_following),dict(solver.auto_ignored),dict(solver.safe_vias),dict(getattr(solver,'_envelopes',{}))
+
+
+def apply_plan_snapshot(solver,prepared):
+    (solver._plans,solver.auto_following,solver.auto_ignored,solver.safe_vias,solver._envelopes)=prepared
+
+
+def worker_copy(solver):
+    from .reconstruction import Reconstructor
+    copy=Reconstructor(solver.model,solver.p,solver.settings,geometry_pool=solver.geometry_pool,reference=solver)
+    apply_plan_snapshot(copy,plan_snapshot(solver))
+    return copy
+
+
+def _initialize_samples(data,case,roles,order,cache,parameters,settings,prepared,states,stop):
+    _initialize(data,case,roles,order,cache,parameters,settings,{},prepared,None,None,stop)
+    from .reconstruction_sampling import PoseCheck
+    global _worker
+    solver,_,_,_=_worker
+    _worker=PoseCheck(solver),states,stop
+
+
+def _sample(index,fresh=False):
+    checker,states,stop=_worker
+    with cancellation_scope(stop),serial_scope():
+        cancel_check()
+        return checker.evaluate(index,states[index])
+
+
+def sample_poses(solver,states,workers):
+    if not spawn_enabled:return None
+    model=solver.model
+    inputs=(model.data,model.case,model.roles,model.connections.order,model.cache,
+            solver.p,solver.settings,plan_snapshot(solver),states)
+    return _parallel_processes(_initialize_samples,_sample,inputs,range(len(states)),workers,lambda:None)
+
+
 def isolated_scenes(r, grid, bundles, visits, workers, idle):
+    model=r.model
+    inputs=(model.data,model.case,model.roles,model.connections.order,model.cache,
+            r.p,r.settings,r.plan_pool,plan_snapshot(r),grid,bundles)
+    return _parallel_processes(_initialize,_verify,inputs,visits,workers,idle)
+
+
+def _parallel_processes(initialize,compute,inputs,visits,workers,idle):
     """Submit bounded jobs and return each real completion independently."""
     ctx = multiprocessing.get_context('spawn')
-    model = r.model
-    inputs = (model.data, model.case, model.roles, model.connections.order, model.cache, r.p, r.settings,
-              r.plan_pool, r._plans, grid, bundles)
     queue, retries = iter(visits), deque()
     for restart in range(3):
         stop = ctx.Event()
         pending = {}
-        executor = ProcessPoolExecutor(workers, mp_context=ctx, initializer=_initialize, initargs=(*inputs, stop))
+        executor = ProcessPoolExecutor(workers, mp_context=ctx, initializer=initialize, initargs=(*inputs, stop))
 
         def submit():
             try:
@@ -78,7 +124,7 @@ def isolated_scenes(r, grid, bundles, visits, workers, idle):
             except StopIteration:
                 return
             try:
-                pending[executor.submit(_verify, digits, fresh)] = digits
+                pending[executor.submit(compute, digits, fresh)] = digits
             except BrokenProcessPool:
                 retries.appendleft(digits)
                 raise

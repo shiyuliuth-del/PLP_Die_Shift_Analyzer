@@ -14,7 +14,11 @@ def expand(r,entries):
     from hashlib import sha256
     from .between_motion import anchor_of,component_modes,solve_serial_weights
     from .manual_regions import aligned_partition,route_box_spans,usable_partition
-    from .reconstruction_edits import apply_angles
+    from .reconstruction_edits import apply_angles,apply_via_crossing,via_crossing_map
+    via_policies=via_crossing_map(r.settings)
+    if via_policies:
+        entries=[dict(entry,plan=apply_via_crossing(entry['plan'],via_policies))
+                 if entry['plan'] is not None else entry for entry in entries]
     attached=defaultdict(list);seeded={};result=[]
     seeded_refs={(row[0],row[1]) for row in r.settings.reconstruction_added if len(row)>5 and row[5:]==('seed',)}
     for row in r.settings.reconstruction_added:
@@ -128,7 +132,7 @@ def expand(r,entries):
     def _clone_child(plan,identity,a,b):
         child=copy.copy(plan);child.cache={};child.pose_memo=OrderedDict();child.memo_bytes=0
         child.identity=identity;child.nominal_first=float(a);child.nominal_second=float(b)
-        return child
+        return apply_via_crossing(child,via_policies)
 
     def _finish_serial(rows,entry):
         usable=[e for e in rows if e.get('serial_part') is not None]
@@ -142,11 +146,15 @@ def expand(r,entries):
                 take_far=far>r.tol or (abs(far)<=r.tol and e.get('serial_edited') and not lead.get('serial_edited'))
                 outer=e['serial_part'] if take_far else lead['serial_part']
                 angles=(lead['serial_part'].get('angles',(0.,0.))[0],outer.get('angles',(0.,0.))[1])
-                joined=lead['plan'].partition(a,b,angles)
+                previous=lead['plan'];last=e['plan'] if take_far else previous
+                policy=(getattr(previous,'via_crossing_overrides',(None,None))[0],
+                        getattr(last,'via_crossing_overrides',(None,None))[1])
+                joined_plan=previous.with_via_crossing(policy)
+                joined=joined_plan.partition(a,b,angles)
                 if joined is not None:
                     joined=dict(joined,manual_angles=(lead['serial_part'].get('manual_angles',(False,False))[0],
                                                      outer.get('manual_angles',(False,False))[1]))
-                    previous=lead['plan'];lead['plan']=copy.copy(previous)
+                    lead['plan']=copy.copy(joined_plan)
                     lead['serial_part']=joined;lead['merged_part']=joined
                     lead['plan'].merged_keys=(*getattr(previous,'merged_keys',()),key(e['plan']),*getattr(e['plan'],'merged_keys',()))
                     lead['box_groups']=tuple(sorted(set(lead.get('box_groups',()))|set(e.get('box_groups',()))))
@@ -197,6 +205,7 @@ def expand(r,entries):
         if seed and plan is not None:
             x,y,identity=seed;child=copy.copy(plan);child.cache={};child.pose_memo=OrderedDict();child.memo_bytes=0
             child.identity=plan.identity+'~'+identity
+            child=apply_via_crossing(child,via_policies)
             a,b=plan.nominal_first,plan.nominal_second;pt=shapely.Point(x,y);position=float(plan.route.project(pt))
             changed=None
             if position>child.tolerance*16 and not (a<=position<=b):

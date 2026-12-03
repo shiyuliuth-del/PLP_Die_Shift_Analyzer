@@ -32,6 +32,36 @@ def prepare_runtime():
         _fault_stream=(root/'logs'/'native-fault.log').open('a',encoding='utf8')
         faulthandler.enable(_fault_stream,all_threads=True)
 
+def _reconstruction_spawn_smoke():
+    """One synthetic layout, identical source and spawned DRC results."""
+    import numpy as np
+    from shapely.geometry import Point,box
+    from .core import GDSData,Parameters,build_case
+    from .contact import ContactModel
+    from .reconstruction import Reconstructor
+    from .reconstruction_sampling import PoseCheck
+    from .reconstruction_workers import sample_poses
+    from .settings import ViewSettings
+    roles=dict(zip(('127/0','128/0','3/0','4/0','5/0','6/0'),
+                   ('封装边框','芯片边框','运动RDL','运动过孔','固定RDL','固定过孔')))
+    shapes=[box(-100,-100,230,100),box(-45,-45,45,45),box(-12,-12,12,12),
+            Point(0,0).buffer(6),box(-12,-12,172,12),Point(160,0).buffer(6)]
+    data=GDSData('spawn-smoke.gds','spawn-smoke','SMOKE',['SMOKE'],.001,
+                 {key:[np.asarray(g.exterior.coords)] for key,g in zip(roles,shapes)},roles)
+    case=build_case(data,roles,layer_order=list(reversed(roles)))
+    p=Parameters(line_width_um=26.,annulus_um=3.,moving_annulus_um=3.)
+    model=ContactModel(data,case,roles,case['connections'],parameters=p)
+    solver=Reconstructor(model,p,ViewSettings(drc_checks=('width','space','enclosure')))
+    try:
+        solver._plans_for_all_poses(None)
+        states=np.array([[[0.,0.,0.]],[[2.,1.,0.]]])
+        checker=PoseCheck(solver)
+        expected=[checker.evaluate(i,pose) for i,pose in enumerate(states)]
+        assert any(row[1] for row in expected),expected
+        assert sorted(sample_poses(solver,states,2))==expected
+    finally:solver.close()
+
+
 def smoke(output):
     from .gui import MainWindow,W,QtCore
     from .core import read_gds,evaluate,Parameters
@@ -101,7 +131,10 @@ def smoke(output):
             record.update(reconstruction_routes=len(tf['reconstruction']['pieces']),configuration_retry=True)
             te.close()
             record.update(native_drc=backend().info,status='PASS',version=result['version'],jobs=str(window.jobs_dir),analysis_checked=True,regions=len(frame['contact']['regions']),space_maps=len(window.space_artists),probability_maps=len(masses),sample_standard_deviations=window.probability_data['sample_standard_deviations'],min_occupied_probability_cells=min(int(np.count_nonzero(a)) for a in masses))
-    except Exception:record['error']=traceback.format_exc()
+        if getattr(sys,'frozen',False):
+            _reconstruction_spawn_smoke()
+            record['reconstruction_spawn_checked']=True
+    except Exception:record.update(status='FAIL',error=traceback.format_exc())
     finally:
         import time
         window.close();deadline=time.monotonic()+30

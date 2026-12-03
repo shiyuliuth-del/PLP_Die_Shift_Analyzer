@@ -344,7 +344,7 @@ class MainWindow(W.QMainWindow):
         self.layer_drag.finished.connect(self.layer_moved)
         target=W.QGroupBox('良率要求');form=W.QFormLayout(target)
         self.target_sigma=W.QComboBox();self.target_sigma.setEditable(False);self.target_sigma.addItems([str(i) for i in range(0,13)]+['∞']);self.target_sigma.setCurrentText('6')
-        self.target_sigma.setToolTip('有限非零k：最大幅度 B 决定截断前 σ=B/k；0保留最近尺度并检查全部有界概率。∞或具体预演按当前接触判断。')
+        self.target_sigma.setToolTip('有限级别用于比较 DRC 事件的允许失效率。正态分布使用输入的系统偏差、标准差和 XY 相关性，并按输入最大幅度截断。0 检查全部有界概率；∞或预览具体姿态时按当前实际铜判断。')
         self.target_sigma.currentTextChanged.connect(self.coverage_changed);form.addRow('良率级别',self.target_sigma);page.addWidget(target)
         amplitude=self._group(page,'偏移单边幅度',['single_bound_x_um','single_bound_y_um','multi_bound_x_um','multi_bound_y_um','bound_angle_deg'])
         self.pivot_editor=PivotEditor();amplitude.addRow('旋转中心',self.pivot_editor);self.pivot_editor.valueChanged.connect(self.invalidate)
@@ -720,7 +720,7 @@ class MainWindow(W.QMainWindow):
         trigger.setToolTip('启用整孔盘圆点时，拖到运动端路径起点附近的触发余量。')
         precision=spin(None,'reconstruction_grid_nodes','',3,9)
         precision.setAccessibleName('积分精度')
-        precision.setToolTip('控制实际正态姿态的抽样数。从 3 到 9 级对应 64 到 2048 次，越高越能分辨罕见问题。')
+        precision.setToolTip('从 3 到 9 级对应 64 到 2048 个主样本。另在已核验极端附近补充少量加权样本；概率越低越难分辨。')
         precision_row.addWidget(trigger,1)
         precision_row.addWidget(W.QLabel('积分精度'))
         precision_row.addWidget(precision,1)
@@ -2018,13 +2018,13 @@ class MainWindow(W.QMainWindow):
     def clear_manual_cuts(self,*_):
         extras=getattr(self.view_settings,'reconstruction_extra_cuts',())
         dropped=getattr(self.view_settings,'reconstruction_dropped_cuts',())
-        if not any((self.view_settings.reconstruction_cuts,extras,dropped,self.view_settings.reconstruction_second_cuts,self.view_settings.reconstruction_intervals,self.view_settings.reconstruction_angles,self.view_settings.reconstruction_deleted,self.view_settings.reconstruction_added,self.view_settings.reconstruction_boxes,self.view_settings.reconstruction_angle_boxes,self.view_settings.reconstruction_between_overrides,self.view_settings.reconstruction_endpoint_overrides)):return
+        if not any((self.view_settings.reconstruction_cuts,extras,dropped,self.view_settings.reconstruction_second_cuts,self.view_settings.reconstruction_intervals,self.view_settings.reconstruction_angles,self.view_settings.reconstruction_via_crossing_overrides,self.view_settings.reconstruction_deleted,self.view_settings.reconstruction_added,self.view_settings.reconstruction_boxes,self.view_settings.reconstruction_angle_boxes,self.view_settings.reconstruction_between_overrides,self.view_settings.reconstruction_endpoint_overrides)):return
         from dataclasses import replace
         # Also restores the automatic cuts that were deleted, so one button undoes
         # every hand edit of the cut lines.
         self.edit_history.record()
         self.view_settings=replace(self.view_settings,reconstruction_cuts=(),
-                                   reconstruction_extra_cuts=(),reconstruction_second_cuts=(),reconstruction_dropped_cuts=(),reconstruction_intervals=(),reconstruction_angles=(),reconstruction_deleted=(),reconstruction_added=(),reconstruction_forced=(),reconstruction_boxes=(),reconstruction_angle_boxes=(),reconstruction_box_order=(),reconstruction_box_starts=(),reconstruction_unlinked_boxes=(),reconstruction_box_excluded=(),reconstruction_between_overrides=(),reconstruction_endpoint_overrides=())
+                                   reconstruction_extra_cuts=(),reconstruction_second_cuts=(),reconstruction_dropped_cuts=(),reconstruction_intervals=(),reconstruction_angles=(),reconstruction_via_crossing_overrides=(),reconstruction_deleted=(),reconstruction_added=(),reconstruction_forced=(),reconstruction_boxes=(),reconstruction_angle_boxes=(),reconstruction_box_order=(),reconstruction_box_starts=(),reconstruction_unlinked_boxes=(),reconstruction_box_excluded=(),reconstruction_between_overrides=(),reconstruction_endpoint_overrides=())
         self.invalidate_reconstruction_edit()
         self.statusBar().showMessage('已清除全部手动切口，并恢复被删除的自动切口')
         self.request_preview()
@@ -3276,8 +3276,8 @@ class MainWindow(W.QMainWindow):
                     item.setBackground(QtGui.QColor('#e4f4e8'));item.setToolTip('已忽略，仍保留原始检查和位置。')
                 else:item.setToolTip('当前姿态实际铜的DRC；显隐不影响检查。')
                 if prob:=row.get('physical_probability'):
-                    from .width_yield import percentage_text
-                    value=percentage_text(prob['estimate'],0.,self.view_settings.width_yield_decimals)
+                    from .reconstruction_tail import probability_text
+                    value=probability_text(prob,self.view_settings.width_yield_decimals)
                     item.setToolTip(item.toolTip()+f"\n本规则与来源位置失效概率估计 {value}。")
                 self.issue_table.setItem(i,j,item)
         self.issue_table.setVerticalHeaderLabels([str(start+i+1) for i in range(len(self.filtered_issues))]);self.issue_table.blockSignals(False)
@@ -3503,7 +3503,7 @@ class MainWindow(W.QMainWindow):
 
     def _strip_ignored_zones(self,settings,refs):
         """Automatically delete all movable regions on ignored fixed-RDL shapes."""
-        fields=('reconstruction_intervals','reconstruction_angles','reconstruction_deleted','reconstruction_added',
+        fields=('reconstruction_intervals','reconstruction_angles','reconstruction_via_crossing_overrides','reconstruction_deleted','reconstruction_added',
                 'reconstruction_cuts','reconstruction_extra_cuts','reconstruction_second_cuts','reconstruction_dropped_cuts',
                 'reconstruction_between_overrides','reconstruction_endpoint_overrides')
         edits={name:tuple(row for row in getattr(settings,name) if tuple(row[:2]) not in refs) for name in fields}

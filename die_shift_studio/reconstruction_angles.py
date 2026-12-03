@@ -82,7 +82,9 @@ def measure(part,plan,center,pose,regions):
 def solve(r,plan,base,center,pose,quick=False,native_check=True):
     from .drc_rules import pad_first
     mode=r.settings.reconstruction_boundary_mode;style=r.settings.reconstruction_style
-    if mode=='perpendicular' and quick:
+    if mode=='perpendicular' and (quick or (style=='linear' and not native_check)):
+        # With one straight candidate, ranking geometry and measuring DRC here
+        # cannot affect its selection. The assembled copper is checked later.
         regions,error=warp(base,plan,center,pose,style)
         return base,regions,error,None
     if mode=='perpendicular' and native_check:

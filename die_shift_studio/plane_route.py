@@ -44,7 +44,7 @@ class PlaneRoute(RoutePlan):
         near=shapely.Point(self.route.coords[0]) if a==0 else active.boundary.intersection(c.boundary)
         far=active.boundary.intersection(fixed.boundary)
         if near.is_empty or (a>0 and near.length<=self.tolerance) or far.length<=self.tolerance:return None
-        if not getattr(self,'allow_via_crossing',False) and (self.intersects_via(near) or self.intersects_via(far)):return None
+        if any(not self.crosses_vias(side) and self.intersects_via(face) for side,face in enumerate((near,far))):return None
         return dict(A=active,B=fixed,C=c,near=near,far=far,a=a,b=b,angles=tuple(angles))
 
 

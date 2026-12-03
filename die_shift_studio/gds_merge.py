@@ -158,7 +158,7 @@ def restore_project_geometry(data,project):
         cfg['reconstruction_intervals']=[(l,ref(l,i),owner,vias(v),identity,a,b) for l,i,owner,v,identity,a,b in cfg.get('reconstruction_intervals',())]
         for name in ('reconstruction_forced','reconstruction_ignored','reconstruction_following','reconstruction_box_excluded','reconstruction_fixed_via_follows'):
             cfg[name]=[(l,ref(l,i)) for l,i in cfg.get(name,())]
-        for name in ('reconstruction_angles','reconstruction_deleted'):
+        for name in ('reconstruction_angles','reconstruction_deleted','reconstruction_via_crossing_overrides'):
             cfg[name]=[(l,ref(l,i),owner,vias(v),identity,*tail) for l,i,owner,v,identity,*tail in cfg.get(name,())]
         cfg['reconstruction_added']=[(l,ref(l,i),*tail) for l,i,*tail in cfg.get('reconstruction_added',())]
         for name in ('ignored_width_lines','ignored_reconstruction'):

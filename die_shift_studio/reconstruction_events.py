@@ -42,7 +42,7 @@ def support(q,tol,via=False,original=False):
     return result
 
 
-def associate(pieces,violations,tol):
+def associate(pieces,violations,tol,*,clip=True):
     """Attribute pre/post rule witnesses only where they intersect the A region."""
     found={zone_key(q):[] for q in pieces}
     by_net=defaultdict(list);unscoped=[]
@@ -75,7 +75,9 @@ def associate(pieces,violations,tol):
                 subject=original
             g=row['geometry']
             if not subject.is_empty and subject.intersects(g):
-                found[zone_key(q)].append(dict(row,geometry=g.intersection(subject),kind=('原始动区：' if row.get('phase')=='original' else '')+row['kind']))
+                found[zone_key(q)].append(dict(row,geometry=g.intersection(subject),
+                                                kind=('原始动区：' if row.get('phase')=='original' else '')+row['kind'])
+                                         if clip else row)
         if q.get('connection_failed',False):
             found[zone_key(q)].append(dict(kind=q.get('warning') or '连接未完成',geometry=active_region(q),connection=True,layers=(q['layer'],)))
     return found
