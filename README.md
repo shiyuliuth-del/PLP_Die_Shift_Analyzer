@@ -1,4 +1,7 @@
-# Die Shift Analyze V87
+# Die Shift Analyze V88
+
+V88 合并 `v1203` 协作分支：`DSA_DEBUG=1` 源码调试启动可跳过离线授权并在控制台查看启动错误，打包 EXE 需显式 `DIESHIFT_ALLOW_FROZEN_DEBUG=1` 才允许调试授权；增加 OpenSSL 3 兼容与 KLayout 可选预检。图形右键不再设置特定线宽线距，统一使用 V87 的逐网络「修改设计规则」。见 [V88 使用说明](docs/V88_使用说明.md)。
+
 
 V87 支持逐网络设置线宽、线距和包围量、通过 KLayout 打开普通 DXF，并支持在软件启动后补配 KLayout 安装位置。拖动吸附距离同时用于捕获和释放。[V87 使用说明](docs/V87_使用说明.md)
 

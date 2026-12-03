@@ -28,7 +28,7 @@ class V30Tests(unittest.TestCase):
 
     def test_two_launchers_one_builder_unpinned_requirements_and_icon_sizes(self):
         root=Path(__file__).resolve().parents[1]
-        self.assertEqual(sorted(p.name for p in root.glob('*.bat')),['BUILD.bat','DieShiftAnalyze_RUN.bat','RealDataAnalyze_RUN.bat'])
+        self.assertEqual(sorted(p.name for p in root.glob('*.bat')),['BUILD.bat','DieShiftAnalyze_RUN.bat','LicenseManager_BUILD.bat','RealDataAnalyze_RUN.bat'])
         self.assertFalse(list((root/'RealDataAnalyse').glob('*.bat')))
         batch=(root/'BUILD.bat').read_text().lower()
         for spec in ('die_shift_analyze.spec', r'realdataanalyse\realdataanalyse.spec'):
