@@ -16,7 +16,7 @@ def _initialize(inputs, stop, over_budget):
     global _session, _stop, _over_budget
     from .measured_core import Session
     _stop, _over_budget = stop, over_budget
-    _session = Session(*inputs,private_geometry=True)
+    _session = Session(*inputs)
 
 
 def _compute(rows, policy, skip_drc=False, compress_output=False):
@@ -33,9 +33,6 @@ def _compute(rows, policy, skip_drc=False, compress_output=False):
             return True, (snapshot.layers,snapshot.fixed_parts), details
         except DiagnosticFailure as exc:
             return False, str(exc), exc.details
-        finally:
-            local=getattr(_session.local,'model',None)
-            if local is not None:local[1]._pose_memo=None
 
 
 class BatchWorkers:
