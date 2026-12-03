@@ -1,5 +1,7 @@
 # 已知边界与后续重点
 
+- V91 的调试授权绕过只面向开发机：源码 CLI 在 `DSA_DEBUG=1` 或 `DIESHIFT_SKIP_LICENSE=1` 时跳过 `.lic`；打包 EXE 仍需 `DIESHIFT_ALLOW_FROZEN_DEBUG=1`，普通分发不得设置这些变量。
+
 - V90 的 DXF 折线修复默认开启（1°），会删除接近 180° 的中间折点；需要逐点核对 CAD 原始节点时请关闭该选项。DRC 切口检查依赖重构预演产生的切口信息，没有重构结果时不会报告该类条目；逐图形线宽线距旧入口已删除，旧工程中的该字段会被忽略。
 
 - V88 的 `DSA_DEBUG` 调试授权只面向开发机：源码运行直接生效，打包 EXE 必须额外设置 `DIESHIFT_ALLOW_FROZEN_DEBUG=1`；普通分发不得设置该变量。`openssl_compat` 仅清理无效 `OPENSSL_CONF`，不会修复系统 OpenSSL 安装损坏。
