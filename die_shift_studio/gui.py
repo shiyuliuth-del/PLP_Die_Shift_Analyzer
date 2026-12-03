@@ -1722,9 +1722,11 @@ class MainWindow(W.QMainWindow):
             self.plot_layout(preserve=True)
     def width_changed(self,*_):
         if self.loading:return
+        if self.width_toggle.isChecked() and self._clear_analysis_toggle(self.reconstruction_toggle):
+            self._leave_reconstruction_view()
         self.enable_settings();self.width_yield.refresh()
         self.filter_changed(pending_ok=True)
-        if self.width_toggle.isChecked():self.request_preview()
+        if self.width_toggle.isChecked() or self.result is not None:self.request_preview()
         else:self.plot_layout(preserve=True)
     def region_mode(self,mode,on):
         if on and self.native_tools.available is False:return
@@ -1879,7 +1881,11 @@ class MainWindow(W.QMainWindow):
             self.reconstruction_overlay.staged_overlay=None
             self.reconstruction_overlay.draft_frame=self.reconstruction_overlay.draft_data=self.reconstruction_overlay.draft_key=None
         if not self.reconstruction_toggle.isChecked():
-            self.reconstruction_toggle.blockSignals(True);self.reconstruction_toggle.setChecked(True);self.reconstruction_toggle.blockSignals(False)
+            self._clear_analysis_toggle(self.width_toggle)
+            previous=self.reconstruction_toggle.blockSignals(True)
+            self.reconstruction_toggle.setChecked(True)
+            self.reconstruction_toggle.blockSignals(previous)
+            self.width_yield.refresh()
         try:
             self.invalidate_reconstruction_edit();self.request_preview()
         except Exception:
@@ -2055,20 +2061,34 @@ class MainWindow(W.QMainWindow):
         self.statusBar().showMessage('已恢复自动切口' if manual else '已删除自动切口；清除全部手动切口可恢复')
         self.request_preview()
 
+    @staticmethod
+    def _clear_analysis_toggle(toggle):
+        if not toggle.isChecked():return False
+        previous=toggle.blockSignals(True)
+        toggle.setChecked(False)
+        toggle.blockSignals(previous)
+        return True
+
+    def _leave_reconstruction_view(self):
+        self.constraint_feedback.cancel()
+        self.exit_region_mode();self.cut_drag.cancel()
+        self.cancel_previews();self.preview_ticket+=1;self.preview_pending=None
+        self.reconstruction_overlay.hide()
+
     def reconstruction_changed(self,*_):
         if self.loading:return
-        self.reconstruction_yield.refresh();self.constraint_feedback.cancel()
-        if not self.reconstruction_toggle.isChecked():
-            self.exit_region_mode();self.cut_drag.cancel();self.cancel_previews();self.preview_ticket+=1;self.preview_pending=None
-            self.reconstruction_overlay.hide()
+        enabled=self.reconstruction_toggle.isChecked()
+        if enabled:
+            if self._clear_analysis_toggle(self.width_toggle):
+                self.cancel_previews();self.preview_ticket+=1;self.preview_pending=None
+        else:self._leave_reconstruction_view()
+        self.enable_settings();self.width_yield.refresh()
         self.filter_changed(pending_ok=True)
-        if self.reconstruction_toggle.isChecked():
-            self.statusBar().showMessage('重构预演：建立原图共用动区，核对全部离散极端；两端可独立拖动…')
+        if enabled:
+            self.statusBar().showMessage('重构预演：建立原图共用动区，核对所选离散极端；两端可独立拖动…')
             self.request_preview(pose_change=True)
-        else:
-            # Refresh the displayed frame after removing the reconstruction overlay.
-            if self.result is not None:self.request_preview()
-            else:self.plot_layout(preserve=True)
+        elif self.result is not None:self.request_preview()
+        else:self.plot_layout(preserve=True)
     def escape_action(self):
         if hasattr(self,'rulers') and self.rulers.exit():return
         if hasattr(self,'cut_drag') and self.cut_drag.cancel():return
@@ -3256,7 +3276,9 @@ class MainWindow(W.QMainWindow):
                     item.setBackground(QtGui.QColor('#e4f4e8'));item.setToolTip('已忽略，仍保留原始检查和位置。')
                 else:item.setToolTip('当前姿态实际铜的DRC；显隐不影响检查。')
                 if prob:=row.get('physical_probability'):
-                    item.setToolTip(item.toolTip()+f"\n本规则与来源位置失效概率：{prob['estimate']:.4g}。95%区间：{prob['lower']:.4g}–{prob['upper']:.4g}。")
+                    from .width_yield import percentage_text
+                    value=percentage_text(prob['estimate'],0.,self.view_settings.width_yield_decimals)
+                    item.setToolTip(item.toolTip()+f"\n本规则与来源位置失效概率估计 {value}。")
                 self.issue_table.setItem(i,j,item)
         self.issue_table.setVerticalHeaderLabels([str(start+i+1) for i in range(len(self.filtered_issues))]);self.issue_table.blockSignals(False)
         self.issue_summary.setText(f'第 {self.issue_page+1}/{pages} 页');self.issue_prev.setEnabled(self.issue_page>0);self.issue_next.setEnabled(self.issue_page+1<pages)

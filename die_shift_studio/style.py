@@ -3,6 +3,9 @@ STYLE = '\nQMainWindow, QDialog { background: #f4f6fa; }\nQWidget { font-size: 1
 
 # Informational and unavailable menu rows are never actionable.
 STYLE += """
+QDoubleSpinBox[dsaNetworkScope="available"]:enabled { background-color: #f1f6fc; }
+QDoubleSpinBox[dsaNetworkScope="active"]:enabled { background-color: #e4f0fc; }
+
 QMenu { background-color: white; }
 QMenu::item { background-color: transparent; padding: 4px 18px; }
 QMenu::item:selected { background-color: #dceaff; }

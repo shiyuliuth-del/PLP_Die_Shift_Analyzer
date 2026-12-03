@@ -28,7 +28,7 @@ class ReconstructionYieldDisplay:
         except ValueError:self.reset();return
         cfg=settings or w.view_settings
         from .drc_waivers import needs_events
-        token=('reconstruction-analysis-continuous-v92',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
+        token=('reconstruction-analysis-continuous-v93',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
         key=(id(w.cache_group),token)
         if key==self.key:self.render();return
         self.reset(keep_label=True);self.key=key
@@ -70,20 +70,23 @@ class ReconstructionYieldDisplay:
                     physical_key=('reconstruction-physical-v92',logical_fingerprint((data.geometry_id,data.top_name,
                         roles,order,asdict(p),cfg.reconstruction_key(),cfg.drc_key(),cfg.reconstruction_grid_nodes,cfg.random_seed,
                         cfg.drc_waived_refs,cfg.drc_retained_refs)))
-                    result=group.values.get_or_compute(physical_key,lambda:measure(engine,p,cfg,lambda n,t:progress(round(n*.55),t)))
-                    worker.publish({'yield':result})
                     if cfg.evaluation_scope!='all':
                         from .evaluation_scope import focused_catalog
                         grid,indices=focused_catalog(model,p,scope=cfg.evaluation_scope)
                         from .reconstruction_joint import prepare,scan as joint_scan
-                        bundles=prepare(engine,grid,lambda n,t:progress(55+round(n*.1),t),indices=indices) if len(indices)>1 else None
-                        evidence=joint_scan(engine,grid,bundles,indices=indices,progress=lambda n,t:progress(65+round(n*.35),t))
+                        bundles=prepare(engine,grid,lambda n,t:progress(round(n*.1),t),indices=indices) if len(indices)>1 else None
+                        evidence=joint_scan(engine,grid,bundles,indices=indices,progress=lambda n,t:progress(10+round(n*.35),t))
                     else:
                         evidence=group.values.get_or_compute(evidence_key,lambda:scan(engine,ExtremeCatalog(case,p),
-                            lambda n,t:progress(55+round(n*.45),t),source_cache=group.values))
-                    bank=result
-                    evidence=attach_probabilities(evidence,bank,threshold)
-                    return {'yield':bank,'evidence':evidence}
+                            lambda n,t:progress(round(n*.45),t),source_cache=group.values))
+                    evidence=dict(evidence,configuration=cfg.reconstruction_key())
+                    # Discrete verification may colour the layout immediately.
+                    # Automatic DRC waivers require the physical probability.
+                    evidence.pop('drc_event_probability',None)
+                    worker.publish({'evidence':evidence})
+                    bank=group.values.get_or_compute(physical_key,lambda:measure(
+                        engine,p,cfg,lambda n,t:progress(45+round(n*.55),t)))
+                    return {'yield':bank,'evidence':attach_probabilities(evidence,bank,threshold)}
                 finally:engine.close()
             with job_budget(admitted['threads'],admitted['processes']):return group.values.get_or_compute(key[1],calculate)
         worker=Worker(work,self.w);self.worker=worker;self.w.watch_worker(worker,'重构良率')
@@ -111,11 +114,9 @@ class ReconstructionYieldDisplay:
         if self.bank is None:return
         from .width_yield import percentage_text
         b=self.bank;decimals=self.w.view_settings.width_yield_decimals
-        lower,upper=b['failure_interval']
-        text='重构良率 '+('≈' if b['failure'] or b['deterministic'] else '≥')+percentage_text(
-            b['value'] if b['failure'] or b['deterministic'] else 1.-upper,
-            b['failure'] if b['failure'] or b['deterministic'] else upper,decimals)
-        tip=f"{b['scope']}\n联合检查 {b['total']:,} 个姿态，失效概率区间 {lower:.4g}–{upper:.4g}。\n{b['limitation']}"
+        text='重构良率 '+('' if b['deterministic'] else '≈')+percentage_text(b['value'],b['failure'],decimals)
+        failure=percentage_text(b['failure'],0.,decimals)
+        tip=f"{b['scope']}\n联合检查 {b['total']:,} 个姿态。失效概率估计 {failure}。"
         self.w.width_yield.label.set_extra(text,tip)
         if self.w.result is not None:self.w.result['reconstruction_yield']=b
 

@@ -64,23 +64,22 @@ def show_shape_menu(window,event,point):
     selection=window.selection
     picked=None;between=None
     if window.reconstruction_toggle.isChecked():
-        picked=window.reconstruction_overlay.pick(*point,window.cut_drag._tolerance())
-        current=getattr(selection,'selected_between',None)
-        candidate=(selection.find_subregion(point)
-                   if hasattr(selection,'find_subregion') else (selection.find_between_block(point)
-                   if hasattr(selection,'find_between_block') else None))
-        if candidate is not None and candidate['geometry'].contains(Point(point)):
-            # The interior is the copper's menu even when both handle hit
-            # circles overlap it. The actual boundary still has its own menu.
-            picked=None
-            between=candidate
-        elif picked is None:
-            between=candidate
-            if between is None and current is not None and not selection.selected:between=current
-        if between is not None:
-            selection.selected=[];selection.selected_between=between;selection.draw()
-        elif not selection.selected and picked and picked[2] in ('moved','extra'):
-            selection.apply_hits([(picked[0]['layer'],picked[0]['index'])],'replace')
+        between=getattr(selection,'selected_between',None)
+        if between is None:
+            picked=window.reconstruction_overlay.pick(*point,window.cut_drag._tolerance())
+            if selection.selected:
+                # The right-click target may offer handle actions for a selected
+                # figure. It never replaces the existing selection.
+                if picked and (picked[0]['layer'],picked[0]['index']) not in selection.selected:
+                    picked=None
+            else:
+                candidate=selection.find_subregion(point)
+                if candidate is not None and (picked is None or candidate['geometry'].contains(Point(point))):
+                    picked=None;between=candidate
+                    selection.selected_between=between;selection.draw()
+                elif picked and picked[2] in ('moved','extra'):
+                    selection.last_pixel=None
+                    selection.apply_hits([(picked[0]['layer'],picked[0]['index'])],'replace')
     if between is None and not selection.selected:
         tolerance=3*abs(window.ax.get_xlim()[1]-window.ax.get_xlim()[0])/max(1,window.ax.bbox.width)
         hits=selection.hits(Point(point).buffer(tolerance),point=True)
@@ -186,7 +185,7 @@ def show_shape_menu(window,event,point):
                         window.apply_reconstruction_edit(replace(cfg,reconstruction_unlinked_boxes=ids),'拆分绑定动区')
                     menu.addAction('拆分绑定动区',unlink)
             menu.addAction('删除动区',lambda:edit_zone('delete',piece=piece))
-        delete_all={(picked[0]['layer'],picked[0]['index'])} if picked else selected&zoned
+        delete_all=selected&zoned
         if delete_all:
             menu.addAction('删除全部动区',lambda:edit_zone('delete_all',refs=delete_all))
         selected_roles={roles.get(layer) for layer,_ in refs}
@@ -198,7 +197,7 @@ def show_shape_menu(window,event,point):
                 targets=solver.model.connections.fixed_interfaces(*via) if solver is not None else ()
                 ref=next((item for item in at_cursor if item in targets),targets[0] if targets else None)
             else:
-                ref=(picked[0]['layer'],picked[0]['index']) if picked else at_cursor[0] if at_cursor else None
+                ref=(picked[0]['layer'],picked[0]['index']) if picked else next((item for item in at_cursor if item in selected),None)
             if ref is not None or selected_roles=={'运动过孔'}:
                 action=menu.addAction('增加动区',lambda:edit_zone('add',ref=ref,point=point))
                 if solver is None or ref not in solver.vias_by_target:

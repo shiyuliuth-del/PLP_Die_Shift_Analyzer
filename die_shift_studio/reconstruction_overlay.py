@@ -374,7 +374,11 @@ class ReconstructionOverlay:
     def owns_handle(q,kind,edit):
         return bool(ReconstructionOverlay.original_handles(q,kind,edit))
 
-    def risk_bank(self):return getattr(getattr(self.w,'reconstruction_yield',None),'evidence',None)
+    def risk_bank(self):
+        evidence=getattr(getattr(self.w,'reconstruction_yield',None),'evidence',None)
+        if evidence and evidence.get('configuration')==(self.data() or {}).get('configuration'):
+            return evidence
+        return None
 
     def draw_stationary_pattern(self,clips,viewport):
         ax=self.w.ax
@@ -459,7 +463,6 @@ class ReconstructionOverlay:
         copper,following=display_material(data,vis)
         verified=bool((data or {}).get('constraints_complete'))
         unchecked=set((data or {}).get('draft_refs',()))
-        if bank and bank.get('configuration')!= (data or {}).get('configuration'):bank=None
         for q in current:
             ref=(q['layer'],q['index'])
             edited=bool(edit and ref in edit['refs'])
@@ -669,17 +672,21 @@ class ReconstructionOverlay:
         self.draw_labels()
 
     def draw_labels(self):
-        w=self.w;selected=set(getattr(getattr(w,'selection',None),'selected',()));candidates=[];boxes=[]
+        w=self.w;selection=getattr(w,'selection',None)
+        selected=set(getattr(selection,'selected',()));candidates=[];boxes=[]
+        subregion=getattr(selection,'selected_between',None)
+        if subregion is not None:selected.add(subregion['ref'])
         bank=self.risk_bank();nominal=bool((w.current_frame or {}).get('nominal_global'))
         hidden_outside=0
         if self.active() and selected:
             from .width_witness import pose_text
+            from .width_yield import percentage_text
             labels={'red':'线路无法保持连通','yellow':'线路连通，有 DRC 违例','green':'通过检查','pending':'核验尚未完成'}
             vx0,vy0,vx1,vy1=w.view_bounds
             vcx,vcy=(vx0+vx1)*.5,(vy0+vy1)*.5
             visible_zones=[]
             for key,(q,status,g) in self.zone_views.items():
-                if (q['layer'],q['index']) not in selected or (status=='green' and not q.get('routing_recovered')):continue
+                if (q['layer'],q['index']) not in selected or q.get('ignored'):continue
                 if g.is_empty:g=q['source']
                 if g.is_empty:continue
                 gb=g.bounds
@@ -695,14 +702,15 @@ class ReconstructionOverlay:
                 kinds=q.get('problem_reasons',()) if not nominal else row.get('kinds',q.get('problem_reasons',()))
                 if not kinds and status=='yellow':kinds=row.get('kinds',())
                 text=f"{q['layer']} #{q['index']+1} · DIE{q['die']+1} · {labels[status]}"
-                text+='\n'+('、'.join(kinds) if kinds else q.get('warning') or '核验尚未完成')
+                detail='、'.join(kinds) if kinds else q.get('warning')
+                if detail:text+='\n'+detail
                 if q.get('routing_note') and kinds:text+='\n'+q['routing_note']
                 if rules:text+=f"\n要求线宽≥{rules['width_um']:g} μm，线距≥{rules['space_um']:g} μm"
                 angles=q.get('boundary_angles',(0.,0.));text+=f"\n边界角度 {math.degrees(angles[0]):.1f}° / {math.degrees(angles[1]):.1f}°"
                 probability=row.get('probability')
-                if probability:
-                    if probability.get('certified'):text+=f"\n失效概率 {probability['estimate']*100:.{places}g}%（确定姿态）"
-                    else:text+=f"\n失效概率 {probability['estimate']*100:.{places}g}% · 95%区间 {probability['lower']*100:.{places}g}%–{probability['upper']*100:.{places}g}%"
+                if probability and probability.get('estimate') is not None:
+                    value=percentage_text(probability['estimate'],0.,places)
+                    text+=f"\n失效概率 {'≈ ' if not probability['certified'] else ''}{value}"
                 witness=row.get('witness')
                 if witness and (nominal or not q.get('problem_reasons')):text+='\n代表工况：'+pose_text(bank['grid_key'],witness['index'])
                 else:

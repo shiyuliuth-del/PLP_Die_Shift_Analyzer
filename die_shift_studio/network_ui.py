@@ -62,10 +62,15 @@ class NetworkEditor:
         self.display()
 
     def display(self):
-        chosen=self.combo.currentData() if self.toggle.isChecked() and self.valid() else None
+        enabled=self.toggle.isChecked()
+        chosen=self.combo.currentData() if enabled and self.valid() else None
+        scope='active' if chosen is not None else 'available' if enabled else ''
         for key,base in self.baseline.items():
             spin=self.w.fields.get(key)
             if spin is None:continue
+            if spin.property('dsaNetworkScope')!=scope:
+                spin.setProperty('dsaNetworkScope',scope)
+                spin.style().unpolish(spin);spin.style().polish(spin);spin.update()
             value=self.overrides.get(chosen,{}).get(key,base)
             if chosen is None and self.toggle.isChecked() and self.valid():
                 values={self.overrides.get(n,{}).get(key,base) for n in self.by_key}
