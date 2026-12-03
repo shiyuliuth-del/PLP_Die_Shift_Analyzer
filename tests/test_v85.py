@@ -66,9 +66,11 @@ class V85Tests(unittest.TestCase):
         lo, hi = plan.via_limits()
         self.assertAlmostEqual(lo, 10.0)
         self.assertAlmostEqual(hi, 190.0)
-        # Moving-side drag stops tangent to the via, inside the pad annulus.
-        self.assertGreater(plan.snap(15.0, 0, 100.0), 9.9)
-        self.assertLess(plan.snap(15.0, 0, 100.0), 10.01)
+        # An in-annulus drag stays under the cursor. Only an actual attempt
+        # to enter the via is clamped at the tangent.
+        self.assertEqual(plan.snap(15.0, 0, 100.0), 15.0)
+        self.assertGreater(plan.snap(5.0, 0, 100.0), 9.9)
+        self.assertLess(plan.snap(5.0, 0, 100.0), 10.01)
         # Fixed-side drag stops tangent to the fixed via, not at the pad edge.
         self.assertGreater(plan.snap(195.0, 1, 20.0), 189.9)
         self.assertLess(plan.snap(195.0, 1, 20.0), 190.0)
