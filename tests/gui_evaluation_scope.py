@@ -34,17 +34,22 @@ try:
  assert w.view_settings.table_page_limit==500
  w.grid_mode.setCurrentIndex(w.grid_mode.findData('focus'));wait()
  assert w.view_settings.evaluation_scope=='focus'
- assert not w.setting_fields['reconstruction_grid_nodes'].isEnabled()
+ assert w.setting_fields['reconstruction_grid_nodes'].isEnabled()
  w.run_evaluation();wait();assert w.result['extreme_factors']['package_states']==9
- w.width_toggle.setChecked(True);w.reconstruction_toggle.setChecked(True);wait()
- assert w.reconstruction_yield.bank['method']=='focus';assert w.reconstruction_yield.bank['total']==9
+ w.width_toggle.setChecked(True);wait()
  assert w.width_yield.bank['method']=='focus';assert w._width_grid_summary['package_states']==9
  assert '重点组合' in w.width_yield.label.text()
+ w.reconstruction_toggle.setChecked(True);wait()
+ assert w.width_yield.bank is None and not w.width_toggle.isChecked()
+ assert w.reconstruction_yield.bank['method']=='continuous'
+ assert w.reconstruction_yield.evidence['package_states']==9
  w.grid_mode.setCurrentIndex(0);wait()
- assert w.view_settings.evaluation_scope=='all';assert w.setting_fields['reconstruction_grid_nodes'].isEnabled();assert w.result['extreme_factors']['package_states']==9
- assert w.reconstruction_yield.bank['method']=='grid';assert w.reconstruction_yield.evidence['package_states']==9
- assert w.width_yield.bank['method']=='grid'
- w.grid_mode.setCurrentIndex(1);wait();assert w.reconstruction_yield.bank['method']=='focus'
+ assert w.view_settings.evaluation_scope=='all';assert w.result['extreme_factors']['package_states']==9
+ assert w.reconstruction_yield.bank['method']=='continuous';assert w.reconstruction_yield.evidence['package_states']==9
+ w.width_toggle.setChecked(True);wait()
+ assert w.reconstruction_yield.bank is None and w.width_yield.bank['method']=='grid'
+ w.reconstruction_toggle.setChecked(True);wait()
+ w.grid_mode.setCurrentIndex(1);wait();assert w.reconstruction_yield.evidence['package_states']==9
  # Start a stale full-scope assessment, then change scope before it finishes.
  from unittest.mock import patch
  import die_shift_studio.gui as gui
@@ -61,15 +66,17 @@ try:
   while w.worker is None and time.monotonic()<deadline:app.processEvents();time.sleep(.005)
   assert w.worker is not None
   w.grid_mode.setCurrentIndex(1);wait()
- assert w.result['evaluation_scope']=='focus' and w.reconstruction_yield.bank['method']=='focus'
+ assert w.result['evaluation_scope']=='focus' and w.reconstruction_yield.bank['method']=='continuous'
 
  saved=root/'Jobs'/'saved'/'saved.dshift.json';w.write_project(saved);w.load_project(saved);wait()
  assert w.grid_mode.currentIndex()==1 and w.view_settings.evaluation_scope=='focus'
  w.grid_mode.setCurrentIndex(w.grid_mode.findData('risk'));wait()
  assert w.result['evaluation_scope']=='risk'
- assert w.reconstruction_yield.bank['method']==w.width_yield.bank['method']=='risk'
- assert w.result['discrete_states']==w.reconstruction_yield.bank['total']==w.width_yield.bank['total']
- assert w.result['discrete_states']<9 and '极端组合' in w.width_yield.label.text()
+ assert w.reconstruction_yield.bank['method']=='continuous'
+ assert w.result['discrete_states']==w.reconstruction_yield.evidence['package_states']<9
+ assert '重构良率' in w.width_yield.label.text()
+ w.width_toggle.setChecked(True);wait()
+ assert w.width_yield.bank['method']=='risk' and w.width_yield.bank['total']==w.result['discrete_states']
  w.problem_filter.setCurrentIndex(0);wait()
  assert w.extreme_table.rowCount()==w.result['discrete_states']
  revision=w.revision

@@ -58,7 +58,8 @@ try:
   w.load_project(saved);wait()
   assert w.result is not None and w.extremes is not None and w.current_frame is not None
   assert w.current_frame['reconstruction']['replacements']['5/0'][0]['geometry'].wkb==expected
-  assert w.width_yield.bank is not None and w.reconstruction_yield.evidence is not None
+  assert not w.width_toggle.isChecked() and w.width_yield.bank is None
+  assert w.reconstruction_yield.evidence is not None
  # A checksum-valid but incomplete data snapshot must roll back partial UI
  # application, preserve settings, and chain a real assessment automatically.
  import zlib,hashlib

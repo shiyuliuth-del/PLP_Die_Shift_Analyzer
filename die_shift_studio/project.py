@@ -28,6 +28,7 @@ def project_overlays(project):
         if not isinstance(value,bool):
             raise ValueError(f'工程图形选项 {key} 必须为布尔值')
         options[key] = value
+    if options['reconstruction']:options['width']=False
     options['footprint']=bool(saved.get('footprint',False) or saved.get('probability',False))
     return options
 
