@@ -8,7 +8,7 @@ import math
 import numpy as np
 import shapely
 from .statistics import mean_and_bounds
-from .network_rules import for_net, maximum
+from .network_rules import for_net
 
 
 def displacement_bound(poly,center,p,count):
@@ -75,13 +75,27 @@ class ForeignIndex:
         return min(float(shapely.distance(geometry,geoms[nets!=net]).min()) for _,geoms,nets,_ in active)
 
 
+    def margin(self,geometry,net,planes,allowance):
+        best=math.inf
+        for plane in planes:
+            table=self.planes.get(plane)
+            if table is None:continue
+            _,copper,nets,unique=table
+            if unique-{net}:
+                mask=nets!=net;rules={n:allowance(n) for n in unique if n!=net}
+                limits=np.fromiter((rules[n] for n in nets[mask]),dtype=float)
+                best=min(best,float(np.min(shapely.distance(geometry,copper[mask])-limits)))
+        return best
+
+
 def scheme_metrics(model,p):
     case=model.case;count=len(case['dies']);model.configure_parameters(p)
     fixed_planes={k.split('/')[0] for k,v in model.roles.items() if v=='固定RDL'}
     moving_planes={k.split('/')[0] for k,v in model.roles.items() if v=='运动RDL'}
     # Actual distinct metal planes, never count two datatypes twice.
     fixed_layers=min(len(fixed_planes),p.panel_layers);moving_layers=min(len(moving_planes),p.wafer_layers)
-    rows=[];net_owners={}
+    rows=[];net_owners={};override=bool(p.network_rules_enabled and p.network_rules)
+    rules={net:for_net(model,p,net) for net in {node['net'] for node in model.nodes}}
     for r in model.records:net_owners.setdefault(r['net'],set()).add(r['owner'])
     captures=[];boundary=case['board'].boundary
     copper=ForeignIndex({k:[(model.nodes[j]['poly'],model.nodes[j]['net']) for j in ids
@@ -95,10 +109,10 @@ def scheme_metrics(model,p):
             for link in links:
                 if model.roles.get(link[side])=='固定RDL':targets.append(link[side].split('/')[0])
         if not targets:continue
-        local=for_net(model,p,node['net'])
-        space=maximum(p,'line_space_um') if p.network_rules_enabled else local.line_space_um
+        local=rules[node['net']];space=local.line_space_um
         foreign_distance=copper.distance(node['poly'],node['net'],set(targets),local.annulus_um+space)
-        free=foreign_distance-local.annulus_um-space
+        free=(copper.margin(node['poly'],node['net'],set(targets),lambda net:local.annulus_um+max(space,rules[net].line_space_um))
+              if override else foreign_distance-local.annulus_um-space)
         terms=dict(foreign_gap_um=foreign_distance,foreign_margin_um=free,package_margin_um=node['poly'].distance(boundary)-local.annulus_um if case['board'].covers(node['poly']) else -math.inf,keepout_margin_um=math.inf,pair_half_margin_um=math.inf)
         # Capture-pad growth is also bounded by package/keepout geometry.
         free=min(free,terms['package_margin_um'])
@@ -113,16 +127,17 @@ def scheme_metrics(model,p):
         for plane in a['planes']:landing_planes.setdefault(plane,[]).append((a['poly'],a['net']))
     landings=ForeignIndex(landing_planes)
     for a in captures:
-        local=for_net(model,p,a['net'])
-        reserve=local.annulus_um+maximum(p,'annulus_um')+maximum(p,'line_space_um')
-        gap=landings.distance(a['poly'],a['net'],a['planes'],reserve)
-        half=(gap-reserve)/2
+        local=rules[a['net']]
+        reserve=2*local.annulus_um+local.line_space_um
+        if override:
+            residual=landings.margin(a['poly'],a['net'],a['planes'],lambda other:local.annulus_um+rules[other].annulus_um+max(local.line_space_um,rules[other].line_space_um))
+        else:residual=landings.distance(a['poly'],a['net'],a['planes'],reserve)-reserve
+        half=residual/2
         a['free_um']=min(a['free_um'],half);a['margin_terms']['pair_half_margin_um']=half
     def fixed(net):
         q=for_net(model,p,net);return q.line_width_um,q.line_space_um
     def moving(net):
         q=for_net(model,p,net);return q.wafer_line_width_um,q.wafer_line_space_um
-    override=bool(p.network_rules_enabled and p.network_rules)
     for i,info in enumerate(case['infos']):
         records=[r for r in model.records if r['owner']==i];local=p.for_die(i);center=model.bound.centers[i]
         q=max((displacement_bound(r['poly'],center,local,count) for r in records),default=0.)

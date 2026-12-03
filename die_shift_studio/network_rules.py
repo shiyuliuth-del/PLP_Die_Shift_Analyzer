@@ -34,6 +34,10 @@ class Catalogue:
         for link in connections.links:
             union.union(connections.ids[link['upper'],link['upper_index']],
                         connections.ids[link['lower'],link['lower_index']])
+        for ref,i in connections.ids.items():
+            if connections.roles.get(ref[0])=='运动过孔':
+                for target in connections.fixed_interfaces(*ref):
+                    union.union(i,connections.ids[target])
         groups = defaultdict(list)
         for i,(layer,index,_) in enumerate(connections.nodes):
             groups[union.find(i)].append((layer,index))

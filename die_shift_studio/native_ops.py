@@ -65,7 +65,10 @@ def template_shapes(kdb, path):
 
 def convert_dxf(kdb, path, output, values):
     options = kdb.LoadLayoutOptions()
+    scale=values.get('unit',1.)
     for field,value in values.items():
+        # The controls use μm. KLayout's two tolerances use drawing units.
+        if field in ('circle_accuracy','contour_accuracy'):value=value/scale
         setattr(options,'dxf_'+field,value)
     layout = kdb.Layout()
     layout.read(path,options)

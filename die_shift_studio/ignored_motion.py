@@ -45,8 +45,8 @@ def complex_mode(r,ref,vias,stationary_certificate):
     source=r.model.cache.layers[ref[0]]['geometry'][ref[1]]
     rdl_net=int(r.model.nodes[r.model.ids[ref]]['net'])
     fixed=[v for v in r.stays if v['net']==rdl_net and source.intersects(v['poly'])]
-    from .drc_rules import effective_rules
-    width,space=effective_rules(r.p,r.settings)
+    plane=ref[0].split('/')[0];net=(plane,rdl_net)
+    width,_=r.rules.dimensions(net)
     from .geometry_rules import width_ok
     from .drc_policy import enabled
     intrinsic_bad=int(enabled(r.settings,'width') and not width_ok(source,width,r.tol))
@@ -74,6 +74,7 @@ def complex_mode(r,ref,vias,stationary_certificate):
             if role!='固定RDL' or key.split('/')[0]!=ref[0].split('/')[0] or node['net']==rdl_net:continue
             other=r.vias_by_target.get((key,node['index']),())
             expansion=reach(node['poly'],{v['owner'] for v in other})
+            space=r.rules.separation(net,(plane,node['net']))
             gap=swept.distance(node['poly'])-expansion-space
             # No physical contact may be hidden by automatic ignore. A
             # dimensional spacing deficit is ranked, not called a short.

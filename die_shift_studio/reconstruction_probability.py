@@ -87,14 +87,19 @@ def central_certificate(r,entry,entries):
         if not container.buffer(-4*r.tol).covers(required):return None
     old_clearance=float(source.minimum_clearance)
     slope={'linear':1.,'c1':1.5,'c2':1.875}[r.settings.reconstruction_style]
-    other=shapely.union_all([r.model.nodes[r.model.ids[ref]]['poly'] for key,refs in r.rules.nets.items() if key[0]==net[0] for ref in refs if ref!=(entry['layer'],entry['index'])])
-    distance=source.distance(other) if not other.is_empty else math.inf
+    ref=(entry['layer'],entry['index'])
+    margin=math.inf
+    for key,refs in r.rules.nets.items():
+        if key[0]!=net[0]:continue
+        neighbours=[r.model.nodes[r.model.ids[other]]['poly'] for other in refs if other!=ref]
+        if neighbours:margin=min(margin,source.distance(shapely.union_all(neighbours))-r.rules.separation(key,net))
+    width,space=r.rules.dimensions(net)
     def safe(alpha):
         reach=float(np.linalg.norm(abs(mu[:2])+alpha*b[:2]));lipschitz=slope*reach/span
         # 48 intervals bound the weight interpolation error; rounding is <2 DBU.
         error=4*r.tol+12*reach/(8*48**2)
-        if lipschitz>=.35 or (1-lipschitz)*old_clearance<=max(r.rules.width,r.rules.space)+4*error:return False
-        if distance<=r.rules.space+reach+2*error:return False
+        if lipschitz>=.35 or (1-lipschitz)*old_clearance<=max(width,space)+4*error:return False
+        if margin<=reach+2*error:return False
         envelope=source.buffer((reach+error)/math.cos(math.pi/128),quad_segs=32)
         if r.rules.inside is not None and not r.rules.inside.covers(envelope):return False
         if not r.rules.keepout.is_empty and envelope.intersects(r.rules.keepout):return False

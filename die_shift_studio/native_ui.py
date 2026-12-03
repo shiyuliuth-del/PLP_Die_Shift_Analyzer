@@ -9,6 +9,7 @@ class NativeTools:
         self.available=None
         self.worker=None
         self.signature=None
+        self.pending=QtCore.QTimer(window);self.pending.setSingleShot(True);self.pending.timeout.connect(self.apply)
         row=W.QHBoxLayout()
         self.path=W.QLineEdit(configured_path())
         self.path.setPlaceholderText('安装目录或 KLayout 可执行文件')
@@ -19,14 +20,23 @@ class NativeTools:
         self.status=W.QLabel('正在检测 KLayout…')
         self.status.setWordWrap(True);form.addRow(self.status)
         browse.clicked.connect(self.browse);apply.clicked.connect(self.apply);self.path.returnPressed.connect(self.apply)
+        self.path.editingFinished.connect(self.path_edited)
 
     def browse(self):
         path,_=W.QFileDialog.getOpenFileName(self.w,'选择 KLayout 可执行文件',self.path.text())
         if path:self.path.setText(path);self.apply()
 
+    def path_edited(self):
+        from .native_backend import configured_path
+        if self.path.text().strip()!=configured_path():self.pending.start(0)
+
     def apply(self):
-        if self.worker is not None or self.w._tasks or self.w.remote_locked:
-            self.w.statusBar().showMessage('请在当前计算或实测会话结束后应用 KLayout 位置。');return
+        self.pending.stop()
+        if self.w._closing or self.w.remote_locked:return
+        if self.worker is not None:return
+        if self.w._tasks:
+            self.w.statusBar().showMessage('当前任务结束后将检测 KLayout 位置。')
+            self.pending.start(200);return
         self.probe(self.path.text())
 
     def probe(self,path=None):
