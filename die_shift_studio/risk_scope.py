@@ -5,11 +5,12 @@ import shapely
 
 from .preview import rigid_transform
 from .resources import cancel_check
+from .network_rules import InterfaceRules, maximum
 
 
 def indices_for(model, p, grid):
     centers = model.bound.centers
-    signature=(centers.tobytes(),p.line_space_um,tuple(z.tobytes() for z in grid.locals))
+    signature=(centers.tobytes(),p.line_space_um,p.network_rules_enabled,p.network_rules,tuple(z.tobytes() for z in grid.locals))
     cached=getattr(model,'_risk_catalogue',None)
     if cached is not None and cached[0]==signature:
         return cached[1]
@@ -33,14 +34,16 @@ def indices_for(model, p, grid):
         travel[owner] = np.maximum(travel[owner], distances)
         # Narrow residual spacing and high violation counts give different
         # useful witnesses. Compare only foreign copper on a receiving plane.
-        halo = float(distances.max()+p.line_space_um+np.ptp(nominal, axis=0).max())
+        halo = float(distances.max()+maximum(p,'line_space_um')+np.ptp(nominal, axis=0).max())
         near = set()
         for plane in {k.split('/')[0] for k in record['target_layers']}:
             fixed, tree = model.fixed_trees[plane]
             near.update(fixed[int(i)] for i in tree.query(record['poly'], predicate='dwithin', distance=halo))
         candidates = sorted(near.intersection(record['foreign']))
         if candidates:
-            slack = shapely.distance(posed[:, None], model.node_geometry[candidates][None, :])-p.line_space_um
+            rules=InterfaceRules(model,p,record)
+            spaces=np.asarray([rules.spacing(model.nodes[i]) for i in candidates])
+            slack = shapely.distance(posed[:, None], model.node_geometry[candidates][None, :])-spaces
             gaps[owner] = np.minimum(gaps[owner], slack.min(axis=1))
             hits[owner] += (slack <= 0).sum(axis=1)
     poses = [shapely.polygons([rigid_transform(np.asarray(die.exterior.coords), centers[i], z)

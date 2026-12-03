@@ -109,10 +109,10 @@ def needed(r,bundles,grid=None):
     from .geometry_rules import has_angle_violation
     from .native_backend import any_violation
     from .drc import rule_region
-    width=r.rules.width if enabled(r.settings,'width') else 0.
     angle=r.settings.drc_min_angle_deg if enabled(r.settings,'angle') else 0.
     tables=[]
     for ref,b in bundles.items():
+        width=r.rules.dimensions(r.rules.refnet[ref])[0] if enabled(r.settings,'width') else 0.
         if any(q.get('connection_failed') for v in b['values'].values() for q in v['pieces']):return True
         if grid is not None:
             source=r.model.nodes[r.model.ids[ref]]['poly']

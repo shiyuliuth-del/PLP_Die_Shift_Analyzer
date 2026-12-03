@@ -314,11 +314,12 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None):
         # Query actual posed geometries in bulk before invoking native DRC.
         # The shared-DIE join is mandatory: spatial pairs alone would invent
         # incompatible positions for two traces belonging to the same DIE.
-        pairs_for_states=(pair for ia,ib in compatible_candidates(a,b,r.rules.space) for pair in zip(ia,ib))
+        space=r.rules.separation(a['net'],b['net'])
+        pairs_for_states=(pair for ia,ib in compatible_candidates(a,b,space) for pair in zip(ia,ib))
         for ka,kb in pairs_for_states:
             cancel_check();da,(ga,pa)=a['items'][int(ka)];db,(gb,pb)=b['items'][int(kb)]
             d={**dict(zip(a['owners'],da)),**dict(zip(b['owners'],db))};digits=tuple(d[o] for o in axes);pair_checks+=1
-            bad=r.rules.pair(ga,gb)
+            bad=r.rules.pair(ga,gb,space)
             # Actual shorts are failures even when no native parallel edge pair exists.
             if ga.intersects(gb):bad=shapely.union_all([bad,ga.intersection(gb).buffer(r.tol)])
             if bad.is_empty:continue

@@ -47,7 +47,9 @@ def contact_parameters(p,settings):
     if not (enabled(settings,'space') or enabled(settings,'enclosure')):return None
     if enabled(settings,'space') and enabled(settings,'enclosure'):return p
     from dataclasses import replace
-    return replace(p,line_space_um=p.line_space_um if enabled(settings,'space') else 0.,annulus_um=p.annulus_um if enabled(settings,'enclosure') else 0.)
+    changes={field:0. for field,kind in (('line_space_um','space'),('annulus_um','enclosure')) if not enabled(settings,kind)}
+    overrides={key:dict(row,**changes) for key,row in p.network_rules.items()}
+    return replace(p,network_rules=overrides,**changes)
 
 def contact_frame(model,states,p,settings,replacements=None,counts_only=False,owners=None):
     q=contact_parameters(p,settings)

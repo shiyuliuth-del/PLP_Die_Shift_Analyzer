@@ -42,9 +42,9 @@ class MeasuredOutput(QtCore.QObject):
         for widget in (self.w.run_button,self.w.job_combo,self.w.save_button,self.w.preview_tabs):widget.setEnabled(not locked)
         for name in ('reconstruction_toggle','width_toggle','show_issues','space_toggle','probability_toggle','footprint_toggle'):
             widget=getattr(self.w,name,None)
-            if widget is not None:widget.setEnabled(not locked)
+            if widget is not None:widget.setEnabled(not locked and (name not in ('reconstruction_toggle','show_issues') or getattr(getattr(self.w,'native_tools',None),'available',None) is not False))
         for widget in (self.directory,self.memory,self.threads):widget.setEnabled(not self.active())
-        self.toggle.setEnabled(not self.stopping and not self.pending_enable)
+        self.toggle.setEnabled(not self.stopping and not self.pending_enable and getattr(getattr(self.w,'native_tools',None),'available',None) is not False)
         if locked:
             self.w.task_control.button.setVisible(busy)
             self.w.task_control.button.setEnabled(not self.stopping)
@@ -58,6 +58,7 @@ class MeasuredOutput(QtCore.QObject):
     def enable(self,endpoint=None):
         if self.active():return
         w=self.w
+        if getattr(getattr(w,'native_tools',None),'available',None) is False:raise ValueError('实测输出需要 KLayout，请在设置中配置安装位置。')
         if w.worker is not None or w.preview_workers or w._tasks:
             self.pending_enable=True;self.toggle.setEnabled(False)
             w.statusBar().showMessage('等待当前任务完成后开启实测输出');return

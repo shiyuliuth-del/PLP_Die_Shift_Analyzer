@@ -16,6 +16,7 @@ from shapely.ops import nearest_points
 from .statistics import statistical_state,mean_and_bounds
 from .distribution import normalizer
 from .preview import rigid_transform
+from .network_rules import InterfaceRules, foreign_groups
 
 
 def interval_mass(lo,hi):
@@ -32,11 +33,12 @@ def reachable_targets(model,record,params):
     shape=record['poly'];xy=shapely.get_coordinates(shape)
     mean_via=shapely.set_coordinates(shape,rigid_transform(xy,center,mu))
     reach=np.linalg.norm(bounds[:2])+2*np.linalg.norm(xy-center,axis=1).max()*math.sin(min(math.pi,bounds[2])/2)
-    radius=p.annulus_um+p.line_space_um+max(1e-9,model.data.dbu_um*1e-6)
+    rules=InterfaceRules(model,p,record);epsilon=max(1e-9,model.data.dbu_um*1e-6)
+    radius=rules.maximum+epsilon
     ids=nearby_foreign(model,record,mean_via,radius+reach)
     if len(ids):
         env=input_envelope(shape,center,p,count)
-        ids=ids[shapely.dwithin(env,model.node_geometry[ids],radius)]
+        ids=ids[shapely.dwithin(env,model.node_geometry[ids],[rules.radius(model.nodes[i])+epsilon for i in ids])]
     return ids
 
 
@@ -50,7 +52,7 @@ def local_obstacles(model,record,params,ids):
     p=params.for_die(owner);mu,b=mean_and_bounds(p,len(model.bound.centers))
     xy=shapely.get_coordinates(record['poly']);at_mean=rigid_transform(xy,center,mu)
     lever=np.linalg.norm(xy-center,axis=1).max()
-    padding=b[:2]+2*lever*math.sin(min(math.pi,b[2])/2)+p.annulus_um+p.line_space_um+2*max(1e-9,model.data.dbu_um*1e-6)
+    padding=b[:2]+2*lever*math.sin(min(math.pi,b[2])/2)+InterfaceRules(model,p,record).maximum+2*max(1e-9,model.data.dbu_um*1e-6)
     lo=at_mean.min(axis=0)-padding;hi=at_mean.max(axis=0)+padding
     domain=shapely.box(*lo,*hi)
     clipped=shapely.intersection(others[heavy],domain)
@@ -64,7 +66,7 @@ def location_witness(model,record,params,node):
     """Find an attained interior contact; an unsuccessful probe is never a pass."""
     owner=record['owner'];p=params.for_die(owner);center=model.bound.centers[owner]
     mu,b=mean_and_bounds(p,len(model.bound.centers));shape=record['poly'];target=model.node_geometry[node]
-    radius=p.annulus_um+p.line_space_um;xy=shapely.get_coordinates(shape)
+    radius=InterfaceRules(model,p,record).radius(model.nodes[node]);xy=shapely.get_coordinates(shape)
     for theta in mu[2]+np.unique(np.array([0.,-1.,1.,-.5,.5])*b[2]):
         state=np.array([*mu[:2],theta])
         via=shapely.set_coordinates(shape,rigid_transform(xy,center,state))
@@ -96,16 +98,21 @@ def contact_probability(model,record,p,budget=2048,candidates=None,obstacles=Non
     root=np.array([[sx,0.,0.],[rho*sy,sy*math.sqrt(max(0.,1-rho*rho)),0.],[0.,0.,st]])
     active=np.flatnonzero(np.any(root!=0,axis=0));root=root[:,active]
     alpha=p.failure_threshold;normalization,normalization_error=normalizer(p,count);_,hard_bounds=mean_and_bounds(p,count)
-    radius=p.annulus_um+p.line_space_um
+    groups=[(radius,indices,STRtree(shapes)) for radius,indices,shapes in foreign_groups(model,record,p,foreign,others)]
     tol=max(1e-9,model.data.dbu_um*1e-6)
     center=model.bound.centers[record['owner']];shape=record['poly'];vertices=shapely.get_coordinates(shape)
     lever=float(np.linalg.norm(vertices-center,axis=1).max())
-    tree=STRtree(others)
-    def distance(state):
-        via=shapely.set_coordinates(shape,rigid_transform(vertices,center,state));index=int(tree.nearest(via))
-        return float(via.distance(others[index])),via,int(foreign[index])
+    def closest(vias):
+        distances=np.full(len(vias),np.inf);which=np.zeros(len(vias),int)
+        for radius,indices,tree in groups:
+            pairs,values=tree.query_nearest(vias,all_matches=False,return_distance=True)
+            rows=pairs[0];adjusted=values-radius
+            best=adjusted<distances[rows];rows=rows[best]
+            distances[rows]=adjusted[best];which[rows]=indices[pairs[1,best]]
+        return distances,which
     if not len(active):
-        d,via,j=distance(mu);value=float(d<=radius+tol)
+        via=shapely.set_coordinates(shape,rigid_transform(vertices,center,mu))
+        d,which=closest(np.array([via],object));j=int(which[0]);value=float(d[0]<=tol)
         return dict(lower=value,upper=value,estimate=value,verdict='窗口不足' if value else '通过',boxes=1,threshold=alpha,
                     witness=dict(node=j,point=list(nearest_points(via,model.nodes[j]['poly'])[1].coords[0]),state=mu.tolist()) if value else None)
     # Reserve at most one eighth of the acceptance budget for all omitted tails.
@@ -145,20 +152,15 @@ def contact_probability(model,record,p,budget=2048,candidates=None,obstacles=Non
         local=vertices-center;co=np.cos(states[:,2,None]);si=np.sin(states[:,2,None])
         points=np.stack((co*local[:,0]-si*local[:,1],si*local[:,0]+co*local[:,1]),axis=-1)+center+states[:,None,:2]
         vias=shapely.set_coordinates(np.full(len(points),shape,object),points.reshape(-1,2)) if shape.interiors else shapely.polygons(points)
-        if len(others)==1:
-            nearest=np.zeros(len(ids),int);ds=shapely.distance(vias,others[0])
-        else:
-            pairs,distances=tree.query_nearest(vias,all_matches=False,return_distance=True)
-            nearest=np.empty(len(ids),int);nearest[pairs[0]]=pairs[1]
-            ds=np.empty(len(ids));ds[pairs[0]]=distances
+        ds,nearest=closest(vias)
         boxes+=len(ids)
         for at,i in enumerate(ids):
             mass=float(masses[i]);d=float(ds[at]);span=float(delta[at])
-            if d>radius+span+tol:continue
-            if contained[i] and d+span<=radius+tol:
+            if d>span+tol:continue
+            if contained[i] and d+span<=tol:
                 lower+=mass;positive_contact=True
                 if witness is None:
-                    j=int(foreign[nearest[at]])
+                    j=int(nearest[at])
                     witness=dict(node=j,point=list(nearest_points(vias[at],model.nodes[j]['poly'])[1].coords[0]),state=states[at].tolist())
                 continue
             score=(np.linalg.norm(root[:2],axis=0)+lever*np.abs(root[2]))*(highs[i]-lows[i])

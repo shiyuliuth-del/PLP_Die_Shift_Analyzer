@@ -14,7 +14,9 @@ def fixed_enclosures_safe(r,ref,vias):
     radius=np.linalg.norm(shapely.get_coordinates(source)-r.model.bound.centers[owner],axis=1).max()
     reach=np.linalg.norm(abs(mu[:2])+b[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+b[2])/2)
     inner=source if r.settings.reconstruction_fixed_via_mode=='global' else source.buffer(-reach-4*r.tol)
-    return all(inner.covers(v['poly'].buffer(r.rules.p.annulus_um)) for v in r.stays
+    from .drc_rules import clearance
+    annulus=clearance(r.rules.for_ref(*ref).annulus_um,r.settings)
+    return all(inner.covers(v['poly'].buffer(annulus)) for v in r.stays
                if v['net']==rdl_net and source.intersects(v['poly']))
 
 
@@ -43,8 +45,8 @@ def complex_mode(r,ref,vias,stationary_certificate):
     source=r.model.cache.layers[ref[0]]['geometry'][ref[1]]
     rdl_net=int(r.model.nodes[r.model.ids[ref]]['net'])
     fixed=[v for v in r.stays if v['net']==rdl_net and source.intersects(v['poly'])]
-    from .drc_rules import effective_rules
-    width,space=effective_rules(r.p,r.settings)
+    plane=ref[0].split('/')[0];net=(plane,rdl_net)
+    width,_=r.rules.dimensions(net)
     from .geometry_rules import width_ok
     from .drc_policy import enabled
     intrinsic_bad=int(enabled(r.settings,'width') and not width_ok(source,width,r.tol))
@@ -57,7 +59,9 @@ def complex_mode(r,ref,vias,stationary_certificate):
             values.append(np.linalg.norm(abs(mu[:2])+b[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+b[2])/2))
         return max(values)
     owner_set={v['owner'] for v in vias if v['owner']>=0};choices=[]
-    following=len(owner_set)==1 and fixed_enclosures_safe(r,ref,vias) and all(source.covers(v['poly'].buffer(r.rules.p.annulus_um+2*r.tol)) for v in vias)
+    from .drc_rules import clearance
+    annulus=clearance(r.rules.for_ref(*ref).annulus_um,r.settings)
+    following=len(owner_set)==1 and fixed_enclosures_safe(r,ref,vias) and all(source.covers(v['poly'].buffer(annulus+2*r.tol)) for v in vias)
     for mode,valid in ((False,bool(stationary_certificate)),(True,following)):
         if not valid:continue
         amount=reach(source,owner_set) if mode else 0.
@@ -70,6 +74,7 @@ def complex_mode(r,ref,vias,stationary_certificate):
             if role!='固定RDL' or key.split('/')[0]!=ref[0].split('/')[0] or node['net']==rdl_net:continue
             other=r.vias_by_target.get((key,node['index']),())
             expansion=reach(node['poly'],{v['owner'] for v in other})
+            space=r.rules.separation(net,(plane,node['net']))
             gap=swept.distance(node['poly'])-expansion-space
             # No physical contact may be hidden by automatic ignore. A
             # dimensional spacing deficit is ranked, not called a short.

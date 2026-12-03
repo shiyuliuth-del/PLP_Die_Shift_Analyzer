@@ -239,6 +239,8 @@ class Reconstructor:
         self.tol=max(1e-6,model.data.dbu_um)
         from .drc_rules import construction_rules
         self._rule_width,self.rule_space=construction_rules(parameters,settings,self.tol)
+        from .network_rules import maximum
+        self.rule_space=max(self.rule_space,maximum(parameters,'line_space_um')+self.tol*4-min(0.,settings.drc_tolerance_um))
         self.overlap_um=parameters.annulus_um;self.length_um=self.width_um=self.extra_um=0.
         from .statistics import mean_and_bounds
         die_count=len(model.bound.centers)
@@ -280,9 +282,15 @@ class Reconstructor:
                 if role=='固定过孔':self.stays.append(item);continue
                 targets=model.connections.fixed_interfaces(key,index)
                 if not targets:continue
-                item.update(targets=targets,land=poly.buffer(self.overlap_um,quad_segs=16),land_diameter=2*np.sqrt(poly.area/np.pi)+2*self.overlap_um)
+                from .network_rules import for_net
+                annulus=for_net(model,parameters,node['net']).annulus_um
+                item.update(targets=targets,land=poly.buffer(annulus,quad_segs=16),land_diameter=2*np.sqrt(poly.area/np.pi)+2*annulus)
                 self.vias.append(item)
                 for ref in targets:self.vias_by_target.setdefault(tuple(ref),[]).append(item)
+
+    def construction(self,ref):
+        from .drc_rules import construction_rules
+        return construction_rules(self.rules.for_ref(*ref),self.settings,self.tol)
 
     def close(self):
         self.cache.close();self.block_cache.clear()
@@ -325,9 +333,9 @@ class Reconstructor:
                     d=geoms[nxt].distance(geoms[j])
                     if d<dists[j]:dists[j]=d
             return worst
-        def _side_clustered(source_poly,polys,pt_a,pt_b,min_cross):
+        def _side_clustered(source_poly,polys,pt_a,pt_b,min_cross,width):
             if len(polys)<2:return True
-            cross_line=_trace_route(source_poly,pt_a,pt_b,self._rule_width)
+            cross_line=_trace_route(source_poly,pt_a,pt_b,width)
             cross_len=cross_line.length if cross_line is not None else min_cross
             rem=set(range(1,len(polys)))
             dists={j:polys[0].distance(polys[j]) for j in rem}
@@ -337,7 +345,7 @@ class Reconstructor:
                 nxt=min(rem,key=dists.__getitem__)
                 u,v=polys[prev[nxt]],polys[nxt]
                 if not buf.covers(shapely.shortest_line(u,v)):
-                    t=_trace_route(source_poly,np.asarray(u.centroid.coords[0]),np.asarray(v.centroid.coords[0]),self._rule_width)
+                    t=_trace_route(source_poly,np.asarray(u.centroid.coords[0]),np.asarray(v.centroid.coords[0]),width)
                     if t is None or t.length>=cross_len*.5:return False
                 rem.remove(nxt)
                 for j in rem:
@@ -363,7 +371,8 @@ class Reconstructor:
             if min_cross>self.tol and _mst_max(p0)<min_cross and _mst_max(p1)<min_cross:
                 va=min(m0,key=lambda v:min(v['poly'].distance(b) for b in p1))
                 vb=min(m1,key=lambda v:va['poly'].distance(v['poly']))
-                if _side_clustered(source,p0,va['center'],vb['center'],min_cross) and _side_clustered(source,p1,va['center'],vb['center'],min_cross):
+                width,_=self.construction(ref)
+                if _side_clustered(source,p0,va['center'],vb['center'],min_cross,width) and _side_clustered(source,p1,va['center'],vb['center'],min_cross,width):
                     paired[ref]=(((va['key'],va['index']),o0),((vb['key'],vb['index']),o1))
                     paired_clusters[ref]={o0:(va,m0,m1),o1:(vb,m1,m0)}
         groups=[]
@@ -373,7 +382,9 @@ class Reconstructor:
             source=self.model.cache.layers[ref[0]]['geometry'][ref[1]]
             if ref in self.box_refs:return ref,[],None,None
             if any(layer==ref[0] and source.intersects(shapely.box(*bounds)) for layer,bounds,mode in self.settings.reconstruction_regions):return ref,[],None,None
-            certificates=[enclosure_certificate(self.model,self.rules.p,source,[v]) for v in vias]
+            from .drc_rules import effective_clearances
+            rules=effective_clearances(self.rules.for_ref(*ref),self.settings)
+            certificates=[enclosure_certificate(self.model,rules,source,[v]) for v in vias]
             safe=[v for v,proof in zip(vias,certificates) if proof]
             cert=dict(certificates[0],interfaces=len(vias),minimum_margin_um=min(q['minimum_margin_um'] for q in certificates)) if vias and all(certificates) else None
             from .ignored_motion import fixed_enclosures_safe,complex_mode
@@ -444,19 +455,20 @@ class Reconstructor:
         def build(task):
             cancel_check()
             layer,index,owner,mine,all_vias=task
+            width,_=self.construction((layer,index))
             original_source=self.model.cache.layers[layer]['geometry'][index]
             net=int(self.model.nodes[self.model.ids[layer,index]]['net'])
             from .reconstruction_ownership import divide
             pair=paired.get((layer,index))
             same_die=pair is not None and all(v['owner']==owner for v in all_vias)
             if same_die:
-                halves=divide(original_source.wkb,tuple((i,v['poly'].wkb) for i,v in enumerate(all_vias)),self._rule_width,self.tol)
+                halves=divide(original_source.wkb,tuple((i,v['poly'].wkb) for i,v in enumerate(all_vias)),width,self.tol)
                 if len(halves)==2:
                     return [dict(entry,paired_vias=pair) for i,via in enumerate(all_vias)
                             for domain,seam in halves[i] for entry in
                             build_domain(layer,index,owner,[via],all_vias,original_source,original_source,seam,True,
                                          ownership_domain=domain,opposite=[all_vias[1-i]])]
-            allocation=divide(original_source.wkb,tuple((v['owner'],v['poly'].wkb) for v in all_vias),self._rule_width,self.tol)
+            allocation=divide(original_source.wkb,tuple((v['owner'],v['poly'].wkb) for v in all_vias),width,self.tol)
             domains=allocation.get(owner,[(original_source,shapely.Polygon())])
             cluster_info=paired_clusters.get((layer,index))
             if cluster_info is not None and owner in cluster_info:
@@ -478,7 +490,9 @@ class Reconstructor:
             refs=normalize_via_refs((v['key'],v['index']) for v in mine)
             net=int(self.model.nodes[self.model.ids[layer,index]]['net'])
             from .landing_geometry import embedded_pad
-            landing=lambda v:embedded_pad(v['poly'],source,v['poly'].buffer(self.p.annulus_um,quad_segs=32),self.tol).intersection(source) if source.geom_type=='Polygon' else v['poly'].buffer(self.p.annulus_um,quad_segs=32).intersection(source)
+            width,_=self.construction((layer,index))
+            annulus=self.rules.for_ref(layer,index).annulus_um
+            landing=lambda v:embedded_pad(v['poly'],source,v['poly'].buffer(annulus,quad_segs=32),self.tol).intersection(source) if source.geom_type=='Polygon' else v['poly'].buffer(annulus,quad_segs=32).intersection(source)
             land=shapely.union_all([landing(v) for v in mine])
             fixed=[landing(v) for v in self.stays
                    if v['net']==net and source.intersects(v['poly'])]
@@ -489,7 +503,7 @@ class Reconstructor:
             disjoint=[g for g in fixed if g.intersection(land).area<=self.tol*self.tol]
             if disjoint:fixed=disjoint
             from .reconstruction_clusters import anchor_clusters,inward_routes
-            fixed=anchor_clusters(source,fixed,land,self._rule_width,self.tol)
+            fixed=anchor_clusters(source,fixed,land,width,self.tol)
             land_all=land
             base=dict(layer=layer,index=index,owner=owner,refs=refs,source=original_source,land=land,net=net,mine=mine,anchors=fixed,ownership_seam=seam)
             def build_source(source,land,fixed,moving=None,pair_route=False,cluster_vias=None):
@@ -521,7 +535,7 @@ class Reconstructor:
                 found_anchored=False
                 for start,endpoint in pairs:
                     if found_anchored and not with_manual and all(not g.dwithin(shapely.Point(endpoint),self.tol*8) for g in fixed):continue
-                    line=trace(source,start,endpoint,self._rule_width)
+                    line=trace(source,start,endpoint,width)
                     if line is not None and line.wkb in seen:continue
                     if line is not None:seen.add(line.wkb)
                     if line is None:continue
@@ -663,7 +677,7 @@ class Reconstructor:
                             lb=min(fixed,key=lambda g:va['poly'].distance(g))
                             vb_pt=np.asarray(lb.centroid.coords[0])
                         from .reconstruction_route import trace as _trace
-                        cross_line=_trace(source,va['center'],vb_pt,self._rule_width)
+                        cross_line=_trace(source,va['center'],vb_pt,width)
                         cross_len=cross_line.length if cross_line is not None else min_cross
                         def _side_clustered(polys):
                             rem=set(range(1,len(polys)))
@@ -674,7 +688,7 @@ class Reconstructor:
                                 nxt=min(rem,key=dists.__getitem__)
                                 u,v=polys[prev[nxt]],polys[nxt]
                                 if not buf.covers(shapely.shortest_line(u,v)):
-                                    t=_trace(source,np.asarray(u.centroid.coords[0]),np.asarray(v.centroid.coords[0]),self._rule_width)
+                                    t=_trace(source,np.asarray(u.centroid.coords[0]),np.asarray(v.centroid.coords[0]),width)
                                     if t is None or t.length>=cross_len*.5:
                                         return False
                                 rem.remove(nxt)
@@ -704,7 +718,7 @@ class Reconstructor:
                     if progress and number%8==0:progress(25,f'分叉连接 {layer} #{index+1}：{number+1}/{len(pairs)}')
                 if rows and all(q['plan'] is not None for q in rows):return rows
             from .reconstruction_route import branch_sources
-            branches=branch_sources(source,land,fixed,mine[0]['center'],self._rule_width,self.tol,0.)
+            branches=branch_sources(source,land,fixed,mine[0]['center'],width,self.tol,0.)
             if branches:
                 return [dict(build_source(g,common,[anchor]),branch=i+1,branch_count=len(branches)) for i,(g,common,anchor) in enumerate(branches)]
             combined=build_source(source,land,fixed,cluster_vias=cluster_pair)
@@ -712,9 +726,9 @@ class Reconstructor:
             # In a wide/overlapping pad, embedded_pad can cover the other
             # terminal. Its entire inferred disk is not a rigid constraint;
             # retain the actual via plus REQUIRED enclosure instead.
-            required=lambda v:v['poly'].buffer(self.p.annulus_um,quad_segs=32).intersection(source)
+            required=lambda v:v['poly'].buffer(annulus,quad_segs=32).intersection(source)
             from .reconstruction_clusters import terminal_clusters
-            clusters=terminal_clusters(source,mine,self.p.annulus_um,self.tol)
+            clusters=terminal_clusters(source,mine,annulus,self.tol)
             rows=[]
             for cluster in clusters:
                 ids={id(v) for v in cluster}
@@ -728,8 +742,8 @@ class Reconstructor:
                     xy=shapely.get_coordinates(source);dist=shapely.distance(shapely.points(xy),local_land)
                     anchor=shapely.Point(xy[int(np.argmax(dist))]).buffer(self.tol*16).intersection(source)
                     protected=[anchor]
-                protected=anchor_clusters(source,protected,local_land,self._rule_width,self.tol)
-                parts=branch_sources(source,local_land,protected,cluster[0]['center'],self._rule_width,self.tol,0.)
+                protected=anchor_clusters(source,protected,local_land,width,self.tol)
+                parts=branch_sources(source,local_land,protected,cluster[0]['center'],width,self.tol,0.)
                 if parts:
                     rows.extend(dict(build_source(g,trunk,[anchor],cluster),branch=j+1,branch_count=len(parts)) for j,(g,trunk,anchor) in enumerate(parts))
                 else:
@@ -1273,7 +1287,9 @@ class Reconstructor:
                 foreign=[int(j) for j in nearby if nets[int(j)]!=net]
                 if foreign:
                     dists=shapely.distance(probe,[copper[j] for j in foreign])
-                    best=int(np.argmin(dists))
+                    plane=layer.split('/')[0]
+                    requirements=np.array([self.rules.separation((plane,net),(plane,int(nets[j]))) for j in foreign])
+                    best=int(np.argmin(dists-requirements))
                     i=foreign[best];gap=float(dists[best])
                 else:
                     # No foreign copper within rule_space; find nearest foreign only via fallback when needed
@@ -1287,7 +1303,9 @@ class Reconstructor:
                     else:
                         dists=shapely.distance(probe,[copper[int(j)] for j in others])
                         best=int(np.argmin(dists));i=int(others[best]);gap=float(dists[best])
-                return idx,dict(clearance_um=gap,conflict=gap<self.rule_space-self.tol,conflict_net=int(nets[i]),
+                plane=layer.split('/')[0]
+                required=self.rules.separation((plane,net),(plane,int(nets[i])))
+                return idx,dict(clearance_um=gap,conflict=gap<required-self.tol,conflict_net=int(nets[i]),
                                 conflict_link=shapely.get_coordinates(shapely.shortest_line(probe,copper[i])).tolist())
             measures=dict(parallel_map(measure,sorted({(q['index'],q['net']) for q in layer_pieces})))
             for q in layer_pieces:

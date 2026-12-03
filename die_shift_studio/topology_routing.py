@@ -314,7 +314,7 @@ def resolve(r,replacements,pieces,states,progress=None):
         values,tree=table
         return [values[int(i)][1] for i in tree.query(g,predicate='intersects') if values[int(i)][0]!=nets[ref]]
     def obstacles(ref):
-        b=shapely.union_all([original[ref],objects[ref]]).bounds;pad=r._rule_width*8+r.rule_space+r.tol*32
+        b=shapely.union_all([original[ref],objects[ref]]).bounds;pad=r.construction(ref)[0]*8+r.rule_space+r.tol*32
         box=shapely.box(b[0]-pad,b[1]-pad,b[2]+pad,b[3]+pad)
         # The search cannot leave its width*8 window; retain an extra
         # spacing+DBU halo before clipping. Remote parts of a long neighbour
@@ -329,6 +329,7 @@ def resolve(r,replacements,pieces,states,progress=None):
     def attempt(ref,reason,*,pad_only=False):
         if ref not in mutable or any(q.get('box_invalid') for q in by_ref.get(ref,())):return None
         foreign=obstacles(ref)
+        construction_width,construction_space=r.construction(ref)
         # Distinct nets, connectivity and topology are hard. Within feasible
         # copper, exhaust clearance choices for a full pad before trimming it.
         goal_sets=(protected[ref],enclosures[ref],ports[ref])
@@ -337,13 +338,13 @@ def resolve(r,replacements,pieces,states,progress=None):
             key=tuple(g.wkb for g in targets)
             if key in seen:continue
             seen.add(key)
-            for space in dict.fromkeys((r.rule_space,r.rule_space*.5,0.)):
-                candidate=cached_connection(r,original[ref],objects[ref],targets,foreign,r.rules.board,r._rule_width,r.tol,space,True,not pad_only)
+            for space in dict.fromkeys((construction_space,construction_space*.5,0.)):
+                candidate=cached_connection(r,original[ref],objects[ref],targets,foreign,r.rules.board,construction_width,r.tol,space,True,not pad_only)
                 if candidate is not None and acceptable(ref,candidate):
                     return candidate,reason
         if pad_only:return None
-        for space in dict.fromkeys((r.rule_space,r.rule_space*.5,0.)):
-            candidate=cached_connection(r,original[ref],objects[ref],ports[ref],foreign,r.rules.board,r._rule_width,r.tol,space)
+        for space in dict.fromkeys((construction_space,construction_space*.5,0.)):
+            candidate=cached_connection(r,original[ref],objects[ref],ports[ref],foreign,r.rules.board,construction_width,r.tol,space)
             if candidate is not None and acceptable(ref,candidate):
                 return candidate,reason
         return None
@@ -401,10 +402,12 @@ def resolve(r,replacements,pieces,states,progress=None):
     if np.any(states):
         from .drc_policy import enabled
         from .routing_quality import refine,transition_defects
-        width=r.rules.width if enabled(r.settings,'width') else 0.
+        check_width=enabled(r.settings,'width')
         angle=r.settings.drc_min_angle_deg if enabled(r.settings,'angle') else 0.
-        for ref in sorted(mutable if width or angle else ()):
+        for ref in sorted(mutable if check_width or angle else ()):
             cancel_check()
+            width=r.rules.dimensions(nets[ref])[0] if check_width else 0.
+            construction_width,construction_space=r.construction(ref)
             current=objects[ref]
             if not current.is_valid or not acceptable(ref,current) or enters_keepout(current):continue
             active=shapely.union_all([q['regions']['A'] for q in by_ref[ref]])
@@ -412,9 +415,9 @@ def resolve(r,replacements,pieces,states,progress=None):
             defects=transition_defects(current,active,width,angle,r.tol)
             if all(g.is_empty for g in defects):continue
             foreign=obstacles(ref)
-            gap=min(r.rule_space,current.distance(foreign)) if not foreign.is_empty else r.rule_space
+            gap=min(construction_space,current.distance(foreign)) if not foreign.is_empty else construction_space
             keep=shapely.union_all(protected[ref])
-            free=active.buffer(r._rule_width,quad_segs=4).difference(foreign.buffer(max(r.tol*4,gap-r.tol)))
+            free=active.buffer(construction_width,quad_segs=4).difference(foreign.buffer(max(r.tol*4,gap-r.tol)))
             if r.rules.board is not None:free=free.intersection(r.rules.board)
             loss=pad_loss(current,protected[ref],r.tol)
             def valid(candidate):
@@ -423,7 +426,7 @@ def resolve(r,replacements,pieces,states,progress=None):
                         (r.rules.board is None or r.rules.board.buffer(r.tol).covers(candidate)) and
                         candidate.distance(foreign)>=gap-r.tol*2 and
                         pad_loss(candidate,protected[ref],r.tol)<=loss+r.tol*r.tol)
-            candidate=refine(current,active,keep,free,r._rule_width,width,angle,r.tol,valid,defects)
+            candidate=refine(current,active,keep,free,construction_width,width,angle,r.tol,valid,defects)
             if candidate is not current:
                 objects[ref]=candidate;changed.add(ref)
                 repairs[ref]='保留孔盘及连接，局部扩宽并修整转角'
@@ -489,9 +492,11 @@ def spacing(r,out,pieces):
             values,tree=table
             # First include exact coincident geometry from a different net.
             hits=[j for j in tree.query(copper,predicate='intersects') if values[int(j)][0]!=key]
-            indices=hits if hits else tree.query_nearest(copper,exclusive=True)
-            net,other=values[int(min(indices))]
+            indices=hits if hits else [j for j in tree.query(copper,predicate='dwithin',distance=r.rules.space) if values[int(j)][0]!=key]
+            if not len(indices):indices=tree.query_nearest(copper,exclusive=True)
+            best=min(indices,key=lambda i:(copper.distance(values[int(i)][1])-r.rules.separation(key,values[int(i)][0]),int(i)))
+            net,other=values[int(best)]
             distance=copper.distance(other)
-            measured[key]=dict(clearance_um=distance,conflict=distance<r.rule_space-r.tol,conflict_net=net[1],
+            measured[key]=dict(clearance_um=distance,conflict=distance<r.rules.separation(key,net)-r.tol,conflict_net=net[1],
                                conflict_link=shapely.get_coordinates(shapely.shortest_line(copper,other)).tolist())
         q.update(measured[key])

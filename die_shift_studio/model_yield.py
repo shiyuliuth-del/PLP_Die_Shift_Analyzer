@@ -49,10 +49,13 @@ class PhysicalMass:
         return value,max(0.,value-lower)
 
 
+from .network_rules import InterfaceRules, foreign_groups
+
+
 class DieEvent:
     def __init__(self,model,p,owner,backend='auto'):
         self.backend=backend
-        self.center=np.asarray(model.bound.centers[owner]);self.radius=p.annulus_um+p.line_space_um
+        self.center=np.asarray(model.bound.centers[owner]);self.radii=[]
         self.tol=max(1e-9,model.data.dbu_um*1e-6);self.polys=[];self.obstacles=[];self.levers=[];self.projections=[]
         count=len(model.bound.centers);mu,cov,_=statistical_state(p,count);_,b=mean_and_bounds(p,count)
         self.mean_angle=mu[2]
@@ -63,16 +66,16 @@ class DieEvent:
             via=self.move(np.array([r['poly']],object),mu)[0]
             reach=np.linalg.norm(b[:2])+2*lever*math.sin(min(math.pi,b[2])/2)
             from .contact import nearby_foreign
-            others=model.node_geometry[nearby_foreign(model,r,via,self.radius+reach+self.tol)]
-            if len(others):
+            ids=nearby_foreign(model,r,via,InterfaceRules(model,p,r).maximum+reach+self.tol)
+            for radius,_,others in foreign_groups(model,r,p,ids):
                 # Only this local part can touch anywhere in the full input box.
                 # Huge meandering foreign networks otherwise dominate every
                 # distance query despite their remote vertices being irrelevant.
-                x0,y0,x1,y1=via.bounds;pad=self.radius+reach+2*self.tol
+                x0,y0,x1,y1=via.bounds;pad=radius+reach+2*self.tol
                 domain=shapely.box(x0-pad,y0-pad,x1+pad,y1+pad)
                 local=shapely.union_all(shapely.intersection(others,domain))
                 if not local.is_empty:
-                    self.polys.append(r['poly']);self.obstacles.append(local);self.levers.append(lever)
+                    self.radii.append(radius);self.polys.append(r['poly']);self.obstacles.append(local);self.levers.append(lever)
                     ends=shapely.get_coordinates(shapely.shortest_line(via,local))
                     axis=ends[-1]-ends[0];length=np.linalg.norm(axis)
                     projection=None
@@ -84,10 +87,10 @@ class DieEvent:
                         n0=np.array([co*axis[0]+si*axis[1],-si*axis[0]+co*axis[1]])
                         support=float(np.max((vertices-center)@n0))
                         extent=float(np.linalg.norm(vertices-center,axis=1).max())
-                        limit=float((shapely.get_coordinates(local)@axis).min()-self.radius-2*self.tol)
+                        limit=float((shapely.get_coordinates(local)@axis).min()-radius-2*self.tol)
                         projection=(axis,offset,support,extent,limit)
                     self.projections.append(projection)
-        self.polys=np.array(self.polys,object);self.obstacles=np.array(self.obstacles,object);self.levers=np.array(self.levers)
+        self.polys=np.array(self.polys,object);self.obstacles=np.array(self.obstacles,object);self.levers=np.array(self.levers);self.radii=np.asarray(self.radii)
 
     def move(self,polys,state):
         co,si=math.cos(state[2]),math.sin(state[2]);rot=np.array([[co,si],[-si,co]])
@@ -98,16 +101,16 @@ class DieEvent:
         half=(hi-lo)/2;state=(lo+hi)/2
         distance=shapely.distance(self.move(self.polys,state),self.obstacles)
         delta=np.linalg.norm(half[:2])+2*self.levers*np.sin(min(math.pi,half[2])/2)
-        if np.all(distance>self.radius+delta+self.tol):return 1,np.zeros(3)
-        if np.any(distance+delta<=self.radius+self.tol):return -1,np.zeros(3)
-        near=distance<=self.radius+delta+self.tol
+        if np.all(distance>self.radii+delta+self.tol):return 1,np.zeros(3)
+        if np.any(distance+delta<=self.radii+self.tol):return -1,np.zeros(3)
+        near=distance<=self.radii+delta+self.tol
         radius=float(self.levers[near].max(initial=0.))
         return 0,(hi-lo)*np.array([1.,1.,radius])
 
     def no_contact(self,states):
         """Exact full-polygon distances; early exit for already contacting poses."""
         safe=np.ones(len(states),bool)
-        for poly,obstacle,projection in zip(self.polys,self.obstacles,self.projections):
+        for poly,obstacle,projection,radius in zip(self.polys,self.obstacles,self.projections,self.radii):
             indices=np.flatnonzero(safe)
             if not len(indices):break
             pose=states[indices]
@@ -126,7 +129,7 @@ class DieEvent:
             xy=shapely.get_coordinates(poly)
             moved=shapely.set_coordinates(np.full(len(pose),poly,object),
                     rigid_pose_batch(xy,self.center,pose,self.backend).reshape(-1,2))
-            safe[indices]=~shapely.dwithin(moved,obstacle,self.radius+self.tol)
+            safe[indices]=~shapely.dwithin(moved,obstacle,radius+self.tol)
         return safe
 
 
@@ -162,8 +165,9 @@ def binary_die(model,p,owner,hit_owners=None):
     base=dict(die=owner+1,interfaces=len(records),boxes=0,samples=0)
     if not records:return dict(base,lower=0.,upper=1.,estimate=None,status='无可验证接口',unknown=1.)
     if hit_owners is None:
-        limit=p.annulus_um+p.line_space_um+max(1e-9,model.data.dbu_um*1e-6)
-        hit=any(np.any(shapely.dwithin(r['poly'],model.node_geometry[r['foreign']],limit)) for r in records if len(r['foreign']))
+        tol=max(1e-9,model.data.dbu_um*1e-6)
+        hit=any(np.any(shapely.dwithin(r['poly'],geometry,radius+tol))
+                for r in records for radius,_,geometry in foreign_groups(model,r,p,r['foreign']))
     else:hit=owner in hit_owners
     value=float(not hit)
     return dict(base,lower=value,upper=value,estimate=value,status='名义状态二值',unknown=0.)

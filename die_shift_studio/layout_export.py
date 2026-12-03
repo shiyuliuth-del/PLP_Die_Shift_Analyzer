@@ -111,7 +111,11 @@ def export_layout(w):
     from .qt_compat import QtWidgets as W,run_dialog,ACCEPTED
     if w.data is None:w.error('请先打开GDS/OAS');return
     if w.worker or w.preview_workers or w.preview_pending or w.cut_drag.state or getattr(w,'reconstruction_pending',False) or getattr(w,'pending_layout_ops',None):w.error('请先完成当前预演及待应用的重构修改');return
-    options=OutputOptions.from_dict(configuration(w));root=Path(options.directory or w.data.path).parent if not options.directory else Path(options.directory)
+    native=getattr(getattr(w,'native_tools',None),'available',None) is not False
+    compensation=w.output_compensation()
+    if not native and compensation:
+        w.error('带轮廓补偿的输出需要 KLayout，请在设置中配置安装位置。');return
+    options=OutputOptions.from_dict(configuration(w));root=Path(options.directory) if options.directory else Path(getattr(w,'dxf_source','') or w.data.path).parent
     dialog=W.QFileDialog(w,'输出GDS/OAS',str(root/(Path(w.data.path).stem+'_preview.oas')),'OASIS (*.oas);;GDSII (*.gds)')
     dialog.setAcceptMode(getattr(W.QFileDialog,'AcceptMode',W.QFileDialog).AcceptSave);dialog.setDefaultSuffix('oas')
     dialog.filterSelected.connect(lambda name:dialog.setDefaultSuffix('gds' if name.startswith('GDSII') else 'oas'))
@@ -123,8 +127,7 @@ def export_layout(w):
     data=w.data;cache=w.geometry_cache;frame=w.current_frame;roles=w.roles();settings=w.view_settings;p=w.params();case=w.case
     from .layer_roles import NON_PARTICIPATING
     selected=set(data.layers) if options.layer_scope=='all' else {k for k,v in w.visible_boxes.items() if v.isChecked()} if options.layer_scope=='visible' else {k for k,v in roles.items() if v not in NON_PARTICIPATING}
-    show_drc=w.show_issues.isChecked();reconstruction=w.reconstruction_toggle.isChecked();motions=w.motions()
-    compensation=w.output_compensation()
+    show_drc=native and w.show_issues.isChecked();reconstruction=native and w.reconstruction_toggle.isChecked();motions=w.motions()
     def work(progress):
         from .fast_preview import GeometryCache
         from .resources import progress_slice

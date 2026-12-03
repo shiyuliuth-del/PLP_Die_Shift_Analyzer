@@ -10,6 +10,7 @@ from .stack import MOVING,PHYSICAL
 from .preview import rigid_transform,default_motion
 from .statistics import statistical_state
 from .fast_preview import GeometryCache
+from .network_rules import InterfaceRules, maximum
 
 class UnionFind:
     def __init__(self,n):self.parent=np.arange(n)
@@ -49,15 +50,8 @@ class ContactModel:
                 ids.append(len(self.nodes));self.ids[key,index]=len(self.nodes)
                 self.nodes.append(dict(key=key,index=index,poly=poly,owner=int(self.bound.owners[key][index])))
             self.planes.setdefault(key.split('/')[0],[]).extend(ids)
-        uf=UnionFind(len(self.nodes))
-        for ids in self.planes.values():
-            geom=np.array([self.nodes[i]['poly'] for i in ids],object);tree=STRtree(geom)
-            for start in range(0,len(ids),512):
-                a,b=tree.query(geom[start:start+512],predicate='intersects')
-                for i,j in zip(a+start,b):
-                    if i<j:uf.union(ids[i],ids[j])
-        for link in connections.links:uf.union(self.ids[link['upper'],link['upper_index']],self.ids[link['lower'],link['lower_index']])
-        for i,node in enumerate(self.nodes):node['net']=uf.find(i)
+        self.network_catalogue=connections.network_catalogue
+        for node in self.nodes:node['net']=self.network_catalogue.by_ref[node['key'],node['index']]
         self.records=[]
         for node in self.nodes:
             key=node['key'];index=node['index']
@@ -93,7 +87,7 @@ class ContactModel:
         if getattr(self,'_pivot_signature',None)==signature:return
         backend=getattr(self.bound,'acceleration','auto')
         self.bound=self.cache.bind(self.case,self.motions,self.bound.keys,p);self.bound.acceleration=backend;self._pivot_signature=signature
-    def spacing(self,record,p):return p.line_space_um
+    def spacing(self,record,p):return InterfaceRules(self,p,record).space
     def moved(self,poly,owner,states):
         if owner<0:return poly
         c=self.bound.centers[owner]
@@ -118,7 +112,11 @@ class ContactModel:
         else:
             shapes=self._record_geometry;coordinates=self.bound.transform_points(self._record_coordinates,self._record_owners,states)
         vias=shapely.set_coordinates(shapes.copy(),coordinates)
-        radius=p.annulus_um+p.line_space_um
+        by_net={r['net']:InterfaceRules(self,p,r) for r in records}
+        annulus=np.asarray([by_net[r['net']].annulus for r in records])
+        spaces=np.asarray([by_net[r['net']].space for r in records])
+        radius=annulus+spaces
+        maximum_space=maximum(p,'line_space_um')
         pairs=[];overrides={};removed=set()
         for key,values in (replacements or {}).items():
             for q in values:
@@ -128,18 +126,28 @@ class ContactModel:
             if overrides:
                 ids=[j for j in ids if j not in removed]
                 tree=STRtree([overrides.get(j,self.nodes[j]['poly']) for j in ids])
-            a,b=tree.query(vias,predicate='dwithin',distance=radius+tol)
+            a,b=tree.query(vias,predicate='dwithin',distance=(annulus if selection is None else annulus[selection])+maximum_space+tol)
             if selection is not None:a=selection[a]
             pairs.extend((int(i),ids[int(j)]) for i,j in zip(a,b) if plane in self._record_planes[i] and records[i]['net']!=self.nodes[ids[j]]['net'])
+        if pairs:
+            ri,ni=np.asarray(pairs).T
+            target_geos=np.array([overrides.get(int(j),self.nodes[j]['poly']) for j in ni],object) if overrides else self.node_geometry[ni]
+            distances=shapely.distance(
+                vias[ri if selection is None else np.searchsorted(selection,ri)],target_geos)
+            pair_spaces=np.array([by_net[records[i]['net']].spacing(self.nodes[j]) for i,j in pairs])
+            pair_radii=annulus[ri]+pair_spaces
+            hits=distances<=pair_radii+tol
+            ri,ni,distances,pair_spaces,pair_radii,target_geos=(x[hits] for x in (ri,ni,distances,pair_spaces,pair_radii,target_geos))
+            pairs=list(zip(ri,ni))
         if counts_only:
             counts=np.zeros(len(states),int)
             for i,_ in pairs:counts[records[i]['owner']]+=len(records[i]['schemes'])
             return counts
-        buffer_key=(p.annulus_um,radius)
+        buffer_key=(tuple(annulus),tuple(radius))
         if getattr(self,'_buffer_key',None)!=buffer_key:
             self._buffer_key=buffer_key;self._buffer_templates=[]
-            for distance in buffer_key:
-                geometries=shapely.buffer(self._record_geometry,distance,quad_segs=24) if distance else self._record_geometry
+            for distance in (annulus,radius):
+                geometries=shapely.buffer(self._record_geometry,distance,quad_segs=24) if np.any(distance) else self._record_geometry
                 xy=shapely.get_coordinates(geometries);owners=np.repeat([r['owner'] for r in records],shapely.get_num_coordinates(geometries))
                 self._buffer_templates.append((geometries,xy,owners))
         # Buffering commutes with rigid transforms: reuse topology and round joins.
@@ -148,16 +156,19 @@ class ContactModel:
         for i,r in enumerate(records):
             regions.append(dict(key=r['key'],index=r['index'],virtual=False,schemes=(1,2,3),annulus=annuli[i],spacing=spacing[i],bounds=region_bounds[i]))
         if pairs:
-            ri,ni=np.asarray(pairs).T;others=np.array([overrides.get(int(j),self.nodes[j]['poly']) for j in ni],object) if overrides else self.node_geometry[ni]
-            distances=shapely.distance(vias[ri],others);intersections=shapely.intersection(spacing[ri],others)
+            regions_for_pairs=spacing[ri].copy()
+            different=pair_radii!=radius[ri]
+            if different.any():
+                regions_for_pairs[different]=shapely.buffer(vias[ri[different]],pair_radii[different],quad_segs=24)
+            intersections=shapely.intersection(regions_for_pairs,target_geos)
             areas=shapely.area(intersections)
-            for i,j,distance,intersection,area in zip(ri,ni,distances,intersections,areas):
+            for i,j,distance,intersection,area,needed,space in zip(ri,ni,distances,intersections,areas,pair_radii,pair_spaces):
                 record=records[i];node=self.nodes[j]
                 if area>0:
                     intrusions.append(dict(key=record['key'],index=record['index'],target_layer=node['key'],target_index=node['index'],geometry=intersection,area_um2=float(area)))
                     point=intersection.representative_point().coords[0]
                 else:point=nearest_points(vias[i],overrides.get(int(j),node['poly']))[1].coords[0]
-                issues.extend(self.issue(record,node,point,distance,radius,p.line_space_um,scheme,'已发生接触',states) for scheme in record['schemes'])
+                issues.extend(self.issue(record,node,point,distance,needed,space,scheme,'已发生接触',states) for scheme in record['schemes'])
         return dict(issues=issues,regions=regions,intrusions=intrusions,problem_percent=100 if issues else 0)
     def issue(self,record,node,point,distance,radius,space,scheme,kind,states=None):
         return dict(scheme=scheme,kind=kind,die=record['owner']+1,need=float(radius),allow=float(distance),unit='μm',
@@ -208,13 +219,14 @@ class ContactModel:
         values=parallel_map(solve,self.records,progress=lambda done,total:progress(72+round(23*done/max(1,total)),f'接触概率积分 {done}/{total}'))
         issues=[];unresolved=[];probabilities=[];locations=[];low_issues=[]
         for record,(value,items) in zip(self.records,values):
+            rules=InterfaceRules(self,p,record)
             locations.extend(items)
             for loc in items:
                 witness=loc['witness']
                 if not loc['low'] or witness is None:continue
                 node=self.nodes[witness['node']]
                 for scheme in record['schemes']:
-                    row=self.issue(record,node,witness['point'],record['poly'].distance(node['poly']),p.annulus_um+p.line_space_um,p.line_space_um,scheme,'低概率接触')
+                    row=self.issue(record,node,witness['point'],record['poly'].distance(node['poly']),rules.radius(node),rules.spacing(node),scheme,'低概率接触')
                     row.update(low_probability=True,probability_lower=loc['lower'],probability_upper=loc['upper'],threshold=loc['threshold'],
                                detail='该孔与这一处异网固定铜的接触概率上界低于或等于良率门限。坐标来自可达接触姿态。')
                     low_issues.append(row)
@@ -226,7 +238,7 @@ class ContactModel:
             witness=value['witness'];node=self.nodes[witness['node']]
             distance=record['poly'].distance(node['poly'])
             for scheme in record['schemes']:
-                row=self.issue(record,node,witness['point'],distance,p.annulus_um+p.line_space_um,p.line_space_um,scheme,'正概率接触（0级）' if p.target_nsigma==0 else '接触概率超限')
+                row=self.issue(record,node,witness['point'],distance,rules.radius(node),rules.spacing(node),scheme,'正概率接触（0级）' if p.target_nsigma==0 else '接触概率超限')
                 row.update(probability_lower=value['lower'],probability_upper=value['upper'],threshold=value['threshold'],positive_probability_proven=value.get('positive_probability_proven',False))
                 row['detail']=f"接触概率区间 [{value['lower']:.6g}, {value['upper']:.6g}]，允许上限 {value['threshold']:.6g}；接口与全部其他网络的联合事件。"
                 issues.append(row)

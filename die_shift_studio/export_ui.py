@@ -34,7 +34,11 @@ def export_dxf(window,regions=False):
         window.error('请先完成当前预演及待应用的重构修改后再输出');return
     if regions and (window.case is None or window.engine is None):
         window.error('请先设置封装、芯片及金属层用途，并完成一次重构预演');return
-    root=Path(window.dxf_directory) if getattr(window,'dxf_directory','') else Path(window.data.path).parent
+    compensation=window.output_compensation()
+    if getattr(getattr(window,'native_tools',None),'available',None) is False and (regions or compensation):
+        window.error('动静区或带轮廓补偿的输出需要 KLayout，请在设置中配置安装位置。');return
+    source=getattr(window,'dxf_source','')
+    root=Path(window.dxf_directory) if getattr(window,'dxf_directory','') else Path(source or window.data.path).parent
     if not root.is_dir():root=Path(window.data.path).parent
     dialog=W.QFileDialog(window,'动静区输出' if regions else 'DXF输出',str(root/(Path(window.data.path).stem+('_ABC' if regions else '')+'.dxf')),'DXF (*.dxf)')
     dialog.setAcceptMode(getattr(W.QFileDialog,'AcceptMode',W.QFileDialog).AcceptSave)
@@ -44,7 +48,10 @@ def export_dxf(window,regions=False):
     paths=dialog.selectedFiles() if accepted else []
     dialog.deleteLater()
     if not paths:return
-    destination=Path(paths[0]);window.dxf_directory=str(destination.parent)
+    destination=Path(paths[0])
+    if source and destination.resolve()==Path(source).resolve():
+        window.error('请选择新文件名，避免覆盖源 DXF。');return
+    window.dxf_directory=str(destination.parent)
     window.stop_animation()
     data=window.data;cache=window.geometry_cache;frame=window.current_frame
     options=window.dxf_settings
@@ -60,7 +67,6 @@ def export_dxf(window,regions=False):
     if not selected:window.error('所选导出范围没有图层');return
     process=window.params();view=window.view_settings;model=window.engine.contact if regions else None
     order=window.ordered_layers() if regions else ()
-    compensation=window.output_compensation()
     export_plans={}
     if regions and getattr(window.engine,'reconstructor',None) is not None:
         from .reconstruction_status import clone_plan_pool

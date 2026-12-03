@@ -196,6 +196,7 @@ class MainWindow(W.QMainWindow):
         self.jobs_dir.mkdir(parents=True,exist_ok=True)
         self.authorization=authorization
         self.dxf_source='';self.dxf_layer_names={};self.dxf_outlines=();self.dxf_outline_artists={}
+        self.drawing_import_options={};self._drawing_temp_dirs=[]
         self.wheel_filter=NoWheelValues(self);W.QApplication.instance().installEventFilter(self.wheel_filter)
         self.resize(1540,1000);self.setMinimumSize(1120,740);self.setStyleSheet(STYLE)
         self.remote_locked=False;self.data=None;self.result=None;self.case=None;self.worker=None;self.project_path=None
@@ -269,7 +270,8 @@ class MainWindow(W.QMainWindow):
         self.job_watcher=QtCore.QFileSystemWatcher([str(self.jobs_dir)],self);self.job_watcher.directoryChanged.connect(self.refresh_jobs)
         self.cache_status_timer=QtCore.QTimer(self);self.cache_status_timer.setInterval(500);self.cache_status_timer.timeout.connect(self.refresh_cache_status);self.cache_status_timer.start()
         QtCore.QTimer.singleShot(0,self.discover_hardware)
-        self.statusBar().showMessage('打开GDS/OAS → 指定图层 → 设置偏移/工艺 → 方案评估 → 预演与结果分析')
+        QtCore.QTimer.singleShot(0,self.native_tools.probe)
+        self.statusBar().showMessage('打开图纸 → 指定图层 → 设置偏移/工艺 → 方案评估 → 预演与结果分析')
     def _page(self,title):
         scroll=W.QScrollArea();scroll.setWidgetResizable(True);page=W.QWidget();lay=W.QVBoxLayout(page)
         lay.setContentsMargins(10,10,10,10);lay.setSpacing(10);scroll.setWidget(page);self.controls.addTab(scroll,title);return lay
@@ -288,8 +290,10 @@ class MainWindow(W.QMainWindow):
         spin.setRange(low,high)
         if decimals:spin.setDecimals(decimals)
         spin.setValue(getattr(Parameters(),key));spin.setKeyboardTracking(False)
-        spin.setToolTip(name);spin.valueChanged.connect(self.area_changed if key in ('minimum_area_um2','minimum_edge_um') else self.invalidate)
-        form.addRow(name,spin);self.fields[key]=spin
+        spin.setToolTip(name);form.addRow(name,spin);self.fields[key]=spin
+        from .network_rules import FIELDS
+        if key in FIELDS:self.network_editor.bind_field(key,spin,low)
+        else:spin.valueChanged.connect(self.area_changed if key in ('minimum_area_um2','minimum_edge_um') else self.invalidate)
 
     def collapsible(self,parent,title,registry):
         header=W.QToolButton();header.setText(title);header.setCheckable(True)
@@ -324,9 +328,9 @@ class MainWindow(W.QMainWindow):
         left=W.QWidget();left.setMinimumWidth(160);lay=W.QVBoxLayout(left);lay.setContentsMargins(0,0,0,0)
         self.controls=W.QTabWidget();lay.addWidget(self.controls,1)
         page=self._page('偏移')
-        self.gds_label=W.QLineEdit();self.gds_label.setReadOnly(True);self.gds_label.setPlaceholderText('尚未打开GDS/OAS');self.gds_label.setFixedHeight(25);page.addWidget(self.gds_label)
+        self.gds_label=W.QLineEdit();self.gds_label.setReadOnly(True);self.gds_label.setPlaceholderText('尚未打开图纸');self.gds_label.setFixedHeight(25);page.addWidget(self.gds_label)
         row=W.QHBoxLayout();row.addWidget(W.QLabel('顶层Cell'));self.top=W.QComboBox();self.top.currentTextChanged.connect(self.top_changed);row.addWidget(self.top,1);page.addLayout(row)
-        self.open_gds_button=W.QPushButton('打开GDS/OAS');self.open_gds_button.setStyleSheet('QPushButton {background:#e5f2ee;color:#245e52;border:1px solid #a5c9bd;border-radius:4px;padding:5px;} QPushButton:hover {background:#d3e9e1;}');self.open_gds_button.clicked.connect(self.open_gds);page.addWidget(self.open_gds_button)
+        self.open_gds_button=W.QPushButton('打开图纸');self.open_gds_button.setStyleSheet('QPushButton {background:#e5f2ee;color:#245e52;border:1px solid #a5c9bd;border-radius:4px;padding:5px;} QPushButton:hover {background:#d3e9e1;}');self.open_gds_button.clicked.connect(self.open_gds);page.addWidget(self.open_gds_button)
         self.layer_split=W.QSplitter(VERTICAL);self.layer_split.setChildrenCollapsible(False);page.addWidget(self.layer_split)
         self.layer_table=table(['显示','选中','层 / 类型','用途','补偿']);self.layer_table.setMinimumHeight(110);self.layer_split.addWidget(self.layer_table)
         self.compensation_boxes={}
@@ -349,6 +353,9 @@ class MainWindow(W.QMainWindow):
         self.per_die_toggle.toggled.connect(self.per_die_changed)
         page.addStretch()
         page=self._page('工艺');self.process_layout=page;self.process_sections={}
+        self.process_index=self.controls.count()-1
+        from .network_ui import NetworkEditor
+        self.network_editor=NetworkEditor(self,page)
         self._group(page,'线宽线距',['panel_layers','wafer_layers','line_width_um','line_space_um','wafer_line_width_um','wafer_line_space_um','package_clearance_um'],collapsed=True)
         self._group(page,'过孔包围量',['moving_annulus_um','annulus_um'],collapsed=True)
         self._group(page,'芯片距离',['min_die_gap_um','min_package_clearance_um'],collapsed=True)
@@ -505,6 +512,8 @@ class MainWindow(W.QMainWindow):
         def group(title):
             return self.collapsible(page,title,self.setting_sections)[2]
         general=group('通用')
+        from .native_ui import NativeTools
+        self.native_tools=NativeTools(self,general)
         authorization=group('授权管理')
         license_info=W.QPushButton('查看授权 / 导入许可证')
         license_info.setEnabled(self.authorization is not None)
@@ -713,10 +722,10 @@ class MainWindow(W.QMainWindow):
         live=W.QCheckBox('实时反馈动区变化');self.setting_fields['reconstruction_live']=live;recon.addRow(live);live.toggled.connect(self.settings_changed)
         snap_row=W.QHBoxLayout()
         distance=spin(None,'reconstruction_node_snap_um','',-1,1000,3)
-        distance.setToolTip('控制轮廓节点与拐角吸附。−1 关闭，0 随当前缩放，正值为实际距离。')
+        distance.setToolTip('到节点的触发和释放距离。−1 关闭，0 随当前缩放，正值为实际距离。')
         snap_row.addWidget(distance);snap_row.addWidget(W.QLabel('吸附强度'))
         strength=spin(None,'reconstruction_node_snap_strength','',0,1,2)
-        strength.setToolTip('0 无吸引，1 最大吸引。');snap_row.addWidget(strength)
+        strength.setToolTip('0 关闭吸附。值越大，多个节点同时在范围内时越优先保留当前节点。');snap_row.addWidget(strength)
         recon.addRow('拖动吸附 / μm',snap_row)
         waiver_row=W.QHBoxLayout()
         auto_waive=W.QCheckBox('自动忽略低概率DRC')
@@ -981,7 +990,7 @@ class MainWindow(W.QMainWindow):
         from .output_compensation import normalize
         return normalize({key:box.value() for key,box in self.compensation_boxes.items()})
     def params(self):
-        data={k:w.value() for k,w in self.fields.items()}
+        data={k:w.value() for k,w in self.fields.items()};data.update(self.network_editor.parameters())
         if self.data:data.update(self.auto_values)
         data['target_nsigma']=math.inf if self.target_sigma.currentText() in ('∞','无穷大','Infinity') else float(self.target_sigma.currentText())
         if 0<data['target_nsigma']<math.inf:self.reference_nsigma=data['target_nsigma']
@@ -1101,9 +1110,9 @@ class MainWindow(W.QMainWindow):
     def active_frame_key(self):
         cfg=self.preview_settings()
         return ((False and self.result is not None,*cfg.deformation_key()),
-                (True,cfg.drc_min_angle_deg,cfg.drc_tolerance_um),
+                (self.native_tools.available is not False,cfg.drc_min_angle_deg,cfg.drc_tolerance_um),
                 cfg.width_key() if self.width_toggle.isChecked() else (False,),
-                cfg.reconstruction_key() if self.reconstruction_toggle.isChecked() else (False,))
+                cfg.reconstruction_key() if self.reconstruction_toggle.isChecked() and self.native_tools.available is not False else (False,))
     def _cache_colors_changed(self):
         group=self.cache_group
         config=self.active_frame_key()
@@ -1187,7 +1196,7 @@ class MainWindow(W.QMainWindow):
         self.parked_groups.clear()
     def assessment_identity(self,data,roles,order,p,settings):
         from .session_cache import logical_fingerprint
-        return ('assessment-v28',logical_fingerprint((data.geometry_id,data.top_name,roles,order,asdict(p),settings.numeric_key(),settings.drc_tolerance_um,settings.drc_min_angle_deg,settings.evaluation_scope)))
+        return ('assessment-v28',logical_fingerprint((data.geometry_id,data.top_name,roles,order,self.native_tools.signature,asdict(p),settings.numeric_key(),settings.drc_tolerance_um,settings.drc_min_angle_deg,settings.evaluation_scope)))
     def preview_identity(self,data,roles,order,motions,params,result):
         from .session_cache import logical_fingerprint
         digest=None
@@ -1195,7 +1204,7 @@ class MainWindow(W.QMainWindow):
             if result is self.result and getattr(self,'_assessment_digest',None) is not None:
                 digest=self._assessment_digest
             else:digest=logical_fingerprint((result.get('parameters'),result.get('contact_analysis'),result.get('issues')))
-        return logical_fingerprint((data.geometry_id,data.top_name,roles,order,motions,asdict(params),digest))
+        return logical_fingerprint((data.geometry_id,data.top_name,roles,order,motions,self.native_tools.signature,asdict(params),digest))
     def clear_preview(self):
         if hasattr(self,'cut_drag'):self.cut_drag.cancel()
         self._width_grid_summary=None;self._problem_tag=None;self._coupled_key=None;self._coupled_data=None
@@ -1224,6 +1233,7 @@ class MainWindow(W.QMainWindow):
         else:self.request_preview()
     def invalidate(self,*_):
         if self.loading:return
+        if self.network_editor.catalogue is not None and not self.network_editor.valid():self.network_editor.populate()
         self.width_yield.refresh()
         self._width_grid_summary=None;self._problem_tag=None
         self.revision+=1;self.dirty=self.result is not None;self.refresh_extreme_colors();self.engine=None;self.connections=None;self.probability_data=None;self.footprint_data=None;self.space_data=None
@@ -1278,9 +1288,13 @@ class MainWindow(W.QMainWindow):
         project=canonical_project(self.data,self.project_settings())
         self.load_gds(self.data.path,self.data.top_name,project,self.project_path)
     def open_gds(self):
-        path,_=W.QFileDialog.getOpenFileName(self,'输入GDS/OAS','','GDS/OASIS (*.gds *.gdsii *.GDS *.oas *.oasis *.OAS)')
-        if path:self.load_gds(path)
-    def load_gds(self,path,top=None,project=None,project_path=None):
+        path,_=W.QFileDialog.getOpenFileName(self,'打开图纸','','图纸 (*.gds *.gdsii *.GDS *.oas *.oasis *.OAS *.dxf *.DXF);;GDS/OASIS (*.gds *.gdsii *.GDS *.oas *.oasis *.OAS);;DXF (*.dxf *.DXF)')
+        if not path:return
+        if Path(path).suffix.lower()=='.dxf':
+            from .drawing_input import open_dxf
+            open_dxf(self,path)
+        else:self.load_gds(path)
+    def load_gds(self,path,top=None,project=None,project_path=None,*,source_metadata=None,layer_role_hints=None):
         from .resources import progress_slice,cancel_check
         self.exit_region_mode();current_area=self.fields['minimum_area_um2'].value();current_edge=self.fields['minimum_edge_um'].value()
         ui_scale=self.view_settings.ui_scale_percent
@@ -1288,6 +1302,8 @@ class MainWindow(W.QMainWindow):
             data=read_gds(path,top,progress_slice(progress,0,.7))
             if isinstance(data,dict):return data
             settings=project if project and (not project.get('sha256') or project['sha256']==data.sha256) else {'schema_version':5,'parameters':{'minimum_area_um2':current_area,'minimum_edge_um':current_edge},'settings':{'reconstruction_auto':False,'ui_scale_percent':ui_scale}}
+            if source_metadata:settings=dict(settings,**source_metadata)
+            if layer_role_hints:settings=dict(settings,roles=dict(data.auto_roles,**{k:v for k,v in layer_role_hints.items() if k in data.layers}))
             from .gds_merge import restore_project_geometry
             data,settings=restore_project_geometry(data,settings);data.restored_project=settings
             roles=settings.get('roles',data.auto_roles)
@@ -1315,7 +1331,7 @@ class MainWindow(W.QMainWindow):
                 if self.remote_locked or getattr(self,'requested_measured',False):
                     self.error('工程须明确指定top_cell；当前有多个顶层：'+', '.join(data['top_names'][:20]));return
                 name,ok=W.QInputDialog.getItem(self,'选择顶层Cell','待评估顶层：',data['top_names'],0,False)
-                if ok:QtCore.QTimer.singleShot(10,lambda:self.load_gds(path,name,project,project_path))
+                if ok:QtCore.QTimer.singleShot(10,lambda:self.load_gds(path,name,project,project_path,source_metadata=source_metadata,layer_role_hints=layer_role_hints))
                 return
             if settings and settings.get('sha256') and settings['sha256']!=data.sha256:
                 self.error('GDS已改变，请重新设置图层。');settings=None
@@ -1363,6 +1379,7 @@ class MainWindow(W.QMainWindow):
             restore_controls(self,project.get('layout_output'))
             self.data=data
             self.dxf_source=project.get('dxf_source','')
+            self.drawing_import_options=project.get('drawing_import_options',{})
             self.dxf_layer_names=project.get('dxf_layer_names',{})
             self.dxf_outlines=project.get('dxf_outlines',())
             location=self.dxf_source or str(Path(data.path).resolve())
@@ -1420,6 +1437,7 @@ class MainWindow(W.QMainWindow):
             finally:
                 self.layer_table.setUpdatesEnabled(True)
             for key,w in self.fields.items():w.setValue(getattr(pars,key))
+            self.network_editor.restore(pars,project.get('network_names',{}))
             self.reference_nsigma=pars.reference_nsigma;self.per_die_pivots=[list(v) for v in pars.die_pivots];self.pivot_editor.setValue([pars.rotation_center,pars.rotation_x_um,pars.rotation_y_um])
             self.target_sigma.setCurrentText('∞' if math.isinf(pars.target_nsigma) else f'{pars.target_nsigma:g}')
             self.fixed_assignment=pars.fixed_via_assignment
@@ -1440,7 +1458,7 @@ class MainWindow(W.QMainWindow):
         self._restoring_project=True
         self.drop_result(redraw=False);self.invalidate()
         from .project_results import restore
-        try:restored=restore(self,project,project_path,preloaded=getattr(data,'preloaded_results',None))
+        try:restored=self.native_tools.available is not False and restore(self,project,project_path,preloaded=getattr(data,'preloaded_results',None))
         finally:
             self._restoring_project=False
             if hasattr(data,'preloaded_results'):data.preloaded_results=None
@@ -1507,7 +1525,9 @@ class MainWindow(W.QMainWindow):
         if self.loading:return
         self.plot_layout(preserve=True)
     def top_changed(self,name):
-        if not self.loading and self.data and name!=self.data.top_name:self.load_gds(self.data.path,name)
+        if not self.loading and self.data and name!=self.data.top_name:
+            metadata=dict(dxf_source=self.dxf_source,dxf_layer_names=self.dxf_layer_names,drawing_import_options=self.drawing_import_options) if self.drawing_import_options else None
+            self.load_gds(self.data.path,name,source_metadata=metadata)
     def validate_geometry(self):
         if not self.data:self.error('请先打开GDS');return
         try:
@@ -1688,6 +1708,7 @@ class MainWindow(W.QMainWindow):
         if self.width_toggle.isChecked():self.request_preview()
         else:self.plot_layout(preserve=True)
     def region_mode(self,mode,on):
+        if on and self.native_tools.available is False:return
         if self.loading:return
         if on:
             self.mouse_die.exit();self.navigation.cancel_zoom()
@@ -1814,6 +1835,7 @@ class MainWindow(W.QMainWindow):
         self._staged_deletions=tuple(target_deletions) if (target!=actual or self.pending_layout_ops) else None
 
     def compute_reconstruction(self):
+        if self.native_tools.available is False:return
         if self.remote_locked or self.data is None:return
         if self.worker is not None:
             self.statusBar().showMessage('上一项操作尚未完成，请稍候。');return
@@ -2217,7 +2239,8 @@ class MainWindow(W.QMainWindow):
                 if item:
                     background=QtGui.QColor(sty['color']).lighter(125);item.setForeground(QtGui.QColor('#ffffff' if background.lightnessF()<.55 else '#33465a'));item.setBackground(background);item.setToolTip(self.dxf_layer_names.get(key,sty['label']))
                 self.role_boxes[key].setToolTip(roles[key])
-        if hasattr(self,'selection'):self.selection.draw(redraw=False)
+        if hasattr(self,'selection'):
+            self.network_editor.draw();self.selection.draw(redraw=False)
         if hasattr(self,'mouse_die'):self.mouse_die.update_text()
         from .matplotlib_diagnostic import draw as draw_diagnostic
         draw_diagnostic(self)
@@ -2510,9 +2533,10 @@ class MainWindow(W.QMainWindow):
         state=np.zeros_like(origin) if state is None else np.array(state,float,copy=True)
         state[state==0]=0.
         signature=self.preview_identity(self.data,roles,self.ordered_layers(),self.motions(),p,self.result)
-        deform=False;drc=True
+        deform=False;drc=self.native_tools.available is not False
+        reconstruct=drc and self.reconstruction_toggle.isChecked()
         width=settings.width_key() if self.width_toggle.isChecked() else (False,)
-        recon=settings.reconstruction_key() if self.reconstruction_toggle.isChecked() else (False,)
+        recon=settings.reconstruction_key() if reconstruct else (False,)
         expected=self.active_frame_key()
         if show_frame:
             store=self.cache_group.frame_stores.get(signature)
@@ -2528,7 +2552,7 @@ class MainWindow(W.QMainWindow):
         actual=next((e for e in matches if not getattr(e,'busy',False) and e.cache_key()==expected),next(iter(matches),None))
         if cached is not None and actual is not None and not getattr(actual,'busy',False) and ready and global_ready:
             actual.configure_deformation(deform,settings);actual.configure_drc(drc,settings)
-            actual.configure_width(self.width_toggle.isChecked(),settings);actual.configure_reconstruction(self.reconstruction_toggle.isChecked(),settings)
+            actual.configure_width(self.width_toggle.isChecked(),settings);actual.configure_reconstruction(reconstruct,settings)
             self.engine=actual
             animate=settings.animation_enabled and not direct and not np.array_equal(origin,state)
             prepared=animate and (np.any(state) or animate_back)
@@ -2553,7 +2577,7 @@ class MainWindow(W.QMainWindow):
                 self.finish_reconstruction_edit(settings.reconstruction_key(),cached)
                 return
         self.preview_pending=(self.revision,settings,ticket,state.copy(),self.motions(),roles,p,self.result,case,self.geometry_cache,self.connections,self.ordered_layers(),show_frame,self.probability_toggle.isChecked(),self.space_toggle.isChecked())
-        self.preview_pending+=(False,True,direct,settle,origin,self.width_toggle.isChecked(),self.reconstruction_toggle.isChecked(),self.footprint_toggle.isChecked())
+        self.preview_pending+=(False,drc,direct,settle,origin,self.width_toggle.isChecked(),reconstruct,self.footprint_toggle.isChecked())
         self.statusBar().showMessage('正在后台生成预演…保留已显示状态。');self.launch_preview()
     def launch_preview(self):
         if self._closing or self.motion_worker is not None or self.preview_pending is None:return
@@ -2737,7 +2761,8 @@ class MainWindow(W.QMainWindow):
         self._evaluation_requested=True
         if not automatic:self.reset_session_cache();self.drop_result()
         rev=self.revision;data=self.data;cache=self.geometry_cache;motions=self.motions();settings=self.view_settings;values=self.session_values
-        group=self.cache_group;prepare_width=self.width_toggle.isChecked()
+        group=self.cache_group;prepare_width=self.width_toggle.isChecked();native=self.native_tools.available is not False
+        native_signature=self.native_tools.signature
         known_connections=self.connections if self.case is not None else None
         def work(progress):
             progress(1,'构建图层连接与几何索引');actual_cache=cache or GeometryCache(data);connections=known_connections or Connections(data,roles,order,actual_cache.geometries);case=build_case(data,roles,connections=connections)
@@ -2748,12 +2773,12 @@ class MainWindow(W.QMainWindow):
                 nonlocal model
                 model=ContactModel(data,case,roles,connections,actual_cache,motions,p)
                 return evaluate(data,roles,p,progress=progress,layer_order=order,connections=connections,motions=motions,include_analysis=False,
-                                settings=settings,safe_range_cache=values,contact_model=model,validate_extremes=True,extreme_scope=settings.evaluation_scope)
+                                settings=settings,safe_range_cache=values,contact_model=model,validate_extremes=native,extreme_scope=settings.evaluation_scope)
             r=dict(values.get_or_compute(key,assess),motions=motions,view_settings=asdict(settings))
             catalog=ExtremeCatalog(case,p)
             from .session_cache import logical_fingerprint
             digest=logical_fingerprint((r.get('parameters'),r.get('contact_analysis'),r.get('issues')))
-            signature=logical_fingerprint((data.geometry_id,data.top_name,roles,order,motions,asdict(p),digest))
+            signature=logical_fingerprint((data.geometry_id,data.top_name,roles,order,motions,native_signature,asdict(p),digest))
             engine=PreviewEngine(actual_cache,case,roles,motions,p,r,connections,group,signature,model)
             engine.signature=signature
             summary=None
@@ -2786,6 +2811,7 @@ class MainWindow(W.QMainWindow):
         self.result=r;self.dirty=False;self.evaluation_motions=r.get('motions',self.motions());self.manual_states=None
         self.width_yield.render()
         if self.case is None:self.case=build_case(self.data,self.roles(),layer_order=self.ordered_layers())
+        self.network_editor.install(self.case['connections'])
         self.extremes=catalog if catalog is not None else ExtremeCatalog(self.case,self.params())
         self.focus_extremes=RepresentativeExtremes.from_result(self.case,self.params(),r,self.extremes)
         self.risk_extremes=RepresentativeExtremes(self.case,self.params(),self.extremes,risk_indices=r.get('risk_indices',()))
@@ -2844,7 +2870,7 @@ class MainWindow(W.QMainWindow):
             (width and self.reconstruction_toggle.isChecked())) and (width or self.problem_filter.currentIndex()!=0)
 
     def schedule_coupled_filter(self):
-        if self.loading or self._closing:return
+        if self.loading or self._closing or self.native_tools.available is False:return
         if self.reconstruction_toggle.isChecked():
             if self.filter_job:self.filter_job.cancelled.set()
             self.reconstruction_yield.refresh()
@@ -3264,7 +3290,7 @@ class MainWindow(W.QMainWindow):
         try:
             self.data=self.case=self.project_path=self.geometry_cache=self.connections=None
             self.view_settings=defaults;self.layer_styles={};self.auto_values={};self.stage_hints={}
-            self.dxf_source='';self.dxf_layer_names={};self.dxf_outlines=()
+            self.dxf_source='';self.dxf_layer_names={};self.dxf_outlines=();self.drawing_import_options={}
             self.ignored_drc={};self._waiver_cache=None;self.ignored_width_lines=frozenset();self.apd_options={};self.dxf_directory=''
             self.pending_deleted_shapes={};self.pending_restored_shapes={};self.pending_node_shapes={};self.pending_layout_ops=[]
             self._staged_deletions=self._staged_restored_edits=self._staged_node_edits=None
@@ -3276,6 +3302,7 @@ class MainWindow(W.QMainWindow):
             self.gds_label.clear();self.gds_label.setToolTip('');self.top.clear()
             parameters=Parameters()
             for key,field in self.fields.items():field.setValue(getattr(parameters,key))
+            self.network_editor.restore(parameters,{})
             self.reference_nsigma=parameters.reference_nsigma
             self.target_sigma.setCurrentText(f'{parameters.target_nsigma:g}')
             self.fixed_assignment=parameters.fixed_via_assignment
@@ -3331,8 +3358,9 @@ class MainWindow(W.QMainWindow):
         solver=None if getattr(self.engine,'busy',False) else getattr(self.engine,'reconstructor',None)
         settings=retire_pad_intervals(self.view_settings,solver)
         return dict(schema_version=5,app_version=__version__,rulers=self.rulers.rows,sha256=self.data.sha256,top_cell=self.data.top_name,
-                    dxf_source=self.dxf_source,dxf_layer_names=self.dxf_layer_names,dxf_outlines=list(self.dxf_outlines),
+                    dxf_source=self.dxf_source,dxf_layer_names=self.dxf_layer_names,dxf_outlines=list(self.dxf_outlines),drawing_import_options=self.drawing_import_options,
                     roles=self.roles(),parameters=asdict(self.params()),settings=asdict(settings),node_edits=list(self.data.node_edits),
+                    network_names=self.network_editor.names,
                     deleted_shapes=list(self._effective_deleted_shapes()),
                     geometry_indexing=getattr(self.data,'geometry_indexing','legacy'),legacy_node_edits=list(getattr(self.data,'legacy_node_edits',[])),
                     layout_output=__import__('die_shift_studio.layout_export',fromlist=['configuration']).configuration(self),
@@ -3710,6 +3738,9 @@ class MainWindow(W.QMainWindow):
         paths=self.job_watcher.directories()+self.job_watcher.files()
         if paths:self.job_watcher.removePaths(paths)
         self.cache_registry.close();self.cleanup_retired_sessions()
+        from shutil import rmtree
+        for folder in self._drawing_temp_dirs:rmtree(folder,ignore_errors=True)
+        self._drawing_temp_dirs.clear()
         self.runtime_capture.close();event.accept()
 
 
@@ -3730,6 +3761,11 @@ def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None):
         window.error=startup_error
         def activate():
             if window._closing:return
+            if window.native_tools.available is False:
+                window.error=MainWindow.error.__get__(window,MainWindow)
+                window.requested_measured=False;window.native_tools.sync()
+                window.statusBar().showMessage('实测输出需要 KLayout，请先配置安装位置。')
+                return
             if window.worker is None and not window.preview_workers and not window._tasks:
                 window.measured_output.toggle.setChecked(True)
                 if window.measured_output.active():window.error=MainWindow.error.__get__(window,MainWindow)

@@ -17,7 +17,7 @@ from die_shift_studio.settings import ViewSettings
 
 
 class V13Tests(unittest.TestCase):
-    def test_windows_missing_klayout_actionable_before_worker(self):
+    def test_missing_klayout_does_not_prevent_startup(self):
         from die_shift_studio.dependencies import verify
         original=importlib.import_module
         def missing(name):
@@ -26,7 +26,8 @@ class V13Tests(unittest.TestCase):
         from die_shift_studio import native_backend
         native_backend.close()
         with patch('importlib.import_module',side_effect=missing),patch.object(native_backend,'executable_candidates',return_value=[]):
-            with self.assertRaisesRegex(RuntimeError,'DIE_SHIFT_KLAYOUT') as error:verify()
+            self.assertEqual(verify()['required_modules'],'ready')
+            with self.assertRaisesRegex(RuntimeError,'KLayout 安装位置') as error:native_backend.backend()
         self.assertNotIn('pip install',str(error.exception))
         verify()
 

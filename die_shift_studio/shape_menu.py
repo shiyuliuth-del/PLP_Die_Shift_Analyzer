@@ -143,6 +143,7 @@ def show_shape_menu(window,event,point):
     else:
         summary=f'已选 {len(refs)} 个图形 · {len({k for k,_ in refs})} 层'
         menu.addAction(summary).setEnabled(False)
+    if hasattr(window,'network_editor'):window.network_editor.add_actions(menu,refs)
     if window.width_toggle.isChecked():
         ignored=window.ignored_width_lines;selected=set(refs)
         add=(issue_refs(window)&selected)-ignored;remove=ignored&selected
