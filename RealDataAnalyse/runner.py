@@ -43,7 +43,7 @@ class Runner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0,
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
-                 create_cells=True, compress_output=None):
+                 create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None):
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
         if self.output.suffix.lower() != '.oas' or self.output.is_symlink():
@@ -80,7 +80,8 @@ class Runner:
         self.on_launch = on_launch
         self.stop = stop if stop is not None else threading.Event()
         self.progress = progress
-        self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace)
+        self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
+                                                backend=backend, app_dir=app_dir)
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -108,7 +109,7 @@ class Runner:
         except (OSError, EOFError, TimeoutError, json.JSONDecodeError):
             if t.alive():
                 raise TimeoutError('服务仍存活但暂未响应，等待原实例恢复')
-            self.note('服务已退出，尝试启动同目录 Die Shift Analyze', 'WARNING')
+            self.note(f'服务已退出，尝试启动 {getattr(t, "backend", "DieShiftAnalyze")}', 'WARNING')
             if isinstance(t, Transport):
                 t.endpoint.parent.mkdir(parents=True, exist_ok=True)
                 with Lease(str(t.endpoint) + '.startup'):

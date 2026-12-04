@@ -60,7 +60,7 @@ def load_folder(folder):
         for path in sorted(root.glob('*.json')):
             try:
                 data = json.loads(path.read_text(encoding='utf8'))
-                if isinstance(data, dict) and 'gds_path' in data and 'parameters' in data:
+                if isinstance(data, dict) and 'gds_path' in data and ('parameters' in data or path.name.lower().endswith('.dwarp.json')):
                     candidates.append(path)
             except (OSError, ValueError):
                 continue

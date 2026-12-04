@@ -1,5 +1,10 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V102 RealDataAnalyse 计算后端选择与手动目录配置
+
+- `RealDataAnalyse/transport.py` 新增 `BACKENDS = ('DieShiftAnalyze', 'DieWarpStudio')`、`resolve_app(backend, app_dir)` 与 `default_endpoint(backend)`，按规范自动查找同目录或兄弟目录程序，支持手动目录覆盖及隔离 `PYTHONPATH`；`instances.py`、`runner.py`、`plans.py`、`projects.py` 贯通后端参数与 `.dwarp.json` / `.dshift.json` 工程发现。
+- `RealDataAnalyse/gui.py` 在「连接与工程」新增「计算后端」下拉菜单、自动/手动路径状态显示与「选择程序目录」按钮，后端与各后端自定义目录保存至 `QSettings`，切换后端时自动切换默认 IPC 入口路径。
+
 ## V101 修复旧工程/跨拐角开关报错与阶段 4/4 暖进程复用
 
 - `RoutePlan.choose` 回退 `tight=True` 时记录 `self.tight_auto=True`，`RoutePlan.partition` 在 `tight is None` 时遵循 `cut_mode=='manual' or tight_auto`；`reconstruction.build_source` 过滤 `part is None` 并在全部候选无效时安全回退，`reconstruction_events.build_uncached` 防御性读取 `f['replacements'].get(ref[0])`。

@@ -134,3 +134,7 @@ KLayout 原生 DRC 合并同几何线宽/线距并扩大编码与 Region 缓存�
 ## V101 旧工程/跨拐角开关稳定性与阶段 4/4 进程复用提速
 
 修复 `RoutePlan.choose` 在大孔盘短走线回退 `tight=True` 时与自动模式 `partition()` 失配导致的 `'NoneType' object is not subscriptable` 回撤报错（`RoutePlan.tight_auto` + `build_source` / `reconstruction_events` 空值保护）；阶段 4/4 连续良率复用阶段 3 暖进程池并直接复用已有 `Reconstructor` 实例，消除跨阶段冷启停顿并实时汇报逐姿态进度。见 [V101 使用说明](docs/V101_使用说明.md)。
+
+## V102 RealDataAnalyse 计算后端选择（DieShiftAnalyze / DieWarpStudio）
+
+RealDataAnalyse 遵循 Protocol 1 对接规范，在「连接与工程」新增「计算后端」下拉菜单（默认 `DieShiftAnalyze`，可选 `DieWarpStudio`）及「选择程序目录」按钮（路径与所选后端持久化至配置）；自动查找同目录或兄弟目录 `DieWarpStudio/DieWarpStudio.exe` / `main.py`，按所选后端隔离默认与专用 IPC 入口，并以统一命令行启动。见 [V102 使用说明](docs/V102_使用说明.md)。

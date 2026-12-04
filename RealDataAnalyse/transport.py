@@ -13,20 +13,67 @@ from die_shift_studio.local_ipc import call
 from die_shift_studio.jobs import measured_workspace
 
 
+BACKEND_DIE_SHIFT = 'DieShiftAnalyze'
+BACKEND_DIE_WARP = 'DieWarpStudio'
+BACKENDS = (BACKEND_DIE_SHIFT, BACKEND_DIE_WARP)
+
+
+def normalize_backend(backend=None):
+    return BACKEND_DIE_WARP if backend == BACKEND_DIE_WARP else BACKEND_DIE_SHIFT
+
+
 def installation():
     return Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parents[1]
 
 
-def sibling_app():
+def _backend_candidates(backend, frozen):
+    if backend == BACKEND_DIE_WARP:
+        return ('DieWarpStudio.exe', 'main.py') if frozen else ('main.py', 'DieWarpStudio.exe')
+    return ('Die_Shift_Analyze.exe',) if frozen else ('main.py', 'Die_Shift_Analyze.exe')
+
+
+def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
+    backend = normalize_backend(backend)
+    frozen = bool(getattr(sys, 'frozen', False))
+    names = _backend_candidates(backend, frozen)
+    if app_dir:
+        base = Path(app_dir).expanduser().resolve()
+        roots = (base, base / 'DieWarpStudio') if backend == BACKEND_DIE_WARP else (base,)
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for name in names:
+                app = root / name
+                if app.is_file():
+                    return app
+        raise FileNotFoundError(f'在所选目录中未找到 {backend} 程序（需要 {" / ".join(names)}）：{base}')
     root = installation()
-    app = root / ('Die_Shift_Analyze.exe' if getattr(sys, 'frozen', False) else 'main.py')
+    if backend == BACKEND_DIE_WARP:
+        roots = (root, root / 'DieWarpStudio', root.parent / 'DieWarpStudio')
+        for folder in roots:
+            if not folder.is_dir():
+                continue
+            for name in names:
+                # Avoid picking DieShiftAnalyze's own main.py when root == installation()
+                if folder == root and name == 'main.py':
+                    continue
+                app = folder / name
+                if app.is_file():
+                    return app
+        raise FileNotFoundError('未找到 DieWarpStudio 程序；请点击「选择程序目录」手动指定 DieWarpStudio 所在目录')
+    app = root / ('Die_Shift_Analyze.exe' if frozen else 'main.py')
     if not app.is_file():
-        raise FileNotFoundError(f'未找到同目录程序 {app}；不会搜索其他系统目录')
+        raise FileNotFoundError(f'未找到同目录程序 {app}；请点击「选择程序目录」手动指定 {backend} 所在目录')
     return app
 
 
-def default_endpoint():
-    return Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state')) / 'DieShiftAnalyze' / 'ipc' / 'endpoint.json'
+def sibling_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
+    return resolve_app(backend, app_dir)
+
+
+def default_endpoint(backend=BACKEND_DIE_SHIFT):
+    name = normalize_backend(backend)
+    return Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state')) / name / 'ipc' / 'endpoint.json'
 
 
 class RemoteError(RuntimeError):
@@ -37,7 +84,8 @@ class RemoteError(RuntimeError):
 
 
 class Transport:
-    def __init__(self, endpoint, timeout=15, capacity=128, trace=None, expected_instance=None):
+    def __init__(self, endpoint, timeout=15, capacity=128, trace=None, expected_instance=None,
+                 backend=BACKEND_DIE_SHIFT, app_dir=None):
         self.trace = trace
         self.expected_instance = expected_instance
         self.endpoint = Path(endpoint).resolve()
@@ -46,6 +94,8 @@ class Transport:
         self.process = None
         self.starting = None
         self.descriptor = None
+        self.backend = normalize_backend(backend)
+        self.app_dir = str(Path(app_dir).expanduser().resolve()) if app_dir else ''
 
     def rpc(self, command, args=None, request_id=None):
         # Client() authentication itself has no timeout. Bound it too; stuck
@@ -105,9 +155,9 @@ class Transport:
         raise AssertionError('unreachable')
 
     def find_starting(self, project):
-        """Inspect only argv for this exact sibling program/endpoint, not disk paths."""
+        """Inspect only argv for this exact target backend program/endpoint, not disk paths."""
         import psutil
-        app = sibling_app()
+        app = sibling_app(self.backend, self.app_dir or None)
         for process in psutil.process_iter(['pid','cmdline','create_time']):
             args = process.info['cmdline'] or []
             try:
@@ -168,23 +218,24 @@ class Transport:
 
     def launch(self, project):
         if self.alive():
-            raise RuntimeError('Die Shift Analyze进程仍在；等待安全恢复，不重复启动或强杀')
+            raise RuntimeError(f'{self.backend} 进程仍在；等待安全恢复，不重复启动或强杀')
         self.expected_instance = None
         self.starting = None
-        app = sibling_app()
+        app = sibling_app(self.backend, self.app_dir or None)
         project = Path(project).resolve()
         if not project.is_file():
             raise FileNotFoundError('重启需要已保存的工程文件')
         self.endpoint.parent.mkdir(parents=True, exist_ok=True)
         command = [str(app)] if app.suffix.lower() == '.exe' else [sys.executable, str(app)]
-        command += ['--project', str(project), '--measured-output', '--ipc-endpoint', str(self.endpoint)]
+        command += ['--measured-output', '--ipc-endpoint', str(self.endpoint), '--project', str(project)]
         logs = measured_workspace(project) / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'} if self.backend != BACKEND_DIE_SHIFT else None
         with (logs / 'RealDataAnalyse-child.log').open('ab') as stream:
-            self.process = subprocess.Popen(command, cwd=app.parent, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+            self.process = subprocess.Popen(command, cwd=app.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         if self.trace:
-            self.trace.record('lifecycle', self.endpoint, dict(action='launch', pid=self.process.pid, project=str(project), program=str(app)))
+            self.trace.record('lifecycle', self.endpoint, dict(action='launch', pid=self.process.pid, project=str(project), program=str(app), backend=self.backend))
         return self.process.pid
 
     def wait_ready(self, stop, timeout=0, progress=None):

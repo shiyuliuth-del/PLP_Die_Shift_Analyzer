@@ -6,12 +6,12 @@ from pathlib import Path
 import time
 
 from .storage import Lease
-from .transport import Transport, default_endpoint
+from .transport import BACKEND_DIE_SHIFT, Transport, default_endpoint, normalize_backend
 
 
-def project_endpoint(project):
+def project_endpoint(project, backend=BACKEND_DIE_SHIFT):
     key = hashlib.sha256(os.path.normcase(str(Path(project).resolve())).encode()).hexdigest()[:24]
-    return default_endpoint().parent / ('endpoint-project-' + key + '.json')
+    return default_endpoint(backend).parent / ('endpoint-project-' + key + '.json')
 
 
 def project_matches(info, project):
@@ -57,15 +57,18 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
     raise TimeoutError('等待工程准备超时')
 
 
-def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=False, on_launch=None):
+def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=False, on_launch=None,
+            backend=BACKEND_DIE_SHIFT, app_dir=None):
+    backend = normalize_backend(backend)
     project = Path(project).resolve()
     if not project.is_file():
         raise FileNotFoundError('工程文件不存在')
     preferred = Path(preferred).resolve()
-    dedicated = project_endpoint(project)
-    candidates = [preferred] if exact else [preferred, dedicated, default_endpoint()]
+    base_default = default_endpoint(backend)
+    dedicated = project_endpoint(project, backend)
+    candidates = [preferred] if exact else [preferred, dedicated, base_default]
     if not exact:
-        folder = default_endpoint().parent
+        folder = base_default.parent
         others = list(folder.glob('endpoint*.json')) if folder.is_dir() else []
         if len(others) > 256:
             raise ValueError('IPC入口过多，请明确选择目标实例入口')
@@ -76,7 +79,7 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             raise InterruptedError('已停止查找实例')
         if not endpoint.is_file():
             continue
-        transport = Transport(endpoint, timeout=2, trace=trace)
+        transport = Transport(endpoint, timeout=2, trace=trace, backend=backend, app_dir=app_dir)
         if not transport.alive():
             continue
         try:
@@ -97,12 +100,12 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
         transport, info = chosen
         transport.timeout = 15
         return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
-    custom_new = preferred != default_endpoint() and preferred.parent != default_endpoint().parent and not preferred.exists()
+    custom_new = preferred != base_default and preferred.parent != base_default.parent and not preferred.exists()
     endpoint = preferred if exact or custom_new else dedicated
     endpoint.parent.mkdir(parents=True, exist_ok=True)
     # A lifetime file lock covers the descriptor's startup gap across clients.
     with Lease(str(endpoint) + '.startup'):
-        transport = Transport(endpoint, trace=trace)
+        transport = Transport(endpoint, trace=trace, backend=backend, app_dir=app_dir)
         if transport.alive():
             info = transport.request('info', stop=stop)['result']
             if not project_matches(info, project):

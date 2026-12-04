@@ -328,7 +328,9 @@ class PlanRunner:
             project = materialize(row, self.stop)
             configure_logging(workspace)
             if self.trace: self.trace.set_root(workspace)
-            endpoint = default_endpoint().parent/('endpoint-plan-'+plan_id+'.json')
+            backend = controls.get('backend', 'DieShiftAnalyze')
+            backend_dir = controls.get('backend_dir') or None
+            endpoint = default_endpoint(backend).parent/('endpoint-plan-'+plan_id+'.json')
             def launched_callback(value):
                 nonlocal transport, owned_pid, owned_birth, owned
                 import psutil
@@ -339,7 +341,8 @@ class PlanRunner:
             def connect_plan():
                 nonlocal transport, owned
                 transport, info, launched = connect(project, endpoint, self.stop, lambda message: report(message,15,10),
-                                                     controls['timeout'], self.trace, exact=True, on_launch=launched_callback)
+                                                     controls['timeout'], self.trace, exact=True, on_launch=launched_callback,
+                                                     backend=backend, app_dir=backend_dir)
                 if launched or transport.owns_descriptor(owned_pid, owned_birth):
                     owned = info['instance_id']; self.plans.update(plan_id, owned_instance=owned)
                 return info
@@ -367,7 +370,8 @@ class PlanRunner:
                    controls['timeout'], self.stop, report, transport=transport, trace=self.trace,
                    bypass_limits=limits, skip_drc_limits=skip_drc_limits, on_launch=launched_callback,
                    create_cells=controls.get('create_cells',True),compress_output=controls.get('compress_output'),
-                   template=snapshot.get('template'), expected_template_sha256=expected.get(snapshot.get('template'))).run()
+                   template=snapshot.get('template'), expected_template_sha256=expected.get(snapshot.get('template')),
+                   backend=backend, app_dir=backend_dir).run()
         finally:
             if transport is not None and (owned or owned_pid):
                 end = time.monotonic()+120
