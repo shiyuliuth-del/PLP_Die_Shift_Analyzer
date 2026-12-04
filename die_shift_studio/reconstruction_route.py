@@ -613,8 +613,62 @@ class RoutePlan:
         value=(max(widths)-min(widths))/max(min(widths),self.tolerance)
         self.cache[key]=value;return value
 
-    def choose(self,max_travel):
-        """Longest straight candidate; motion envelope determines its margin.
+    def node_stations(self,angle=0.,*,min_turn_deg=5.):
+        """Sorted route stations of non-collinear source polygon vertices and centerline corners."""
+        key=('node-stations',round(float(angle),6),round(float(min_turn_deg),2))
+        cached=self.cache.get(key)
+        if cached is not None:return cached
+        stations=[float(c[0]) for c in self.corners]
+        lo,hi=self.via_limits()
+        eps=max(self.tolerance*8,1e-3)
+        vias=self.via_geometry() if hasattr(self,'via_geometry') else ()
+        landing=shapely.union_all([*vias,self.land,*(g for g in self.anchors if any(g.intersects(v) for v in vias))]) if vias else self.land
+        rings=[]
+        for part in parts(self.source):
+            rings.append(np.asarray(part.exterior.coords)[:-1])
+            for hole in part.interiors:rings.append(np.asarray(hole.coords)[:-1])
+        corner_vertices=[]
+        cos_limit=math.cos(math.radians(min_turn_deg))
+        for ring in rings:
+            if len(ring)<3:continue
+            prev_v=ring-np.roll(ring,1,axis=0)
+            next_v=np.roll(ring,-1,axis=0)-ring
+            n1=np.linalg.norm(prev_v,axis=1);n2=np.linalg.norm(next_v,axis=1)
+            valid=(n1>self.tolerance)&(n2>self.tolerance)
+            if not np.any(valid):continue
+            cos_a=np.sum(prev_v[valid]*next_v[valid],axis=1)/(n1[valid]*n2[valid])
+            # Keep genuine turning vertices, ignore collinear/arc-tessellation points.
+            turning=np.clip(cos_a,-1.,1.)<cos_limit
+            if np.any(turning):corner_vertices.append(ring[valid][turning])
+        if corner_vertices:
+            verts=np.vstack(corner_vertices)
+            if landing is not None and not landing.is_empty:
+                verts=verts[~shapely.intersects_xy(landing,verts[:,0],verts[:,1])]
+            if len(verts):
+                proj=self.stations(verts)
+                in_range=(proj>lo+eps)&(proj<hi-eps)
+                for s,v in zip(proj[in_range],verts[in_range]):
+                    cut=self.section(float(s),angle)
+                    if cut is None:continue
+                    ends=np.asarray(cut.coords)[[0,-1]]
+                    if min(np.linalg.norm(ends-v,axis=1))<=max(self.tolerance*8,0.05):
+                        stations.append(float(s))
+        stations.sort()
+        dedup=[]
+        for s in stations:
+            if not dedup or s-dedup[-1]>eps:dedup.append(s)
+        out=np.asarray(dedup,float)
+        self.cache[key]=out
+        return out
+
+    def interior_corner_count(self,a,b,*,min_turn_deg=15.):
+        nodes=self.node_stations(min_turn_deg=min_turn_deg)
+        if not len(nodes):return 0
+        eps=max(self.tolerance*16,1e-2)
+        return int(np.count_nonzero((nodes>a+eps)&(nodes<b-eps)))
+
+    def choose(self,max_travel,*,cross_corner=True):
+        """Longest straight candidate; strongly prefers corner-free straight edges.
 
         This is a bounded engineering search, not a global routing optimum.
         The same full-input displacement bound is used in every pose.
@@ -626,28 +680,35 @@ class RoutePlan:
             self.land=preferred
             marks=terminal_marks(self.route,preferred);self.land_end=float(marks.max()) if len(marks) else original_end
             self.preferred_land=None;self.cache.clear()
-            try:chosen=self.choose(max_travel)
+            try:chosen=self.choose(max_travel,cross_corner=cross_corner)
             finally:
                 self.land=original_land;self.land_end=original_end;self.cache.clear();self.preferred_land=preferred
             if chosen is not None:return chosen
         eps=max(self.tolerance*16,.01)
         auto_end=min(self.fixed_start,getattr(self,'default_fixed_start',self.fixed_start))
-        breaks=[(self.land_end+eps,0.),*(c for c in self.corners if self.land_end+eps<c[0]<auto_end-eps),(auto_end-eps,0.)]
-        candidates=[]
-        for (left,g0),(right,g1) in zip(breaks,breaks[1:]):
-            lo=max(self.land_end+eps,left+g0);hi=min(auto_end-eps,right-g1)
-            if hi<=lo:continue
-            # Width changes at pads may occupy the beginning/end of a segment.
-            # Search inward only until a genuine separating section is found.
-            for a in np.linspace(lo,min(hi,lo+max(2*self.guard,(hi-lo)*.15)),5):
-                if self.prefix(a,tight=False) is not None:break
-            else:continue
-            for b in np.linspace(hi,max(a,hi-max(2*self.guard,(hi-a)*.15)),5):
-                part=self.partition(float(a),float(b),tight=False)
-                if part is not None:break
-            else:continue
-            candidates.append((float(b-a),float(a),float(b),part))
-        if not candidates:
+        nodes=self.node_stations(min_turn_deg=5. if not cross_corner else 15.)
+        node_breaks=[(self.land_end+eps,0.),*((float(s),0.) for s in nodes if self.land_end+eps<s<auto_end-eps),(auto_end-eps,0.)]
+        corner_breaks=[(self.land_end+eps,0.),*(c for c in self.corners if self.land_end+eps<c[0]<auto_end-eps),(auto_end-eps,0.)]
+        break_sets=(node_breaks,) if not cross_corner else (node_breaks,corner_breaks)
+        candidates=[];seen_intervals=set()
+        for breaks in break_sets:
+            for (left,g0),(right,g1) in zip(breaks,breaks[1:]):
+                lo=max(self.land_end+eps,left+g0);hi=min(auto_end-eps,right-g1)
+                if hi<=lo:continue
+                # Width changes at pads may occupy the beginning/end of a segment.
+                # Search inward only until a genuine separating section is found.
+                for a in np.linspace(lo,min(hi,lo+max(2*self.guard,(hi-lo)*.15)),5):
+                    if self.prefix(a,tight=False) is not None:break
+                else:continue
+                for b in np.linspace(hi,max(a,hi-max(2*self.guard,(hi-a)*.15)),5):
+                    part=self.partition(float(a),float(b),tight=False)
+                    if part is not None:break
+                else:continue
+                key_ab=(round(float(a),6),round(float(b),6))
+                if key_ab not in seen_intervals:
+                    seen_intervals.add(key_ab)
+                    candidates.append((float(b-a),float(a),float(b),part))
+        if not candidates and cross_corner:
             # Bent or branched path: a topology-checked full-length interval.
             for b in np.linspace(auto_end-eps,self.land_end+eps,24):
                 part=self.partition(0.,float(b),tight=False)
@@ -656,9 +717,16 @@ class RoutePlan:
         if not candidates:
             for fraction in (.1,.2,.3,.4):
                 a,b=self.length*fraction,self.length*(1.-fraction)
+                if not cross_corner and self.interior_corner_count(a,b)>0:continue
                 part=self.partition(a,b,tight=True)
                 if part is not None:
                     candidates.append((b-a,a,b,part));break
+        if not candidates:
+            # Last resort if a trace has no node-free span at all.
+            for b in np.linspace(auto_end-eps,self.land_end+eps,24):
+                part=self.partition(0.,float(b),tight=False)
+                if part is not None:
+                    candidates.append((part['b']-part['a'],part['a'],part['b'],part));break
         if not candidates:return None
         # A long straight centreline may begin inside a wide junction/pad.
         # Search its interior for a constant-width run instead of ranking the
@@ -680,20 +748,25 @@ class RoutePlan:
                     if best is None or stations[right]-stations[left]>stations[best[1]]-stations[best[0]]:best=(left,right)
             if best and stations[best[1]]-stations[best[0]]>best_uniform:
                 lo,hi=map(float,stations[list(best)])
+                if not cross_corner and self.interior_corner_count(lo,hi)>0:continue
                 part=self.partition(lo,hi,tight=False)
                 if part is not None:
                     uniform.append((hi-lo,lo,hi,part))
                     best_uniform=max(best_uniform,hi-lo)
         candidates.extend(uniform)
         def rank(q):
+            corners=self.interior_corner_count(q[1],q[2])
             variation=self.width_variation(q[1],q[2])
-            return (variation>.05,variation if variation>.05 else 0.,-q[0])
+            straight=(corners==0 and variation<=.05)
+            return (not straight,corners>0,corners,variation>.05,variation if variation>.05 else 0.,-q[0])
         candidates.sort(key=rank)
         self.candidate_intervals=tuple((q[1],q[2]) for q in candidates)
-        # Sufficient bound on smoothstep shear; an insufficient length remains
-        # explicitly warned, never passed off as a guaranteed safe region.
+        # Sufficient bound on smoothstep shear; strongly prefer corner-free straight edges.
         safe=[q for q in candidates if q[0]>2.5*max_travel]
-        pool=safe or [q for q in candidates if q[0]>=max_travel] or candidates
+        safe_straight=[q for q in safe if self.interior_corner_count(q[1],q[2])==0 and self.width_variation(q[1],q[2])<=.05]
+        enough=[q for q in candidates if q[0]>=max_travel]
+        enough_straight=[q for q in enough if self.interior_corner_count(q[1],q[2])==0 and self.width_variation(q[1],q[2])<=.05]
+        pool=safe_straight or safe or enough_straight or enough or candidates
         best=min(pool,key=rank)
         self.nominal_first,self.nominal_second=best[1:3]
         if not safe:self.warning='动区长度小于全输入位移的保守过渡余量；需检查当前重构'

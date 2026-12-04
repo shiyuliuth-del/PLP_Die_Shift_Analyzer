@@ -181,8 +181,8 @@ class Store:
             self.cell('G_TEMPLATE', body)
         if not self.create_cells and self.batch_geometry is None:
             self.start_top(self.emit)
-    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
-        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels,fixed_sources=fixed_sources,die_placements=die_placements))
+    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=(),fixed_b_regions=None):
+        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels,fixed_sources=fixed_sources,die_placements=die_placements,fixed_b_regions=fixed_b_regions))
 
     def shared_geometry(self):
         if self.compressor is None:
@@ -193,7 +193,7 @@ class Store:
                     self.compressor=SharedGeometry(nominal,self.static_layers,self.dbu)
         return self.compressor
 
-    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
+    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=(),fixed_b_regions=None):
         """Encode independent geometry before taking the shared stream lock."""
         if not name or len(name)>120 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in name):raise ValueError('Cell name must be 1–120 ASCII letters/digits/_/-')
         if name=='TopCell' or name.startswith('G_'):raise ValueError('Reserved cell name')
@@ -217,7 +217,7 @@ class Store:
                 children.append(body)
             failed=1
         if self.compress_output:
-            records,copper=self.shared_geometry().encode(layers,labels or {},stats,fixed_sources or {})
+            records,copper=self.shared_geometry().encode(layers,labels or {},stats,fixed_sources or {},fixed_b_regions=fixed_b_regions)
         elif self.legacy_hierarchy:
             # Legacy IPC clients keep the original feature-level hierarchy.
             for key,blobs in sorted(layers.items()):
@@ -311,7 +311,7 @@ class Store:
         if name in self.pending_names or self.db.execute('select 1 from packages where name=?',(name,)).fetchone():raise ValueError('Duplicate package Cell: '+name)
         self.pending.append((name,target or name,cells,body,tuple(shift),records,copper,die_placements));self.pending_names.add(name)
         self.bytes+=sum(len(b) for _,b in cells)+len(body)+sum(len(record[0])+24 for record in records)
-        self.bytes+=sum(len(wkb)+sum(len(record[0])+24 for record in direct) for _,_,wkb,direct in copper)
+        self.bytes+=sum(len(item[2])+len(item[3] if len(item)==5 else b'')+sum(len(record[0])+24 for record in item[-1]) for item in copper)
         self.count+=1;self.discarded_subgrid_fragments+=stats.get('discarded_subgrid_fragments',0);self.error_rectangles+=marker_count;self.error2_rectangles+=serious_count;self.error_packages+=bool(marker_count);self.failed_packages+=failed
         if self.bytes>=self.limit:self.flush(checkpoint=False)
         return dict(failed_packages=failed,failure_layer=(dict(layer=self.failure_layer[0],datatype=self.failure_layer[1],name='FAIL') if self.failure_layer else None),error_rectangles=marker_count,error2_rectangles=serious_count,discarded_subgrid_fragments=stats.get('discarded_subgrid_fragments',0),error_layer=(dict(layer=self.error_layer[0],datatype=self.error_layer[1],name='ERROR') if self.error_layer else None),error2_layer=self.serious_layer_receipt())

@@ -731,7 +731,11 @@ class MainWindow(W.QMainWindow):
         precision_row.addWidget(W.QLabel('积分精度'))
         precision_row.addWidget(precision,1)
         recon.addRow('孔盘整体触发',precision_row)
-        live=W.QCheckBox('实时反馈动区变化');self.setting_fields['reconstruction_live']=live;recon.addRow(live);live.toggled.connect(self.settings_changed)
+        live_row=W.QHBoxLayout()
+        live=W.QCheckBox('实时反馈动区变化');self.setting_fields['reconstruction_live']=live;live_row.addWidget(live);live.toggled.connect(self.settings_changed)
+        cross_corner=W.QCheckBox('跨拐角拖动');self.setting_fields['reconstruction_cross_corner']=cross_corner;live_row.addWidget(cross_corner);cross_corner.toggled.connect(self.settings_changed)
+        cross_corner.setToolTip('默认勾选。取消勾选时，拖动重构边界线不允许跨过多边形节点，自动生成的重构区也不允许跨节点。')
+        recon.addRow(live_row)
         snap_row=W.QHBoxLayout()
         distance=spin(None,'reconstruction_node_snap_um','',-1,1000,3)
         distance.setToolTip('到节点的触发和释放距离。−1 关闭，0 随当前缩放，正值为实际距离。')
@@ -1156,13 +1160,26 @@ class MainWindow(W.QMainWindow):
         from .session_cache import EphemeralCache
         self.space_motion_fields=EphemeralCache()
         if hasattr(self,'edit_history'):self.edit_history.refresh()
-    def switch_project_cache(self,key,count):
+    def _cancel_project_workers(self):
+        from .resources import set_ui_interaction
+        set_ui_interaction(False)
         self.stop_animation();self._prepared_motion=None;self._prepared_package=None
+        self.preview_ticket+=1;self.preview_pending=None;self.motion_pending=None;self.motion_generation+=1
         self.cancel_previews()
-        if self.motion_worker:self.motion_worker.cancelled.set()
+        if getattr(self,'cut_drag',None) is not None:
+            self.cut_drag.cancel(redraw=False);self.cut_drag._cancel_live();self.cut_drag.retained=None
+        if getattr(self,'reconstruction_overlay',None) is not None:
+            self.reconstruction_overlay._cancel_stage_worker()
+        if getattr(self,'constraint_feedback',None) is not None:self.constraint_feedback.cancel()
+        if getattr(self,'width_yield',None) is not None:self.width_yield.reset()
+        if getattr(self,'reconstruction_yield',None) is not None:self.reconstruction_yield.reset()
+        if getattr(self,'filter_job',None) is not None:self.filter_job.cancelled.set()
+        if getattr(self,'motion_worker',None) is not None:self.motion_worker.cancelled.set()
+        if hasattr(self,'analysis'):self.analysis.cancel()
+    def switch_project_cache(self,key,count):
+        self._cancel_project_workers()
         if self.cache_group.key!=key:
             self.parked_groups.append(self.cache_group)
-            self.width_yield.reset();self.reconstruction_yield.reset()
             self._clear_native_when_idle=True
         self._attach_cache_group(key,count);self.cleanup_retired_sessions();self.refresh_cache_status()
     def reset_session_cache(self):
@@ -1198,7 +1215,14 @@ class MainWindow(W.QMainWindow):
             self.cache_clear_worker=None;self.clear_cache_button.setEnabled(True);self.refresh_cache_status();self.cleanup_retired_sessions();worker.deleteLater();self.width_yield.refresh()
         worker.finished.connect(finish);worker.start()
     def cleanup_retired_sessions(self):
-        if self._tasks:return
+        if self._tasks or any(w.isRunning() for w in self.findChildren(Worker)):
+            if not getattr(self,'_cleanup_retry_scheduled',False) and not getattr(self,'_closing',False):
+                self._cleanup_retry_scheduled=True
+                def retry():
+                    self._cleanup_retry_scheduled=False
+                    if not getattr(self,'_closing',False):self.cleanup_retired_sessions()
+                QtCore.QTimer.singleShot(200,retry)
+            return
         for group_ in self.retired_sessions:
             group_.close()
             if group_ in self.cache_registry.retired:self.cache_registry.retired.remove(group_)
@@ -1318,6 +1342,7 @@ class MainWindow(W.QMainWindow):
         else:self.load_gds(path)
     def load_gds(self,path,top=None,project=None,project_path=None,*,source_metadata=None,layer_role_hints=None):
         from .resources import progress_slice,cancel_check
+        self._cancel_project_workers()
         self.exit_region_mode();current_area=self.fields['minimum_area_um2'].value();current_edge=self.fields['minimum_edge_um'].value()
         ui_scale=self.view_settings.ui_scale_percent
         def read_and_prepare(progress):
@@ -1895,9 +1920,14 @@ class MainWindow(W.QMainWindow):
                 self.apply_layout_edit(project,commit=lambda:None,pose=pose,extreme=extreme,force_reconstruct=True)
                 return
         self.begin_reconstruction_edit(self.view_settings,'重构计算')
+        from .resources import set_ui_interaction
+        set_ui_interaction(False)
+        if getattr(self,'cut_drag',None) is not None:
+            self.cut_drag._cancel_live();self.cut_drag.retained=None
         self._clear_pending_layout_markers()
         self.reconstruction_pending=False;self._reconstruction_apply_once=True
         if hasattr(self,'reconstruction_overlay'):
+            self.reconstruction_overlay._cancel_stage_worker()
             self.reconstruction_overlay.staged_overlay=None
             self.reconstruction_overlay.draft_frame=self.reconstruction_overlay.draft_data=self.reconstruction_overlay.draft_key=None
         if not self.reconstruction_toggle.isChecked():
@@ -2648,7 +2678,8 @@ class MainWindow(W.QMainWindow):
                 running.view_ticket=request[2];self.preview_pending=None;return
         from .scheduling import admission
         estimate=max(256,getattr(self.geometry_cache,'bytes',0)/1024**2*16)
-        admitted=admission(len(self.preview_workers)+(1 if self.worker is not None else 0),estimate)
+        active_previews=sum(1 for w in self.preview_workers if not w.cancelled.is_set() and not w.isFinished())
+        admitted=admission(active_previews+(1 if self.worker is not None and not self.worker.cancelled.is_set() else 0),estimate)
         if not admitted['start']:
             if not getattr(self,'_preview_retry',False):
                 self._preview_retry=True
@@ -3781,6 +3812,8 @@ class MainWindow(W.QMainWindow):
             if measured.running or measured.stopping:
                 event.ignore();QtCore.QTimer.singleShot(100,self.close);return
         self.stop_animation();self.cut_drag.cancel(redraw=False);self.width_yield.reset();self.reconstruction_yield.reset();self.constraint_feedback.cancel()
+        from .resources import set_ui_interaction
+        set_ui_interaction(False)
         if hasattr(self,'mouse_die'):self.mouse_die.pending=False;self.mouse_die.full_pending=False;self.mouse_die.timer.stop();self.mouse_die.idle.stop()
         running=[w for w in self.findChildren(Worker) if w.isRunning()]
         # The physical thread may have returned before Qt delivers its queued

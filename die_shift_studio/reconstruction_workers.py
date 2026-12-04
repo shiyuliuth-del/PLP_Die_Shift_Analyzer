@@ -181,13 +181,23 @@ class _ProcessLanes:
         pending,self.pending=self.pending,{}
         self.executor=None
         for future in pending:future.cancel()
-        if pending and wait(pending,timeout=1).not_done:
+        still_running=bool(pending and wait(pending,timeout=1.).not_done)
+        forced=False
+        children=tuple((getattr(executor,'_processes',None) or {}).values())
+        if still_running or (not pending and any(child.is_alive() for child in children)):
             terminate=getattr(executor,'terminate_workers',None)
-            if terminate is not None:terminate()
+            if terminate is not None:
+                terminate();forced=True
             else:
-                for child in tuple((executor._processes or {}).values()):
-                    if child.is_alive():child.terminate()
-        executor.shutdown(wait=True,cancel_futures=True)
+                for child in children:
+                    if child.is_alive():
+                        child.terminate();forced=True
+                for child in children:
+                    child.join(timeout=1.)
+                    if child.is_alive():
+                        try:child.kill()
+                        except OSError:pass
+        executor.shutdown(wait=not forced,cancel_futures=True)
 
     def run(self,visits,idle=lambda:None):
         queue,retries=iter(visits),deque()

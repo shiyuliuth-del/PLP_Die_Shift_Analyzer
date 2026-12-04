@@ -14,20 +14,36 @@ class UnsafeFixedCopper(Exception):
     """A proposed source split could not be represented on this OAS grid."""
 
 
-def source_records(layer, blob, dbu, stats):
+def source_records(layer, blob, dbu, stats, b_blob=None):
     layer_id, datatype = map(int, layer.split('/'))
     rings = list(polygon_rings([blob], dbu, stats=stats))
     records = tuple(polygon_record(layer_id, datatype, ring) for ring in rings)
     if not rings:
-        return records, None
+        return records, None, None
     try:
         parts = [filled_polygon(ring, allow_winding=True) for ring in rings]
         area = parts[0] if len(parts) == 1 else shapely.MultiPolygon(parts)
-        if area.is_valid:
-            return records, area
+        if not area.is_valid:
+            return records, None, None
+        candidate = area
+        if b_blob is not None:
+            if not b_blob:
+                candidate = shapely.Polygon()
+            else:
+                b_rings = list(polygon_rings([b_blob], dbu))
+                if b_rings:
+                    b_parts = [filled_polygon(ring, allow_winding=True) for ring in b_rings]
+                    b_area = b_parts[0] if len(b_parts) == 1 else shapely.MultiPolygon(b_parts)
+                    if b_area.is_valid and not b_area.is_empty:
+                        # Intersect with actual quantized copper to ensure exact grid subset.
+                        b_clipped = polygonal(area.intersection(b_area))
+                        candidate = b_clipped if not b_clipped.is_empty and b_clipped.is_valid else shapely.Polygon()
+                else:
+                    candidate = shapely.Polygon()
+        return records, area, candidate
     except (ValueError, shapely.GEOSException):
         pass  # Use the original encoded records if quantized rings cannot be split.
-    return records, None
+    return records, None, None
 
 
 def polygonal(geometry):
@@ -39,6 +55,28 @@ def polygonal(geometry):
 def integral(geometry):
     xy = shapely.get_coordinates(geometry)
     return np.array_equal(xy, np.rint(xy))
+
+
+def clean_simple(geometry):
+    """Reject self-intersecting, pinched, or non-integer split boundaries."""
+    if geometry.is_empty or not geometry.is_valid or not integral(geometry):
+        return False
+    parts = shapely.get_parts(geometry)
+    if not len(parts):
+        return False
+    for poly in parts:
+        if poly.geom_type != 'Polygon' or poly.is_empty or poly.area <= 0:
+            return False
+        for ring in (poly.exterior, *poly.interiors):
+            if not ring.is_simple:
+                return False
+            coords = np.asarray(ring.coords)[:-1]
+            if len(coords) < 3:
+                return False
+            # Pinched / figure-8 rings repeat a vertex and look self-intersecting in CAD.
+            if len(np.unique(coords, axis=0)) != len(coords):
+                return False
+    return True
 
 
 def lattice_outline(poly):
@@ -68,8 +106,8 @@ def lattice_outline(poly):
 
 
 def grid_bytes(layer, geometry, dx=0, dy=0):
-    if not geometry.is_valid or not integral(geometry):
-        raise ValueError('Fixed copper split is not on the output grid')
+    if not clean_simple(geometry):
+        raise ValueError('Fixed copper split is not a clean simple grid polygon')
     layer_id, datatype = map(int, layer.split('/'))
     result = bytearray()
     for poly in shapely.get_parts(geometry):
@@ -80,92 +118,23 @@ def grid_bytes(layer, geometry, dx=0, dy=0):
             ring = lattice_outline(poly)
         except (ValueError, shapely.GEOSException):
             ring = None
-        if ring is not None:
-            rings = (ring,)
-        else:
-            # A hole bridge to an edge can introduce a fractional point. A
-            # constrained triangulation uses the actual integer vertices.
-            triangulate = getattr(shapely, 'constrained_delaunay_triangles', None)
-            if triangulate is None:
-                raise ValueError('No exact lattice decomposition for this hole')
-            pieces = shapely.get_parts(triangulate(poly))
-            if not shapely.union_all(pieces).equals(poly) or not all(integral(p) for p in pieces):
-                raise ValueError('Triangle decomposition changed fixed copper')
-            rings = (np.asarray(p.exterior.coords)[:-1] for p in pieces)
-        for points in rings:
-            result.extend(record_at(polygon_record(layer_id, datatype, points.astype(np.int64)), dx, dy))
+        if ring is None:
+            # Do not chop polygons into Delaunay triangles; keep original intact copper instead.
+            raise ValueError('No clean lattice bridge for this hole')
+        result.extend(record_at(polygon_record(layer_id, datatype, ring.astype(np.int64)), dx, dy))
     return bytes(result)
 
 
-def lattice_faces(poly):
-    """Keep exact boundary chains and trim only faces with fractional vertices."""
-    triangulate = getattr(shapely, 'constrained_delaunay_triangles', None)
-    if triangulate is None:
-        return None
-    faces = shapely.get_parts(triangulate(poly))
-    if not len(faces):
-        return None
-    vertices = shapely.get_coordinates(faces).reshape(-1,4,2)[:,:3,:].copy()
-    changed = np.any(vertices != np.rint(vertices), axis=(1,2))
-    kept = list(faces[~changed])
-    offsets = np.array([[0,0],[0,1],[1,0],[1,1]])
-    for face, points in zip(faces[changed],vertices[changed]):
-        cancel_check()
-        for i in np.flatnonzero(np.any(points != np.rint(points),axis=1)):
-            neighbours = np.floor(points[i]) + offsets
-            choices = neighbours[shapely.covers(face,shapely.points(neighbours))]
-            if not len(choices):
-                break
-            points[i] = choices[np.argmin(np.sum((choices-points[i])**2,axis=1))]
-        else:
-            patch = shapely.Polygon(points)
-            if patch.is_valid and patch.area and face.covers(patch):
-                kept.append(patch)
-    exact = polygonal(shapely.union_all(kept))
-    return exact if not exact.is_empty and exact.is_valid and integral(exact) and poly.covers(exact) else None
-
-
 def inscribed(geometry):
-    """Round a common boundary only toward known common material."""
-    if geometry.is_empty or integral(geometry):
+    """Accept only clean integer-grid common boundaries; never create staircase or buffer slivers."""
+    if geometry.is_empty:
         return geometry
-    snapped = shapely.set_precision(geometry, 1.)
-    if geometry.covers(snapped):
+    if clean_simple(geometry):
+        return geometry
+    snapped = polygonal(shapely.set_precision(geometry, 1.))
+    if not snapped.is_empty and geometry.covers(snapped) and clean_simple(snapped):
         return snapped
-    # First keep the integer boundary vertices and move only fractional
-    # intersections. This avoids a DBU-wide remainder around entire contacts.
-    parts = []
-    for poly in shapely.get_parts(geometry):
-        rings = []
-        for ring in (poly.exterior, *poly.interiors):
-            points = np.asarray(ring.coords)[:-1].copy()
-            for i in np.flatnonzero(np.any(points != np.rint(points), axis=1)):
-                base = np.floor(points[i])
-                options = base + np.array([[0, 0], [0, 1], [1, 0], [1, 1]])
-                segments = shapely.linestrings(np.stack((
-                    np.repeat(points[i-1][None,:],len(options),axis=0), options,
-                    np.repeat(points[(i+1)%len(points)][None,:],len(options),axis=0)),axis=1))
-                inside = np.flatnonzero(shapely.covers(poly, segments))
-                if len(inside):
-                    choice = inside[np.argmin(np.sum((options[inside]-points[i])**2, axis=1))]
-                    points[i] = options[choice]
-                else:
-                    break
-            rings.append(points)
-        exact = shapely.Polygon(rings[0], rings[1:])
-        if exact.is_valid and integral(exact) and poly.covers(exact):
-            parts.append(exact)
-            continue
-        faces = lattice_faces(poly)
-        if faces is not None:
-            parts.append(faces)
-            continue
-        # A one-DBU clearance covers rounding error if the local snap cannot
-        # retain a valid topology. The inset residue stays with the instance.
-        inset = shapely.set_precision(poly.buffer(-1., join_style=2), 1.)
-        if not inset.is_empty and poly.covers(inset):
-            parts.append(inset)
-    return shapely.union_all(parts)
+    return shapely.Polygon()
 
 
 class FixedCopper:
@@ -180,14 +149,25 @@ class FixedCopper:
     def add(self, name, fixed, dx, dy):
         current = {}
         self.has_rows |= bool(fixed)
-        for layer, source, blob, records in fixed:
+        for item in fixed:
             cancel_check()
-            current[layer, source] = blob
+            if len(item) == 5:
+                layer, source, blob, cand_blob, records = item
+            else:
+                layer, source, blob, records = item
+                cand_blob = blob
+            current[layer, source] = cand_blob
             direct = b''.join(record_at(record, dx, dy) for record in records)
             self.db.execute('insert into fixed_copper values(?,?,?,?,?)',
                             (name, layer, source, zlib.compress(blob,1), zlib.compress(direct,1)))
         if self.common is None:
-            self.common = {ref: shapely.from_wkb(blob) for ref, blob in current.items()}
+            self.common = {}
+            for ref, blob in current.items():
+                if not blob:
+                    continue
+                geom = shapely.from_wkb(blob)
+                if not geom.is_empty:
+                    self.common[ref] = geom
             return
         for ref, common in list(self.common.items()):
             cancel_check()
@@ -195,11 +175,13 @@ class FixedCopper:
             try:
                 # Missing copper (including a failed route) cannot be restored
                 # through G_COMMON. Keep different source IDs independent.
-                if blob is None:
+                if not blob:
                     del self.common[ref]
                 else:
                     actual = shapely.from_wkb(blob)
-                    if not actual.covers(common):
+                    if actual.is_empty:
+                        del self.common[ref]
+                    elif not actual.covers(common):
                         overlap = polygonal(common.intersection(actual))
                         if overlap.is_empty:
                             del self.common[ref]
@@ -217,6 +199,8 @@ class FixedCopper:
                 continue
             try:
                 geometry = inscribed(common)
+                if geometry.is_empty:
+                    continue
                 body = grid_bytes(ref[0], geometry)
             except (ValueError, shapely.GEOSException):
                 continue
@@ -243,6 +227,8 @@ class FixedCopper:
                 if not actual.covers(common):
                     raise ValueError('Common copper extends beyond the actual pose')
                 residual = polygonal(actual.difference(common))
+                if not clean_simple(residual):
+                    raise ValueError('Common copper split produced non-simple or non-grid residual')
                 if not residual.union(common).equals(actual) or residual.intersection(common).area:
                     raise ValueError('Common copper split changed the original shape')
                 yield grid_bytes(layer, residual, dx, dy)

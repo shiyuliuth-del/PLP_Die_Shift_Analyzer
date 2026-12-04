@@ -276,7 +276,7 @@ class ReconstructionOverlay:
         worker.finished.connect(finished)
         worker.start()
 
-    def pieces(self):return [q for q in (self.data() or {}).get('pieces',()) if self.active() and self.w.visible_boxes[q['layer']].isChecked()]
+    def pieces(self):return [q for q in (self.data() or {}).get('pieces',()) if self.active() and (box:=self.w.visible_boxes.get(q['layer'])) is not None and box.isChecked()]
     def piece_for(self,key):return next((q for q in self.pieces() if self._key(q)==key),None)
 
     def linked_regions(self,piece):
@@ -1036,6 +1036,23 @@ class CutDrag:
                 target=node_snap(route,target,radius,options.reconstruction_node_snap_strength,
                                  state['node_snap_cache'].setdefault(control['identity'],{}),
                                  angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side])
+                if not getattr(cfg,'reconstruction_cross_corner',True):
+                    eff_angle=angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side]
+                    nodes=route.node_stations(eff_angle)
+                    if len(nodes):
+                        eps=max(route.tolerance*8,1e-3)
+                        a0,b0=piece['interval']
+                        mid=.5*(a0+b0)
+                        if route.interior_corner_count(a0,b0)==0:
+                            below=nodes[nodes<mid-eps];above=nodes[nodes>mid+eps]
+                            seg_lo=float(below[-1]) if len(below) else 0.
+                            seg_hi=float(above[0]) if len(above) else float(route.length)
+                        else:
+                            origin_s=control['press']
+                            below=nodes[nodes<origin_s-eps];above=nodes[nodes>origin_s+eps]
+                            seg_lo=float(below[-1]) if len(below) else 0.
+                            seg_hi=float(above[0]) if len(above) else float(route.length)
+                        target=max(seg_lo,min(seg_hi,target))
                 if item is state['edited_handles'][0] and side and state.get('peer_limit') is not None:
                     target=min(target,state['peer_limit'])
                 part,_=route.edit_pose(*piece['interval'],side,target,*relative_pose(piece,frame),

@@ -489,13 +489,13 @@ class MeasuredOutput(QtCore.QObject):
                     try:
                         with budget_scope(lambda:self.check_batch_memory(batch)):
                             if batch['processes']:
-                                (layers,fixed_sources,die_placements),details=batch['processes'].solve(
+                                (layers,fixed_sources,die_placements,fixed_b_regions),details=batch['processes'].solve(
                                     rows,batch['output_policy'],skip_drc,store.compress_output is True)
                             else:
                                 with serial_scope():
                                     _,snapshot,details=session.run(rows,preview=False,output_policy=batch['output_policy'],
                                                                    skip_drc=skip_drc,compress_output=store.compress_output is True)
-                                layers,fixed_sources,die_placements=snapshot.layers,snapshot.fixed_sources,snapshot.die_placements
+                                layers,fixed_sources,die_placements,fixed_b_regions=snapshot.layers,snapshot.fixed_sources,snapshot.die_placements,snapshot.fixed_b_regions
                             self.check_batch_memory(batch,force=True)
                     except Exception as exc:
                         if hasattr(exc,'details'):
@@ -509,7 +509,7 @@ class MeasuredOutput(QtCore.QObject):
                 cancel_check()
                 packet=store.prepare(name,layers,position,origin,
                                      errors=details['drc_issues'],die_count=len(session.case['dies']),labels=session.labels,fixed_sources=fixed_sources,
-                                     die_placements=die_placements,
+                                     die_placements=die_placements,fixed_b_regions=fixed_b_regions,
                                      failure_outline=session.case['board'].wkb if details.get('connection_failure_count',0)>0 else None)
                 cancel_check()
                 return dict(commit(store,lambda:store.commit(packet)),**details)
