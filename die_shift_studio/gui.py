@@ -2670,9 +2670,9 @@ class MainWindow(W.QMainWindow):
             from .probability_overlay import probability_maps
             from .space_map import space_maps
             frame_progress=progress
-            if reconstruction_view:
+            if reconstruction_view and not direct:
                 from .reconstruction_pipeline import stage_progress
-                frame_progress=stage_progress(progress,1)
+                frame_progress=stage_progress(progress,1,('生成当前姿态',))
                 frame_progress(0,'准备预演几何')
             actual_cache=cache or GeometryCache(data);con=connections or Connections(data,roles,order,actual_cache.geometries)
             if actual is None:

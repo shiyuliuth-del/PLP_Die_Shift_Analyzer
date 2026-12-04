@@ -4,14 +4,14 @@ from dataclasses import asdict
 STAGES = ('当前姿态与名义路线', '准备离散组合几何', '极端姿态联合核验', '连续良率与结果汇总')
 
 
-def stage_progress(progress, number):
+def stage_progress(progress, number, stages=STAGES):
     """Keep progress ordered within a phase even when a subtask restarts at 0."""
     current = 0
-    label = f'阶段{number}/{len(STAGES)} {STAGES[number-1]}'
+    label = f'阶段{number}/{len(stages)} {stages[number-1]}'
     def report(percent, detail=''):
         nonlocal current
         current = max(current, min(100, percent))
-        overall = round(100 * (number - 1 + current / 100) / len(STAGES))
+        overall = round(100 * (number - 1 + current / 100) / len(stages))
         if progress is not None:
             progress(overall, f'{label} · {detail}' if detail else label)
     return report
