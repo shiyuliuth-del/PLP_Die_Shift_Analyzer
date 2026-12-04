@@ -20,6 +20,24 @@ def _matrix(model,owner,states):
     return np.r_[rotation.ravel(),c-rotation@c+[dx,dy]]
 
 
+
+def _nearby_pairs(nets, distance):
+    """Find same-plane pairs in bounded GEOS batches using actual posed copper."""
+    planes=defaultdict(list)
+    for index,net in enumerate(nets):
+        planes[net['key'][0]].append(index)
+    for indices in planes.values():
+        if len(indices)<2:continue
+        copper=np.asarray([nets[i]['geometry'] for i in indices],dtype=object)
+        tree=shapely.STRtree(copper)
+        for start in range(0,len(copper),128):
+            cancel_check()
+            left,right=tree.query(copper[start:start+128],predicate='dwithin',distance=distance)
+            valid=left+start<right
+            for a,b in zip(left[valid]+start,right[valid]):
+                yield nets[indices[a]],nets[indices[b]]
+
+
 def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,*,electrical=False,pieces=()):
     from .drc_policy import enabled,ALL
     if not electrical and not getattr(settings,'drc_checks',ALL):
@@ -66,7 +84,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
     for key,(template,original) in checker.templates.items():
         groups[key]=[dict(r,changed=(r['node']['key'],r['node']['index']) in overrides and (r['node']['key'],r['node']['index']) not in proved,
                          motion_owner=proved.get((r['node']['key'],r['node']['index']),r['node']['owner'])) for r in template]
-    nets=[]
+    nets=[];matrices={}
     for count,(key,rows) in enumerate(groups.items()):
         cancel_check()
         if progress:progress(round(65*count/max(1,len(groups))),f'当前图形 DRC · 金属平面 {key[0]}')
@@ -81,8 +99,9 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
         local_p=for_net(m,p,key[1])
         rules={role:effective_rules(local_p,settings,role) for role in {r['role'] for r in rows}}
         refs=tuple(sorted((r['node']['key'],r['node']['index']) for r in rows))
+        if rigid and owner not in matrices:matrices[owner]=_matrix(m,owner,states)
         net=dict(key=key,rows=rows,original=original,geometry=actual,rigid=rigid,owner=owner,owners=who,
-                 matrix=_matrix(m,owner,states) if rigid else None,layers=layers,refs=refs,space=max(s for w,s in rules.values()))
+                 matrix=matrices[owner] if rigid else None,layers=layers,refs=refs,space=max(s for w,s in rules.values()))
         nets.append(net)
         deps=dependencies(who)
         if not wanted(deps):continue
@@ -107,34 +126,32 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
                 if kind=='最小内角不足':add_rule(kind,g,angle,angular=True)
                 elif region is None or g.intersects(region):add_rule(kind,g,width if kind=='线宽不足' else space)
     spacing=enabled(settings,'space')
-    tree=shapely.STRtree([n['geometry'] for n in nets]);maximum=max((n['space'] for n in nets),default=0.) if spacing else 0.
-    for i,a in enumerate(nets if spacing or electrical else ()):
+    maximum=max((n['space'] for n in nets),default=0.) if spacing else 0.
+    pairs=_nearby_pairs(nets,maximum) if spacing or electrical else ()
+    for a,b in pairs:
         cancel_check()
-        for j in tree.query(a['geometry'],predicate='dwithin',distance=maximum):
-            b=nets[int(j)]
-            if j<=i or a['key'][0]!=b['key'][0]:continue
-            deps=dependencies(a['owners']|b['owners'])
-            if not wanted(deps):continue
-            if not spacing:
-                overlap=a['geometry'].intersection(b['geometry'])
-                if not overlap.is_empty:
-                    layers=tuple(sorted(set(a['layers']+b['layers'])))
-                    items.append(dict(layer=layers[0],layers=layers,geometry=overlap,kind='异网短接',short_circuit=True,
-                                      nets=(a['key'][1],b['key'][1]),refs=a['refs']+b['refs'],dependencies=deps))
-                continue
-            space=max(a['space'],b['space'])
-            if not a['geometry'].dwithin(b['geometry'],space):continue
-            same=a['rigid'] and b['rigid'] and np.allclose(a['matrix'],b['matrix'],rtol=0,atol=dbu*1e-7)
-            if same:
-                pair_key=(a['refs'],b['refs'],space)
-                if pair_key not in checker.pairs:checker.pairs[pair_key]=separation_region(a['original'],b['original'],space,dbu)
-                bad=checker.pairs[pair_key]
-            else:bad=separation_region(a['geometry'],b['geometry'],space,dbu)
-            if same:bad=m.moved(bad,a['owner'],states)
-            if not bad.is_empty:
+        deps=dependencies(a['owners']|b['owners'])
+        if not wanted(deps):continue
+        if not spacing:
+            overlap=a['geometry'].intersection(b['geometry'])
+            if not overlap.is_empty:
                 layers=tuple(sorted(set(a['layers']+b['layers'])))
-                items.append(dict(layer=layers[0],layers=layers,geometry=bad,kind='异网短接 / 线距不足',
-                                  nets=(a['key'][1],b['key'][1]),refs=a['refs']+b['refs'],required_um=space,_measurement_pair=(a['geometry'],b['geometry']),dependencies=deps,owner=deps[0] if len(deps)==1 else -1))
+                items.append(dict(layer=layers[0],layers=layers,geometry=overlap,kind='异网短接',short_circuit=True,
+                                  nets=(a['key'][1],b['key'][1]),refs=a['refs']+b['refs'],dependencies=deps))
+            continue
+        space=max(a['space'],b['space'])
+        if not a['geometry'].dwithin(b['geometry'],space):continue
+        same=a['rigid'] and b['rigid'] and (a['owner']==b['owner'] or np.allclose(a['matrix'],b['matrix'],rtol=0,atol=dbu*1e-7))
+        if same:
+            pair_key=(a['refs'],b['refs'],space)
+            if pair_key not in checker.pairs:checker.pairs[pair_key]=separation_region(a['original'],b['original'],space,dbu)
+            bad=checker.pairs[pair_key]
+        else:bad=separation_region(a['geometry'],b['geometry'],space,dbu)
+        if same:bad=m.moved(bad,a['owner'],states)
+        if not bad.is_empty:
+            layers=tuple(sorted(set(a['layers']+b['layers'])))
+            items.append(dict(layer=layers[0],layers=layers,geometry=bad,kind='异网短接 / 线距不足',
+                              nets=(a['key'][1],b['key'][1]),refs=a['refs']+b['refs'],required_um=space,_measurement_pair=(a['geometry'],b['geometry']),dependencies=deps,owner=deps[0] if len(deps)==1 else -1))
     # Reconstruction cuts: curved boundary seams and short bridges between two seams.
     if pieces and enabled(settings,'cut'):
         from .drc_cuts import items as cut_items

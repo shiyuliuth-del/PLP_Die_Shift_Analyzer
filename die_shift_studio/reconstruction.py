@@ -241,6 +241,7 @@ class Reconstructor:
             self.rules.adjust=bool(getattr(settings,'reconstruction_drc_trim',True))
         self.cache=SessionCache(group=cache_group)
         self.block_cache=EphemeralCache(budget=16*1024**2,max_entries=2048)
+        self.branch_nominal=EphemeralCache(budget=24*1024**2,max_entries=1024)
         self.tol=max(1e-6,model.data.dbu_um)
         from .drc_rules import construction_rules
         self._rule_width,self.rule_space=construction_rules(parameters,settings,self.tol)
@@ -298,7 +299,7 @@ class Reconstructor:
         return construction_rules(self.rules.for_ref(*ref),self.settings,self.tol)
 
     def close(self):
-        self.cache.close();self.block_cache.clear()
+        self.cache.close();self.block_cache.clear();self.branch_nominal.clear()
         for entry in self._plans or ():
             plan=entry.get('plan')
             if plan is not None:plan.cache.clear();plan.pose_memo.clear();plan.memo_bytes=0

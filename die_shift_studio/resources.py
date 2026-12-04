@@ -97,8 +97,9 @@ def geometry_budget(profile,packed_bytes):
 
 def parallel_map(fn,items,profile=None,progress=None,process=False):
     cancel_check();event=getattr(_local,'cancel',None)
-    items=list(items);profile=profile or resource_profile();workers=min(profile['process_workers' if process else 'workers'],len(items))
-    if getattr(_local,'nested',False):workers=1
+    items=list(items);workers=1
+    if len(items)>1 and not getattr(_local,'nested',False):
+        profile=profile or resource_profile();workers=min(profile['process_workers' if process else 'workers'],len(items))
     if workers<2:
         result=[]
         for item in items:
@@ -148,8 +149,9 @@ class _Cancellation:
 
 def parallel_iter(fn,items,profile=None,*,ordered=True,idle=None):
     """Bounded output: at most twice the worker count is in flight."""
-    profile=profile or resource_profile();items=iter(items)
-    workers=1 if getattr(_local,'nested',False) else max(1,profile['workers'])
+    items=iter(items);workers=1
+    if not getattr(_local,'nested',False):
+        profile=profile or resource_profile();workers=max(1,profile['workers'])
     if workers==1:
         for item in items:cancel_check();yield fn(item)
         return

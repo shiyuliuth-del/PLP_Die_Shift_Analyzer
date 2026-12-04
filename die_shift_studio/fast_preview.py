@@ -251,22 +251,23 @@ class PreviewEngine:
         progress(0,'生成当前几何状态')
         layers=self.bound.calibrate(states) if self.bound.calibration is None else self.bound.transform(states)
         from .drc_policy import contact_frame
-        active_settings=getattr(self,'drc_settings',None) or getattr(getattr(self,'reconstructor',None),'settings',None) or self.default_settings
-        current=contact_frame(self.contact,states,self.p,active_settings)
+        reconstructor=getattr(self,'reconstructor',None)
+        active_settings=getattr(self,'drc_settings',None) or getattr(reconstructor,'settings',None) or self.default_settings
+        # Reconstruction computes contacts from the final copper below.
+        current=None if reconstructor is not None else contact_frame(self.contact,states,self.p,active_settings)
         deformation=None
-        if deformation and deformation['replacements']:current=self.contact.current(states,self.p,deformation['replacements'])
         mechanical=check_frame(self.bound,self.roles,self.p,self.result,states,layers,1,self.connections,False,settings=getattr(self,'drc_settings',None) or getattr(getattr(self,'reconstructor',None),'settings',None) or getattr(getattr(self,'width_analyzer',None),'settings',None) or self.default_settings)
         checks={s:dict(mechanical,failures=list(mechanical['failures'])) for s in (1,2,3)}
         for s,check in checks.items():
-            check['failures'] += [dict(kind=q['kind'],point=q['point']) for q in current['issues'] if q['scheme']==s]
+            check['failures'] += [dict(kind=q['kind'],point=q['point']) for q in (current or {}).get('issues',()) if q['scheme']==s]
             check['problem_percent']=100 if check['failures'] else 0
             check['scope']='当前状态：线距控制区与下一金属层其他几何网络接触，另检查净距/禁布区'
         frame=dict(motion_issues=list(self.connections.ownership_notes) if np.any(states) else [],layers=layers,checks=checks,states=np.asarray(states).copy(),rotation_centers=self.bound.centers.copy(),contact=current)
         if deformation is not None:frame['deformation']=deformation
-        if getattr(self,'reconstructor',None) is not None:
+        if reconstructor is not None:
             # Reconstructed fixed RDL is a hypothesis about an operator's split,
             # so the plot and the piece table share its accepted display geometry.
-            frame['reconstruction']=self.reconstructor.frame(states,deformation,progress,quick=quick)
+            frame['reconstruction']=reconstructor.frame(states,deformation,progress,quick=quick)
             if frame['reconstruction'].get('hard_failures'):
                 from .reconstruction_diagnostic import display
                 frame['reconstruction']=display(frame['reconstruction'],frame['rotation_centers'],states)

@@ -185,7 +185,7 @@ def refinement_bands(bands,threshold,known_risks,cap=3):
     return [i for _,i in sorted(ranked,reverse=True)[:cap]]
 
 
-def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
+def measure(solver,p,cfg,progress,*,evidence=None,target_level=None,pipeline=None):
     from contextlib import closing
     from .reconstruction_tail import GaussianStrata,GaussianSupport
     from .reconstruction_workers import pose_lanes,pose_worker_memory,worker_copy
@@ -204,11 +204,17 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
     memory=pose_worker_memory(solver.model.cache)
     profile=resource_profile(process_memory_mb=memory)
     workers=min(profile['process_workers'],base,profile['memory_budget_mb']//memory)
-    lanes=pose_lanes(solver,workers) if not deterministic else None
+    reuse=bool(not deterministic and pipeline and pipeline.pool and pipeline.pool.workers==workers)
+    if pipeline and not reuse:pipeline.close()
+    lanes=pose_lanes(solver,workers) if not deterministic and not reuse else None
     profile=dict(profile,workers=min(profile['workers'],max(1,int(profile['memory_budget_mb']*.45)//memory)))
     local=threading.local()
     engines=[];protected=set();done=0;total=0
     looks=3 if threshold else 1
+    parallel=reuse or lanes is not None or profile['workers']>1
+    radii=np.asarray([max(abs(g.bounds[0]-c[0]),abs(g.bounds[2]-c[0]))+
+                      max(abs(g.bounds[1]-c[1]),abs(g.bounds[3]-c[1]))
+                      for g,c in zip(solver.model.case['dies'],solver.model.bound.centers)])
 
     def evaluate(item):
         if not hasattr(local,'checker'):
@@ -226,7 +232,26 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None):
             owners.extend([i]*len(state));samples.append(state)
         states=np.concatenate(samples)
         total+=len(states)
-        tasks=lanes.run(enumerate(states)) if lanes else parallel_iter(evaluate,enumerate(states),profile,ordered=False)
+        indices=range(len(states))
+        if parallel and len(states)>1:
+            # Large motions are more likely to need electrical repair. Start
+            # those early without changing the sampled poses or their strata.
+            displacement=np.abs(states[:,:,:2]).sum(axis=2)+radii*np.abs(states[:,:,2])
+            indices=np.argsort(-displacement.max(axis=1),kind='stable')
+        visits=((int(i),states[i]) for i in indices)
+        from time import monotonic
+        started=done
+        last_idle=monotonic()
+        def idle():
+            nonlocal last_idle
+            now=monotonic()
+            if now-last_idle<3.:return
+            last_idle=now
+            percent=round(100*(stage+(done-started)/len(states))/looks)
+            progress(percent,f'正态分层联合DRC · 第 {stage+1} 轮 · 已核验 {done:,} 个姿态，正在处理剩余任务')
+        if reuse:tasks=pipeline.samples(visits,idle)
+        elif lanes:tasks=lanes.run(visits,idle)
+        else:tasks=parallel_iter(evaluate,visits,profile,ordered=False,idle=idle)
         with closing(tasks):
             for j,(index,failed,zones,figures,events,hard) in enumerate(tasks,1):
                 cancel_check()

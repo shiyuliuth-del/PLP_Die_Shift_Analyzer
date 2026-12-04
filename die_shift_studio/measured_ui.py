@@ -464,7 +464,8 @@ class MeasuredOutput(QtCore.QObject):
                 origin=session.case['board'].bounds[:2]
                 if use_nominal:
                     receipt=commit(store,lambda:store.add_nominal(
-                        name,position,origin,lambda:session.nominal_snapshot().layers,labels=session.labels))
+                        name,position,origin,lambda:session.nominal_snapshot().layers,labels=session.labels,
+                        load_snapshot=lambda:session.nominal_snapshot(compress_output=True)))
                     self.check_batch_memory(batch)
                     return dict(receipt,use_nominal=True,fixed_rdl_drc_checked=False,drc_passed=None,
                                 position_um=position.tolist(),output_policy=batch['output_policy'])
@@ -474,13 +475,13 @@ class MeasuredOutput(QtCore.QObject):
                     try:
                         with budget_scope(lambda:self.check_batch_memory(batch)):
                             if batch['processes']:
-                                (layers,fixed_parts),details=batch['processes'].solve(
+                                (layers,fixed_sources),details=batch['processes'].solve(
                                     rows,batch['output_policy'],skip_drc,store.compress_output is True)
                             else:
                                 with serial_scope():
                                     _,snapshot,details=session.run(rows,preview=False,output_policy=batch['output_policy'],
                                                                    skip_drc=skip_drc,compress_output=store.compress_output is True)
-                                layers,fixed_parts=snapshot.layers,snapshot.fixed_parts
+                                layers,fixed_sources=snapshot.layers,snapshot.fixed_sources
                             self.check_batch_memory(batch,force=True)
                     except Exception as exc:
                         if hasattr(exc,'details'):
@@ -493,7 +494,7 @@ class MeasuredOutput(QtCore.QObject):
                 if details['connection_failure_count'] and not (batch['output_policy']=='omit_failed_regions' and details.get('partial_output') and details.get('omitted_region_count',0)>0):raise ValueError('存在未处理的连接失败，拒绝输出')
                 cancel_check()
                 packet=store.prepare(name,layers,position,origin,
-                                     errors=details['drc_issues'],die_count=len(session.case['dies']),labels=session.labels,fixed_parts=fixed_parts,
+                                     errors=details['drc_issues'],die_count=len(session.case['dies']),labels=session.labels,fixed_sources=fixed_sources,
                                      failure_outline=session.case['board'].wkb if details.get('connection_failure_count',0)>0 else None)
                 cancel_check()
                 return dict(commit(store,lambda:store.commit(packet)),**details)

@@ -69,13 +69,14 @@ SPECS={
 class Worker(QtCore.QThread):
     done=Signal(object); failed=Signal(str); progress=Signal(int,str); partial=Signal(object)
     def __init__(self,fn,parent=None):
-        super().__init__(parent);self.fn=fn;self.cancelled=threading.Event();self.report_progress=True;self._last_progress=0.;self._partial_lock=threading.Lock();self._partial_value=None;self._partial_queued=False
+        super().__init__(parent);self.fn=fn;self.cancelled=threading.Event();self.report_progress=True;self._last_progress=0.;self._last_stage=None;self._partial_lock=threading.Lock();self._partial_value=None;self._partial_queued=False
     def update(self,n,text):
         if self.cancelled.is_set():raise InterruptedError('用户取消')
         import time
         now=time.monotonic()
-        if not self._last_progress or now-self._last_progress>=.1:
-            self._last_progress=now;self.progress.emit(n,text)
+        stage=text.partition(' ')[0] if text.startswith('阶段') else None
+        if not self._last_progress or now-self._last_progress>=.1 or stage!=self._last_stage:
+            self._last_progress=now;self._last_stage=stage;self.progress.emit(n,text)
     def publish(self,value):
         with self._partial_lock:
             self._partial_value=value;notify=not self._partial_queued;self._partial_queued=True
@@ -1076,7 +1077,10 @@ class MainWindow(W.QMainWindow):
     def task_progress(self,worker,n,text):
         import time
         if not self.progress_enabled():return
-        if time.monotonic()<getattr(worker,'_quiet_until',0.):return
+        numbered=text.startswith('阶段')
+        if time.monotonic()<getattr(worker,'_quiet_until',0.) and not numbered:return
+        if numbered:worker._numbered_progress=True
+        elif getattr(worker,'_numbered_progress',False) and n==0:return
         if getattr(worker,'_task_tracked',True) is False or worker.cancelled.is_set():return
         self._tasks[id(worker)]=(n,text);self.progress.show();self.progress.setRange(0,100);self.progress.setValue(n);self.progress.setFormat(f'{n}% · '+text[:36]);self.statusBar().showMessage(text)
         self.log_bus.emit(text)
@@ -2665,6 +2669,11 @@ class MainWindow(W.QMainWindow):
             nonlocal actual
             from .probability_overlay import probability_maps
             from .space_map import space_maps
+            frame_progress=progress
+            if reconstruction_view and not direct:
+                from .reconstruction_pipeline import stage_progress
+                frame_progress=stage_progress(progress,1,('生成当前姿态',))
+                frame_progress(0,'准备预演几何')
             actual_cache=cache or GeometryCache(data);con=connections or Connections(data,roles,order,actual_cache.geometries)
             if actual is None:
                 actual=PreviewEngine(actual_cache,case,roles,motions,params,result,con,cache_group=cache_group,cache_identity=signature)
@@ -2675,9 +2684,9 @@ class MainWindow(W.QMainWindow):
             footprints=None
             if footprint_view and not math.isinf(params.target_nsigma):
                 from .extreme_footprints import extreme_footprints
-                footprints=session_values.get_or_compute(('extreme-footprints-v26',signature),lambda:extreme_footprints(actual.contact,params,progress))
+                footprints=session_values.get_or_compute(('extreme-footprints-v26',signature),lambda:extreme_footprints(actual.contact,params,frame_progress))
             distribution=None;field=None
-            if heat:distribution=session_values.get_or_compute(('probability-v28',signature,() if math.isinf(params.target_nsigma) else settings.numeric_key()),lambda:probability_maps(actual_cache,actual.bound,roles,params,masks=actual.contact.interface_masks,settings=settings,progress=progress))
+            if heat:distribution=session_values.get_or_compute(('probability-v28',signature,() if math.isinf(params.target_nsigma) else settings.numeric_key()),lambda:probability_maps(actual_cache,actual.bound,roles,params,masks=actual.contact.interface_masks,settings=settings,progress=frame_progress))
             if space:field=session_values.get_or_compute(('space',signature,settings.space_resolution),lambda:space_maps(actual.contact,params,resolution=settings.space_resolution))
             prepared=None
             if space and field is not None and settings.space_scope=='package':
@@ -2689,7 +2698,7 @@ class MainWindow(W.QMainWindow):
             nominal_key=(signature,deform,settings.deformation_key(),(drc,*settings.drc_key()),settings.numeric_key(),settings.width_key() if width_analysis else (False,),settings.reconstruction_key() if reconstruction_view else (False,))
             frame=None if show_frame else cache_group.nominal.get(nominal_key)
             if frame is None and (show_frame or drc or width_analysis or reconstruction_view or back or (deform and result is not None)):
-                frame=actual.frame(states,progress,quick=direct and not settle)
+                frame=actual.frame(states,frame_progress,quick=direct and not settle)
             if frame is not None and not show_frame and not frame.get('nominal_global'):
                 frame=dict(frame,nominal_global=True)
                 if deform and result is not None and math.isfinite(params.target_nsigma):
@@ -2706,7 +2715,7 @@ class MainWindow(W.QMainWindow):
             if back or (settings.animation_enabled and not direct and np.any(states) and not np.array_equal(start_states,states)):
                 from .prepared_motion import prepare_motion
                 publish=(lambda intermediate:worker.publish((actual,intermediate,distribution,con,actual_cache,field))) if settings.animation_strategy=='stream' else None
-                motion=prepare_motion(actual,start_states,states,settings,view_span,cache_group.motions,progress,publish,worker.cancelled)
+                motion=prepare_motion(actual,start_states,states,settings,view_span,cache_group.motions,frame_progress,publish,worker.cancelled)
             if direct:motion=dict(direct=True,settled=settle)
             if not show_frame and not (drc or width_analysis or heat or space or reconstruction_view or (deform and result is not None)):frame=None
             return actual,frame,distribution,con,actual_cache,field,prepared,motion,footprints,summary

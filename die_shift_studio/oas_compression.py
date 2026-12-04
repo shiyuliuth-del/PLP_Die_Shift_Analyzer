@@ -3,47 +3,10 @@ from collections import Counter
 import zlib
 
 import numpy as np
-import shapely
-from shapely.geometry.polygon import orient
 
-from .oas_stream import label_records, polygon_record, polygon_records, record_at, block_record
+from .oas_stream import label_records, polygon_records, record_at, block_record
+from .oas_fixed_copper import FixedCopper, source_records
 from .resources import cancel_check
-
-
-def split_fixed_side(blob, fixed_blob, dbu):
-    """Accept a partition only when it preserves the existing integer outline.
-
-    A fractional cut, rounded gap, invalid polygon or hole needing a winding
-    bridge is left in the original output. This never inserts a nominal shape
-    that the final reconstruction or partial-output policy removed.
-    """
-    actual = shapely.from_wkb(blob)
-    fixed = shapely.from_wkb(fixed_blob)
-    if any(g.geom_type != 'Polygon' or g.is_empty or g.interiors or not g.is_valid
-           for g in (actual, fixed)):
-        return None
-    actual, fixed = [shapely.transform(g, lambda xy: np.rint(xy / dbu)) for g in (actual, fixed)]
-    if any(not g.is_valid or g.area == 0 or max(map(abs, g.bounds)) > 2**52 for g in (actual, fixed)):
-        return None
-    try:
-        if not actual.covers(fixed):
-            return None
-        remainder = actual.difference(fixed)
-        if not actual.equals(fixed.union(remainder)) or fixed.intersection(remainder).area:
-            return None
-    except shapely.GEOSException:
-        return None
-    residual = []
-    for part in shapely.get_parts(remainder):
-        if part.is_empty:
-            continue
-        if part.geom_type != 'Polygon' or part.interiors or not part.is_valid:
-            return None
-        xy = np.asarray(part.exterior.coords)[:-1]
-        if not np.array_equal(xy, np.rint(xy)):
-            return None
-        residual.append(np.asarray(orient(part, sign=1).exterior.coords)[:-1].astype(np.int64))
-    return np.asarray(orient(fixed, sign=1).exterior.coords)[:-1].astype(np.int64), residual
 
 
 COMMON_CELL = 'G_COMMON'
@@ -68,9 +31,11 @@ class SharedGeometry:
                     records = tuple(polygon_records({key: [blob]}, dbu, canonical=True, stats=stats))
                     cached[blob] = records, stats.get('discarded_subgrid_fragments', 0)
 
-    def encode(self, layers, labels, fixed_parts, stats):
+    def encode(self, layers, labels, stats, fixed_sources):
         records = []
+        copper = []
         discarded = 0
+        sources = Counter((key, source) for (key, _), source in fixed_sources.items())
         for key, blobs in sorted(layers.items()):
             cancel_check()
             static = self.static.get(key)
@@ -82,12 +47,13 @@ class SharedGeometry:
             layer, datatype = map(int, key.split('/'))
             for i, blob in enumerate(blobs):
                 cancel_check()
-                candidate = fixed_parts.get((key, i))
-                split = split_fixed_side(blob, candidate, self.dbu) if candidate is not None else None
-                if split is not None:
-                    fixed, remaining = split
-                    records.extend(polygon_record(layer, datatype, ring, canonical=True)
-                                   for ring in (fixed, *remaining))
+                source = fixed_sources.get((key, i))
+                if source is not None and sources[key, source] == 1:
+                    direct, geometry = source_records(key, blob, self.dbu, stats)
+                    if geometry is None:
+                        records.extend(direct)
+                    else:
+                        copper.append((key, ','.join(map(str, source)), geometry.wkb, direct))
                     continue
                 cached = nominal.get(blob)
                 if cached is None:
@@ -98,7 +64,7 @@ class SharedGeometry:
         if discarded:
             stats['discarded_subgrid_fragments'] = stats.get('discarded_subgrid_fragments', 0) + discarded
         records.extend(label_records(labels, self.dbu))
-        return tuple(records)
+        return tuple(records), tuple(copper)
 
 
 def set_indices(bits):
@@ -125,14 +91,16 @@ class BatchGeometry:
         self.lookup = {}
         self.common = 0
         db.execute('create table compressed_packages(name text primary key, body blob, matches blob)')
+        self.fixed = FixedCopper(db)
 
     def offset(self, x, y):
         if self.create_cells:
             return 0, 0
         return int(np.rint(x / self.dbu)), int(np.rint(y / self.dbu))
 
-    def add(self, name, body, records, x, y):
+    def add(self, name, body, records, fixed, x, y):
         dx, dy = self.offset(x, y)
+        self.fixed.add(name, fixed, dx, dy)
         if self.reference is None:
             self.reference = records
             for index, record in enumerate(records):
@@ -175,10 +143,11 @@ class BatchGeometry:
         self.db.execute('insert into compressed_packages values (?,?,?)',
                         (name, block_record(body) if len(body)>=64 else body, bitmap))
 
-    def shared_body(self):
-        return b''.join(record_at(self.reference[index]) for index in set_indices(self.common))
+    def shared_body(self, excluded):
+        shared, copper = self.fixed.shared(excluded)
+        return shared, b''.join(record_at(self.reference[index]) for index in set_indices(self.common))+copper
 
-    def packages(self):
+    def packages(self, shared):
         rows = self.db.execute('select p.name,p.x,p.y,c.body,c.matches from packages p '
                                'join compressed_packages c using (name) order by p.name')
         for name, x, y, block, matches in rows:
@@ -186,4 +155,4 @@ class BatchGeometry:
             expanded = (int.from_bytes(zlib.decompress(matches), 'little') & ~self.common) if matches else 0
             dx, dy = self.offset(x, y)
             private = b''.join(record_at(self.reference[index], dx, dy) for index in set_indices(expanded))
-            yield name, x, y, block, private
+            yield name, x, y, block, private+b''.join(self.fixed.private(name,shared,dx,dy))

@@ -192,10 +192,8 @@ def fixed_between_owners(source, rows, blocks, ref, tol):
     return tuple(result)
 
 
-def assemble(r,source,rows,states,reference=None,full_states=None):
-    from .reconstruction import transform
-    from .straight_controls import leaves,representative
-    owner=rows[0]['die'];pose=states[owner];center=r.model.bound.centers[owner];shifted=bool(np.any(pose))
+def _nominal_graph(r,source,rows):
+    """Partition the source and find physical interfaces in nominal coordinates."""
     moving=shapely.union_all([q['moving_nominal'] for q in rows]);fixed=shapely.union_all([q['fixed_nominal'] for q in rows])
     sections=path_sections(rows)
     active,rigid_cells=transition_domains(source,rows,r.tol,sections);rigid=[];known={}
@@ -274,7 +272,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None):
         for ix,i in enumerate(ids):
             for j in ids[ix+1:]:edges[i,j]=edges.get((i,j),0.)+1.
     unknown=[i for i in range(physical_count) if i not in known]
-    from .between_motion import STATIONARY,anchor_of,component_modes,endpoint_modes,equivalent_pose,graph_poses,parse_die_mode,solve_graph_weights
+    from .between_motion import STATIONARY,component_modes,endpoint_modes,parse_die_mode
     ref=(rows[0]['layer'],rows[0]['index'])
     orig_known=dict(known)
     ep_candidates={i:rigid[i] for i in orig_known if i<physical_count and rigid[i].area>r.tol**2}
@@ -288,6 +286,23 @@ def assemble(r,source,rows,states,reference=None,full_states=None):
     stationary={i for i in unknown if between_modes[i]==STATIONARY and memberships.get(i,0)>1}
     between_modes={i:mode if i in stationary or mode!=STATIONARY else 'max' for i,mode in between_modes.items()}
     die_knots={i:d for i,mode in between_modes.items() if (d:=parse_die_mode(mode)) is not None}
+    return (sections,rigid,known,domains,physical_count,neighbours,edges,memberships,contacts,
+            orig_known,ep_candidates,ep_defaults,ep_meta,between_meta,between_modes,stationary,die_knots,
+            source.boundary.buffer(r.tol*4))
+
+
+def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=None):
+    from .reconstruction import transform
+    from .straight_controls import leaves,representative
+    from .between_motion import anchor_of,equivalent_pose,graph_poses,solve_graph_weights
+    owner=rows[0]['die'];pose=states[owner];center=r.model.bound.centers[owner];shifted=bool(np.any(pose))
+    ref=rows[0]['layer'],rows[0]['index']
+    graph=r.branch_nominal.get(nominal_key) if nominal_key is not None else None
+    if graph is None:
+        graph=_nominal_graph(r,source,rows)
+        if nominal_key is not None:r.branch_nominal.put(nominal_key,graph)
+    (sections,rigid,known,domains,physical_count,neighbours,edges,memberships,contacts,
+     orig_known,ep_candidates,ep_defaults,ep_meta,between_meta,between_modes,stationary,die_knots,source_exterior)=graph
     complex_motion=(stationary and reference is not None and np.any(reference.base)) or bool(die_knots)
     absolute_modes=between_modes
     if rows[0].get('motion_reversed'):
@@ -309,19 +324,24 @@ def assemble(r,source,rows,states,reference=None,full_states=None):
     posed_rigid=[clean_overlay(transform(g,center,motions[i]),r.tol)
                  if shifted and np.any(motions[i]) else g for i,g in enumerate(rigid[:physical_count])]
     cposed=_fast_union([posed_rigid[i] for i in mobile]);style=r.settings.reconstruction_style
-    source_exterior=source.boundary.buffer(r.tol*4)
-    def deform(g,ids):
+    def deform(g,ids,domain_index):
         if not shifted:return g
-        dense=shapely.segmentize(g,max(r.tol*8,min(r._rule_width/3,5.)))
-        def coordinates(xy):
-            points=shapely.points(xy);distances=np.asarray([shapely.distance(points,rigid[i]) for i in ids])
+        weight_key=(nominal_key,domain_index,style)
+        field=r.branch_nominal.get(weight_key) if nominal_key is not None else None
+        if field is None:
+            dense=shapely.segmentize(g,max(r.tol*8,min(r._rule_width/3,5.)))
+            points=shapely.points(shapely.get_coordinates(dense))
+            distances=np.asarray([shapely.distance(points,rigid[i]) for i in ids])
             power={'linear':1,'c1':2,'c2':3,'arc':2}[style]
             weights=np.maximum(distances,r.tol*1e-6)**(-power);weights/=weights.sum(axis=0)
+            on_seam=np.min(distances,axis=0)<=r.tol*.05
+            field=dense,weights,on_seam,np.argmin(distances,axis=0)[on_seam]
+            if nominal_key is not None:r.branch_nominal.put(weight_key,field)
+        dense,weights,on_seam,nearest=field
+        def coordinates(xy):
             states=np.asarray([motions[i] for i in ids])
             interpolated=weights.T@states
-            nearest=np.argmin(distances,axis=0)
-            on_seam=np.min(distances,axis=0)<=r.tol*.05
-            interpolated[on_seam]=states[nearest[on_seam]]
+            interpolated[on_seam]=states[nearest]
             # Interpolated angle and translation match each floating rigid block
             # exactly at its boundary; smoothing order sets the endpoint slope.
             v=xy-center;angles=interpolated[:,2];co=np.cos(angles);si=np.sin(angles)
@@ -400,7 +420,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None):
             except (ValueError,shapely.errors.GEOSException):pass
         if posed is None:
             first=motions[ids[0]] if ids else np.zeros(3)
-            posed=transform(group,center,first) if all(np.max(abs(motions[i]-first))<=1e-10 for i in ids) else deform(group,ids)
+            posed=transform(group,center,first) if all(np.max(abs(motions[i]-first))<=1e-10 for i in ids) else deform(group,ids,domain_index)
         valid=posed.is_valid and posed.geom_type=='Polygon'
         if not valid:
             from .continuous_warp import domain_poses
@@ -494,17 +514,24 @@ def consolidate(r,pieces,states,local_states=None,owner_frames=None):
         ref_ep_overrides=tuple(o for o in getattr(r.settings,'reconstruction_endpoint_overrides',()) if (o[0],o[1])==ref)
         reference=(owner_frames or {}).get((ref,rows[0]['die']))
         die_override_states=tuple(states[int(o[4][4:])].tobytes() for o in ref_overrides if o[4].startswith('die:') and o[4][4:].isdigit() and int(o[4][4:])<len(states))
+        def geometry_key(row):
+            section=row.get('branch_section')
+            return (row['route_identity'],row['interval'],row['boundary_angles'],row.get('boxed'),row.get('box_groups'),
+                    tuple(row['nominal_regions'][k].wkb for k in 'ABC'),
+                    tuple(row[k].wkb if row.get(k) is not None else None
+                          for k in ('moving_nominal','fixed_nominal','ownership_seam','strict_box')),
+                    tuple(section[k].wkb for k in ('near','far')) if section else ())
+        nominal_key=(ref,rows[0]['die'],source.wkb,tuple(map(geometry_key,rows)))
         cache_key=('branch-assembly-local-intervals-v83',r.rules.identity,r.settings.reconstruction_style,
                    getattr(r.settings,'reconstruction_between_motion','max'),ref_overrides,ref_ep_overrides,
                    tuple(r.model.bound.centers[rows[0]['die']]),posed[rows[0]['die']].tobytes(),die_override_states,
                    None if reference is None else reference.base.tobytes(),
-                   tuple((q['route_identity'],q['interval'],q['boundary_angles'],q.get('boxed'),q.get('box_groups'),
-                          q.get('motion_reversed'),tuple(q['nominal_regions'][k].wkb for k in 'ABC')) for q in rows))
+                   nominal_key,tuple(q.get('motion_reversed') for q in rows))
         cached=r.geometry_pool.get(cache_key)
         if cached is not None:
             other.extend(dict(q,regions=dict(q['regions'])) for q in cached);continue
         try:
-            assembled=assemble(r,source,rows,posed,reference,full_states=states)
+            assembled=assemble(r,source,rows,posed,reference,full_states=states,nominal_key=nominal_key)
             r.geometry_pool.put(cache_key,tuple(dict(q,regions=dict(q['regions'])) for q in assembled))
             other.extend(assembled)
         except shapely.errors.GEOSException as exc:
