@@ -130,3 +130,7 @@ KLayout 原生 DRC 合并同几何线宽/线距并扩大编码与 Region 缓存�
 ## V100 稳定性、按动静区干净切割与跨拐角控制
 
 切换工程与重置时统一取消全部后台工作线程，且 `cleanup_retired_sessions` 等待所有 `Worker` 退出后再关闭原生后端或停放缓存组；`_ProcessLanes.close` 避免取消后挂起。实测 OAS 压缩优先按重构静区 `B` 边界切割并校验简单环，杜绝自相交与三角碎片。新增「跨拐角拖动」复选框（默认勾选），关闭后拖动与自动规划均不跨多边形节点，同时提高自动动区落在无拐角直边上的权重。见 [V100 使用说明](docs/V100_使用说明.md)。
+
+## V101 旧工程/跨拐角开关稳定性与阶段 4/4 进程复用提速
+
+修复 `RoutePlan.choose` 在大孔盘短走线回退 `tight=True` 时与自动模式 `partition()` 失配导致的 `'NoneType' object is not subscriptable` 回撤报错（`RoutePlan.tight_auto` + `build_source` / `reconstruction_events` 空值保护）；阶段 4/4 连续良率复用阶段 3 暖进程池并直接复用已有 `Reconstructor` 实例，消除跨阶段冷启停顿并实时汇报逐姿态进度。见 [V101 使用说明](docs/V101_使用说明.md)。

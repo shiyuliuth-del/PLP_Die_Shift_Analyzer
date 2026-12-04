@@ -633,25 +633,32 @@ class Reconstructor:
                 # a uniformity heuristic must not prune away the lower-risk route.
                 chosen=sorted(trials,key=uniform_rank)[:2]+[max(trials,key=lambda q:q[0])]
                 unique={(id(plan),a,b):(length,plan,a,b) for length,plan,a,b in chosen}
-                for length,plan,a,b in unique.values():
-                    part=plan.partition(a,b)
-                    mass,_=self.rules.candidate_mass(plan,part,priority_grid,'c2',best_mass)
-                    if mass>best_mass+1e-15:
-                        continue
-                    invalid=0
-                    for pose in local_poses[owner]:
-                        cancel_check()
-                        _,error=warp(part,plan,self.model.bound.centers[owner],pose,'c2',0)
-                        invalid+=bool(error)
-                    tree,nets=envelopes[layer]
-                    sweep=shapely.union_all([part['A'],part['C']]).buffer((travel+self.rule_space+2*self.tol)/np.cos(np.pi/48),quad_segs=12)
-                    neighbours=tree.query(sweep,predicate='intersects')
-                    certified=not any(nets[int(j)]!=net for j in neighbours)
-                    corners=plan.interior_corner_count(a,b)
-                    variation=plan.width_variation(a,b)
-                    ranked.append((mass,invalid,corners>0,corners,variation if variation>.05 else 0.,-length,not certified,plan,a,b))
-                    best_mass=min(best_mass,mass)
-                    if mass==0 and not invalid and corners==0 and variation<=.05:break  # first zero-risk straight candidate is already longest
+                def evaluate_trials(items):
+                    nonlocal best_mass
+                    for length,plan,a,b in items:
+                        part=plan.partition(a,b)
+                        if part is None:continue
+                        mass,_=self.rules.candidate_mass(plan,part,priority_grid,'c2',best_mass)
+                        if mass>best_mass+1e-15:
+                            continue
+                        invalid=0
+                        for pose in local_poses[owner]:
+                            cancel_check()
+                            _,error=warp(part,plan,self.model.bound.centers[owner],pose,'c2',0)
+                            invalid+=bool(error)
+                        tree,nets=envelopes[layer]
+                        sweep=shapely.union_all([part['A'],part['C']]).buffer((travel+self.rule_space+2*self.tol)/np.cos(np.pi/48),quad_segs=12)
+                        neighbours=tree.query(sweep,predicate='intersects')
+                        certified=not any(nets[int(j)]!=net for j in neighbours)
+                        corners=plan.interior_corner_count(a,b)
+                        variation=plan.width_variation(a,b)
+                        ranked.append((mass,invalid,corners>0,corners,variation if variation>.05 else 0.,-length,not certified,plan,a,b))
+                        best_mass=min(best_mass,mass)
+                        if mass==0 and not invalid and corners==0 and variation<=.05:break  # first zero-risk straight candidate is already longest
+                evaluate_trials(unique.values())
+                if not ranked:
+                    evaluate_trials(q for q in trials if (id(q[1]),q[2],q[3]) not in unique)
+                if not ranked:return None
                 mass,invalid,_,_,_,_,space_unproven,plan,a,b=min(ranked,key=lambda q:q[:7])
                 plan.nominal_first=a;plan.nominal_second=b
                 warning=plan.warning

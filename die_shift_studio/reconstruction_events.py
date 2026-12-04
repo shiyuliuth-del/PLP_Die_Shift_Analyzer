@@ -192,8 +192,9 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
                 cancel_check();states=np.zeros((count,3))
                 for i,d in zip(owners,digits):states[i]=grid.locals[i][d]
                 f=r.frame(states,diagnostics=False,targets=(ref,),render_cache=render_cache,_raw=True)
-                row=f['replacements'][ref[0]][0]
-                values[digits]=dict(geometry=row['geometry'],pieces=tuple(_compact(q) for q in f['pieces']))
+                rows=f['replacements'].get(ref[0])
+                geom=rows[0]['geometry'] if rows else r.model.nodes[r.model.ids[ref]]['poly']
+                values[digits]=dict(geometry=geom,pieces=tuple(_compact(q) for q in f['pieces']))
         bounds=np.array([v['geometry'].bounds for v in values.values()])
         envelope=shapely.box(*bounds[:,:2].min(axis=0),*bounds[:,2:].max(axis=0))
         return ref,dict(owners=owners,values=values,envelope=envelope)

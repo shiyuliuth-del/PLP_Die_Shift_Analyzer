@@ -92,6 +92,20 @@ class V100Tests(unittest.TestCase):
             self.assertTrue(clean_simple(res))
             self.assertTrue(fractional.covers(res))
 
+    def test_tight_auto_fallback_stays_partitionable_in_auto_mode(self):
+        # Small-chip large-pad trace where land_end reaches route length:
+        # choose() uses tight=True fallback and sets tight_auto=True so partition(a, b) never returns None.
+        source = box(0, -10, 20, 10)
+        land = box(0, -9, 18, 9)
+        fixed = box(18, -9, 20, 9)
+        route = LineString([(2, 0), (19, 0)])
+        plan = RoutePlan('40/0', 0, 0, (('10/0', 0),), source, route, land, (fixed,), 0.001, 0.0)
+        chosen = plan.choose(5.0, cross_corner=False)
+        self.assertIsNotNone(chosen)
+        self.assertTrue(plan.tight_auto)
+        for a, b in plan.candidate_intervals:
+            self.assertIsNotNone(plan.partition(a, b))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -114,12 +114,16 @@ def _initialize_pipeline(data,case,roles,order,cache,p,settings,prepared,grid,bu
 
 
 def _pipeline_task(job,fresh=False):
-    global _sample_seed
+    global _sample_seed,_worker
     stage,item=job
     if stage=='joint':return _verify(item,fresh)
     if _sample_seed is not None:
-        _worker[0].close()
-        _initialize_samples(*_sample_seed)
+        solver,_,_,stop=_worker
+        prepared=_sample_seed[7]
+        apply_plan_snapshot(solver,prepared)
+        solver.private_geometry=True
+        from .reconstruction_sampling import PoseCheck
+        _worker=PoseCheck(solver),stop
         _sample_seed=None
     return _sample(item,fresh)
 
