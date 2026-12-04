@@ -204,7 +204,7 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None,pipeline=Non
     memory=pose_worker_memory(solver.model.cache)
     profile=resource_profile(process_memory_mb=memory)
     workers=min(profile['process_workers'],base,profile['memory_budget_mb']//memory)
-    reuse=bool(not deterministic and pipeline and pipeline.pool and pipeline.pool.workers==workers)
+    reuse=bool(not deterministic and pipeline and pipeline.pool and pipeline.pool.workers>=max(2,workers//2))
     if pipeline and not reuse:pipeline.close()
     lanes=pose_lanes(solver,workers) if not deterministic and not reuse else None
     profile=dict(profile,workers=min(profile['workers'],max(1,int(profile['memory_budget_mb']*.45)//memory)))
@@ -242,13 +242,15 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None,pipeline=Non
         from time import monotonic
         started=done
         last_idle=monotonic()
+        active_workers=(pipeline.pool.workers if reuse else lanes.workers if lanes else profile['workers'])
+        progress(round(100*stage/looks),f'正态分层联合DRC · 第 {stage+1} 轮 · 准备 {len(states):,} 个姿态（{active_workers} 路并行）')
         def idle():
             nonlocal last_idle
             now=monotonic()
-            if now-last_idle<3.:return
+            if now-last_idle<1.5:return
             last_idle=now
             percent=round(100*(stage+(done-started)/len(states))/looks)
-            progress(percent,f'正态分层联合DRC · 第 {stage+1} 轮 · 已核验 {done:,} 个姿态，正在处理剩余任务')
+            progress(percent,f'正态分层联合DRC · 第 {stage+1} 轮 · 已核验 {done-started:,}/{len(states):,}（累计 {done:,}），正在处理剩余任务')
         if reuse:tasks=pipeline.samples(visits,idle)
         elif lanes:tasks=lanes.run(visits,idle)
         else:tasks=parallel_iter(evaluate,visits,profile,ordered=False,idle=idle)
@@ -257,9 +259,8 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None,pipeline=Non
                 cancel_check()
                 bands[owners[index]].add(failed,zones,figures,events);protected.update(hard)
                 done+=1
-                if j%8==1 or j==len(states):
-                    percent=round(100*(stage+j/len(states))/looks)
-                    progress(percent,f'正态分层联合DRC · 第 {stage+1} 轮 · 已核验 {done:,} 个姿态')
+                percent=round(100*(stage+j/len(states))/looks)
+                progress(percent,f'正态分层联合DRC · 第 {stage+1} 轮 · 已核验 {j:,}/{len(states):,}（累计 {done:,}）')
 
     known_risks=bool(evidence and (evidence.get('figure_witnesses') or
                                    any(q.get('has_failure') for q in evidence.get('zones',{}).values())))

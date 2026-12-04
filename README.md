@@ -1,4 +1,6 @@
-# Die Shift Analyze V100
+# Die Shift Analyze V101
+
+V101 修复打开旧工程或切换「跨拐角拖动」时大孔盘短走线触发 `'NoneType' object is not subscriptable` 的重构回撤报错，并优化阶段 4/4 连续良率核验的暖进程池复用与实时逐姿态进度反馈，与 RealDataAnalyse 联合发布。[V101 使用说明](docs/V101_使用说明.md)
 
 V100 修复工程切换闪退与多次拖动后重构计算卡死，改进 RealDataAnalyse 压缩按动静区边界干净切割杜绝自相交，新增「跨拐角拖动」设置并提升自动重构区优先落直边的权重，同时进一步提速重构预演与良率计算，与 RealDataAnalyse 联合发布。[V100 使用说明](docs/V100_使用说明.md)
 

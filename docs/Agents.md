@@ -1,5 +1,10 @@
 # 轮次协作记录
 
+## 2026-12-04 V101 修复旧工程/跨拐角开关回撤报错与阶段 4/4 暖进程复用
+
+- 修复 `RoutePlan.choose` 大孔盘短走线 `tight=True` 回退与自动模式 `partition()` 失配引发的 `'NoneType' object is not subscriptable` 报错，覆盖 `GD55`、`GD55_1119`、`SH22`、`xd46-sc58512acplr`、`xd46-sc9211cfcplr`、`xj88`、`示例A_小芯片大孔盘` 全部工程在跨拐角开/关两种状态下的全量回归。
+- 阶段 4/4 连续良率复用阶段 3 暖进程池并免重建 `ContactModel`/`Reconstructor`，消除跨阶段冷启停顿并实时逐姿态输出进度。详情见 [V101 使用说明](V101_使用说明.md)。
+
 ## 2026-12-04 V100 稳定性、按动静区干净切割、跨拐角控制与良率再提速
 
 - 修复来回切换工程闪退（统一取消后台线程 + `cleanup_retired_sessions` 等待全部 `Worker` 退出）及多次拖动后重构计算卡死（`_ProcessLanes.close` 有界终止、`compute_reconstruction` 取消拖动/草稿线程、`launch_preview` 排除已取消任务）。

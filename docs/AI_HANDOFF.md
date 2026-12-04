@@ -1,5 +1,10 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V101 修复旧工程/跨拐角开关报错与阶段 4/4 暖进程复用
+
+- `RoutePlan.choose` 回退 `tight=True` 时记录 `self.tight_auto=True`，`RoutePlan.partition` 在 `tight is None` 时遵循 `cut_mode=='manual' or tight_auto`；`reconstruction.build_source` 过滤 `part is None` 并在全部候选无效时安全回退，`reconstruction_events.build_uncached` 防御性读取 `f['replacements'].get(ref[0])`。
+- `reconstruction_sampling.measure` 放宽阶段 3→4 进程池复用条件（`pipeline.pool.workers >= max(2, workers // 2)`），`_pipeline_task` 直接复用已有 `solver` 包装 `PoseCheck` 不再销毁重建 `ContactModel`；阶段 4/4 启动即汇报并行路数与总姿态数，逐姿态实时刷新进度并缩短空闲心跳至 1.5s。
+
 ## V100 工程切换稳定、动静区干净压缩与跨拐角控制
 
 - `gui._cancel_project_workers` 在切换工程、重置和重新导入时统一取消全部后台线程；`cleanup_retired_sessions` 检查 `any(w.isRunning() for w in self.findChildren(Worker))` 并在有在途线程时延迟重试，避免线程未退出时释放 KLayout 原生后端或停放缓存组。`reconstruction_workers._ProcessLanes.close` 在无 pending 任务或强停后也确保有界退出，防止多次拖动后重算卡死。

@@ -547,7 +547,7 @@ class RoutePlan:
 
     def partition(self,a,b,angles=(0.,0.),*,tight=None):
         """Return disjoint A/B/C and their real shared boundaries, or no partition."""
-        if tight is None:tight=getattr(self,'cut_mode','auto')=='manual'
+        if tight is None:tight=getattr(self,'cut_mode','auto')=='manual' or bool(getattr(self,'tight_auto',False))
         b=self.fixed_side(b)
         if a>=b or (a!=0. and a<self.cut_limits()[0]-self.tolerance*1e-6):return None
         if a==0 and not self.allows_pad_point:return self.moving_line_partition(b,angles,tight=tight)
@@ -714,12 +714,14 @@ class RoutePlan:
                 part=self.partition(0.,float(b),tight=False)
                 if part is not None:
                     candidates.append((part['b']-part['a'],part['a'],part['b'],part));break
+        self.tight_auto=False
         if not candidates:
             for fraction in (.1,.2,.3,.4):
                 a,b=self.length*fraction,self.length*(1.-fraction)
                 if not cross_corner and self.interior_corner_count(a,b)>0:continue
                 part=self.partition(a,b,tight=True)
                 if part is not None:
+                    self.tight_auto=True
                     candidates.append((b-a,a,b,part));break
         if not candidates:
             # Last resort if a trace has no node-free span at all.
