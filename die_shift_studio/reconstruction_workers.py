@@ -7,6 +7,7 @@ import multiprocessing
 from .resources import cancel_check, cancellation_scope, serial_scope
 
 _worker = None
+_sample_seed = None
 spawn_enabled = False
 
 
@@ -29,7 +30,9 @@ def _initialize(data, case, roles, order, cache, parameters, settings, plans, pr
     from .stack import Connections
 
     with serial_scope():
-        connections = Connections(data, roles, order, cache.geometries)
+        connections = case.get('connections')
+        if connections is None or connections.data is not data or tuple(connections.order)!=tuple(order) or connections.roles!=roles:
+            connections = Connections(data, roles, order, cache.geometries)
         model = ContactModel(data, case, roles, connections, cache, parameters=parameters)
         solver = Reconstructor(model, parameters, settings, plan_pool=plans)
         apply_plan_snapshot(solver,prepared)
@@ -100,6 +103,43 @@ def _sample(item,fresh=False):
     with cancellation_scope(stop),serial_scope():
         cancel_check()
         return checker.evaluate(*item)
+
+
+def _initialize_pipeline(data,case,roles,order,cache,p,settings,prepared,grid,bundles,stop):
+    global _sample_seed
+    _initialize(data,case,roles,order,cache,p,settings,{},prepared,grid,bundles,stop)
+    # Start the continuous stage with independent evidence and mutable rule
+    # caches. Keep only the original nominal plan and shared input geometry.
+    _sample_seed=(data,case,roles,order,cache,p,settings,plan_snapshot(_worker[0]),stop)
+
+
+def _pipeline_task(job,fresh=False):
+    global _sample_seed
+    stage,item=job
+    if stage=='joint':return _verify(item,fresh)
+    if _sample_seed is not None:
+        _worker[0].close()
+        _initialize_samples(*_sample_seed)
+        _sample_seed=None
+    return _sample(item,fresh)
+
+
+class PipelineLanes:
+    """Use the same native child processes for successive verification phases."""
+    def __init__(self,solver):
+        self.solver=solver;self.pool=None
+    def joint(self,grid,bundles,visits,workers,idle):
+        model=self.solver.model
+        self.inputs=(model.data,model.case,model.roles,model.connections.order,model.cache,
+                     self.solver.p,self.solver.settings,plan_snapshot(self.solver))
+        self.pool=_ProcessLanes(_initialize_pipeline,_pipeline_task,(*self.inputs,grid,bundles),workers)
+        return self.pool.run((('joint',item) for item in visits),idle)
+    def samples(self,visits,idle):
+        # On a crash, the replacement pool only needs the continuous data.
+        self.pool.initialize=_initialize_samples;self.pool.inputs=self.inputs
+        return self.pool.run((('sample',item) for item in visits),idle)
+    def close(self):
+        if self.pool is not None:self.pool.close();self.pool=None
 
 
 def pose_lanes(solver,workers):

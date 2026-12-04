@@ -28,7 +28,7 @@ class ReconstructionYieldDisplay:
         except ValueError:self.reset();return
         cfg=settings or w.view_settings
         from .drc_waivers import needs_events
-        token=('reconstruction-analysis-continuous-v95',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
+        token=('reconstruction-analysis-continuous-v98',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.drc_waived_refs,cfg.drc_retained_refs,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
         key=(id(w.cache_group),token)
         if key==self.key:self.render();return
         self.reset(keep_label=True);self.key=key
@@ -68,7 +68,9 @@ class ReconstructionYieldDisplay:
                 from .fast_preview import GeometryCache
                 from .contact import ContactModel
                 from .reconstruction import Reconstructor
-                from .reconstruction_sampling import measure,attach_probabilities
+                from .reconstruction_pipeline import analyse,stage_progress
+                prepare=stage_progress(progress,1)
+                prepare(0,'复用当前预演路线' if prepared is not None else '准备名义共用路线')
                 if prepared is not None:
                     from .reconstruction_workers import apply_plan_snapshot
                     model=completed.model;case=model.case
@@ -79,32 +81,15 @@ class ReconstructionYieldDisplay:
                     case=build_case(data,roles,connections=con);model=ContactModel(data,case,roles,con,geom,parameters=p)
                     engine=Reconstructor(model,p,cfg,plan_pool=self.plan_pool,geometry_pool=self.geometry_pool)
                 try:
-                    from .statistics import ExtremeCatalog
-                    from .reconstruction_events import scan
-                    from .drc_waivers import needs_events
-                    evidence_key=('reconstruction-extreme-events-v94',logical_fingerprint((data.geometry_id,data.top_name,roles,order,asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc)))
-                    physical_key=('reconstruction-physical-v95',logical_fingerprint((data.geometry_id,data.top_name,
-                        roles,order,asdict(p),cfg.reconstruction_key(),cfg.drc_key(),cfg.reconstruction_grid_nodes,cfg.random_seed,
-                        cfg.drc_waived_refs,cfg.drc_retained_refs,level)))
-                    if cfg.evaluation_scope!='all':
-                        from .evaluation_scope import focused_catalog
-                        grid,indices=focused_catalog(model,p,scope=cfg.evaluation_scope)
-                        from .reconstruction_joint import prepare,scan as joint_scan
-                        bundles=prepare(engine,grid,lambda n,t:progress(round(n*.1),t),indices=indices) if len(indices)>1 else None
-                        evidence=joint_scan(engine,grid,bundles,indices=indices,progress=lambda n,t:progress(10+round(n*.35),t))
-                    else:
-                        evidence=group.values.get_or_compute(evidence_key,lambda:scan(engine,ExtremeCatalog(case,p),
-                            lambda n,t:progress(round(n*.45),t),source_cache=group.values))
-                    evidence=dict(evidence,configuration=cfg.reconstruction_key())
-                    # Discrete verification may colour the layout immediately.
-                    # Automatic DRC waivers require the physical probability.
-                    evidence.pop('drc_event_probability',None)
-                    worker.publish({'evidence':evidence})
-                    bank=group.values.get_or_compute(physical_key,lambda:measure(
-                        engine,p,cfg,lambda n,t:progress(45+round(n*.55),t),evidence=evidence,target_level=level))
-                    return {'yield':bank,'evidence':attach_probabilities(evidence,bank,threshold)}
+                    engine._plans_for_all_poses(prepare)
+                    prepare(100,'名义路线已就绪')
+                    return analyse(engine,p,cfg,group.values,level,progress,threshold=threshold,publish=worker.publish)
                 finally:engine.close()
-            with job_budget(admitted['threads'],admitted['processes']):return group.values.get_or_compute(key[1],calculate)
+            with job_budget(admitted['threads'],admitted['processes']):
+                if key[1] in group.values:
+                    from .reconstruction_pipeline import stage_progress
+                    stage_progress(progress,4)(100,'复用已完成的预演分析')
+                return group.values.get_or_compute(key[1],calculate)
         worker=Worker(work,self.w);self.worker=worker;self.w.watch_worker(worker,'重构良率')
         def accept(value):
             if value is None or self.key!=key or self.w._closing or worker.cancelled.is_set():return

@@ -206,7 +206,7 @@ def failure_refs(r,frame):
     return refs
 
 
-def scan(r,grid,bundles,progress=lambda *_:None,indices=None):
+def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None):
     from .drc_waivers import needs_events
     from .reconstruction_events import zone_key,active_region,current_failures,zone_severity,RANK
     from .width_keepout import routing_violations
@@ -284,12 +284,14 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None):
     isolated=0
     if reconstruction_workers.spawn_enabled and bundles is not None and total>=64:
         packed=sum(int(shapely.get_num_coordinates(v['geometry']))*32 for table in bundles.values() for v in table['values'].values())
-        estimate=max(192*1024**2,packed*4)
-        isolated=min(profile['process_workers'],profile['memory_budget_mb']*1024**2//estimate,total)
+        estimate=reconstruction_workers.pose_worker_memory(r.model.cache)+math.ceil(packed*4/1024**2)
+        lanes=resource_profile(process_memory_mb=estimate)
+        isolated=min(lanes['process_workers'],lanes['memory_budget_mb']//estimate,total)
     with ExitStack() as cleanup:
       cleanup.callback(lambda:[s.close() for s in solvers])
       if isolated:
-        values=reconstruction_workers.isolated_scenes(r,grid,bundles,visits,isolated,idle)
+        values=(pipeline.joint(grid,bundles,visits,isolated,idle) if pipeline is not None else
+                reconstruction_workers.isolated_scenes(r,grid,bundles,visits,isolated,idle))
       else:
         values=parallel_iter(evaluate,visits,dict(profile,workers=workers),ordered=False,idle=idle)
       cleanup.callback(values.close)
