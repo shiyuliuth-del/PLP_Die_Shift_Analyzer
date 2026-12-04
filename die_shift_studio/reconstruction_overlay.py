@@ -859,9 +859,9 @@ class ReconstructionOverlay:
 
 class CutDrag:
     def __init__(self,window):
-        self.w=window;self.state=None;self.line=None;self.latest=None
+        self.w=window;self.state=None;self.line=None;self.latest=None;self._last_tick=0.
         self.worker=None;self.pending=None;self.retained=None
-        self.timer=QtCore.QTimer(window);self.timer.setInterval(33);self.timer.timeout.connect(self._tick)
+        self.timer=QtCore.QTimer(window);self.timer.setInterval(16);self.timer.timeout.connect(self._tick)
         for event,fn in [('button_press_event',self.press),('motion_notify_event',self.move),('button_release_event',self.release),('figure_leave_event',self.leave),('scroll_event',self.scroll)]:window.canvas.mpl_connect(event,fn)
     def _tolerance(self):
         t=self.w.ax.transData.inverted();return float(np.linalg.norm(t.transform((12,0))-t.transform((0,0))))
@@ -968,7 +968,9 @@ class CutDrag:
         self.state['edited_handles']=handles
         self.state['refs']={handle['ref'] for handle in handles}
         w.canvas.reconstruction_drag_active=True
-        self.latest=None;self.timer.start();overlay.highlight(picked)
+        from .resources import set_ui_interaction
+        set_ui_interaction(True)
+        self.latest=None;self._last_tick=0.;self.timer.start();overlay.highlight(picked)
         w.statusBar().showMessage('拖动共用动区边界；另一端保持不动，松开后更新所有工况。')
     def move(self,event):
         if self.state is None:
@@ -979,9 +981,12 @@ class CutDrag:
         if event.xdata is None or event.ydata is None:return
         if not self.state['moved'] and np.linalg.norm(np.array([event.x,event.y])-self.state['start'])<4:return
         self.state['moved']=True;self.state['rotated_only']=False;self.latest=np.array([event.xdata,event.ydata])
+        if time.monotonic()-self._last_tick>=.016:
+            self._tick()
     def _tick(self):
         state=self.state
         if state is None or self.latest is None:return
+        self._last_tick=time.monotonic()
         world=self.latest;self.latest=None
         try:
             self._move_boundaries(state,world)
@@ -1004,7 +1009,7 @@ class CutDrag:
         pixel_um=abs(self.w.ax.get_xlim()[1]-self.w.ax.get_xlim()[0])/max(1.,self.w.ax.bbox.width)
         radius=options.reconstruction_node_snap_um
         if radius==0:radius=5*pixel_um
-        preview=[];updates={};policies=via_crossing_map(cfg)
+        preview=[];updates={};policies=via_crossing_map(cfg);pending_controls=[]
         for item in state['edited_handles']:
             side=item['side'];primary_part=None
             for control in item['controls']:
@@ -1014,7 +1019,6 @@ class CutDrag:
                 basis=transform(shapely.Point(origin),center,pose)
                 cursor=np.asarray(inverse_geometry(shapely.Point(np.asarray(basis.coords[0])+displacement),center,pose).coords[0])
                 projected=route.drag_projection(cursor,control['projection'],control['cursor'],side)
-                control.update(projection=projected,cursor=cursor)
                 target=projected
                 # Free boxes retain their two nominal blade orientations. The
                 # rectangle is used to associate routes even after a boundary
@@ -1038,10 +1042,13 @@ class CutDrag:
                                        options.reconstruction_style,cursor=cursor,corner_snap=0.)
                 part=apply_angles(cfg,route,part)
                 if part is None:return
+                actual_station=part['b'] if side else part['a']
+                pending_controls.append((control,actual_station,cursor,part))
                 updates[control['identity']]=(*control['identity'],part['a'],part['b'])
-                control['part']=part
                 if primary_part is None:primary_part=part
             preview.append((item,primary_part))
+        for control,actual_station,cursor,part in pending_controls:
+            control.update(projection=actual_station,cursor=cursor,part=part)
         intervals={row[:5]:row for row in cfg.reconstruction_intervals}
         intervals.update(updates)
         state['updated']=replace(cfg,reconstruction_intervals=tuple(intervals.values()))
@@ -1131,8 +1138,9 @@ class CutDrag:
         refs=state['refs']
 
         def work(_):
+            from .resources import ui_priority_scope
             frame=base
-            with serial_scope():
+            with ui_priority_scope(), serial_scope():
                 for ref in sorted(refs):
                     frame=live_serial(solver,settings,frame,ref,draft=True)
             return frame
@@ -1167,7 +1175,13 @@ class CutDrag:
             overlay=self.w.reconstruction_overlay
             overlay.draw()
             self.w.selection.draw(redraw=False)
-            self.w.render_scene()
+            if active and overlay.hover is not None and overlay.hover.get_visible():
+                overlay.hover.set_visible(False)
+                self.w.render_scene()
+                overlay.hover.set_visible(True)
+                overlay.pulse()
+            else:
+                self.w.render_scene()
 
         def finished():
             self.worker=None
@@ -1200,7 +1214,10 @@ class CutDrag:
         self._tick();state=self.state;w=self.w;overlay=w.reconstruction_overlay
         if state is None:return
         w.canvas.reconstruction_drag_active=False
+        from .resources import set_ui_interaction
+        set_ui_interaction(False)
         self.state=None;self.latest=None;self.timer.stop()
+        if hasattr(w,'reconstruction_yield'):w.reconstruction_yield.flush_deferred()
         updated=state['updated']
         if state.get('live_result_key') and state['live_result_key']==state['live_key']:
             from .reconstruction_edits import commit_merges
@@ -1233,8 +1250,11 @@ class CutDrag:
         if self.state is None:return False
         w=self.w;overlay=w.reconstruction_overlay
         w.canvas.reconstruction_drag_active=False
+        from .resources import set_ui_interaction
+        set_ui_interaction(False)
         original=self.state['frame'];saved=self.state['draft'];resume=self.state['resume_preview']
         self.state=None;self.latest=None;self.timer.stop()
+        if hasattr(w,'reconstruction_yield'):w.reconstruction_yield.flush_deferred()
         w.current_frame=original
         overlay.draft_frame,overlay.draft_data,overlay.draft_key=saved
         overlay.clear_hover();overlay.stamp=None

@@ -1,6 +1,6 @@
-# Die Shift Analyze V98
+# Die Shift Analyze V99
 
-V98 为重构预演和良率增加分阶段进度，复用名义几何和后台核验进程，与 RealDataAnalyse 联合发布。[V98 使用说明](docs/V98_使用说明.md)
+V99 优化重构预演与连续良率性能，提升后台计算期间前台操作与边界拖动一致性，并为 RealDataAnalyse 实测压缩新增以实测旋转中心为原点的逐芯片旋转 Cell（`G_DIE_1..N`）及冻结 EXE 并发与实时进度修复，与 RealDataAnalyse 联合发布。[V99 使用说明](docs/V99_使用说明.md)
 
 V96 实测输出默认复用封装的公共图形，减小 OAS 体积。[V96 使用说明](docs/V96_使用说明.md)
 

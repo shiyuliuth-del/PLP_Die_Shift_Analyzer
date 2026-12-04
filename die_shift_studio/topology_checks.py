@@ -63,22 +63,43 @@ def same_connections(source,copper,nominal_ports,ports,tol):
 
 def inspect_many(r,objects,original,ports,manual_masks,manual_before,terminal_sources):
     rows=[];found={}
-    keepout=r.rules.keepout.wkb
+    keepout_geom=r.rules.keepout
+    keepout=keepout_geom.wkb
     refs=list(objects)
-    originals=shapely.to_wkb([original[ref] for ref in refs])
+    orig_wkb=getattr(r,'_original_wkb_cache',None)
+    if orig_wkb is None:
+        orig_wkb={ref:g.wkb for ref,g in original.items()}
+        r._original_wkb_cache=orig_wkb
+    nom_wkb=getattr(r,'_nominal_ports_wkb_cache',None)
+    if nom_wkb is None:
+        nom_wkb={ref:(tuple(p.wkb for _,_,p in terminal_sources[ref]) if original[ref].geom_type!='Polygon' else ()) for ref in original}
+        r._nominal_ports_wkb_cache=nom_wkb
     current=shapely.to_wkb(list(objects.values()))
     terminals=shapely.to_wkb([geom for ref in refs for geom in ports[ref]])
     start=0
     for i,ref in enumerate(refs):
         end=start+len(ports[ref])
-        nominal=tuple(p.wkb for _,_,p in terminal_sources[ref]) if original[ref].geom_type!='Polygon' else ()
-        key=('electrical-check-v54',current[i],originals[i],tuple(terminals[start:end]),nominal,
+        key=('electrical-check-v54',current[i],orig_wkb[ref],tuple(terminals[start:end]),nom_wkb[ref],
              keepout,r.tol,manual_masks[ref].wkb if ref in manual_masks else None,
              manual_before[ref].wkb if ref in manual_before else None)
         start=end
         cached=r.geometry_pool.get(key)
         if cached is not None:found[ref]=cached
         else:rows.append((ref,key))
+    if not rows:return found
+    profile=resource_profile()
+    if len(rows)<12 or profile['workers']<=1:
+        for ref,key in rows:
+            copper=objects[ref];initial=original[ref];tol=r.tol
+            nom_ports=[p for _,_,p in terminal_sources[ref]] if initial.geom_type!='Polygon' else ()
+            valid=copper.is_valid and same_connections(initial,copper,nom_ports,ports[ref],tol)
+            if valid and ref in manual_masks:
+                valid=copper.symmetric_difference(manual_before[ref]).difference(manual_masks[ref].buffer(tol*2)).area<=tol*tol
+            intrusion=not keepout_geom.is_empty and shapely.relate_pattern(copper,keepout_geom,'T********')
+            value=(bool(valid),bool(intrusion))
+            size=sum(len(v) for v in key if isinstance(v,bytes))+sum(map(len,key[3]))+sum(map(len,key[4]))+384
+            r.geometry_pool.put(key,value,size=size);found[ref]=value
+        return found
     def one(row):
         ref,key=row;_,blob,source,terminal_blobs,nominal,obstacle,tol,mask,before=key
         # No prepared object or STRtree escapes its lane.
@@ -88,8 +109,6 @@ def inspect_many(r,objects,original,ports,manual_masks,manual_before,terminal_so
         forbidden=shapely.from_wkb(obstacle)
         intrusion=not forbidden.is_empty and shapely.relate_pattern(copper,forbidden,'T********')
         return ref,key,(bool(valid),bool(intrusion))
-    profile=resource_profile()
-    if len(rows)<12:profile=dict(profile,workers=1)
     for ref,key,value in parallel_map(one,rows,profile):
         size=sum(len(v) for v in key if isinstance(v,bytes))+sum(map(len,key[3]))+sum(map(len,key[4]))+384
         r.geometry_pool.put(key,value,size=size);found[ref]=value

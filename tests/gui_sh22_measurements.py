@@ -92,7 +92,9 @@ def run_case(root):
         assert len(refs) == 4
         shared, = [cell for cell in lib.cells if cell.name == 'G_COMMON']
         assert shared.get_polygons(layer=2, datatype=0), 'No unchanged SH22 fixed RDL in G_COMMON'
-        assert all([child.cell_name for child in ref.cell.references] == ['G_COMMON'] for ref in refs.values())
+        die_cells = {cell.name for cell in lib.cells if cell.name.startswith('G_DIE_')}
+        assert die_cells == {'G_DIE_1', 'G_DIE_2'}, die_cells
+        assert all([child.cell_name for child in ref.cell.references] == ['G_COMMON', 'G_DIE_1', 'G_DIE_2'] for ref in refs.values())
         source = gdstk.read_gds(folder/'sh22.gds')
         original = source.top_level()[0].get_polygons(layer=128,datatype=0)
         with closing(sqlite3.connect(sample)) as db:

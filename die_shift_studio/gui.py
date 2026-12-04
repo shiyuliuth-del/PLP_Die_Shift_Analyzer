@@ -75,7 +75,7 @@ class Worker(QtCore.QThread):
         import time
         now=time.monotonic()
         stage=text.partition(' ')[0] if text.startswith('阶段') else None
-        if not self._last_progress or now-self._last_progress>=.1 or stage!=self._last_stage:
+        if not self._last_progress or now-self._last_progress>=.15 or stage!=self._last_stage:
             self._last_progress=now;self._last_stage=stage;self.progress.emit(n,text)
     def publish(self,value):
         with self._partial_lock:

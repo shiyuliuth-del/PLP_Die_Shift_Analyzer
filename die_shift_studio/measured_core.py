@@ -69,10 +69,10 @@ class Session:
         from .session_cache import logical_fingerprint
         from . import __version__
         self.identity=logical_fingerprint((__version__,data.geometry_id,data.top_name,self.roles,list(cache.layers),self.motions,asdict(self.p),asdict(self.settings),self.compensation,sorted(self.export_layers)))
-        self.lock=threading.Lock();self.plan_lock=threading.Lock();self.local=threading.local();self.instances=[]
+        self.lock=threading.RLock();self.plan_lock=threading.Lock();self.local=threading.local();self.instances=[]
         from .session_cache import EphemeralCache
         self.geometry_pool=EphemeralCache(budget=64*1024**2,max_entries=4096)
-        self._nominal_wkb=None;self._ref_owners=None;self._always_active_refs=None;self._zero_pose_cache={}
+        self._nominal_wkb=None;self._ref_owners=None;self._always_active_refs=None;self._zero_pose_cache={};self._die_cell_specs=None
     def _static_signature(self,p):
         d=asdict(p);d.pop('die_pivots',None);return repr(d)
     def model(self,p):
@@ -145,6 +145,71 @@ class Session:
         roles = NON_PARTICIPATING | {'封装边框', '固定过孔', '禁布区'}
         return {key for key in self.export_layers if self.roles.get(key, '不参与') in roles}
 
+    def die_cell_specs(self):
+        """Per-die cell definitions (chip outline + moving vias) centered at DSA rotation center."""
+        if self._die_cell_specs is not None:
+            return self._die_cell_specs
+        nominal_wkbs = self._nominal_wkbs()
+        with self.lock:
+            if self._die_cell_specs is not None:
+                return self._die_cell_specs
+            from .pivots import rotation_centers
+            dbu = self.data.dbu_um
+            centers = rotation_centers(self.case, self.p)
+            bound = self._full_bound(self.p)
+            die_roles = {'芯片边框', '运动过孔'}
+            per_die = {d: {} for d in range(len(centers))}
+            member_refs = set()
+            for key in sorted(self.export_layers):
+                if self.roles.get(key) not in die_roles:
+                    continue
+                owners = bound.owners.get(key)
+                if owners is None:
+                    continue
+                blobs = nominal_wkbs.get(key, ())
+                for i, blob in enumerate(blobs):
+                    if blob is None or i >= len(owners):
+                        continue
+                    owner = int(owners[i])
+                    if 0 <= owner < len(centers):
+                        per_die[owner].setdefault(key, []).append(blob)
+                        member_refs.add((key, i))
+            cells = {}
+            die_centers = []
+            for d in range(len(centers)):
+                layer_map = per_die[d]
+                if not layer_map:
+                    continue
+                # Anchor each die Cell at DieShiftAnalyze's configured rotation center (snapped to DBU)
+                # so OASIS placement rotation never introduces spurious lever-arm displacement.
+                c_grid = np.rint(np.asarray(centers[d], float) / dbu) * dbu
+                cx, cy = float(c_grid[0]), float(c_grid[1])
+                shifted = {}
+                for key, blobs in layer_map.items():
+                    local_blobs = []
+                    for blob in blobs:
+                        g = shapely.from_wkb(blob)
+                        g_local = shapely.transform(g, lambda xy, ox=cx, oy=cy: xy - np.array([ox, oy]))
+                        local_blobs.append(g_local.wkb)
+                    shifted[key] = tuple(local_blobs)
+                cell_name = f'G_DIE_{d+1}'
+                cells[cell_name] = (c_grid, shifted)
+                die_centers.append((d, cell_name, c_grid))
+            self._die_cell_specs = (cells, frozenset(member_refs), tuple(die_centers))
+            return self._die_cell_specs
+
+    def die_cell_bodies(self):
+        """Pre-encoded OASIS bytes for each per-die Cell (G_DIE_1, G_DIE_2, ...)."""
+        from .oas_stream import polygons
+        cells, _, _ = self.die_cell_specs()
+        dbu = self.data.dbu_um
+        bodies = {}
+        for cell_name, (_, shifted_layers) in cells.items():
+            body = polygons(shifted_layers, dbu)
+            if body:
+                bodies[cell_name] = body
+        return bodies
+
     def _fast_snapshot(self,frame,*,reconstruction=True,allow_partial=False,progress=None,compress_output=False):
         from .dxf_export import Snapshot
         if frame and (frame.get('diagnostic_only') or frame.get('reconstruction',{}).get('hard_failures')) and not (allow_partial and frame.get('partial_output_validated')):
@@ -156,6 +221,28 @@ class Session:
         from .short_edges import contract
         minimum_edge_um=getattr(self.data,'minimum_edge_um',0.)
         nominal_wkbs=self._nominal_wkbs()
+        die_member_refs=frozenset()
+        die_placements=()
+        if compress_output:
+            _,die_member_refs,die_centers=self.die_cell_specs()
+            if die_centers:
+                states=frame['states'] if frame is not None else None
+                actual_centers=frame['rotation_centers'] if frame is not None else None
+                placements=[]
+                for d,cell_name,c_grid in die_centers:
+                    cx,cy=float(c_grid[0]),float(c_grid[1])
+                    if states is None:
+                        placements.append((cell_name,cx,cy,0.))
+                    else:
+                        dx,dy,angle_rad=float(states[d][0]),float(states[d][1]),float(states[d][2])
+                        c_act=np.asarray(actual_centers[d],float)
+                        co,si=math.cos(angle_rad),math.sin(angle_rad)
+                        rx,ry=cx-float(c_act[0]),cy-float(c_act[1])
+                        px=co*rx-si*ry+float(c_act[0])+dx
+                        py=si*rx+co*ry+float(c_act[1])+dy
+                        angle_deg=math.degrees(angle_rad)
+                        placements.append((cell_name,px,py,0. if abs(angle_deg)<1e-12 else angle_deg))
+                die_placements=tuple(placements)
         layers={}
         fixed_sources={}
         for key,values in self.data.layers.items():
@@ -173,7 +260,7 @@ class Session:
             out_blobs=[]
             for i,xy in enumerate(current):
                 if i%256==0:cancel_check()
-                if i in hidden:continue
+                if i in hidden or (key,i) in die_member_refs:continue
                 nominal=np.asarray(values[i]);actual=np.asarray(xy)
                 if np.array_equal(nominal,actual):
                     blob=cached_blobs[i]
@@ -214,7 +301,7 @@ class Session:
                     out_blobs.append(clean.wkb)
             layers[key]=tuple(out_blobs)
         return Snapshot(layers,self.data.top_name,None if frame is None else np.array(frame['states'],copy=True),
-                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels,fixed_sources)
+                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels,fixed_sources,die_placements)
     def _zero_die_index(self,r):
         if self._ref_owners is not None:return self._ref_owners,self._always_active_refs
         with self.lock:

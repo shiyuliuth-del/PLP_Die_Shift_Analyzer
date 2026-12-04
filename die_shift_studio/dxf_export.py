@@ -19,6 +19,7 @@ class Snapshot:
     minimum_edge_um: float = 0.
     labels: dict = field(default_factory=dict)
     fixed_sources: dict = field(default_factory=dict)
+    die_placements: tuple = ()
 
 
 def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,progress=None,allow_partial=False,selected=None):

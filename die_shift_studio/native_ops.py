@@ -22,7 +22,7 @@ def region(kdb,polygons,identity=None,*,cached=True):
     r.merge()
     if key is None:return r
     _REGIONS[key]=r
-    while len(_REGIONS)>192:_REGIONS.popitem(last=False)
+    while len(_REGIONS)>1024:_REGIONS.popitem(last=False)
     return r.dup()
 
 def encode(r):
@@ -111,6 +111,21 @@ def execute(kdb,request):
         other=region(kdb,request['b'],request.get('bkey'))
         return [float((region(kdb,polys,key)-other).area()) for polys,key in request['pads']]
     a=region(kdb,request['a'],request.get('akey'))
+    if op=='width_space':
+        options=dict(whole_edges=False,ignore_angle=5.+1e-8,metrics=kdb.Region.Projection,shielded=False)
+        out={}
+        for kind,dist_key in (('width','width_distance'),('space','space_distance')):
+            dist=request.get(dist_key,0)
+            if not dist:continue
+            pairs=getattr(a,kind+'_check')(dist,**options);kept=kdb.EdgePairs()
+            for pair in pairs.each():
+                x,y=pair.first,pair.second
+                if x.p1==y.p1 or x.p1==y.p2 or x.p2==y.p1 or x.p2==y.p2:continue
+                kept.insert(pair)
+            res=kept.polygons(1)
+            area=float(res.area());res.merge()
+            out[kind]=dict(polygons=encode(res),area=area)
+        return out
     if op in ('width','space','notch','separation'):
         options=dict(whole_edges=False,ignore_angle=5.+1e-8,metrics=kdb.Region.Projection,shielded=False)
         if op=='separation':pairs=a.separation_check(region(kdb,request['b'],request.get('bkey')),request['distance'],**options)

@@ -1,5 +1,13 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V99 性能优化、交互流畅与逐芯片旋转 Cell 压缩
+
+- `native_ops` 新增 `width_space` 合并检查并扩大 `_REGIONS` 上限至 1024；`native_backend` 扩大 `encoded`/`compute`/`subtract_areas`/`any_violation` 缓存；`drc.GlobalDRC.cached` 同几何线宽线距单次调用；`current_drc.frame` 增加包围盒快速预筛。
+- `reconstruction._plans_for_all_poses` 优先执行 `candidate_mass` 剪枝；`reconstruction_route._warp_geometry` 跳过不相交区域冗余求交；`topology_routing.resolve` / `topology_checks.inspect_many` 缓存原铜 WKB、跳过不可变图形保护区与 `statistics_only` 展示裁剪。
+- `resources.set_ui_interaction` / `ui_priority_scope` 让后台工作线程在拖动边界或平移画布时主动让出 GIL；`ReconstructionYieldDisplay` 以 `LowPriority` 启动并在拖动中暂缓界面回填；`CutDrag` 改为 16 ms 响应且仅在合法截面后提交 `projection`/`cursor`。
+- `measured_core.Session.die_cell_specs` 按每颗芯片创建以 DieShiftAnalyze 配置旋转中心（对齐 DBU 格点）为原点的 `G_DIE_1..N` Cell（含芯片边框与运动过孔），`oas_compression.BatchGeometry` 与 `oas_stream.Store` 在平铺与自动建 Cell 两种模式下均通过旋转摆放复用。
+- `measured_ui` 在冻结单文件 EXE 模式下限制 `process_cap` 并提高派生门槛，避免数十个单文件 EXE 同时解压 `_MEI` 阻塞；压缩批次中段改用 `flush(checkpoint=False)` 避免持锁重放导致进度长时间停滞后突增约百个结果，`local_ipc.Server` 槽位增至 32。
+
 ## V98 重构流水线与进程复用
 
 - `oas_fixed_copper` 按固定 RDL 的源索引对各封装的最终格点铜求交集，`oas_stream` 将可无损分割的公共铜和不变记录放入同一个 `G_COMMON`。各封装只引用一次；无法精确分割时沿用原实体。实测记录、ERROR 和 FAIL 与压缩方式无关。

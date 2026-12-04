@@ -838,6 +838,7 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
         if gx.is_empty or gy.is_empty:continue
         bx,by=gx.bounds,gy.bounds
         if bx[0]>by[2] or bx[2]<by[0] or bx[1]>by[3] or bx[3]<by[1]:continue
+        if not gx.intersects(gy):continue
         overlap=gx.intersection(gy)
         if overlap.is_empty or (overlap.area<=allowance and overlap.length<=plan.tolerance*4):continue
         if seam is None:
@@ -854,7 +855,8 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
         if outside.area>allowance or outside.length>plan.tolerance*4:return None,'动区与相邻区域在截面外相接或反向交叠'
     # Snap the JOINT copper once, rather than independently rounding two copies
     # of every seam. This removes sub-DBU gaps without creating new cut edges.
-    full=shapely.set_precision(shapely.union_all(list(raw.values())),plan.tolerance)
+    non_empty=[g for g in raw.values() if not g.is_empty]
+    full=shapely.set_precision(non_empty[0] if len(non_empty)==1 else shapely.union_all(non_empty),plan.tolerance)
     topology=getattr(plan,'_source_topology',None)
     if topology is None or topology[0] is not plan.source:
         original=parts(plan.source)
@@ -862,25 +864,40 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
         plan._source_topology=topology
     _,expected_parts,expected_holes=topology
     full_parts=parts(full)
-    holes=[shapely.Polygon(r) for q in full_parts for r in q.interiors]
-    if len(holes)>expected_holes:
+    hole_count=sum(len(q.interiors) for q in full_parts)
+    if hole_count>expected_holes:
+        holes=[shapely.Polygon(r) for q in full_parts for r in q.interiors]
         if seam is None:
             near=part['near'] if a==0 else shapely.transform(part['near'],lambda xy:rigid_transform(xy,center,state))
             seam=shapely.union_all([near,part['far']]).buffer(plan.tolerance*2)
         repairs=[g for g in holes if g.area<=plan.tolerance*g.length and g.difference(seam).area<=plan.tolerance**2*.01]
-        if repairs:full=shapely.union_all([full,*repairs]);full_parts=parts(full)
-    if len(full_parts)!=expected_parts or not full.is_valid or sum(len(q.interiors) for q in full_parts)!=expected_holes:
+        if repairs:full=shapely.union_all([full,*repairs]);full_parts=parts(full);hole_count=sum(len(q.interiors) for q in full_parts)
+    if len(full_parts)!=expected_parts or not full.is_valid or hole_count!=expected_holes:
         return None,'重构连接不能闭合'
     def _polygonal(g):
         ps=parts(g)
         return ps[0] if len(ps)==1 else shapely.union_all(ps) if ps else EMPTY
-    fixed_key=('quantized-static',part_key(part))
-    fixed_source=plan.cache.get(fixed_key)
-    if fixed_source is None or fixed_source[0] is not raw['B']:
-        fixed_source=(raw['B'],shapely.set_precision(raw['B'],plan.tolerance));plan.cache[fixed_key]=fixed_source
-    fixed=_polygonal(shapely.intersection(full,fixed_source[1]))
-    rigid=_polygonal(_polygonal(shapely.intersection(full,shapely.set_precision(raw['C'],plan.tolerance))).difference(fixed))
-    active_final=_polygonal(full.difference(shapely.union_all([fixed,rigid])))
+    if raw['B'].is_empty:
+        fixed=EMPTY
+    else:
+        fixed_key=('quantized-static',part_key(part))
+        fixed_source=plan.cache.get(fixed_key)
+        if fixed_source is None or fixed_source[0] is not raw['B']:
+            fixed_source=(raw['B'],shapely.set_precision(raw['B'],plan.tolerance));plan.cache[fixed_key]=fixed_source
+        fixed=_polygonal(shapely.intersection(full,fixed_source[1]))
+    if raw['C'].is_empty:
+        rigid=EMPTY
+    else:
+        rigid_raw=_polygonal(shapely.intersection(full,shapely.set_precision(raw['C'],plan.tolerance)))
+        rigid=rigid_raw if fixed.is_empty else _polygonal(rigid_raw.difference(fixed))
+    if fixed.is_empty and rigid.is_empty:
+        active_final=full
+    elif fixed.is_empty:
+        active_final=_polygonal(full.difference(rigid))
+    elif rigid.is_empty:
+        active_final=_polygonal(full.difference(fixed))
+    else:
+        active_final=_polygonal(full.difference(shapely.union_all([fixed,rigid])))
     if active_final.is_empty:return None,'动区退化为空图形'
     result={'A':active_final,'B':fixed,'C':rigid}
     size=int(sum(shapely.get_num_coordinates(g) for g in result.values()))*24+512

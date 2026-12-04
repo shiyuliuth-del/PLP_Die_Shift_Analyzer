@@ -634,12 +634,14 @@ class Reconstructor:
                 unique={(id(plan),a,b):(length,plan,a,b) for length,plan,a,b in chosen}
                 for length,plan,a,b in unique.values():
                     part=plan.partition(a,b)
+                    mass,_=self.rules.candidate_mass(plan,part,priority_grid,'c2',best_mass)
+                    if mass>best_mass+1e-15:
+                        continue
                     invalid=0
                     for pose in local_poses[owner]:
                         cancel_check()
                         _,error=warp(part,plan,self.model.bound.centers[owner],pose,'c2',0)
                         invalid+=bool(error)
-                    mass,_=self.rules.candidate_mass(plan,part,priority_grid,'c2',best_mass)
                     tree,nets=envelopes[layer]
                     sweep=shapely.union_all([part['A'],part['C']]).buffer((travel+self.rule_space+2*self.tol)/np.cos(np.pi/48),quad_segs=12)
                     neighbours=tree.query(sweep,predicate='intersects')
@@ -899,14 +901,14 @@ class Reconstructor:
     def complete_copper(self,raw,states,progress=None,*,quick=False,deformation=None,statistics_only=False):
         """Validate the supplied raw copper once and reuse it for the fallback decision."""
         from .topology_routing import resolve
-        out,pieces,changed,blocked=resolve(self,raw['replacements'],raw['pieces'],states,progress_slice(progress,35,.3))
+        out,pieces,changed,blocked=resolve(self,raw['replacements'],raw['pieces'],states,progress_slice(progress,35,.3),statistics_only=statistics_only)
         same_linear=(self.settings.reconstruction_style=='linear' and self.settings.reconstruction_boundary_mode=='perpendicular')
         if blocked and not quick and not same_linear:
             blocked_refs={tuple(ref) for ref,_ in blocked}
             if any((q['layer'],q['index']) in blocked_refs and not q.get('ignored') and (q.get('route_available') or q.get('route_plan') is not None) for q in pieces):
                 alternate=self._raw_frame(states,deformation,progress_slice(progress,65,.1),True,
                                           diagnostics=False,statistics_only=statistics_only)
-                ao,ap,ac,ab=resolve(self,alternate['replacements'],alternate['pieces'],states,progress_slice(progress,75,.15))
+                ao,ap,ac,ab=resolve(self,alternate['replacements'],alternate['pieces'],states,progress_slice(progress,75,.15),statistics_only=statistics_only)
                 if len(ab)<len(blocked):raw,out,pieces,changed,blocked=alternate,ao,ap,ac,ab
         return raw,out,pieces,changed,blocked
 

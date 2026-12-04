@@ -1,5 +1,6 @@
 """Reuse package-local geometry without changing copper on the OAS grid."""
 from collections import Counter
+import json
 import zlib
 
 import numpy as np
@@ -90,7 +91,7 @@ class BatchGeometry:
         self.previous_bitmap = (None, b'')
         self.lookup = {}
         self.common = 0
-        db.execute('create table compressed_packages(name text primary key, body blob, matches blob)')
+        db.execute('create table compressed_packages(name text primary key, body blob, matches blob, die_placements text)')
         self.fixed = FixedCopper(db)
 
     def offset(self, x, y):
@@ -98,7 +99,7 @@ class BatchGeometry:
             return 0, 0
         return int(np.rint(x / self.dbu)), int(np.rint(y / self.dbu))
 
-    def add(self, name, body, records, fixed, x, y):
+    def add(self, name, body, records, fixed, x, y, die_placements=()):
         dx, dy = self.offset(x, y)
         self.fixed.add(name, fixed, dx, dy)
         if self.reference is None:
@@ -140,19 +141,21 @@ class BatchGeometry:
             length = (matches.bit_length() + 7) // 8
             bitmap = zlib.compress(matches.to_bytes(length, 'little'), 1) if matches else b''
             self.previous_bitmap = matches, bitmap
-        self.db.execute('insert into compressed_packages values (?,?,?)',
-                        (name, block_record(body) if len(body)>=64 else body, bitmap))
+        dp_text = json.dumps(die_placements, separators=(',', ':')) if die_placements else ''
+        self.db.execute('insert into compressed_packages values (?,?,?,?)',
+                        (name, block_record(body) if len(body)>=64 else body, bitmap, dp_text))
 
     def shared_body(self, excluded):
         shared, copper = self.fixed.shared(excluded)
         return shared, b''.join(record_at(self.reference[index]) for index in set_indices(self.common))+copper
 
     def packages(self, shared):
-        rows = self.db.execute('select p.name,p.x,p.y,c.body,c.matches from packages p '
+        rows = self.db.execute('select p.name,p.x,p.y,c.body,c.matches,c.die_placements from packages p '
                                'join compressed_packages c using (name) order by p.name')
-        for name, x, y, block, matches in rows:
+        for name, x, y, block, matches, dp_text in rows:
             cancel_check()
             expanded = (int.from_bytes(zlib.decompress(matches), 'little') & ~self.common) if matches else 0
             dx, dy = self.offset(x, y)
             private = b''.join(record_at(self.reference[index], dx, dy) for index in set_indices(expanded))
-            yield name, x, y, block, private+b''.join(self.fixed.private(name,shared,dx,dy))
+            die_placements = tuple(tuple(row) for row in json.loads(dp_text)) if dp_text else ()
+            yield name, x, y, block, private+b''.join(self.fixed.private(name,shared,dx,dy)), die_placements

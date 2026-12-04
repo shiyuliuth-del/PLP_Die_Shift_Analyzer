@@ -69,17 +69,24 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
                     candidates[receiver].add(m.nodes[m.ids[via]]['owner'])
         checker.rigid_candidates=candidates
     proved={}
+    bound_tol=dbu*1.e-4
     for ref,g in overrides.items():
         node=m.nodes[m.ids[ref]]
         owner=linked.get(ref,node['owner'])
         if g is node['poly'] and (owner<0 or not np.any(states[owner])):
             proved[ref]=owner
             continue
-        normalized=g.normalize()
+        gb=g.bounds
+        normalized=None
         for owner in dict.fromkeys([linked.get(ref,node['owner']),*sorted(checker.rigid_candidates.get(ref,()))]):
             expected=m.moved(node['poly'],owner,states)
+            eb=expected.bounds
+            if (abs(gb[0]-eb[0])>bound_tol or abs(gb[1]-eb[1])>bound_tol or
+                    abs(gb[2]-eb[2])>bound_tol or abs(gb[3]-eb[3])>bound_tol):
+                continue
             # Verify coordinates, not area or bounding boxes. A copper edit
             # that merely resembles a translated source cannot reuse its DRC.
+            if normalized is None:normalized=g.normalize()
             if expected.normalize().equals_exact(normalized,dbu*1.e-7):proved[ref]=owner;break
     for key,(template,original) in checker.templates.items():
         groups[key]=[dict(r,changed=(r['node']['key'],r['node']['index']) in overrides and (r['node']['key'],r['node']['index']) not in proved,
