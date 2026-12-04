@@ -138,8 +138,8 @@ class Session:
             self._compensated_sources=prepared_sources(self.cache,self.compensation,self.data.dbu_um)
         return self._compensated_sources
 
-    def nominal_snapshot(self):
-        return self._fast_snapshot(None)
+    def nominal_snapshot(self, *, compress_output=False):
+        return self._fast_snapshot(None, compress_output=compress_output)
 
     def static_output_layers(self):
         roles = NON_PARTICIPATING | {'封装边框', '固定过孔', '禁布区'}
@@ -157,20 +157,13 @@ class Session:
         minimum_edge_um=getattr(self.data,'minimum_edge_um',0.)
         nominal_wkbs=self._nominal_wkbs()
         layers={}
-        fixed_parts={}
-        nominal_sides={}
-        if frame and compress_output:
-            for piece in frame.get('reconstruction',{}).get('pieces',()):
-                if piece.get('connection_failed') or self.roles.get(piece['layer'])!='固定RDL':
-                    continue
-                side=piece['nominal_regions']['B']
-                if not side.is_empty:
-                    nominal_sides.setdefault((piece['layer'],piece['index']),[]).append(side)
+        fixed_sources={}
         for key,values in self.data.layers.items():
             if key not in self.export_layers:continue
             if self.roles.get(key,'不参与') in NON_PARTICIPATING:
                 layers[key]=nominal_wkbs[key]
                 continue
+            compare_copper=compress_output and self.roles.get(key)=='固定RDL'
             current=frame.get('layers',{}).get(key,{}).get('polygons',values) if frame else values
             items=replacements.get(key,())
             hidden={i for q in items for i in q['indices']}
@@ -184,7 +177,9 @@ class Session:
                 nominal=np.asarray(values[i]);actual=np.asarray(xy)
                 if np.array_equal(nominal,actual):
                     blob=cached_blobs[i]
-                    if blob is not None:out_blobs.append(blob)
+                    if blob is not None:
+                        if compare_copper:fixed_sources[key,len(out_blobs)]=(i,)
+                        out_blobs.append(blob)
                     continue
                 g=cache_geoms[i]
                 if g.is_empty:continue
@@ -202,6 +197,7 @@ class Session:
                 if not clean.is_empty:
                     if not clean.is_valid or not np.isfinite(shapely.get_coordinates(clean)).all():
                         raise ValueError('重构结果无效，拒绝输出')
+                    if compare_copper:fixed_sources[key,len(out_blobs)]=(i,)
                     out_blobs.append(clean.wkb)
             changed=[q['geometry'] for q in items]
             if changed and compensated is not None:
@@ -214,13 +210,11 @@ class Session:
                 if not clean.is_empty:
                     if not clean.is_valid or not np.isfinite(shapely.get_coordinates(clean)).all():
                         raise ValueError('重构结果无效，拒绝输出')
-                    sides=[side for index in item['indices'] for side in nominal_sides.get((key,index),())]
-                    if len(sides)==1:
-                        fixed_parts[key,len(out_blobs)]=sides[0].wkb
+                    if compare_copper:fixed_sources[key,len(out_blobs)]=tuple(sorted(item['indices']))
                     out_blobs.append(clean.wkb)
             layers[key]=tuple(out_blobs)
         return Snapshot(layers,self.data.top_name,None if frame is None else np.array(frame['states'],copy=True),
-                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels,fixed_parts)
+                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels,fixed_sources)
     def _zero_die_index(self,r):
         if self._ref_owners is not None:return self._ref_owners,self._always_active_refs
         with self.lock:
@@ -257,7 +251,7 @@ class Session:
         if output_policy not in ('strict','omit_failed_regions'):raise ValueError('未知实测输出策略')
         states,p=pose_parameters(self.case,self.p,rows);model,r=self.model(p)
         checks=replace(self.settings,drc_checks=('keepout',)) if skip_drc else self.settings
-        zero_key=(output_policy,skip_drc)
+        zero_key=(output_policy,skip_drc,compress_output)
         self.ensure_plans(r,progress_slice(progress,0,.2))
         # Measured commands check their own actual-copper DRC; no other poses,
         # probability, width analysis or yield work is started.
