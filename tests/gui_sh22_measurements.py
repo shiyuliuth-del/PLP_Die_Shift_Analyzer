@@ -81,21 +81,20 @@ def run_case(root):
         output = Path(config['output'])
         published = client('--run', dict(database=str(sample), project=config['project'], endpoint=str(endpoint),
                                          output=str(output), workers=0, memory_mb=0, retries=0,
+                                         create_cells=True, compress_output=True,
                                          bypass_limits=[2.22209,2,.2], skip_drc_limits=[2.5,2,.2]))
         assert published['state'] == 'completed' and verify_crc(output)
         assert list(output.parent.iterdir()) == [output]
         lib = gdstk.read_oas(output)
         dbu = lib.precision / lib.unit
         top, = lib.top_level()
-        nominal_refs = [ref for ref in top.references if ref.cell_name == 'G_NOMINAL']
-        refs = {ref.cell_name: ref for ref in top.references if ref.cell_name != 'G_NOMINAL'}
-        assert len(nominal_refs) == 2 and len(refs) == 2
-        assert nominal_refs[0].cell is nominal_refs[1].cell
+        refs = {ref.cell_name: ref for ref in top.references}
+        assert len(refs) == 4
+        shared, = [cell for cell in lib.cells if cell.name == 'G_COMMON']
+        assert shared.get_polygons(layer=2, datatype=0), 'No unchanged SH22 fixed RDL in G_COMMON'
+        assert all([child.cell_name for child in ref.cell.references] == ['G_COMMON'] for ref in refs.values())
         source = gdstk.read_gds(folder/'sh22.gds')
         original = source.top_level()[0].get_polygons(layer=128,datatype=0)
-        nominal = nominal_refs[0].cell.get_polygons(layer=128,datatype=0)
-        assert len(original) == len(nominal) == 2
-        assert not gdstk.boolean(original,nominal,'xor',precision=dbu)
         with closing(sqlite3.connect(sample)) as db:
             for identity, payload, result in db.execute('select package,payload,result from packages'):
                 package = json.loads(payload)
@@ -109,14 +108,18 @@ def run_case(root):
                 if skip_drc:
                     assert receipt['drc_passed'] is None
                 expected = [p-b for p,b in zip(package['position_um'], info['board_bounds_um'])]
-                candidates = nominal_refs if should_bypass else [refs[package['cell']]]
-                assert sum(all(abs(a-b)<=dbu for a,b in zip(ref.origin,expected)) for ref in candidates)==1
+                ref = refs[package['cell']]
+                assert all(abs(a-b)<=dbu for a,b in zip(ref.origin,expected))
+                if should_bypass:
+                    nominal = ref.cell.get_polygons(layer=128,datatype=0)
+                    assert len(original) == len(nominal) == 2
+                    assert not gdstk.boolean(original,nominal,'xor',precision=dbu)
             actual_centers = {}
             for package, die, payload in db.execute('select package,die,payload from measurements'):
                 actual_centers.setdefault(package, {})[die] = json.loads(payload)['actual_center_um']
-            for package_id, payload in db.execute('select package,payload from packages'):
+            for package_id, payload, result in db.execute('select package,payload,result from packages'):
                 key = json.loads(payload)['cell']
-                if key not in refs:
+                if json.loads(result).get('use_nominal',False):
                     continue
                 cell = refs[key]
                 outlines = cell.get_polygons(layer=128, datatype=0)

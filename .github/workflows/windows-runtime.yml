@@ -472,6 +472,8 @@ jobs:
             $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
             $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
             python tests/gui_v44_process.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tests/gui_sh22_measurements.py
             exit $LASTEXITCODE
           }
           @'
