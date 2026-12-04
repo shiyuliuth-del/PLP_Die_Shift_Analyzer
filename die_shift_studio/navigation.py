@@ -66,6 +66,8 @@ class Navigation:
         if getattr(self.canvas,'ruler_active',False) and e.button!=MouseButton.MIDDLE:return
         if getattr(e,'reconstruction_cut_handled',False) or e.inaxes is not self.ax or self.busy():return
         if e.button==MouseButton.MIDDLE:
+            from .resources import set_ui_interaction
+            set_ui_interaction(True)
             self.history();self.drag=(e.x,e.y,self.ax.get_xlim(),self.ax.get_ylim(),self.ax.transData.inverted().frozen())
         elif e.button==MouseButton.RIGHT and not getattr(self.canvas,'die_move_active',False):
             self.cancel_zoom()
@@ -114,5 +116,8 @@ class Navigation:
             self.ax.set_xlim(center[0]+np.array([-.5,.5])*size[0]);self.ax.set_ylim(center[1]+np.array([-.5,.5])*size[1]);self.history()
             if not getattr(self.canvas,'_managed_viewport',False):self.canvas.draw_idle()
             return
-        if self.drag is not None:self.history()
+        if self.drag is not None:
+            self.history()
+            from .resources import set_ui_interaction
+            set_ui_interaction(False)
         self.drag=None

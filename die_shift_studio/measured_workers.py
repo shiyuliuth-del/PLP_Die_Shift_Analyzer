@@ -30,7 +30,7 @@ def _compute(rows, policy, skip_drc=False, compress_output=False):
             _, snapshot, details = _session.run(rows,preview=False,output_policy=policy,skip_drc=skip_drc,
                                                 compress_output=compress_output)
             cancel_check()
-            return True, (snapshot.layers,snapshot.fixed_sources), details
+            return True, (snapshot.layers,snapshot.fixed_sources,snapshot.die_placements), details
         except DiagnosticFailure as exc:
             return False, str(exc), exc.details
 

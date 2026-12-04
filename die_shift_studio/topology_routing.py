@@ -209,16 +209,18 @@ def cached_connection(r,source,current,ports,obstacles,board,width,tol,space,req
     return result
 
 
-def _adopt(rows,geometry,tol,reason):
+def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
     """Keep material regions disjoint and attach compensation to its real A area."""
     def overlay(a,b,op):
         operation=getattr(shapely,op)
         try:values=parts(operation(a,b))
         except shapely.errors.GEOSException:values=parts(operation(a,b,grid_size=tol))
         return values[0] if len(values)==1 else shapely.union_all(values)
-    before=shapely.union_all([g for q in rows for g in q['regions'].values()])
-    delta=overlay(before,geometry,'symmetric_difference')
-    if delta.area<=tol*tol:reason='原铜已包含当前全部连接端，保留原图；未伪装成型变'
+    delta=None
+    if not statistics_only:
+        before=shapely.union_all([g for q in rows for g in q['regions'].values()])
+        delta=overlay(before,geometry,'symmetric_difference')
+        if delta.area<=tol*tol:reason='原铜已包含当前全部连接端，保留原图；未伪装成型变'
     fixed=overlay(shapely.union_all([q['regions']['B'] for q in rows]),geometry,'intersection')
     moving=overlay(overlay(shapely.union_all([q['regions']['C'] for q in rows]),geometry,'intersection'),fixed,'difference')
     remaining=overlay(geometry,shapely.union_all([fixed,moving]),'difference');assigned=shapely.Polygon();regions=[]
@@ -238,15 +240,18 @@ def _adopt(rows,geometry,tol,reason):
         else:extras[index].append(g)
     regions=[shapely.union_all([g,*items]) if items else g for g,items in zip(regions,extras)]
     for q,a in zip(rows,regions):
-        q.setdefault('uncropped_cuts',(q.get('moved_cut'),q.get('extra_cut')))
-        for name in ('moved_cut','extra_cut'):
-            cut=q.get(name)
-            if cut is not None and cut.geom_type not in ('Point','MultiPoint'):
-                q[name]=cut.intersection(geometry.buffer(tol*.05))
+        if not statistics_only:
+            q.setdefault('uncropped_cuts',(q.get('moved_cut'),q.get('extra_cut')))
+            for name in ('moved_cut','extra_cut'):
+                cut=q.get(name)
+                if cut is not None and cut.geom_type not in ('Point','MultiPoint'):
+                    q[name]=cut.intersection(geometry.buffer(tol*.05))
         q.update(regions=dict(A=a,B=fixed,C=moving),bridge=a,fixed=fixed,moved=moving,
                  bridge_area_um2=a.area,fixed_area_um2=fixed.area,moved_area_um2=moving.area,
                  connection_failed=False,valid=True,routing_recovered=True,routing_note=reason,
-                 warning=reason,compensation_region=overlay(delta,a.buffer(tol*4),'intersection'))
+                 warning=reason)
+        if not statistics_only:
+            q['compensation_region']=overlay(delta,a.buffer(tol*4),'intersection')
 
 
 def clearances(r,space):
@@ -259,7 +264,7 @@ def clearances(r,space):
     return tuple(dict.fromkeys((space,space*.5,0.)))
 
 
-def resolve(r,replacements,pieces,states,progress=None):
+def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     """Deterministic whole-pose collision resolution; immutable source identities."""
     out={k:[dict(v) for v in values] for k,values in replacements.items()}
     pieces=[dict(q,regions=dict(q['regions'])) for q in pieces];by_ref={};ports={}
@@ -297,12 +302,15 @@ def resolve(r,replacements,pieces,states,progress=None):
               if ref in mutable and any(q.get('branch_rigid') for q in rows)}
     enclosures={};protected={}
     for ref in objects:
-        ports[ref]=[];enclosures[ref]=[];protected[ref]=[]
+        is_mutable=ref in mutable
+        ports[ref]=[]
+        if is_mutable:enclosures[ref]=[];protected[ref]=[]
         for (via,owner,_),landing in zip(terminals[ref],lands[ref]):
             owner=linked.get(via,owner)
             ports[ref].append(private(r.model.moved(landing.via,owner,states)))
-            enclosures[ref].append(private(r.model.moved(landing.enclosure,owner,states)))
-            protected[ref].append(private(r.model.moved(landing.protected,owner,states)))
+            if is_mutable:
+                enclosures[ref].append(private(r.model.moved(landing.enclosure,owner,states)))
+                protected[ref].append(private(r.model.moved(landing.protected,owner,states)))
     manual_masks={ref:shapely.union_all([q['regions']['A'] for q in rows]) for ref,rows in by_ref.items() if any(q.get('strict_box') is not None for q in rows)}
     manual_before={ref:objects[ref] for ref in manual_masks}
     stationary={ref:shapely.union_all([q['stationary_regions'] for q in rows if 'stationary_regions' in q])
@@ -332,7 +340,7 @@ def resolve(r,replacements,pieces,states,progress=None):
         # ranking and final local trimming. Keep its witnesses within this pose.
         saved=loss_memo.get(ref)
         if saved is not None and saved[0] is g:return saved[1]
-        value=pad_loss(g,protected[ref],r.tol)
+        value=pad_loss(g,protected.get(ref,()),r.tol)
         if g is objects[ref]:loss_memo[ref]=(g,value)
         return value
     def obstacles(ref):
@@ -443,7 +451,13 @@ def resolve(r,replacements,pieces,states,progress=None):
             width=r.rules.dimensions(nets[ref])[0] if check_width else 0.
             construction_width,construction_space=r.construction(ref)
             current=objects[ref]
-            if not current.is_valid or not acceptable(ref,current) or enters_keepout(current):continue
+            if not current.is_valid:continue
+            if ref not in changed:
+                if not checked[ref][0] or checked[ref][1] or foreign_hits(ref,current):continue
+                branch=branches.get(ref)
+                if not (preserves_stationary(ref,current) and (branch is None or preserves_branch_contacts(current,*branch,r.tol))):continue
+            else:
+                if not acceptable(ref,current) or enters_keepout(current):continue
             active=shapely.union_all([q['regions']['A'] for q in by_ref[ref]])
             if active.is_empty or not any(np.any(q.get('relative_pose',states[q['die']])) for q in by_ref[ref]):continue
             defects=transition_defects(current,active,width,angle,r.tol)
@@ -465,7 +479,7 @@ def resolve(r,replacements,pieces,states,progress=None):
                 objects[ref]=candidate;changed.add(ref)
                 repairs[ref]='保留孔盘及连接，局部扩宽并修整转角'
     for ref,reason in repairs.items():
-        _adopt(by_ref[ref],objects[ref],r.tol,reason)
+        _adopt(by_ref[ref],objects[ref],r.tol,reason,statistics_only=statistics_only)
     if changed:checked.update(inspect_many(r,{ref:objects[ref] for ref in changed},original,ports,manual_masks,manual_before,terminals))
     previous_percent=-1
     for number,ref in enumerate(sorted(objects)):

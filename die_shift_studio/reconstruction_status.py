@@ -6,12 +6,12 @@ from .session_cache import logical_fingerprint
 
 class ReconstructionYieldDisplay:
     def __init__(self,w):
-        self.w=w;self.worker=None;self.pending=None;self.key=None;self.bank=None;self.evidence=None;self.plan_pool={}
+        self.w=w;self.worker=None;self.pending=None;self.key=None;self.bank=None;self.evidence=None;self.plan_pool={};self._deferred=None
         from .session_cache import EphemeralCache
         self.geometry_pool=EphemeralCache(budget=64*1024**2,max_entries=4096)
         self.timer=QtCore.QTimer(w);self.timer.setSingleShot(True);self.timer.setInterval(220);self.timer.timeout.connect(self.start)
     def reset(self,keep_label=False):
-        self.key=None;self.bank=None;self.evidence=None;self.pending=None;self.timer.stop()
+        self.key=None;self.bank=None;self.evidence=None;self.pending=None;self._deferred=None;self.timer.stop()
         if self.worker:self.worker.cancelled.set()
         if not keep_label:self.w.width_yield.label.set_extra('')
         if self.w.result is not None:self.w.result.pop('reconstruction_yield',None)
@@ -91,26 +91,39 @@ class ReconstructionYieldDisplay:
                     stage_progress(progress,4)(100,'复用已完成的预演分析')
                 return group.values.get_or_compute(key[1],calculate)
         worker=Worker(work,self.w);self.worker=worker;self.w.watch_worker(worker,'重构良率')
-        def accept(value):
-            if value is None or self.key!=key or self.w._closing or worker.cancelled.is_set():return
-            if isinstance(value,tuple):kind,bank=value;value={kind:bank}
+        def apply_value(value):
             if 'evidence' in value and self.evidence is not value['evidence']:
                 self.evidence=value['evidence'];self.w._problem_tag=None
                 self.w.fill_issues()
                 self.w.filter_changed(pending_ok=True)
-                if self.w.cut_drag.state is None:
-                    self.w.reconstruction_overlay.draw();self.w.drc_overlay.draw();self.w.render_scene()
+                self.w.reconstruction_overlay.draw();self.w.drc_overlay.draw();self.w.render_scene()
             if 'yield' in value:
                 self.bank=value['yield'];self.render()
                 if 'evidence' not in value:
                     self.w.fill_issues();self.w.drc_overlay.draw();self.w.render_scene()
+        def accept(value):
+            if value is None or self.key!=key or self.w._closing or worker.cancelled.is_set():return
+            if isinstance(value,tuple):kind,bank=value;value={kind:bank}
+            if getattr(getattr(self.w,'cut_drag',None),'state',None) is not None:
+                merged=dict(self._deferred[1]) if self._deferred and self._deferred[0]==key else {}
+                merged.update(value)
+                self._deferred=(key,merged,apply_value)
+                return
+            apply_value(value)
         def failed(text):
             if worker.cancelled.is_set() or '已取消' in text or 'CancelledError' in text:return
             if self.key==key:self.w.width_yield.label.set_extra('重构良率 · 无法计算',text.split('Traceback')[0])
         def finish():
             self.worker=None;worker.deleteLater()
             if self.pending and not self.w._closing:self.timer.start()
-        worker.partial.connect(lambda _:accept(worker.take_partial()));worker.done.connect(accept);worker.failed.connect(failed);worker.finished.connect(finish);worker.start()
+        worker.partial.connect(lambda _:accept(worker.take_partial()));worker.done.connect(accept);worker.failed.connect(failed);worker.finished.connect(finish)
+        priority=QtCore.QThread.Priority.LowPriority if hasattr(QtCore.QThread,'Priority') else QtCore.QThread.LowPriority
+        worker.start(priority)
+    def flush_deferred(self):
+        item=self._deferred
+        self._deferred=None
+        if item is not None and item[0]==self.key and not self.w._closing:
+            item[2](item[1])
     def render(self):
         if self.bank is None:return
         from .width_yield import percentage_text

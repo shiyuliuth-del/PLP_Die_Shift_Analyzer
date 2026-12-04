@@ -31,10 +31,7 @@ def pad_loss(copper, pads, tol):
 def transition_defects(geometry,zones,width_rule,min_angle,tol):
     from .drc import rule_region
     from .geometry_rules import angle_regions
-    from .native_backend import any_violation
-    narrow = shapely.Polygon()
-    if width_rule and any_violation('width', geometry.wkb, tol, width_rule):
-        narrow = rule_region(geometry, width_rule, tol).intersection(zones)
+    narrow = rule_region(geometry, width_rule, tol).intersection(zones) if width_rule else shapely.Polygon()
     acute = angle_regions(geometry, min_angle, tol).intersection(zones) if min_angle else shapely.Polygon()
     return narrow,acute
 

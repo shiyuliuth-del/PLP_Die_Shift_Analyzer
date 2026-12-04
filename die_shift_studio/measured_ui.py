@@ -406,13 +406,17 @@ class MeasuredOutput(QtCore.QObject):
             requested_count=args.get('package_count',0)
             if type(requested_count) is not int or not 0<=requested_count<=10**9:
                 raise ValueError('package_count须为非负整数')
-            # Dedicated measured output locks the GUI and disables overlays/charts,
-            # so use high-concurrency spawn processes across available CPU cores
-            # while honoring user thread and memory limits.
+            # Dedicated measured output locks the GUI and disables overlays/charts.
+            # Frozen PyInstaller one-file EXEs unpack a private _MEI folder per
+            # spawned process; cap frozen process lanes so disk/AV unpacking never
+            # stalls the whole batch, while keeping multi-core parallelism.
+            import sys
+            frozen=bool(getattr(sys,'frozen',False))
             process_memory=max(224,per_lane+128)
-            process_cap=61 if os.name=='nt' else cpu
+            process_cap=(min(6,max(2,cpu//2)) if frozen else (61 if os.name=='nt' else cpu))
+            min_batch_for_spawn=16 if frozen else 4
             process_lanes=min(lanes,process_cap,int(memory*.85)//process_memory,max(1,requested_count//2) if requested_count else 0)
-            use_processes=(process_lanes>=2 and requested_count>=4)
+            use_processes=(process_lanes>=2 and requested_count>=min_batch_for_spawn)
             if use_processes:
                 lanes=process_lanes
             store=Store(destination.parent,self.session.data.dbu_um,max(1024**2,memory*1024**2//5),
@@ -420,7 +424,8 @@ class MeasuredOutput(QtCore.QObject):
                         error_layer=error_layer,error2_layer=error2_layer,failure_layer=failure_layer,template=template,
                         create_cells=create_cells,compress_output=compress_output,
                         static_layers=self.session.static_output_layers() if compress_output else (),
-                        load_nominal=self.session._nominal_wkbs if compress_output else None)
+                        load_nominal=self.session._nominal_wkbs if compress_output else None,
+                        die_cells=self.session.die_cell_bodies() if compress_output else None)
             self.batch=dict(id=uuid.uuid4().hex,client_id=client_id,store=store,lock=threading.Lock(),path=destination,baseline=baseline,budget_lock=threading.Lock(),budget_sample=0.,over_budget=False,
                             executor=ThreadPoolExecutor(max_workers=lanes*2 if use_processes else lanes,thread_name_prefix='dsa-batch'),processes=None,pending=set(),inflight=set(),completed=0,failed=0,failures=[],ending=False,lanes=lanes,memory_mb=memory,template_sha256=template_sha256,semaphore=threading.Semaphore(lanes),output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip)
             if use_processes:
@@ -455,7 +460,16 @@ class MeasuredOutput(QtCore.QObject):
                 with batch['lock']:
                     cancel_check()
                     markers=insert()
-                    if store.count==1 or store.count>=max(64,2*store.checkpoint_count):
+                    if store.batch_geometry is not None:
+                        # Compressed checkpoints replay and CRC the entire lot; holding
+                        # batch['lock'] mid-batch stalls all workers and creates bursty
+                        # progress jumps. Spool to SQLite periodically without blocking;
+                        # store.write() writes the verified final OAS and checkpoint.
+                        if store.count==1:
+                            store.flush(checkpoint=True)
+                        elif store.count%64==0:
+                            store.flush(checkpoint=False)
+                    elif store.count==1 or store.count>=max(64,2*store.checkpoint_count):
                         store.flush()
                     return dict(cell=name,checkpoint=str(store.checkpoint_destination),
                                 checkpoint_cells=store.checkpoint_count,**markers)
@@ -475,13 +489,13 @@ class MeasuredOutput(QtCore.QObject):
                     try:
                         with budget_scope(lambda:self.check_batch_memory(batch)):
                             if batch['processes']:
-                                (layers,fixed_sources),details=batch['processes'].solve(
+                                (layers,fixed_sources,die_placements),details=batch['processes'].solve(
                                     rows,batch['output_policy'],skip_drc,store.compress_output is True)
                             else:
                                 with serial_scope():
                                     _,snapshot,details=session.run(rows,preview=False,output_policy=batch['output_policy'],
                                                                    skip_drc=skip_drc,compress_output=store.compress_output is True)
-                                layers,fixed_sources=snapshot.layers,snapshot.fixed_sources
+                                layers,fixed_sources,die_placements=snapshot.layers,snapshot.fixed_sources,snapshot.die_placements
                             self.check_batch_memory(batch,force=True)
                     except Exception as exc:
                         if hasattr(exc,'details'):
@@ -495,6 +509,7 @@ class MeasuredOutput(QtCore.QObject):
                 cancel_check()
                 packet=store.prepare(name,layers,position,origin,
                                      errors=details['drc_issues'],die_count=len(session.case['dies']),labels=session.labels,fixed_sources=fixed_sources,
+                                     die_placements=die_placements,
                                      failure_outline=session.case['board'].wkb if details.get('connection_failure_count',0)>0 else None)
                 cancel_check()
                 return dict(commit(store,lambda:store.commit(packet)),**details)

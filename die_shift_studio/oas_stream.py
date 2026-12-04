@@ -132,14 +132,15 @@ class Store:
     the package index and, when compressing, spools private geometry on disk.
     Compressed snapshots resolve the common Cell against all included packages.
     """
-    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None):
+    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None,die_cells=None):
         if not math.isfinite(dbu) or dbu<=0:raise ValueError('Output DBU must be finite and positive')
         self.template=template is not None
-        self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={};self.nominal_records=();self.nominal_copper=()
+        self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={};self.nominal_records=();self.nominal_copper=();self.nominal_die_placements=()
         self.compress_output=compress_output
         self.legacy_hierarchy=create_cells and compress_output is None
         self.static_layers=frozenset(static_layers)
         self.load_nominal=load_nominal
+        self.die_cells=dict(die_cells) if (compress_output and die_cells) else {}
         self.compressor=None
         self.compressor_lock=threading.Lock()
         self.failure_layer=failure_layer;self.failed_packages=0
@@ -180,8 +181,8 @@ class Store:
             self.cell('G_TEMPLATE', body)
         if not self.create_cells and self.batch_geometry is None:
             self.start_top(self.emit)
-    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None):
-        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels,fixed_sources=fixed_sources))
+    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
+        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels,fixed_sources=fixed_sources,die_placements=die_placements))
 
     def shared_geometry(self):
         if self.compressor is None:
@@ -192,7 +193,7 @@ class Store:
                     self.compressor=SharedGeometry(nominal,self.static_layers,self.dbu)
         return self.compressor
 
-    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None):
+    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
         """Encode independent geometry before taking the shared stream lock."""
         if not name or len(name)>120 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in name):raise ValueError('Cell name must be 1–120 ASCII letters/digits/_/-')
         if name=='TopCell' or name.startswith('G_'):raise ValueError('Reserved cell name')
@@ -271,10 +272,10 @@ class Store:
                     cells.append((child,polygons({error_key:direct},self.dbu)+b''.join(refs)))
                     children.append(placement(child,dbu=self.dbu))
         body=b''.join(children)
-        return name,cells,body,tuple(shift),marker_count,serious_count,failed,stats,records,copper
+        return name,cells,body,tuple(shift),marker_count,serious_count,failed,stats,records,copper,tuple(die_placements)
 
     def add_nominal(self,name,position,board_origin,load_layers,*,labels=None,load_snapshot=None):
-        cells=[];stats={};records=();copper=()
+        cells=[];stats={};records=();copper=();die_placements=()
         shift=np.asarray(position,dtype=float)-np.asarray(board_origin)
         if shift.shape!=(2,) or not np.isfinite(shift).all():raise ValueError('Package origin must have two finite coordinates')
         body=b''
@@ -284,10 +285,11 @@ class Store:
                 snapshot=load_snapshot() if load_snapshot else None
                 layers=snapshot.layers if snapshot is not None else load_layers()
                 sources=snapshot.fixed_sources if snapshot is not None else {}
+                self.nominal_die_placements=tuple(getattr(snapshot,'die_placements',())) if snapshot is not None else ()
                 self.nominal_records,self.nominal_copper=self.shared_geometry().encode(layers,labels or {},stats,sources)
-                if not (self.nominal_records or self.nominal_copper):raise ValueError('名义封装在输出格点上没有有效图形')
+                if not (self.nominal_records or self.nominal_copper or self.nominal_die_placements):raise ValueError('名义封装在输出格点上没有有效图形')
                 self.nominal_stats=stats
-            records=self.nominal_records;copper=self.nominal_copper;stats=self.nominal_stats
+            records=self.nominal_records;copper=self.nominal_copper;stats=self.nominal_stats;die_placements=self.nominal_die_placements
         elif not self.legacy_hierarchy:
             if self.nominal_layers is None:
                 self.nominal_layers=load_layers()
@@ -300,14 +302,14 @@ class Store:
                 nominal_body=polygons(load_layers(),self.dbu,stats=stats)+text_records(labels or {},self.dbu)
                 if not nominal_body:raise ValueError('名义封装在输出格点上没有有效图形')
                 cells.append((target,nominal_body))
-        markers=self.commit((name,cells,body,tuple(shift),0,0,0,stats,records,copper),target=target)
+        markers=self.commit((name,cells,body,tuple(shift),0,0,0,stats,records,copper,die_placements),target=target)
         self.nominal_count+=1
         return markers
 
     def commit(self,packet,*,target=None):
-        name,cells,body,shift,marker_count,serious_count,failed,stats,records,copper=packet
+        name,cells,body,shift,marker_count,serious_count,failed,stats,records,copper,die_placements=packet
         if name in self.pending_names or self.db.execute('select 1 from packages where name=?',(name,)).fetchone():raise ValueError('Duplicate package Cell: '+name)
-        self.pending.append((name,target or name,cells,body,tuple(shift),records,copper));self.pending_names.add(name)
+        self.pending.append((name,target or name,cells,body,tuple(shift),records,copper,die_placements));self.pending_names.add(name)
         self.bytes+=sum(len(b) for _,b in cells)+len(body)+sum(len(record[0])+24 for record in records)
         self.bytes+=sum(len(wkb)+sum(len(record[0])+24 for record in direct) for _,_,wkb,direct in copper)
         self.count+=1;self.discarded_subgrid_fragments+=stats.get('discarded_subgrid_fragments',0);self.error_rectangles+=marker_count;self.error2_rectangles+=serious_count;self.error_packages+=bool(marker_count);self.failed_packages+=failed
@@ -333,11 +335,11 @@ class Store:
                 cancel_check();emit(placement(name,(x,y),dbu=self.dbu))
                 if progress and i%256==0:progress(round(90*i/max(self.count,1)),'输出TopCell封装引用')
     def flush(self, *, checkpoint=True):
-        for name,target,cells,body,(x,y),records,copper in self.pending:
+        for name,target,cells,body,(x,y),records,copper,die_placements in self.pending:
             cancel_check()
             self.db.execute('insert into packages values (?,?,?,?)',(name,target,x,y))
             if self.batch_geometry is not None:
-                self.batch_geometry.add(name,body,records,copper,x,y)
+                self.batch_geometry.add(name,body,records,copper,x,y,die_placements=die_placements)
                 continue
             for child,content in cells:
                 cursor=self.db.execute('insert or ignore into cells values (?)',(child,))
@@ -357,11 +359,17 @@ class Store:
         if common:
             emit(b'\x0e'+string(COMMON_CELL))
             emit(block_record(common))
+        emitted_dies=set()
+        for die_name,die_body in sorted(self.die_cells.items()):
+            if die_body:
+                emit(b'\x0e'+string(die_name))
+                emit(block_record(die_body))
+                emitted_dies.add(die_name)
         if not self.create_cells:
             self.start_top(emit)
         placements=bytearray()
         flat_private=bytearray()
-        for index,(name,x,y,block,private) in enumerate(self.batch_geometry.packages(shared)):
+        for index,(name,x,y,block,private,die_placements) in enumerate(self.batch_geometry.packages(shared)):
             if self.create_cells:
                 emit(b'\x0e'+string(name))
             if block:
@@ -380,6 +388,15 @@ class Store:
                     placements.extend(placement(COMMON_CELL,(x,y),dbu=self.dbu))
                     if len(placements)>=1024**2:
                         emit(block_record(placements));placements.clear()
+            for die_name,px,py,angle_deg in die_placements:
+                if die_name not in emitted_dies:
+                    continue
+                if self.create_cells:
+                    emit(placement(die_name,(px,py),angle=angle_deg,dbu=self.dbu))
+                else:
+                    placements.extend(placement(die_name,(x+px,y+py),angle=angle_deg,dbu=self.dbu))
+                    if len(placements)>=1024**2:
+                        emit(block_record(placements));placements.clear()
             if progress and index%256==0:
                 progress(round(90*index/max(self.count,1)),'输出封装公共图形')
         if self.create_cells:
@@ -389,7 +406,7 @@ class Store:
                 emit(block_record(flat_private))
             if placements:
                 emit(block_record(placements))
-        return bool(common)
+        return int(bool(common))+len(emitted_dies)
 
     def export_snapshot(self,target,progress=None,*,copy_checkpoint=False):
         """Write a readable snapshot to a private file, then atomically publish."""
@@ -451,9 +468,8 @@ class Store:
         destination=Path(destination)
         if self.batch_geometry is not None:
             self.flush(checkpoint=False)
-            common=self.export_snapshot(destination,progress,copy_checkpoint=bool(self.checkpoint_destination and self.checkpoint_count!=self.count))
+            geometry_cells=self.export_snapshot(destination,progress,copy_checkpoint=bool(self.checkpoint_destination and self.checkpoint_count!=self.count))
             self.stream.close()
-            geometry_cells=int(common)
         else:
             self.flush()
             geometry_cells=self.db.execute('select count(*) from cells').fetchone()[0]

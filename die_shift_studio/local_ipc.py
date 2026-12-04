@@ -68,7 +68,7 @@ class Server:
         self.token=secrets.token_bytes(32);self.dispatch=dispatch;self.closed=threading.Event()
         self.listener=Listener(self.address,family=self.family,backlog=64,authkey=self.token)
         if os.name!='nt':os.chmod(self.address,0o600)
-        self.pool=ThreadPoolExecutor(max_workers=16,thread_name_prefix='dsa-ipc');self.slots=threading.BoundedSemaphore(16)
+        self.pool=ThreadPoolExecutor(max_workers=32,thread_name_prefix='dsa-ipc');self.slots=threading.BoundedSemaphore(32)
         import psutil
         self.instance_id=uuid.uuid4().hex
         content=dict(protocol=1,pid=os.getpid(),process_created=psutil.Process().create_time(),instance_id=self.instance_id,family=self.family,address=self.address,token=self.token.hex())

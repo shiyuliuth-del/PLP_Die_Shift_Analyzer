@@ -200,7 +200,7 @@ def close():
     global _backend
     with _lock:
         if _backend is not None:_backend.close();_backend=None
-    compute.cache_clear();subtract_areas.cache_clear();any_violation.cache_clear();encoded.cache_clear();native_ops._REGIONS.clear()
+    compute.cache_clear();compute_width_space.cache_clear();subtract_areas.cache_clear();any_violation.cache_clear();encoded.cache_clear();native_ops._REGIONS.clear()
 atexit.register(close)
 
 def _encode(geometry,dbu):
@@ -222,7 +222,7 @@ def _encode(geometry,dbu):
         out.append(rings)
     return out
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=2048)
 def encoded(wkb,dbu):
     # Adjacent width/spacing/enclosure checks reuse one immutable DBU conversion.
     return tuple(tuple(tuple(tuple(point) for point in ring) for ring in poly) for poly in _encode(shapely.from_wkb(wkb),dbu))
@@ -232,30 +232,45 @@ def packed(wkb,dbu):
     value=encoded(wkb,dbu) if len(wkb)<=256000 else _encode(shapely.from_wkb(wkb),dbu)
     return value,float(dbu).hex()+':'+hashlib.sha256(wkb).hexdigest()
 
-@lru_cache(maxsize=1024)
-def compute(op,wkb,dbu,distance=0.,other=None):
-    a,akey=packed(wkb,dbu);request=dict(op=op,a=a,akey=akey)
-    if op.removesuffix('_any') in ('width','space','notch','separation'):request['distance']=max(1,math.ceil(distance/dbu-1e-9))
-    if op=='round':request['radius']=round(distance/dbu)
-    if other is not None:request['b'],request['bkey']=packed(other,dbu)
-    result=backend().execute(request);polygons=[]
+def _decode_result(result,dbu):
+    polygons=[]
     for rings in result['polygons']:
         p=Polygon(np.asarray(rings[0])*dbu,[np.asarray(r)*dbu for r in rings[1:]])
         polygons.append(p if p.is_valid else shapely.make_valid(p))
     return shapely.union_all(polygons),result['area']*dbu*dbu
 
+@lru_cache(maxsize=4096)
+def compute(op,wkb,dbu,distance=0.,other=None):
+    a,akey=packed(wkb,dbu);request=dict(op=op,a=a,akey=akey)
+    if op.removesuffix('_any') in ('width','space','notch','separation'):request['distance']=max(1,math.ceil(distance/dbu-1e-9))
+    if op=='round':request['radius']=round(distance/dbu)
+    if other is not None:request['b'],request['bkey']=packed(other,dbu)
+    return _decode_result(backend().execute(request),dbu)
+
+@lru_cache(maxsize=4096)
+def compute_width_space(wkb,dbu,width,space):
+    a,akey=packed(wkb,dbu)
+    request=dict(op='width_space',a=a,akey=akey,
+                 width_distance=max(1,math.ceil(width/dbu-1e-9)) if width>0 else 0,
+                 space_distance=max(1,math.ceil(space/dbu-1e-9)) if space>0 else 0)
+    raw=backend().execute(request)
+    return (
+        _decode_result(raw['width'],dbu)[0] if 'width' in raw else shapely.Polygon(),
+        _decode_result(raw['space'],dbu)[0] if 'space' in raw else shapely.Polygon(),
+    )
+
 def geometry(op,poly,dbu,distance=0.,other=None):
     return compute(op,poly.wkb,float(dbu),float(distance),other.wkb if other is not None else None)[0]
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=2048)
 def subtract_areas(pads,copper,dbu):
     """Exact KLayout pad differences, with one copy of the copper per call."""
     other,key=packed(copper,dbu)
     request=dict(op='subtract_areas',pads=[packed(blob,dbu) for blob in pads],b=other,bkey=key)
     return tuple(area*dbu*dbu for area in backend().execute(request))
 
-@lru_cache(maxsize=2048)
+@lru_cache(maxsize=4096)
 def any_violation(op,wkb,dbu,distance,other=None):
     # Native early-exit preserves the exact edge-pair predicates while avoiding
     # marker polygon construction/union/serialization for probability decisions.

@@ -9,6 +9,19 @@ from contextlib import contextmanager
 
 _local=threading.local()
 _slots=threading.Condition();_active_threads=0
+_ui_active=threading.Event()
+
+def set_ui_interaction(active):
+    """Signal active foreground interaction so background threads yield the GIL."""
+    if active:_ui_active.set()
+    else:_ui_active.clear()
+
+@contextmanager
+def ui_priority_scope():
+    """Exempt foreground-coupled workers (e.g. live drag preview) from yielding."""
+    previous=getattr(_local,'ui_priority',False);_local.ui_priority=True
+    try:yield
+    finally:_local.ui_priority=previous
 
 @contextmanager
 def cancellation_scope(event):
@@ -27,6 +40,9 @@ def cancel_check():
     if event is not None and event.is_set():raise InterruptedError('用户取消')
     budget_check=getattr(_local,'budget_check',None)
     if budget_check is not None:budget_check()
+    if _ui_active.is_set() and not getattr(_local,'ui_priority',False) and threading.current_thread() is not threading.main_thread():
+        import time
+        time.sleep(.004)
 
 
 def progress_slice(progress,start,span):
