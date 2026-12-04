@@ -106,8 +106,9 @@ def frames(entries, centers, states, *, settings=None, interval_fn=None):
             if intervals:
                 source = rows[0]['source']
                 nominal = source.difference(shapely.union_all([part[k] for part in intervals for k in 'AC']))
-                blocks = {i:g for i,g in enumerate(parts(nominal))}
-                matched = endpoint_modes(settings,ref,blocks,dict.fromkeys(blocks,'follow'),rows[0]['plan'].tolerance)
+                tol = rows[0]['plan'].tolerance
+                blocks = {i:g for i,g in enumerate(g for g in parts(nominal) if g.area > tol**2)}
+                matched = endpoint_modes(settings,ref,blocks,dict.fromkeys(blocks,'follow'),tol)
                 if len(blocks)==1:
                     mode,custom = matched[0]
         result[ref] = PairFrame.from_endpoints(centers[owner], states[owner], centers[other],

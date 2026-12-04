@@ -32,10 +32,11 @@ class SharedGeometry:
                     records = tuple(polygon_records({key: [blob]}, dbu, canonical=True, stats=stats))
                     cached[blob] = records, stats.get('discarded_subgrid_fragments', 0)
 
-    def encode(self, layers, labels, stats, fixed_sources):
+    def encode(self, layers, labels, stats, fixed_sources, fixed_b_regions=None):
         records = []
         copper = []
         discarded = 0
+        b_map = fixed_b_regions or {}
         sources = Counter((key, source) for (key, _), source in fixed_sources.items())
         for key, blobs in sorted(layers.items()):
             cancel_check()
@@ -50,11 +51,12 @@ class SharedGeometry:
                 cancel_check()
                 source = fixed_sources.get((key, i))
                 if source is not None and sources[key, source] == 1:
-                    direct, geometry = source_records(key, blob, self.dbu, stats)
+                    direct, geometry, candidate = source_records(key, blob, self.dbu, stats, b_blob=b_map.get((key, i)))
                     if geometry is None:
                         records.extend(direct)
                     else:
-                        copper.append((key, ','.join(map(str, source)), geometry.wkb, direct))
+                        cand_wkb = candidate.wkb if candidate is not None and not candidate.is_empty else b''
+                        copper.append((key, ','.join(map(str, source)), geometry.wkb, cand_wkb, direct))
                     continue
                 cached = nominal.get(blob)
                 if cached is None:

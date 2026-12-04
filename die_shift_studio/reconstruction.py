@@ -571,7 +571,7 @@ class Reconstructor:
                     radius=float(np.linalg.norm(shapely.get_coordinates(source)-self.model.bound.centers[owner],axis=1).max())
                     travel=float(np.linalg.norm(np.abs(mu[:2])+bounds[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+bounds[2])/2))
                     if pair_route:plan.preferred_land=land_all
-                    partition=plan.choose(travel)
+                    partition=plan.choose(travel,cross_corner=getattr(self.settings,'reconstruction_cross_corner',True))
                     if partition is not None:
                         candidates.append((not bool(plan.warning),partition['b']-partition['a'],plan))
                         found_anchored|=plan.anchored_bent
@@ -626,9 +626,10 @@ class Reconstructor:
                         trials.append((b-a,plan,a,b))
                 trials=list({(id(plan),a,b):(length,plan,a,b) for length,plan,a,b in trials}.values())
                 def uniform_rank(q):
+                    corners=q[1].interior_corner_count(q[2],q[3])
                     variation=q[1].width_variation(q[2],q[3])
-                    return (variation>.05,variation if variation>.05 else 0.,-q[0])
-                # Preserve a long alternative as well as the best uniform runs;
+                    return (corners>0,corners,variation>.05,variation if variation>.05 else 0.,-q[0])
+                # Preserve a long alternative as well as the best straight corner-free runs;
                 # a uniformity heuristic must not prune away the lower-risk route.
                 chosen=sorted(trials,key=uniform_rank)[:2]+[max(trials,key=lambda q:q[0])]
                 unique={(id(plan),a,b):(length,plan,a,b) for length,plan,a,b in chosen}
@@ -646,11 +647,12 @@ class Reconstructor:
                     sweep=shapely.union_all([part['A'],part['C']]).buffer((travel+self.rule_space+2*self.tol)/np.cos(np.pi/48),quad_segs=12)
                     neighbours=tree.query(sweep,predicate='intersects')
                     certified=not any(nets[int(j)]!=net for j in neighbours)
+                    corners=plan.interior_corner_count(a,b)
                     variation=plan.width_variation(a,b)
-                    ranked.append((mass,invalid,variation if variation>.05 else 0.,-length,not certified,plan,a,b))
+                    ranked.append((mass,invalid,corners>0,corners,variation if variation>.05 else 0.,-length,not certified,plan,a,b))
                     best_mass=min(best_mass,mass)
-                    if mass==0 and not invalid:break  # first zero-risk candidate is already longest
-                mass,invalid,_,_,space_unproven,plan,a,b=min(ranked,key=lambda q:q[:5])
+                    if mass==0 and not invalid and corners==0 and variation<=.05:break  # first zero-risk straight candidate is already longest
+                mass,invalid,_,_,_,_,space_unproven,plan,a,b=min(ranked,key=lambda q:q[:7])
                 plan.nominal_first=a;plan.nominal_second=b
                 warning=plan.warning
                 if space_unproven:warning=(warning+'；' if warning else '')+'全输入多DIE包络未证明线距充足，按当前几何复核'
@@ -762,7 +764,7 @@ class Reconstructor:
         # Route construction is pose-independent and reused after every handle edit.
         from .session_cache import logical_fingerprint
         base_key=logical_fingerprint((self.model.data.geometry_id,self.model.roles,self.model.connections.order,
-                                'source-routes-v95',self.settings.evaluation_scope=='risk',self.rules.identity,bool(getattr(self,'measured_only',False)),self.settings.reconstruction_allow_moving_pad,self.settings.reconstruction_pad_trigger_um,probability_parameters.__dict__,self._rule_width,'c2'))
+                                'source-routes-v100',self.settings.evaluation_scope=='risk',self.rules.identity,bool(getattr(self,'measured_only',False)),self.settings.reconstruction_allow_moving_pad,getattr(self.settings,'reconstruction_cross_corner',True),self.settings.reconstruction_pad_trigger_um,probability_parameters.__dict__,self._rule_width,'c2'))
         # Forcing/editing one source must not rebuild every source path. Mine
         # membership includes enclosure filtering; all-via ownership controls
         # allocation. Existing path identities survive later manual edits.

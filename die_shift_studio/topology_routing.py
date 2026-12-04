@@ -458,13 +458,15 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
                 if not (preserves_stationary(ref,current) and (branch is None or preserves_branch_contacts(current,*branch,r.tol))):continue
             else:
                 if not acceptable(ref,current) or enters_keepout(current):continue
-            active=shapely.union_all([q['regions']['A'] for q in by_ref[ref]])
-            if active.is_empty or not any(np.any(q.get('relative_pose',states[q['die']])) for q in by_ref[ref]):continue
+            pieces_ref=by_ref[ref]
+            active=pieces_ref[0]['regions']['A'] if len(pieces_ref)==1 else shapely.union_all([q['regions']['A'] for q in pieces_ref])
+            if active.is_empty or not any(np.any(q.get('relative_pose',states[q['die']])) for q in pieces_ref):continue
             defects=transition_defects(current,active,width,angle,r.tol)
             if all(g.is_empty for g in defects):continue
             foreign=obstacles(ref)
             gap=min(construction_space,current.distance(foreign)) if not foreign.is_empty else construction_space
-            keep=shapely.union_all(protected[ref])
+            prot=protected[ref]
+            keep=prot[0] if len(prot)==1 else shapely.union_all(prot)
             free=active.buffer(construction_width,quad_segs=4).difference(foreign.buffer(max(r.tol*4,gap-r.tol)))
             if r.rules.board is not None:free=free.intersection(r.rules.board)
             loss=protected_loss(ref,current)

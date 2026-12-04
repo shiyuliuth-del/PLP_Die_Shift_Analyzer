@@ -37,9 +37,12 @@ def separation_area(a,b,distance,dbu):
 
 def separation_region(a,b,distance,dbu):
     b=local_foreign(a,b,distance,dbu)
-    overlap=a.intersection(b)
+    overlap=a.intersection(b) if a.intersects(b) else shapely.Polygon()
     if not overlap.is_empty and overlap.area==0:overlap=overlap.buffer(dbu)
-    return shapely.union_all([overlap,native_operation('separation',a,dbu,distance,b)])
+    sep=native_operation('separation',a,dbu,distance,b)
+    if overlap.is_empty:return sep
+    if sep.is_empty:return overlap
+    return shapely.union_all([overlap,sep])
 
 class GlobalDRC:
     """Full layout DRC with bounded, per-copper immutable geometry caching.

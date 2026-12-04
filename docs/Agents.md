@@ -1,5 +1,10 @@
 # 轮次协作记录
 
+## 2026-12-04 V100 稳定性、按动静区干净切割、跨拐角控制与良率再提速
+
+- 修复来回切换工程闪退（统一取消后台线程 + `cleanup_retired_sessions` 等待全部 `Worker` 退出）及多次拖动后重构计算卡死（`_ProcessLanes.close` 有界终止、`compute_reconstruction` 取消拖动/草稿线程、`launch_preview` 排除已取消任务）。
+- 实测 OAS 压缩改按重构静区 `B` 边界干净切割并校验简单环，杜绝自相交与锯齿碎片；新增「跨拐角拖动」复选框（默认勾选）并提升自动重构区优先落无拐角直边的权重；前置 `covers`/`intersects` 与单图形免 `union_all` 进一步加速良率核验。详情见 [V100 使用说明](V100_使用说明.md)。
+
 ## 2026-12-04 V99 重构/良率提速、前台流畅性与逐芯片旋转 Cell 压缩
 
 - 优化 KLayout 原生 DRC 缓存与合并查询、`topology_routing.resolve`、`current_drc.frame`、`_warp_geometry` 与名义路线剪枝；GD55_1119 单姿态连续核验（`PoseCheck` 串行）由 3.38 s/pose 降至 2.18 s/pose（提速 ~36%），阶段 1 由 23.40 s 降至 20.25 s。

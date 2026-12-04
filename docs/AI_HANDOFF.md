@@ -1,5 +1,12 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V100 工程切换稳定、动静区干净压缩与跨拐角控制
+
+- `gui._cancel_project_workers` 在切换工程、重置和重新导入时统一取消全部后台线程；`cleanup_retired_sessions` 检查 `any(w.isRunning() for w in self.findChildren(Worker))` 并在有在途线程时延迟重试，避免线程未退出时释放 KLayout 原生后端或停放缓存组。`reconstruction_workers._ProcessLanes.close` 在无 pending 任务或强停后也确保有界退出，防止多次拖动后重算卡死。
+- `oas_fixed_copper` 移除三角剖分与 `buffer(-1)` 细条回退，新增 `clean_simple` 简单环/无重复顶点校验；`measured_core._fast_snapshot` 为重构固定 RDL 提供静区 `B` 轮廓，压缩优先沿 A/B 边界干净切割，不可安全分割时完整保留原铜。
+- `ViewSettings.reconstruction_cross_corner`（默认 `True`）接入设置面板「跨拐角拖动」、`reconstruction_key`、`RoutePlan.node_stations`、`RoutePlan.choose` 与 `CutDrag._move_boundaries`；自动规划大幅提高无拐角直边区间的排序权重。
+- `current_drc.frame`、`drc.separation_region` 与 `topology_routing.resolve` 跳过单图形 `union_all` 并前置 `covers`/`intersects` 谓词，进一步减少良率单姿态耗时。
+
 ## V99 性能优化、交互流畅与逐芯片旋转 Cell 压缩
 
 - `native_ops` 新增 `width_space` 合并检查并扩大 `_REGIONS` 上限至 1024；`native_backend` 扩大 `encoded`/`compute`/`subtract_areas`/`any_violation` 缓存；`drc.GlobalDRC.cached` 同几何线宽线距单次调用；`current_drc.frame` 增加包围盒快速预筛。

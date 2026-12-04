@@ -102,7 +102,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
             for r in rows:
                 node=r['node'];ref=node['key'],node['index']
                 r['geometry']=overrides[ref] if ref in overrides else m.moved(node['poly'],node['owner'],states)
-        actual=m.moved(original,owner,states) if rigid else shapely.union_all([r['geometry'] for r in rows])
+        actual=m.moved(original,owner,states) if rigid else (rows[0]['geometry'] if len(rows)==1 else shapely.union_all([r['geometry'] for r in rows]))
         local_p=for_net(m,p,key[1])
         rules={role:effective_rules(local_p,settings,role) for role in {r['role'] for r in rows}}
         refs=tuple(sorted((r['node']['key'],r['node']['index']) for r in rows))
@@ -210,8 +210,10 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
                                   origin=list(moved_via.centroid.coords[0]),required_um=enclosure,_measurement_enclosure=(moved_via,m.moved(union_target,owner,states))))
             continue
         target=[overrides[receiver] if receiver in overrides else m.moved(m.nodes[m.ids[receiver]]['poly'],m.nodes[m.ids[receiver]]['owner'],states) for receiver in receivers]
-        union_target=shapely.union_all(target)
-        missing=m.moved(required,owner,states).difference(union_target)
+        union_target=target[0] if len(target)==1 else shapely.union_all(target)
+        moved_required=m.moved(required,owner,states)
+        if union_target.covers(moved_required):continue
+        missing=moved_required.difference(union_target)
         if missing.area>dbu*dbu:
             layers=tuple(sorted({k for k,i in receivers}))
             moved_via=m.moved(node['poly'],owner,states)
