@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## 2026-12-04 V102 RealDataAnalyse 后端选择下拉菜单与手动选目录
+
+- 按 `REALDATA_INTEGRATION.md` Protocol 1 规范，在 `RealDataAnalyse` 新增「计算后端」下拉菜单（`DieShiftAnalyze` 默认 / `DieWarpStudio`）与「选择程序目录」按钮（持久化至 `QSettings`），支持同目录/兄弟目录自动发现、按后端隔离默认与项目专用 IPC 入口，以及计划任务与批量运行全链路贯通。详情见 [V102 使用说明](V102_使用说明.md)。
+
 ## 2026-12-04 V101 修复旧工程/跨拐角开关回撤报错与阶段 4/4 暖进程复用
 
 - 修复 `RoutePlan.choose` 大孔盘短走线 `tight=True` 回退与自动模式 `partition()` 失配引发的 `'NoneType' object is not subscriptable` 报错，覆盖 `GD55`、`GD55_1119`、`SH22`、`xd46-sc58512acplr`、`xd46-sc9211cfcplr`、`xj88`、`示例A_小芯片大孔盘` 全部工程在跨拐角开/关两种状态下的全量回归。

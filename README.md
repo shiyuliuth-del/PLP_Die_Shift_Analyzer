@@ -1,4 +1,6 @@
-# Die Shift Analyze V101
+# Die Shift Analyze V102
+
+V102 为 RealDataAnalyse 新增「计算后端」下拉菜单（`DieShiftAnalyze` / `DieWarpStudio`）及「选择程序目录」配置功能，完整兼容 Protocol 1 本地 IPC 接口与双后端启动路径约定，与 RealDataAnalyse 联合发布。[V102 使用说明](docs/V102_使用说明.md)
 
 V101 修复打开旧工程或切换「跨拐角拖动」时大孔盘短走线触发 `'NoneType' object is not subscriptable` 的重构回撤报错，并优化阶段 4/4 连续良率核验的暖进程池复用与实时逐姿态进度反馈，与 RealDataAnalyse 联合发布。[V101 使用说明](docs/V101_使用说明.md)
 

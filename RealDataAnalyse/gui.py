@@ -14,7 +14,7 @@ from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_f
 from .projects import load_folder, save_folder, inside, copy_excel, copy_inputs, template_file
 from .runner import Runner, nominal_limits
 from .storage import Ledger, configure_logging, read_task_metadata
-from .transport import Transport, default_endpoint, installation
+from .transport import BACKENDS, BACKEND_DIE_SHIFT, Transport, default_endpoint, installation, normalize_backend, resolve_app
 from .conversation import Conversation
 from .instances import connect as connect_instance, project_matches
 from .widgets import table_frame, ConversationColors
@@ -165,6 +165,19 @@ class Window(W.QMainWindow):
         layout = W.QVBoxLayout(base)
         connection = W.QGroupBox('连接与工程')
         form = W.QFormLayout(connection)
+        backend_row = W.QHBoxLayout()
+        self.backend_combo = W.QComboBox()
+        self.backend_combo.addItems(list(BACKENDS))
+        saved_backend = normalize_backend(self.settings.value('backend/selected', BACKEND_DIE_SHIFT))
+        self.backend_combo.setCurrentText(saved_backend)
+        self.backend_dir_label = W.QLabel()
+        self.backend_dir_label.setMinimumWidth(180)
+        self.backend_dir_button = W.QPushButton('选择程序目录')
+        self.backend_dir_button.setToolTip('手动选择当前所选后端程序所在目录（包含主程序 .exe 或 main.py）')
+        backend_row.addWidget(self.backend_combo)
+        backend_row.addWidget(self.backend_dir_label, 1)
+        backend_row.addWidget(self.backend_dir_button)
+        form.addRow('计算后端', backend_row)
         folder_row = W.QHBoxLayout()
         self.folder = W.QLineEdit()
         self.folder.setPlaceholderText('输入项目文件夹，按 Enter 确认')
@@ -180,7 +193,7 @@ class Window(W.QMainWindow):
         self.output = W.QLineEdit(self)
         for state in (self.project, self.database, self.output):
             state.hide()
-        self.endpoint = self.path_row(form, 'IPC入口', str(default_endpoint()), '*.json', 'endpoint')
+        self.endpoint = self.path_row(form, 'IPC入口', str(default_endpoint(saved_backend)), '*.json', 'endpoint')
         buttons = W.QHBoxLayout()
         self.connect_button = W.QPushButton('连接状态')
         self.start_button = W.QPushButton('启动预演软件')
@@ -367,6 +380,9 @@ class Window(W.QMainWindow):
         progress_row.addWidget(self.log_check)
         progress_row.addWidget(self.progress, 1)
         layout.addLayout(progress_row)
+        self.backend_combo.currentTextChanged.connect(self.on_backend_changed)
+        self.backend_dir_button.clicked.connect(self.select_backend_dir)
+        self.update_backend_status()
         self.mapping_shared.toggled.connect(self.toggle_mapping)
         self.file_view.currentCellChanged.connect(self.select_mapping)
         self.folder_button.clicked.connect(self.select_folder)
@@ -479,7 +495,7 @@ class Window(W.QMainWindow):
                 field.setEnabled(check.isEnabled() and check.isChecked())
 
     def busy(self, on):
-        for widget in (self.connect_button, self.start_button, self.add_files, self.remove_files,
+        for widget in (self.backend_combo, self.backend_dir_button, self.connect_button, self.start_button, self.add_files, self.remove_files,
                        self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
@@ -561,14 +577,65 @@ class Window(W.QMainWindow):
         if info.get('die_count') and not self.measurement:
             self.dies.setValue(info['die_count'])
 
+    def current_backend(self):
+        return normalize_backend(self.backend_combo.currentText())
+
+    def current_backend_dir(self, backend=None):
+        name = normalize_backend(backend or self.current_backend())
+        return str(self.settings.value(f'backend/{name}/dir', '') or '').strip()
+
+    def update_backend_status(self):
+        backend = self.current_backend()
+        saved_dir = self.current_backend_dir(backend)
+        try:
+            app = resolve_app(backend, saved_dir or None)
+        except FileNotFoundError:
+            self.backend_dir_label.setText(f'未自动找到 {backend}，请点击「选择程序目录」')
+            self.backend_dir_label.setToolTip(saved_dir or f'未找到 {backend} 主程序')
+            self.backend_dir_label.setStyleSheet('QLabel { color: #b33630; }')
+        else:
+            source = '手动目录' if saved_dir else '自动发现'
+            self.backend_dir_label.setText(f'{source}：{app.parent}')
+            self.backend_dir_label.setToolTip(str(app))
+            self.backend_dir_label.setStyleSheet('QLabel { color: #237844; }')
+
+    def on_backend_changed(self, text):
+        backend = normalize_backend(text)
+        self.settings.setValue('backend/selected', backend)
+        defaults = {str(default_endpoint(name).resolve()) for name in BACKENDS}
+        current = self.endpoint.text().strip()
+        if not current or str(Path(current).resolve()) in defaults:
+            self.endpoint.setText(str(default_endpoint(backend)))
+        self.connect_button.setStyleSheet('')
+        self.start_button.setStyleSheet('')
+        self.update_backend_status()
+
+    def select_backend_dir(self):
+        backend = self.current_backend()
+        start_dir = self.current_backend_dir(backend) or str(installation().parent)
+        chosen = W.QFileDialog.getExistingDirectory(self, f'选择 {backend} 程序目录', start_dir)
+        if not chosen:
+            return
+        try:
+            app = resolve_app(backend, chosen)
+        except FileNotFoundError as exc:
+            self.log(exc)
+            return
+        self.settings.setValue(f'backend/{backend}/dir', str(app.parent))
+        self.update_backend_status()
+        self.log(f'已设置 {backend} 程序目录：{app.parent}')
+
     def connect_server(self):
         endpoint = self.endpoint.text()
-        self.execute(lambda stop, progress: Transport(endpoint, trace=self.conversation).request('info', stop=stop),
+        backend, app_dir = self.current_backend(), self.current_backend_dir() or None
+        self.execute(lambda stop, progress: Transport(endpoint, trace=self.conversation, backend=backend, app_dir=app_dir).request('info', stop=stop),
                      lambda reply: self.accept_info(reply['result']),
                      lambda error: self.button_status(self.connect_button, False), '查询连接状态')
 
     def linked_project(self, endpoint, project, stop, progress, timeout, output=None, *, exact=False):
-        transport, info, launched = connect_instance(project, endpoint, stop, progress, timeout, self.conversation, exact=exact)
+        backend, app_dir = self.current_backend(), self.current_backend_dir() or None
+        transport, info, launched = connect_instance(project, endpoint, stop, progress, timeout, self.conversation,
+                                                     exact=exact, backend=backend, app_dir=app_dir)
         if output is not None and not info.get('batch') and not info.get('running'):
             directory = Path(output).parent.parent / "Cache" / "Manual"
             directory.mkdir(parents=True, exist_ok=True)
@@ -801,7 +868,8 @@ class Window(W.QMainWindow):
                 'skip_drc_limits':[field.value() for field in self.skip_drc_limits],
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
                 'skip_failed_measurements':self.ignore_measurement_failure.isChecked(),
-                'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked()}
+                'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked(),
+                'backend':self.current_backend(), 'backend_dir':self.current_backend_dir()}
 
     def persist(self, *, check_folder=True):
         if self.project_root is None:
@@ -915,7 +983,8 @@ class Window(W.QMainWindow):
                       retries=self.retries.value(), timeout=self.timeout.value(),
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
-                      create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked())
+                      create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
+                      backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
         entries = self.file_entries()
         selected = sorted(p['path'] for p in entries if p['enabled'])
         profile = copy.deepcopy(self.shared_profile)
@@ -1021,13 +1090,14 @@ class Window(W.QMainWindow):
                 self.log(exc)
                 return
         endpoint, should_wait, timeout = self.endpoint.text(), self.wait_check.isChecked(), self.timeout.value()
+        backend, app_dir = self.current_backend(), self.current_backend_dir() or None
         bound_instance = self.bindings.get(str(Path(endpoint).resolve()))
         expected_project = self.project.text()
         def send(stop, progress):
             if command=='batch.begin' and args.get('template_path') and 'template_sha256' not in args:
                 from .storage import sha256
                 args['template_sha256']=sha256(args['template_path'],stop)
-            t = Transport(endpoint, trace=self.conversation, expected_instance=bound_instance)
+            t = Transport(endpoint, trace=self.conversation, expected_instance=bound_instance, backend=backend, app_dir=app_dir)
             if command not in ('ping', 'info', 'task.get', 'task.issues'):
                 if not expected_project:
                     raise ValueError('请先选择项目文件夹')
