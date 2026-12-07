@@ -82,6 +82,7 @@ class Runner:
         self.progress = progress
         self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
                                                 backend=backend, app_dir=app_dir)
+        self._is_diewarp = False
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -172,6 +173,13 @@ class Runner:
             time.sleep(.25)
         raise TimeoutError('取消仍未到安全点；任务保留，不能开启下一批')
 
+    def batch_request(self, command, args, key, stop):
+        # DieWarpStudio V11 does not deduplicate operations by request ID.
+        # After a lost reply, recover the owned batch before issuing new work.
+        if self._is_diewarp:
+            return self.transport.request(command, args, request_id=key, stop=stop, retries=0)
+        return self.transport.request(command, args, request_id=key, stop=stop)
+
     def _one(self, seq, payload, batch, attempt, abort):
         if abort.is_set() or self.stop.is_set():
             raise InterruptedError('停止提交')
@@ -195,8 +203,12 @@ class Runner:
                 payload['use_nominal'] = True
             elif skip_drc:
                 payload['skip_drc'] = True
+        if getattr(self, '_center_translation', False):
+            payload['translation_at_die_center'] = True
+            payload['dies'] = [{key: value for key, value in pose.items() if key != 'rotation_center_um'}
+                               for pose in payload['dies']]
         # SQLite belongs to coordinator; worker receives immutable data only.
-        response = self.transport.request('batch.submit', dict(payload, batch_id=batch), request_id=key, stop=stop)
+        response = self.batch_request('batch.submit', dict(payload, batch_id=batch), key, stop)
         if response.get('status') != 'accepted':
             raise RemoteError(response)
         task = response['task_id']
@@ -262,6 +274,14 @@ class Runner:
             raise FileExistsError('批次暂存名已经存在，拒绝覆盖')
         ledger.set('stage', str(stage))
         t.request('output.configure', {'output_directory': str(directory), 'max_threads': self.workers, 'max_memory_mb': self.memory_mb}, stop=self.stop)
+        is_diewarp = getattr(self, '_is_diewarp', False)
+        if is_diewarp:
+            # Warm the V11 solver as an async task. batch.begin otherwise
+            # builds it synchronously under the lock and can lose its reply.
+            self.note('准备 DieWarpStudio 求解器')
+            preparing = t.request('session.prepare', stop=self.stop, retries=0)
+            if preparing.get('task_id'):
+                t.wait_task(preparing['task_id'], self.stop, self.timeout)
         request = dict(filename=stage_name,client_id=run,output_policy='omit_failed_regions',package_count=ledger.get('count'))
         if not self.create_cells:
             request['create_cells'] = False
@@ -273,15 +293,15 @@ class Runner:
             request['allow_drc_skip'] = True
         if self.template:
             request.update(template_path=self.template,template_sha256=self.template_sha256)
-        begin = t.request('batch.begin', request, request_id=uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, stop=self.stop)['result']
+        begin = self.batch_request('batch.begin', request, uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, self.stop)['result']
         batch = begin['batch_id']
+        self._center_translation = self.production and begin.get('translation_at_die_center') is True
         actual_threads = int(begin.get('threads') or begin.get('workers') or 1)
         lanes = max(1, min(self.workers or 64, actual_threads))
         self.actual_lanes = lanes
         # Keep a small server-side queue filled while completed receipts are
         # delivered and persisted. The server still owns the compute limit.
         queue_limit = int(begin.get('queue_limit', lanes))
-        is_diewarp = getattr(self, '_is_diewarp', False)
         # Never exceed half of local_ipc.Server's 32 slots so batch.submit,
         # task.get, info and compute.cancel never starve on Windows AF_PIPE.
         max_window = 16
@@ -325,7 +345,8 @@ class Runner:
             exhausted = False
             pending_receipts = []
             last_flush = time.monotonic()
-            flush_batch = max(4, lanes) if (is_diewarp and window >= 4) else 1
+            flush_batch = min(8, window)
+            flush_interval = .1
             def flush_receipts():
                 nonlocal last_flush
                 if not pending_receipts:
@@ -357,7 +378,11 @@ class Runner:
                         pending[pool.submit(self._one, seq, json.loads(text), batch, attempt, abort)] = seq
                 if not pending:
                     break
-                done, _ = wait(pending, timeout=.25, return_when=FIRST_COMPLETED)
+                # Persist sparse arrivals on time too, even when the next
+                # package takes several seconds. Group nearby receipts to
+                # avoid an SQLite transaction per package on Windows.
+                wait_for = max(0., flush_interval - (time.monotonic() - last_flush)) if pending_receipts else .25
+                done, _ = wait(pending, timeout=wait_for, return_when=FIRST_COMPLETED)
                 for future in done:
                     seq = pending.pop(future)
                     try:
@@ -384,17 +409,15 @@ class Runner:
                                 result.get('error_rectangles', 0), result.get('error2_rectangles', 0))
                         if completed == 1 or completed % 20 == 0 or completed == self.total:
                             self.note(f'计算完成 {completed}/{self.total}；等待整批文件提交')
-                if pending_receipts and (len(pending_receipts) >= flush_batch or time.monotonic() - last_flush >= .25 or abort.is_set() or exhausted or not pending):
+                if pending_receipts and (len(pending_receipts) >= flush_batch or time.monotonic() - last_flush >= flush_interval or abort.is_set() or not pending):
                     flush_receipts()
-                elif completed > self.completed_count:
-                    self.report_packages(completed, counts['failed_packages'])
             flush_receipts()
         if self.stop.is_set():
             raise InterruptedError('用户停止；保留输入与任务回执，继续时补算未提交批次')
         if error:
             raise error
         self.note('OAS整理 · 合并TopCell、写入校验尾部')
-        reply = t.request('batch.end', {'batch_id': batch}, request_id=uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, stop=self.stop)
+        reply = self.batch_request('batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, self.stop)
         receipt = t.wait_task(reply['task_id'], self.stop, self.timeout)
         if receipt.get('cells') != ledger.get('count') or Path(receipt['path']).resolve() != stage:
             raise ValueError('OAS完成回执与请求数量或路径不符')

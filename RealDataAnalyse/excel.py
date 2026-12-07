@@ -101,7 +101,7 @@ def _read_file(path, profile, scratch, stop, progress):
 
 def import_files(paths, database, die_count, workers, stop, progress=lambda _: None, profile=None, profiles=None,
                  measurement=None, project=None, endpoint=None, geometry=None, ignore_measurement_failure=None,
-                 *, skip_failed_measurements=None):
+                 *, skip_failed_measurements=None, backend='DieShiftAnalyze', app_dir=None):
     """Build a new journal atomically; errors never create a runnable partial run."""
     profile = profile or DEFAULT_PROFILE
     if ignore_measurement_failure is not None and type(ignore_measurement_failure) is not bool:
@@ -152,7 +152,8 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
             from .transport import default_endpoint
             if not project:
                 raise ValueError('生产导入须指定预演工程')
-            _, info, _ = connect(project, endpoint or default_endpoint(), stop, progress)
+            _, info, _ = connect(project, endpoint or default_endpoint(backend), stop, progress,
+                                 backend=backend, app_dir=app_dir)
             geometry = nominal_geometry(info)
         if len(geometry['centers_um']) != die_count:
             raise ValueError('芯片目录数量与图纸中的芯片边框数量不一致')

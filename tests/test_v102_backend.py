@@ -9,6 +9,7 @@ from RealDataAnalyse.transport import (
     BACKEND_DIE_SHIFT,
     BACKEND_DIE_WARP,
     BACKENDS,
+    BackendMismatch,
     Transport,
     default_endpoint,
     normalize_backend,
@@ -70,6 +71,16 @@ class RealDataBackendTests(unittest.TestCase):
             warp_exe.write_bytes(b'MZ')
             with patch('RealDataAnalyse.transport.sys.frozen', True, create=True):
                 self.assertEqual(resolve_app(BACKEND_DIE_WARP, warp_dir), warp_exe.resolve())
+                with self.assertRaises(FileNotFoundError):
+                    resolve_app(BACKEND_DIE_WARP, empty)
+
+    def test_info_from_a_different_backend_is_rejected(self):
+        warp = Transport('endpoint.json', backend=BACKEND_DIE_WARP)
+        with patch.object(warp, 'rpc', return_value={'status': 'completed', 'result': {'ready': True}}):
+            with self.assertRaises(BackendMismatch):
+                warp.request('info')
+        with patch.object(warp, 'rpc', return_value={'status': 'completed', 'result': {'backend': 'DieWarpStudio'}}):
+            self.assertEqual(warp.request('info')['result']['backend'], 'DieWarpStudio')
 
     def test_transport_launch_uses_protocol1_command(self):
         with tempfile.TemporaryDirectory() as tmp:

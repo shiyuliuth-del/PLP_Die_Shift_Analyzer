@@ -44,9 +44,14 @@ def verify_crc(path):
     return crc==struct.unpack('<I',end[-4:])[0]
 
 
-def placement(name,origin=(0.,0.),angle=0.,dbu=.001):
+def grid_xy(origin,dbu):
     xy=np.rint(np.asarray(origin)/dbu)
     if not np.isfinite(xy).all() or np.max(abs(xy),initial=0)>2**52:raise ValueError('Placement coordinates outside safe range')
+    return xy.astype(np.int64)
+
+
+def placement(name,origin=(0.,0.),angle=0.,dbu=.001):
+    xy=grid_xy(origin,dbu)
     return (b'\x12\xb2'+string(name)+real(angle) if angle else b'\x11\xb0'+string(name))+sint(int(xy[0]))+sint(int(xy[1]))
 
 
@@ -132,7 +137,7 @@ class Store:
     the package index and, when compressing, spools private geometry on disk.
     Compressed snapshots resolve the common Cell against all included packages.
     """
-    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None,die_cells=None):
+    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None,die_cells=None,package_center=(0.,0.)):
         if not math.isfinite(dbu) or dbu<=0:raise ValueError('Output DBU must be finite and positive')
         self.template=template is not None
         self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={};self.nominal_records=();self.nominal_copper=();self.nominal_die_placements=()
@@ -141,6 +146,7 @@ class Store:
         self.static_layers=frozenset(static_layers)
         self.load_nominal=load_nominal
         self.die_cells=dict(die_cells) if (compress_output and die_cells) else {}
+        self.package_center=grid_xy(package_center,dbu)
         self.compressor=None
         self.compressor_lock=threading.Lock()
         self.failure_layer=failure_layer;self.failed_packages=0
@@ -353,9 +359,9 @@ class Store:
         if self.batch_geometry is None:
             os.fsync(self.stream.fileno())
         if checkpoint and self.checkpoint_destination and self.count:self.checkpoint()
-    def compressed_layout(self,emit,progress,excluded):
+    def compressed_layout(self,emit,progress,excluded,rejected):
         from .oas_compression import COMMON_CELL
-        shared,common=self.batch_geometry.shared_body(excluded)
+        shared,common=self.batch_geometry.shared_body(excluded,self.package_center)
         if common:
             emit(b'\x0e'+string(COMMON_CELL))
             emit(block_record(common))
@@ -369,7 +375,8 @@ class Store:
             self.start_top(emit)
         placements=bytearray()
         flat_private=bytearray()
-        for index,(name,x,y,block,private,die_placements) in enumerate(self.batch_geometry.packages(shared)):
+        for index,(name,x,y,block,private,die_placements) in enumerate(self.batch_geometry.packages(shared,rejected)):
+            shift=grid_xy((x,y),self.dbu) if not self.create_cells else 0
             if self.create_cells:
                 emit(b'\x0e'+string(name))
             if block:
@@ -383,9 +390,9 @@ class Store:
                         emit(block_record(flat_private));flat_private.clear()
             if common:
                 if self.create_cells:
-                    emit(placement(COMMON_CELL,dbu=self.dbu))
+                    emit(placement(COMMON_CELL,self.package_center,dbu=1.))
                 else:
-                    placements.extend(placement(COMMON_CELL,(x,y),dbu=self.dbu))
+                    placements.extend(placement(COMMON_CELL,self.package_center+shift,dbu=1.))
                     if len(placements)>=1024**2:
                         emit(block_record(placements));placements.clear()
             for die_name,px,py,angle_deg in die_placements:
@@ -394,7 +401,7 @@ class Store:
                 if self.create_cells:
                     emit(placement(die_name,(px,py),angle=angle_deg,dbu=self.dbu))
                 else:
-                    placements.extend(placement(die_name,(x+px,y+py),angle=angle_deg,dbu=self.dbu))
+                    placements.extend(placement(die_name,grid_xy((px,py),self.dbu)+shift,angle=angle_deg,dbu=1.))
                     if len(placements)>=1024**2:
                         emit(block_record(placements));placements.clear()
             if progress and index%256==0:
@@ -411,7 +418,6 @@ class Store:
     def export_snapshot(self,target,progress=None,*,copy_checkpoint=False):
         """Write a readable snapshot to a private file, then atomically publish."""
         import shutil
-        from .oas_fixed_copper import UnsafeFixedCopper
         fd,name=tempfile.mkstemp(prefix='.checkpoint-',dir=target.parent)
         try:
             with os.fdopen(fd,'wb') as out,self.stage.open('rb') as src:
@@ -423,19 +429,19 @@ class Store:
                     def emit(data):
                         nonlocal crc
                         out.write(data);crc=zlib.crc32(data,crc)
-                    try:
-                        if self.batch_geometry is not None:
-                            common=self.compressed_layout(emit,progress,excluded)
-                        else:
-                            self.append_top(emit,progress)
-                    except UnsafeFixedCopper as exc:
-                        # Keep the source's original records in every package
-                        # if an exact split fails anywhere in this snapshot.
-                        excluded.add(exc.args[0])
+                    if self.batch_geometry is not None:
+                        rejected=set()
+                        common=self.compressed_layout(emit,progress,excluded,rejected)
+                        if not rejected:
+                            break
+                        # Find every bad split in the same pass. The discarded
+                        # draft is private; replay once with those sources inline.
+                        excluded.update(rejected)
                         cancel_check()
                         src.seek(0);out.seek(0);out.truncate()
-                        continue
-                    break
+                    else:
+                        self.append_top(emit,progress)
+                        break
                 emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc));out.flush();os.fsync(out.fileno())
             if not verify_crc(name):raise ValueError('阶段OAS校验失败')
             cancel_check()

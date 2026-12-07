@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 
 from .storage import Lease
-from .transport import BACKEND_DIE_SHIFT, Transport, default_endpoint, normalize_backend
+from .transport import BACKEND_DIE_SHIFT, BackendMismatch, Transport, default_endpoint, normalize_backend
 
 
 def project_endpoint(project, backend=BACKEND_DIE_SHIFT):
@@ -47,11 +47,11 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
             continue
         if info.get('project') and not project_matches(info, project):
             raise ValueError('IPC入口属于其他工程，未发送切换或计算指令')
-        if info.get('last_error'):
-            raise RuntimeError(str(info['last_error']))
         if project_matches(info, project) and info.get('ready'):
             transport.expected_instance = info.get('instance_id')
             return info
+        if info.get('last_error'):
+            raise RuntimeError(str(info['last_error']))
         progress(dict(text='连接对应工程 · 等待载入 / 实测准备', current=0, total=1))
         if not info.get('project') and not info.get('ready') and not info.get('running') and not info.get('preparing_task'):
             if empty_since is None:
@@ -100,6 +100,10 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             continue
         try:
             info = transport.request('info', stop=stop, retries=0)['result']
+        except BackendMismatch:
+            if endpoint == preferred:
+                raise
+            continue
         except (OSError, EOFError, TimeoutError, json.JSONDecodeError):
             if endpoint == preferred:
                 raise RuntimeError('指定实例仍存活但未响应，未重复启动或接管其他窗口')

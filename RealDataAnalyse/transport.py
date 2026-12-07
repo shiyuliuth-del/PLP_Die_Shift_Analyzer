@@ -28,7 +28,7 @@ def installation():
 
 def _backend_candidates(backend, frozen):
     if backend == BACKEND_DIE_WARP:
-        return ('DieWarpStudio.exe', 'main.py') if frozen else ('main.py', 'DieWarpStudio.exe')
+        return ('DieWarpStudio.exe',) if frozen else ('main.py', 'DieWarpStudio.exe')
     return ('Die_Shift_Analyze.exe',) if frozen else ('main.py', 'Die_Shift_Analyze.exe')
 
 
@@ -38,7 +38,7 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
     names = _backend_candidates(backend, frozen)
     if app_dir:
         base = Path(app_dir).expanduser().resolve()
-        roots = (base, base / 'DieWarpStudio') if backend == BACKEND_DIE_WARP else (base,)
+        roots = (base, base / 'dist', base / 'DieWarpStudio') if backend == BACKEND_DIE_WARP else (base,)
         for root in roots:
             if not root.is_dir():
                 continue
@@ -79,8 +79,12 @@ def default_endpoint(backend=BACKEND_DIE_SHIFT):
 class RemoteError(RuntimeError):
     def __init__(self, response):
         self.response = response
-        self.kind = response.get('error', {}).get('type', 'RemoteError')
+        self.kind = (response.get('error') or {}).get('type', 'RemoteError')
         super().__init__(json.dumps(response, ensure_ascii=False))
+
+
+class BackendMismatch(RuntimeError):
+    pass
 
 
 class Transport:
@@ -143,6 +147,10 @@ class Transport:
                     raise
             else:
                 if response.get('status') != 'error':
+                    if command == 'info':
+                        actual = response['result'].get('backend') or BACKEND_DIE_SHIFT
+                        if actual != self.backend:
+                            raise BackendMismatch(f'IPC入口属于 {actual}，当前选择的是 {self.backend}')
                     return response
                 if response.get('error', {}).get('type') != 'Busy' or attempt == retries:
                     raise RemoteError(response)
@@ -231,6 +239,8 @@ class Transport:
         logs = measured_workspace(project) / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'} if self.backend != BACKEND_DIE_SHIFT else None
+        if getattr(sys, 'frozen', False):
+            env = dict(os.environ if env is None else env, PYINSTALLER_RESET_ENVIRONMENT='1')
         with (logs / 'RealDataAnalyse-child.log').open('ab') as stream:
             self.process = subprocess.Popen(command, cwd=app.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
