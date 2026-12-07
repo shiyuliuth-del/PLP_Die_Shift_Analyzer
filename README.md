@@ -1,6 +1,6 @@
-# Die Shift Analyze V105
+# Die Shift Analyze V106
 
-V105 支持在 `DieWarpStudio` 后端下直接打开仅含 `.dwarp.json` 的项目文件夹（无需 `.dshift.json`，兼容外部相对图纸路径与双 JSON 共存），并优化高并发批量运行时的 SQLite 合并刷盘与在途提交深度，提升大批量并行输出速度，与 RealDataAnalyse 联合发布。[V105 使用说明](docs/V105_使用说明.md)
+V106 修复实测批量输出运行数个封装后卡死的问题：限制客户端在途并发窗口避免 IPC 槽位饥饿、优化轮询退避间隔、`ping`/`task.get` 脱离 Qt 主线程直接线程安全响应，并限制计算子进程 BLAS 线程数避免多核争抢，与 RealDataAnalyse 联合发布。[V106 使用说明](docs/V106_使用说明.md)
 
 V104 补齐 RealDataAnalyse 接入 DieWarpStudio 时的完整功能（`ERROR`/`ERROR2` DRC 标记、`FAIL` 问题封装标记、结果自动建 Cell、结果图纸压缩、忽略重构/忽略 DRC、模板图纸）并优化多进程资源调度与自适应 IPC 轮询，显著提升批量输出吞吐与资源利用率，与 RealDataAnalyse 联合发布。[V104 使用说明](docs/V104_使用说明.md)
 

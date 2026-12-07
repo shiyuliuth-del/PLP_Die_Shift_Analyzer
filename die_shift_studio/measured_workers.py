@@ -14,6 +14,9 @@ _over_budget = None
 
 def _initialize(inputs, stop, over_budget):
     global _session, _stop, _over_budget
+    import os
+    for var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+        os.environ[var] = '1'
     from .measured_core import Session
     _stop, _over_budget = stop, over_budget
     _session = Session(*inputs)

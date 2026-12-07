@@ -267,7 +267,7 @@ class Transport:
 
     def wait_task(self, task_id, stop, timeout=0, progress=None):
         until = time.monotonic() + timeout if timeout else float('inf')
-        delay = .015
+        delay = .05
         while time.monotonic() < until:
             task = self.request('task.get', {'task_id': task_id}, stop=stop)['result']
             if progress:

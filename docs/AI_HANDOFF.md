@@ -1,5 +1,11 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V106 实测输出多封装卡死问题排查与修复
+
+- `RealDataAnalyse/runner.py` 将在途提交窗口上限定为 `max_window = 16`（不超过 `local_ipc.Server` `BoundedSemaphore(32)` 的一半），`RealDataAnalyse/transport.py:wait_task` 起始轮询间隔由 `15ms` 调整为 `50ms`（`50ms→250ms`），避免高并发轮询打满 Windows `AF_PIPE` 管道与连接槽位导致 `batch.submit`/`complete`/`compute.cancel` 饿死。
+- `die_shift_studio/measured_ui.py` 新增 `self._jobs_lock` 保护 `self.jobs`，只读 `ping` 与 `task.get` 直接在 IPC 线程返回快照而不再派发至 Qt 主线程事件循环，避免主线程拥塞。
+- `die_shift_studio/measured_workers.py:_initialize` 设置 `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS`/`MKL_NUM_THREADS`/`NUMEXPR_NUM_THREADS=1`，防止多进程并行计算时 BLAS 线程过载争抢。
+
 ## V105 DieWarpStudio 纯工程文件夹支持与高并发批量提交优化
 
 - `RealDataAnalyse/projects.py` 新增 `is_diewarp_project` / `is_dieshift_project` / `resolve_project_source`，`load_folder(folder, backend=...)` 在 `DieWarpStudio` 后端下只需 `.dwarp.json`（或 `die_warp_studio.*` schema），优先匹配当前后端工程文件并兼容未复制进目录的 `gds_path`；`gui.py` 与 `plans.py` 同步接入。

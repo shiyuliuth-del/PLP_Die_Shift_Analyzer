@@ -13,7 +13,7 @@ from .resources import cancellation_scope,resource_profile,cancel_check,budget_s
 class MeasuredOutput(QtCore.QObject):
     incoming=Signal(object,object,object);finished=Signal(str,object,object)
     def __init__(self,w,layout):
-        super().__init__(w);self.w=w;self.server=None;self.session=None;self.options=Options();self.jobs=OrderedDict()
+        super().__init__(w);self.w=w;self.server=None;self.session=None;self.options=Options();self.jobs=OrderedDict();self._jobs_lock=threading.Lock()
         self.pending_enable=False;self.pool=None;self.generation=0;self.batch=None;self.current=None;self.render_engine=None;self.ready=False;self.last_error=None;self.transition=None;self.running={};self.stopping=False;self.requests=OrderedDict();self._lock_signature=None
         self.incoming.connect(self.dispatch);self.finished.connect(self.complete)
         self.toggle=W.QCheckBox('实测输出');self.toggle.setStyleSheet('font-weight:bold; padding:4px 2px;');layout.addWidget(self.toggle)
@@ -76,7 +76,20 @@ class MeasuredOutput(QtCore.QObject):
         from .local_ipc import Server
         home=Path(os.environ.get('LOCALAPPDATA',Path.home()/'.local'/'state'))/'DieShiftAnalyze'/'ipc'
         requested=endpoint or getattr(w,'requested_ipc_endpoint',None)
-        dispatch=lambda request,event,reply:self.incoming.emit(request,event,reply)
+        def dispatch(request,event,reply):
+            cmd=request.get('command')
+            if cmd=='ping':
+                reply.update(status='completed',result=dict(protocol=1,ready=self.ready,enabled=self.active()))
+                event.set();return
+            if cmd=='task.get':
+                key=(request.get('args') or {}).get('task_id')
+                with self._jobs_lock:
+                    job=self.jobs.get(key)
+                    snap=dict(job) if job is not None else None
+                if snap is not None:
+                    reply.update(status='completed',result=snap)
+                    event.set();return
+            self.incoming.emit(request,event,reply)
         if requested:self.server=Server(requested,dispatch)
         else:
             try:self.server=Server(home/'endpoint.json',dispatch)
@@ -98,12 +111,14 @@ class MeasuredOutput(QtCore.QObject):
         self.pool=ThreadPoolExecutor(max_workers=max(2,min(32,cpu_target)),thread_name_prefix='dsa-measured')
         self.transition={'job':self.new_job('session.freeze'),'phase':'freeze'} if w.data is not None else None;self.apply_lock(force=True)
     def new_job(self,command):
-        key=uuid.uuid4().hex;self.jobs[key]=dict(task_id=key,command=command,status='queued',progress=0,created=time.time())
-        while len(self.jobs)>10000:
-            protected=set(self.batch['inflight']) if self.batch else set()
-            old=next((k for k,v in self.jobs.items() if k not in protected and v['status'] in ('completed','error','cancelled')),None)
-            if old is None:break
-            del self.jobs[old]
+        key=uuid.uuid4().hex
+        with self._jobs_lock:
+            self.jobs[key]=dict(task_id=key,command=command,status='queued',progress=0,created=time.time())
+            while len(self.jobs)>10000:
+                protected=set(self.batch['inflight']) if self.batch else set()
+                old=next((k for k,v in self.jobs.items() if k not in protected and v['status'] in ('completed','error','cancelled')),None)
+                if old is None:break
+                del self.jobs[old]
         return key
     def submit(self,command,fn,kind='',job=None):
         if not self.running and not self.w._tasks:self.w.task_control.checkpoint()
@@ -111,7 +126,8 @@ class MeasuredOutput(QtCore.QObject):
         from .jobs import measured_workspace
         area=measured_workspace(self.w.project_path) if self.w.project_path else self.w.jobs_dir
         issue_path=area/'Cache'/'MeasuredDiagnostics.sqlite'
-        self.running[key]=(event,gen,kind);self.jobs[key]['status']='running'
+        self.running[key]=(event,gen,kind)
+        with self._jobs_lock:self.jobs[key]['status']='running'
         def work():
             try:
                 with cancellation_scope(event):
@@ -143,12 +159,15 @@ class MeasuredOutput(QtCore.QObject):
         if gen!=self.generation or (event and event.is_set()):
             if kind=='prepare' and result is not None:result.close()
             if kind=='preview' and result is not None:result[1].close()
-            job.update(status='cancelled',error={'type':'Cancelled','message':'已取消，未应用过期结果'})
+            with self._jobs_lock:job.update(status='cancelled',error={'type':'Cancelled','message':'已取消，未应用过期结果'})
         elif error:
-            job.update(status='error',error=dict(type=error[0],message=error[1]));self.w.log_bus.emit('实测输出 '+key+'：'+error[1],'ERROR')
-            if kind=='prepare':self.ready=False;self.last_error=job['error']
+            err=dict(type=error[0],message=error[1])
+            with self._jobs_lock:job.update(status='error',error=err)
+            self.w.log_bus.emit('实测输出 '+key+'：'+error[1],'ERROR')
+            if kind=='prepare':self.ready=False;self.last_error=err
             if isinstance(result,dict) and result.get('diagnostic_only'):
-                job['result']=result.get('ipc_details',{});self.show_diagnostic(result)
+                with self._jobs_lock:job['result']=result.get('ipc_details',{})
+                self.show_diagnostic(result)
         else:
             if kind=='prepare':
                 if self.session and self.session is not result:self.session.close()
@@ -163,8 +182,10 @@ class MeasuredOutput(QtCore.QObject):
                 w.reconstruction_yield.evidence=None;w.update_state_table(frame['states']);w.plot_layout(preserve=True);w.fill_issues();result=details
             if isinstance(result,dict) and result.get('diagnostic_only'):
                 message='当前姿态存在无法重构的连接，已显示诊断断口，禁止制造输出'
-                self.w.log_bus.emit(message,'ERROR');job.update(status='error',progress=100,result=result,error=dict(type='ReconstructionFailure',message=message))
-            else:job.update(status='completed',progress=100,result=result,finished=time.time())
+                self.w.log_bus.emit(message,'ERROR')
+                with self._jobs_lock:job.update(status='error',progress=100,result=result,error=dict(type='ReconstructionFailure',message=message))
+            else:
+                with self._jobs_lock:job.update(status='completed',progress=100,result=result,finished=time.time())
         if kind=='batch.pose' and self.batch:
             self.batch['inflight'].discard(key);self.batch['completed']+=1
             if job['status']!='completed':
@@ -182,7 +203,8 @@ class MeasuredOutput(QtCore.QObject):
         if self.transition:
             if self.w.data is self.transition.get('previous_data') and 'previous_overlays' in self.transition:self.saved_overlays=self.transition['previous_overlays']
             self.last_error=dict(type='ProjectError',message=str(message))
-            self.jobs[self.transition['job']].update(status='error',error=self.last_error);self.transition=None;self.ready=False
+            with self._jobs_lock:self.jobs[self.transition['job']].update(status='error',error=self.last_error)
+            self.transition=None;self.ready=False
             self.w.statusBar().showMessage('实测准备失败：'+str(message).splitlines()[0]+'；关闭实测输出后可调整工程。')
     @staticmethod
     def check_batch_memory(batch, *, force=False):
@@ -270,7 +292,9 @@ class MeasuredOutput(QtCore.QObject):
         if self.batch and self.batch.get('processes'):
             self.batch['processes'].stop.set()
         for event,_,_ in self.running.values():event.set()
-        if self.transition:self.jobs[self.transition['job']]['status']='cancelled';self.transition=None
+        if self.transition:
+            with self._jobs_lock:self.jobs[self.transition['job']]['status']='cancelled'
+            self.transition=None
         self.w.task_control.cancel();self.stopping=True
         if disable:
             if self.server:self.server.close();self.server=None
@@ -291,10 +315,13 @@ class MeasuredOutput(QtCore.QObject):
         if command=='ping':return dict(status='completed',result=dict(protocol=1,ready=self.ready,enabled=self.active()))
         if command=='task.get':
             key=args.get('task_id')
-            if key not in self.jobs:raise ValueError('任务不存在或历史已过期')
-            return dict(status='completed',result=dict(self.jobs[key]))
+            with self._jobs_lock:
+                if key not in self.jobs:raise ValueError('任务不存在或历史已过期')
+                return dict(status='completed',result=dict(self.jobs[key]))
         if command=='task.issues':
-            job=self.jobs.get(args.get('task_id'),{});catalog=job.get('result',{}).get('issue_catalog')
+            with self._jobs_lock:
+                job=self.jobs.get(args.get('task_id'),{})
+                catalog=job.get('result',{}).get('issue_catalog')
             if not catalog:raise ValueError('该任务尚无完整问题目录；请先查询task.get')
             from .measured_issues import page
             return dict(status='completed',result=page(catalog,args.get('offset',0),args.get('limit',128)))

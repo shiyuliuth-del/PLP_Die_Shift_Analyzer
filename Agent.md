@@ -150,3 +150,7 @@ RealDataAnalyse 接入 DieWarpStudio 时全面启用并校验 `ERROR`/`ERROR2` D
 ## V105 DieWarpStudio 纯工程文件夹支持与高并发批量提交优化
 
 使用 `DieWarpStudio` 后端时，项目文件夹只需包含 `DieWarpStudio` 工程 JSON（`.dwarp.json` 或 `schema: die_warp_studio.*`，不再要求 `.dshift.json`，并兼容外部相对 `gds_path` 及双 JSON 共存按后端自动择优）；批量运行改为合并 SQLite 回执刷盘、15ms 起步自适应轮询及不受超时截断的深在途并发窗口，进一步提升大量并行输出速度。见 [V105 使用说明](docs/V105_使用说明.md)。
+
+## V106 实测输出多封装卡死问题排查与修复
+
+修复实测批量输出运行数个封装后卡死的问题：将 `RealDataAnalyse/runner.py` 客户端在途并发窗口上限定为 16（低于 `local_ipc.Server` 32 槽上限的一半，杜绝 Windows `AF_PIPE` 槽位饥饿），将 `transport.py:wait_task` 起始轮询间隔调整为 50ms（`50ms→250ms`）；在 `die_shift_studio/measured_ui.py` 中使用线程安全的 `self._jobs_lock` 直接在 IPC 线程响应只读 `ping`/`task.get`，解除 Qt 主线程轮询阻塞；在 `die_shift_studio/measured_workers.py` 中固定子进程 `OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1`，消除多进程 BLAS 线程过载争抢。见 [V106 使用说明](docs/V106_使用说明.md)。

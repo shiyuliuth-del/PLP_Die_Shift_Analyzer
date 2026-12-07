@@ -282,7 +282,10 @@ class Runner:
         # delivered and persisted. The server still owns the compute limit.
         queue_limit = int(begin.get('queue_limit', lanes))
         is_diewarp = getattr(self, '_is_diewarp', False)
-        window = max(lanes, min(lanes * 4, queue_limit)) if (is_diewarp or not self.timeout) else lanes
+        # Never exceed half of local_ipc.Server's 32 slots so batch.submit,
+        # task.get, info and compute.cancel never starve on Windows AF_PIPE.
+        max_window = 16
+        window = min(max_window, max(lanes, min(lanes * 2, queue_limit))) if (is_diewarp or not self.timeout) else min(max_window, lanes)
         if self.template and begin.get('template_sha256') != self.template_sha256:
             raise ValueError('配套预演软件未确认模板图纸')
         ledger.set('batch', batch)
