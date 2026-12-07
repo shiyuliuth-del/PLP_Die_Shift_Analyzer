@@ -1,6 +1,6 @@
-# Die Shift Analyze V107
+# Die Shift Analyze V108
 
-V107 优化画布拖动、原生缓存与 DRC 结果联动，并与 RealDataAnalyse 共同维护实测输出链路。[V107 使用说明](docs/V107_使用说明.md)
+V108 修复 SH22 部分偏移姿态的重构良率中断。Die Shift Analyze 与 RealDataAnalyse 同包发布。[V108 使用说明](docs/V108_使用说明.md)
 
 V106 修复实测批量输出运行数个封装后卡死的问题：限制客户端在途并发窗口避免 IPC 槽位饥饿、优化轮询退避间隔、`ping`/`task.get` 脱离 Qt 主线程直接线程安全响应，并限制计算子进程 BLAS 线程数避免多核争抢，与 RealDataAnalyse 联合发布。[V106 使用说明](docs/V106_使用说明.md)
 

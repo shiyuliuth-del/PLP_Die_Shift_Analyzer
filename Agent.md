@@ -1,5 +1,7 @@
 # Die Shift Analyze：协作与交付规则
 
+V108 的补线分区合并允许修复姿态变换后无效的辅助多边形。已选的实际铜继续独立核验，所有抽样姿态和实际失效保留在良率计算中。失败任务允许按同一设置重新计算。[V108 使用说明](docs/V108_使用说明.md)
+
 本文件是后续 AI 的执行入口。测试与发布规则随联合源码包提供。源码包内的 `docs/` 引用可在对应版本的仓库检出中查阅。[GitHub 版本标签](https://github.com/shiyuliuth-del/PLP_Die_Shift_Analyzer/tags)
 
 先读 [项目交接](docs/AI_HANDOFF.md)、[现行合同](docs/DESIGN_REQUIREMENTS.md)、[已知问题](docs/KNOWN_ISSUES.md) 和 [轮次记录](docs/Agents.md)，再改代码。历史背景见 [1102来源](docs/BASELINE_1102.md)，已发布行为以对应 Git tag 为准。

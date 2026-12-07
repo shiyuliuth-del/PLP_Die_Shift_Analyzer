@@ -1,5 +1,9 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V108 SH22 补线分区
+
+`topology_routing._adopt` 把已选实际铜分回各动区和两侧铜区。SH22 固定 RDL 2/0 的第 22 个图形在特定姿态下，旋转后的固定区存在自相交。先修复参与布尔运算的面掩模，保留实际铜和随后对该铜执行的连通、短接及尺寸检查。专项用例 `tests/test_sh22_yield_repair.py` 记录实际姿态并比对补线选中的 WKB 与交给 DRC 的最终 WKB。
+
 ## V107 主程序响应与结果一致性
 
 - 实测 B 区拓扑异常只影响对应来源的可选复用，`oas_fixed_copper` 回退完整实际铜。DieShiftAnalyze 用冻结工程的实测旋转中心，分别对齐封装和 DIE 公共 Cell。DieWarpStudio V11 的修改类 IPC 命令禁止盲目重复发送，在批次前用 `session.prepare`异步预热；回执进度来自已持久化封装。

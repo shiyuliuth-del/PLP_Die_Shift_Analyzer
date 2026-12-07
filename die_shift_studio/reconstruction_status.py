@@ -112,7 +112,10 @@ class ReconstructionYieldDisplay:
             apply_value(value)
         def failed(text):
             if worker.cancelled.is_set() or '已取消' in text or 'CancelledError' in text:return
-            if self.key==key:self.w.width_yield.label.set_extra('重构良率 · 无法计算',text.split('Traceback')[0])
+            if self.key==key:
+                # A failed request must not block a later identical calculation.
+                self.key=None
+                self.w.width_yield.label.set_extra('重构良率 · 无法计算',text.split('Traceback')[0])
         def finish():
             self.worker=None;worker.deleteLater()
             if self.pending and not self.w._closing:self.timer.start()
