@@ -584,6 +584,21 @@ class Window(W.QMainWindow):
         name = normalize_backend(backend or self.current_backend())
         return str(self.settings.value(f'backend/{name}/dir', '') or '').strip()
 
+    def current_backend_root(self, backend=None):
+        name = normalize_backend(backend or self.current_backend())
+        saved_dir = self.current_backend_dir(name)
+        try:
+            return resolve_app(name, saved_dir or None).parent
+        except FileNotFoundError:
+            if saved_dir and Path(saved_dir).expanduser().is_dir():
+                return Path(saved_dir).expanduser().resolve()
+            return installation()
+
+    def backend_jobs_dir(self, backend=None):
+        root = self.current_backend_root(backend)
+        jobs = root / 'Jobs'
+        return jobs if jobs.is_dir() else root
+
     def update_backend_status(self):
         backend = self.current_backend()
         saved_dir = self.current_backend_dir(backend)
@@ -602,10 +617,7 @@ class Window(W.QMainWindow):
     def on_backend_changed(self, text):
         backend = normalize_backend(text)
         self.settings.setValue('backend/selected', backend)
-        defaults = {str(default_endpoint(name).resolve()) for name in BACKENDS}
-        current = self.endpoint.text().strip()
-        if not current or str(Path(current).resolve()) in defaults:
-            self.endpoint.setText(str(default_endpoint(backend)))
+        self.endpoint.setText(str(default_endpoint(backend)))
         self.connect_button.setStyleSheet('')
         self.start_button.setStyleSheet('')
         self.update_backend_status()
@@ -622,8 +634,11 @@ class Window(W.QMainWindow):
             self.log(exc)
             return
         self.settings.setValue(f'backend/{backend}/dir', str(app.parent))
+        self.endpoint.setText(str(default_endpoint(backend)))
+        self.connect_button.setStyleSheet('')
+        self.start_button.setStyleSheet('')
         self.update_backend_status()
-        self.log(f'已设置 {backend} 程序目录：{app.parent}')
+        self.log(f'已设置 {backend} 程序目录：{app.parent}（IPC入口已刷新为 {self.endpoint.text()}）')
 
     def connect_server(self):
         endpoint = self.endpoint.text()
@@ -659,7 +674,7 @@ class Window(W.QMainWindow):
         self.execute(lambda stop, progress: self.linked_project(endpoint, project, stop, progress, timeout, output), done, failed, '启动 / 联动预演工程')
 
     def select_folder(self):
-        folder = W.QFileDialog.getExistingDirectory(self, '选择项目文件夹', str(installation() / 'Jobs'))
+        folder = W.QFileDialog.getExistingDirectory(self, '选择项目文件夹', str(self.backend_jobs_dir()))
         if folder:
             self.open_folder(folder)
 

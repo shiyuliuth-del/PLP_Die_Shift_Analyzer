@@ -126,15 +126,20 @@ class RealDataBackendTests(unittest.TestCase):
                 self.assertEqual(win.current_backend(), BACKEND_DIE_SHIFT)
                 self.assertEqual(Path(win.endpoint.text()).resolve(), default_endpoint(BACKEND_DIE_SHIFT).resolve())
 
-                # Switch to DieWarpStudio -> endpoint auto-updates
+                # Switch to DieWarpStudio -> endpoint auto-updates even from project-specific endpoint
+                win.endpoint.setText('/tmp/old-project/endpoint-project-1234.json')
                 win.backend_combo.setCurrentText(BACKEND_DIE_WARP)
                 self.assertEqual(win.current_backend(), BACKEND_DIE_WARP)
                 self.assertEqual(Path(win.endpoint.text()).resolve(), default_endpoint(BACKEND_DIE_WARP).resolve())
 
-                # Manual directory selection persists to QSettings
+                # Manual directory selection persists to QSettings, refreshes IPC endpoint, and updates Jobs dir
+                (warp_dir / 'Jobs').mkdir()
+                win.endpoint.setText('/tmp/stale/endpoint.json')
                 with patch.object(W.QFileDialog, 'getExistingDirectory', return_value=str(warp_dir)):
                     win.select_backend_dir()
                 self.assertEqual(win.current_backend_dir(BACKEND_DIE_WARP), str(warp_dir.resolve()))
+                self.assertEqual(Path(win.endpoint.text()).resolve(), default_endpoint(BACKEND_DIE_WARP).resolve())
+                self.assertEqual(win.backend_jobs_dir(BACKEND_DIE_WARP), (warp_dir / 'Jobs').resolve())
                 self.assertIn('手动目录', win.backend_dir_label.text())
                 self.assertEqual(win.controls()['backend'], BACKEND_DIE_WARP)
                 self.assertEqual(win.controls()['backend_dir'], str(warp_dir.resolve()))
@@ -144,6 +149,42 @@ class RealDataBackendTests(unittest.TestCase):
             finally:
                 win.close()
                 app.processEvents()
+
+    def test_prepare_opens_project_on_idle_diewarp_instead_of_looping(self):
+        import threading
+        from RealDataAnalyse.instances import prepare
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / 'demo.dshift.json'
+            proj.write_text('{}', encoding='utf-8')
+            calls = []
+            state = {'opened': False}
+
+            class FakeTransport:
+                process = None
+                starting = None
+                descriptor = None
+                expected_instance = None
+
+                def alive(self): return True
+
+                def request(self, cmd, args=None, stop=None, retries=5):
+                    calls.append((cmd, args))
+                    if cmd == 'info':
+                        if state['opened']:
+                            return {'result': {'backend': 'DieWarpStudio', 'instance_id': 'id1', 'project': str(proj), 'ready': True}}
+                        return {'result': {'backend': 'DieWarpStudio', 'instance_id': 'id1', 'project': '', 'ready': False}}
+                    if cmd == 'project.open':
+                        state['opened'] = True
+                        return {'status': 'accepted', 'task_id': 't1'}
+                    raise AssertionError(f'Unexpected command: {cmd}')
+
+                def wait_task(self, tid, stop, timeout=0, progress=None):
+                    return {'ready': True}
+
+            info = prepare(FakeTransport(), proj, threading.Event(), lambda _: None, timeout=5)
+            self.assertTrue(info['ready'])
+            self.assertTrue(any(cmd == 'project.open' for cmd, _ in calls))
 
 
 if __name__ == '__main__':

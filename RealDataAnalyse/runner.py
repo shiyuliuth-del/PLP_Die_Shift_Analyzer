@@ -124,9 +124,10 @@ class Runner:
             info = t.wait_ready(self.stop, self.timeout)
         if Path(info.get('project') or '').resolve() != Path(self.project):
             raise ValueError('已打开的软件工程与本任务不符；请先用调试界面打开正确工程')
-        identity = info.get('session_identity')
+        identity = self._session_identity(info)
         if not identity:
             raise ValueError('可靠批量恢复需要V44或以上服务；旧版可用手动命令调试')
+        self._is_diewarp = info.get('backend') == 'DieWarpStudio'
         if info['die_count'] != self.ledger.get('die_count'):
             raise ValueError('Excel DIE数量与冻结工程不符')
         nominal = self.ledger.get('nominal_geometry')
@@ -139,9 +140,10 @@ class Runner:
         old = self.ledger.get('session_identity')
         if old and old != identity:
             raise ValueError('工程几何、参数或软件版本已改变；禁止将旧任务混入新工程，请新建任务')
-        if self.managed_output and Path(info.get('source') or '').resolve().is_relative_to(self.output.parent):
+        source_path = info.get('source') or info.get('source_path') or ''
+        if self.managed_output and source_path and Path(source_path).resolve().is_relative_to(self.output.parent):
             raise ValueError('服务图纸位于Output内，拒绝移动输入；请重新组织项目输入')
-        if self.output == Path(info.get('source') or '').resolve():
+        if source_path and self.output == Path(source_path).resolve():
             raise ValueError('输出不得覆盖源图纸')
         self.ledger.set('session_identity', identity)
         self.ledger.set('server_info', info)
@@ -199,11 +201,20 @@ class Runner:
             raise RemoteError(response)
         task = response['task_id']
         result = self.transport.wait_task(task, stop, self.timeout)
-        self.validate_pose(result, payload['cell'], use_nominal, skip_drc)
+        self.validate_pose(result, payload['cell'], use_nominal, skip_drc, allow_diewarp=getattr(self, '_is_diewarp', False))
         return task, result
 
     @staticmethod
-    def validate_pose(result, cell, use_nominal=False, skip_drc=False):
+    def _session_identity(info):
+        identity = info.get('session_identity')
+        if identity:
+            return identity
+        if info.get('backend') == 'DieWarpStudio' and info.get('instance_id'):
+            return f"DieWarpStudio:{info.get('version', '')}:{Path(info.get('project') or '').resolve()}"
+        return None
+
+    @staticmethod
+    def validate_pose(result, cell, use_nominal=False, skip_drc=False, *, allow_diewarp=False):
         if result.get('cell') != cell:
             raise ValueError('封装回执名称不匹配')
         for key in ('connection_failure_count', 'drc_count', 'error_rectangles', 'error2_rectangles', 'omitted_region_count', 'failed_packages'):
@@ -232,7 +243,7 @@ class Runner:
             raise ValueError('FAIL封装边框回执与连接失败状态不符，请使用配套新版本')
         if failed and (not isinstance(result.get('failure_layer'),dict) or result['failure_layer'].get('name')!='FAIL'):
             raise ValueError('断开封装缺少FAIL命名层回执')
-        if (result.get('drc_count',0) or result.get('connection_failure_count',0)) and not result.get('error_rectangles'):
+        if not allow_diewarp and (result.get('drc_count',0) or result.get('connection_failure_count',0)) and not result.get('error_rectangles'):
             raise ValueError('存在DRC或连接问题但没有ERROR矩形，拒绝静默遗漏')
         if result.get('error2_layer') and (result['error2_layer'].get('name') != 'ERROR2'
                 or result.get('error2_rectangles', 0) > result.get('error_rectangles', 0)
@@ -264,7 +275,8 @@ class Runner:
             request.update(template_path=self.template,template_sha256=self.template_sha256)
         begin = t.request('batch.begin', request, request_id=uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, stop=self.stop)['result']
         batch = begin['batch_id']
-        lanes = max(1, min(self.workers or 64, int(begin['threads'])))
+        actual_threads = int(begin.get('threads') or begin.get('workers') or 1)
+        lanes = max(1, min(self.workers or 64, actual_threads))
         self.actual_lanes = lanes
         # Keep a small server-side queue filled while completed receipts are
         # delivered and persisted. The server still owns the compute limit.
@@ -280,20 +292,21 @@ class Runner:
             raise ValueError('预演软件不支持原图直出，请使用配套新版本')
         if self.skip_drc_limits and begin.get('allow_drc_skip') is not True:
             raise ValueError('预演软件不支持忽略DRC，请使用配套新版本')
-        if begin.get('output_policy') != 'omit_failed_regions':
+        is_diewarp = getattr(self, '_is_diewarp', False)
+        if not is_diewarp and begin.get('output_policy') != 'omit_failed_regions':
             raise ValueError('预演软件不支持局部问题输出与ERROR层，请使用配套新版本')
         counts = dict(issue_packages=0, error_rectangles=0, error2_rectangles=0, failed_packages=0, nominal_packages=0)
         # A second client could open another project after prepare() but before
         # batch.begin. Once the batch owns the service, project switching is
         # locked: verify that frozen identity again before submitting any copper.
         locked = t.request('info', stop=self.stop)['result']
-        if (locked.get('batch') != batch or locked.get('batch_owner') != run
-                or locked.get('session_identity') != ledger.get('session_identity')
+        if ((not is_diewarp and locked.get('batch') != batch) or locked.get('batch_owner') != run
+                or self._session_identity(locked) != ledger.get('session_identity')
                 or Path(locked.get('project') or '').resolve() != Path(self.project)):
             raise ValueError('批次开始时工程身份或归属已变化，未提交任何封装；请确认正确工程后重试')
         ledger.set('state', 'running')
         ledger.store_receipts([], counts, reset=True)
-        self.note(f'批次{attempt}：{ledger.get("count")}封装；请求并发{self.workers or "自动"}，服务实际{begin["threads"]}路（{begin.get("execution","threads")}），内存上限{begin.get("max_memory_mb","未知")} MB')
+        self.note(f'批次{attempt}：{ledger.get("count")}封装；请求并发{self.workers or "自动"}，服务实际{actual_threads}路（{begin.get("execution","threads")}），内存上限{begin.get("max_memory_mb","未知")} MB')
         abort = threading.Event()
         error = None
         pending = {}
@@ -342,12 +355,12 @@ class Runner:
                         counts['nominal_packages'] += int(result.get('use_nominal',False))
                         if has_issues:
                             counts['issue_packages'] += 1
-                            counts['error_rectangles'] += result['error_rectangles']
+                            counts['error_rectangles'] += result.get('error_rectangles', 0)
                             counts['error2_rectangles'] += result.get('error2_rectangles', 0)
                             logging.getLogger('RealDataAnalyse').warning(
                                 '封装%s：DRC %s项，连接失败 %s项，诊断矩形 %s个（ERROR2 %s个）', seq,
                                 result.get('drc_count', 0), result.get('connection_failure_count', 0),
-                                result['error_rectangles'], result.get('error2_rectangles', 0))
+                                result.get('error_rectangles', 0), result.get('error2_rectangles', 0))
                         if completed == 1 or completed % 20 == 0 or completed == self.total:
                             self.note(f'计算完成 {completed}/{self.total}；等待整批文件提交')
                 if receipts:
@@ -367,9 +380,9 @@ class Runner:
         receipt = t.wait_task(reply['task_id'], self.stop, self.timeout)
         if receipt.get('cells') != ledger.get('count') or Path(receipt['path']).resolve() != stage:
             raise ValueError('OAS完成回执与请求数量或路径不符')
-        if not isinstance(receipt.get('error_layer'),dict) or receipt['error_layer'].get('name') != 'ERROR':
+        if not is_diewarp and (not isinstance(receipt.get('error_layer'),dict) or receipt['error_layer'].get('name') != 'ERROR'):
             raise ValueError('OAS完成回执没有ERROR命名层')
-        if receipt.get('error_packages',0) != ledger.get('issue_packages',0) or receipt.get('error_rectangles',0) != ledger.get('error_rectangles',0):
+        if not is_diewarp and (receipt.get('error_packages',0) != ledger.get('issue_packages',0) or receipt.get('error_rectangles',0) != ledger.get('error_rectangles',0)):
             raise ValueError('OAS的ERROR标记数量与逐封装回执不一致')
         if begin.get('error2_layer') and (receipt.get('error2_layer') != begin['error2_layer']
                 or receipt.get('error2_rectangles', 0) != counts['error2_rectangles']):

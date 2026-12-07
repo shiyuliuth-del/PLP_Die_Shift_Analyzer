@@ -1,4 +1,6 @@
-# Die Shift Analyze V102
+# Die Shift Analyze V103
+
+V103 完善 RealDataAnalyse 与 DieWarpStudio 双端联动：切换后端或手动选择程序目录时自动刷新 IPC 入口位置、选择项目文件夹自动打开对应后端的 `Jobs` 目录、修复连接 DieWarpStudio 无限轮询 `info` 并完整跑通批处理 OAS 输出，与 RealDataAnalyse 联合发布。[V103 使用说明](docs/V103_使用说明.md)
 
 V102 为 RealDataAnalyse 新增「计算后端」下拉菜单（`DieShiftAnalyze` / `DieWarpStudio`）及「选择程序目录」配置功能，完整兼容 Protocol 1 本地 IPC 接口与双后端启动路径约定，与 RealDataAnalyse 联合发布。[V102 使用说明](docs/V102_使用说明.md)
 
