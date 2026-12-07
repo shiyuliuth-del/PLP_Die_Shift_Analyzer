@@ -7,13 +7,21 @@ from collections import OrderedDict
 import json
 
 _REGIONS=OrderedDict()
+_REGION_POINTS=0
+_REGION_POINT_LIMIT=500_000
+
+def clear_regions():
+    global _REGION_POINTS
+    _REGIONS.clear();_REGION_POINTS=0
+
 def region(kdb,polygons,identity=None,*,cached=True):
+    global _REGION_POINTS
     if not cached:
         key=None
     else:
         key=identity or json.dumps(polygons,separators=(',',':'))
     if key in _REGIONS:
-        _REGIONS.move_to_end(key);return _REGIONS[key].dup()
+        _REGIONS.move_to_end(key);return _REGIONS[key][0].dup()
     r=kdb.Region()
     for rings in polygons:
         q=kdb.Polygon([kdb.Point(*point) for point in rings[0]])
@@ -21,8 +29,11 @@ def region(kdb,polygons,identity=None,*,cached=True):
         r.insert(q)
     r.merge()
     if key is None:return r
-    _REGIONS[key]=r
-    while len(_REGIONS)>1024:_REGIONS.popitem(last=False)
+    points=sum(p.num_points() for p in r.each())
+    if points>_REGION_POINT_LIMIT:return r
+    _REGIONS[key]=r,points;_REGION_POINTS+=points
+    while len(_REGIONS)>1024 or _REGION_POINTS>_REGION_POINT_LIMIT:
+        _,(_,old_points)=_REGIONS.popitem(last=False);_REGION_POINTS-=old_points
     return r.dup()
 
 def encode(r):
@@ -101,7 +112,7 @@ def execute(kdb,request):
         check=kdb.Region(kdb.Box(0,0,100,10)).width_check(20)
         if check.is_empty():raise RuntimeError('KLayout native DRC self-check failed')
         return dict(version=str(getattr(kdb,'__version__','desktop')),self_check=True)
-    if op=='clear':_REGIONS.clear();return {}
+    if op=='clear':clear_regions();return {}
     if op=='dxf_to_oas':return convert_dxf(kdb,request['path'],request['output'],request['options'])
     if op=='template_shapes':return template_shapes(kdb,request['path'])
     if op=='size_groups':

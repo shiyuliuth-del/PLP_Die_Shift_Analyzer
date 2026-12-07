@@ -204,10 +204,10 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None,pipeline=Non
     memory=pose_worker_memory(solver.model.cache)
     profile=resource_profile(process_memory_mb=memory)
     workers=min(profile['process_workers'],base,profile['memory_budget_mb']//memory)
-    reuse=bool(not deterministic and pipeline and pipeline.pool and pipeline.pool.workers>=max(2,workers//2))
+    reuse=bool(not deterministic and pipeline and pipeline.pool and max(2,workers//2)<=pipeline.pool.workers<=workers)
     if pipeline and not reuse:pipeline.close()
     lanes=pose_lanes(solver,workers) if not deterministic and not reuse else None
-    profile=dict(profile,workers=min(profile['workers'],max(1,int(profile['memory_budget_mb']*.45)//memory)))
+    profile=dict(profile,workers=1 if deterministic else min(profile['workers'],max(1,int(profile['memory_budget_mb']*.45)//memory)))
     local=threading.local()
     engines=[];protected=set();done=0;total=0
     looks=3 if threshold else 1

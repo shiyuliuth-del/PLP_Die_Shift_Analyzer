@@ -154,3 +154,7 @@ RealDataAnalyse 接入 DieWarpStudio 时全面启用并校验 `ERROR`/`ERROR2` D
 ## V106 实测输出多封装卡死问题排查与修复
 
 修复实测批量输出运行数个封装后卡死的问题：将 `RealDataAnalyse/runner.py` 客户端在途并发窗口上限定为 16（低于 `local_ipc.Server` 32 槽上限的一半，杜绝 Windows `AF_PIPE` 槽位饥饿），将 `transport.py:wait_task` 起始轮询间隔调整为 50ms（`50ms→250ms`）；在 `die_shift_studio/measured_ui.py` 中使用线程安全的 `self._jobs_lock` 直接在 IPC 线程响应只读 `ping`/`task.get`，解除 Qt 主线程轮询阻塞；在 `die_shift_studio/measured_workers.py` 中固定子进程 `OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1`，消除多进程 BLAS 线程过载争抢。见 [V106 使用说明](docs/V106_使用说明.md)。
+
+## V107 当前姿态及诊断
+
+极端组合与当前图形共用同一个切口 DRC 判定。缓存键必须包含阈值。图层和 DRC 路径可复用扩展视域缓存，表格只随已显示的姿态更新。物理连接问题及禁布侵入不可忽略。见 [V107 使用说明](docs/V107_使用说明.md)。

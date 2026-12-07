@@ -218,7 +218,7 @@ class MainWindow(W.QMainWindow):
         self.rendered_layers={};self.layer_artists={};self._layer_keys=[];self.geometry_cache=None;self.connections=None
         self.preview_worker=None;self.preview_workers=[];self.preview_pending=None;self.preview_ticket=0;self.engine=None;self.current_frame=None;self.shown_states=None
         self._reconstruction_edit=None
-        self.die_labels=[];self._default_view=None;self._artist_frame=None;self._reordering=False
+        self.die_labels=[];self._default_view=None;self._reordering=False
         self.space_data=None;self.space_artists=[];self.space_stamp=None;self.space_colorbar=None;self._resizing=False
         self._issue_table_stamp=None;self.dirty=False;self.manual_states=None;self.evaluation_motions={};self.probability_data=None;self.probability_artists=[];self.probability_stamp=None;self.legend=None;self.zone_artists=[];self.invalid_artists=[]
         from .dxf_settings import DxfSettings
@@ -445,6 +445,7 @@ class MainWindow(W.QMainWindow):
         self.show_issues=W.QCheckBox('显示DRC问题');self.show_issues.setChecked(ViewSettings().show_contact_markers)
         ir.addWidget(self.show_issues);self.issue_prev=W.QPushButton('上一页');self.issue_next=W.QPushButton('下一页');ir.addWidget(self.issue_prev);ir.addWidget(self.issue_next);self.issue_summary=label('第 1/1 页');ir.addWidget(self.issue_summary,1);iv.addLayout(ir)
         self.issue_page=0
+        self.display_issues=[];self.filtered_issues=[];self.drc_issue_catalogue=()
         self.issue_prev.clicked.connect(lambda:self.show_issue_page(self.issue_page-1));self.issue_next.clicked.connect(lambda:self.show_issue_page(self.issue_page+1))
         self.issue_table=table(['规则问题','图层','要求','实际','X / μm','Y / μm']);self.issue_table.verticalHeader().setVisible(True);iv.addWidget(self.issue_table)
         self.scale_table_columns('issue_table')
@@ -1163,6 +1164,7 @@ class MainWindow(W.QMainWindow):
     def _cancel_project_workers(self):
         from .resources import set_ui_interaction
         set_ui_interaction(False)
+        if hasattr(self,'navigation'):self.navigation.cancel()
         self.stop_animation();self._prepared_motion=None;self._prepared_package=None
         self.preview_ticket+=1;self.preview_pending=None;self.motion_pending=None;self.motion_generation+=1
         self.cancel_previews()
@@ -1259,6 +1261,8 @@ class MainWindow(W.QMainWindow):
         self.preview_ticket+=1;self.preview_pending=None;self._prepared_motion=None;self.engine=None;self.current_frame=None;self.shown_states=None
         self.extreme_table.blockSignals(True);self.extreme_table.clearContents();self.extreme_table.setRowCount(1);self.extreme_table.setCurrentCell(0,0);self.extreme_table.blockSignals(False)
         self.state_table.setRowCount(0);self.issue_table.setRowCount(0);self._issue_table_stamp=None;self.page_summary.setText('尚未评估');self.page_prev.setEnabled(False);self.page_next.setEnabled(False);self.page_edit.setText('1')
+        self.issue_navigation.stop();self._issue_page_stamp=None
+        self.display_issues=[];self.filtered_issues=[];self.drc_issue_catalogue=()
     def coverage_changed(self,*_):
         if self.loading:return
         if self.target_sigma.currentText() not in ('0','∞'):self.reference_nsigma=float(self.target_sigma.currentText())
@@ -1602,7 +1606,7 @@ class MainWindow(W.QMainWindow):
             self.statusBar().showMessage(f"几何有效：{len(self.case['dies'])}颗芯片；运动过孔{sum(map(len,self.case['pins']))}个；固定过孔{len(self.case['fixed_via'])}个")
         except Exception as e:self.error(e)
     def reset_plot(self):
-        if hasattr(self,'navigation'):self.navigation.cancel_zoom()
+        if hasattr(self,'navigation'):self.navigation.cancel()
         self.stop_animation()
         if hasattr(self,'mouse_die'):self.mouse_die.exit();self.mouse_die.pending=False;self.mouse_die.full_pending=False;self.mouse_die.timer.stop();self.mouse_die.idle.stop()
         if hasattr(self,'selection'):self.selection.reset()
@@ -1613,7 +1617,7 @@ class MainWindow(W.QMainWindow):
         for artist in list(self.ax.collections)+list(self.ax.texts)+list(self.ax.patches)+list(self.ax.lines):artist.remove()
         if hasattr(self,'scene_renderer'):
             self.scene_renderer.external_draw(None);self.scene_renderer.static_cache.clear();self.scene_renderer.pending_key=None
-        self.replacement_artists={};self.layer_artists={};self.dxf_outline_artists={};self.die_labels=[];self.issue_artists=[];self.shift_artist=None;self.failure_artist=None;self._artist_frame=None;self.invalid_artists=[]
+        self.replacement_artists={};self.layer_artists={};self.dxf_outline_artists={};self.die_labels=[];self.issue_artists=[];self.shift_artist=None;self.failure_artist=None;self.invalid_artists=[]
         for artist in self.probability_artists:
             if artist.axes is not None:artist.remove()
         self.probability_artists=[];self.probability_stamp=None;self.zone_artists=[]
@@ -1659,9 +1663,12 @@ class MainWindow(W.QMainWindow):
         duration,steps=motion_timing(self.view_settings,distance,float(max(start_size)),True)
         self.transition.start(duration,steps,update,complete)
     def show_frame_status(self,frame):
-        issues=getattr(self,'display_issues',getattr(self,'filtered_issues',()))
+        self.fill_issues()
+        issues=getattr(self,'drc_issue_catalogue',())
         ignored=sum(bool(issue.get('ignored')) for issue in issues)
-        message=('预演已更新' if frame is not None else '名义位置')+f' · 当前 DRC {len(issues)-ignored} 处违规'
+        message='预演已更新' if frame is not None else '名义位置'
+        if frame is None or frame.get('drc_pending') or 'drc' not in frame:message+=' · 当前姿态未完成 DRC'
+        else:message+=f' · 当前 DRC {len(issues)-ignored} 处违规'
         if ignored:message+=f' · 已忽略 {ignored} 处'
         if frame is not None:
             from .statistics import mean_and_bounds
@@ -1744,9 +1751,15 @@ class MainWindow(W.QMainWindow):
         finally:self._in_animation=False
     def update_state_table(self,states):
         if self.state_table.rowCount()!=len(states):self.state_table.setRowCount(len(states))
-        kind='实测指令' if self.remote_locked else '手动输入' if self.manual_states is not None else '代表极端' if self.active_preview is not None else '名义位置'
+        selected=None
+        if self.active_preview is not None and self.extremes is not None:
+            candidate=self.extremes[self.active_preview]
+            if np.array_equal(candidate['states'],states):selected=candidate
+        kind=('实测指令' if self.remote_locked else '插值预览' if getattr(self,'_in_animation',False) else
+              '手动输入' if self.manual_states is not None else '名义位置')
         for i,z in enumerate(states):
-            for j,value in enumerate([i+1,fmt(z[0],6),fmt(z[1],6),fmt(math.degrees(z[2]),6),kind]):
+            detail=selected['per_die_labels'][i] if selected is not None else kind
+            for j,value in enumerate([i+1,fmt(z[0],6),fmt(z[1],6),fmt(math.degrees(z[2]),6),detail]):
                 text=str(value);item=self.state_table.item(i,j)
                 if item is None:self.state_table.setItem(i,j,W.QTableWidgetItem(text))
                 elif item.text()!=text:item.setText(text)
@@ -2140,10 +2153,10 @@ class MainWindow(W.QMainWindow):
         elif self.result is not None:self.request_preview()
         else:self.plot_layout(preserve=True)
     def escape_action(self):
+        if hasattr(self,'navigation'):self.navigation.cancel()
         if hasattr(self,'rulers') and self.rulers.exit():return
         if hasattr(self,'cut_drag') and self.cut_drag.cancel():return
         self.exit_region_mode()
-        if hasattr(self,'navigation'):self.navigation.cancel_zoom()
         if hasattr(self,'mouse_die') and self.mouse_die.exit():return
         self.selection.clear()
     def fit_plot(self):
@@ -2248,13 +2261,13 @@ class MainWindow(W.QMainWindow):
                 and previous[2]-previous[0]<=2*(bounds[2]-bounds[0])
                 and previous[3]-previous[1]<=2*(bounds[3]-bounds[1])):
             self.view_bounds=expanded_bounds(self.ax.get_xlim(),self.ax.get_ylim())
-        vstamp=(id(self.data),id(self.case),self.rotation_centers().tobytes() if self.case else None)
+        vstamp=(id(self.data),id(self.case),tuple(motions.items()),self.rotation_centers().tobytes() if self.case else None)
         if vstamp!=self._viewport_stamp:
             self.geometry_cache=self.geometry_cache or GeometryCache(self.data)
             self.viewport_index=ViewportIndex(self.geometry_cache,self.case,motions,self.params());self._viewport_stamp=vstamp
             if self.viewport_index.bound is not None:self.viewport_index.bound.centers=self.rotation_centers()
         states=frame['states'] if frame else None
-        stamp=(id(self.data),id(frame),self.view_bounds);changed=stamp!=self._artist_frame;self.rendered_layers={}
+        self.rendered_layers={}
         self.preview_applied=frame is not None;self.shown_states=frame['states'] if frame else None
         analysis=frame.get('width_analysis') if frame and self.width_toggle.isChecked() else None
         modes=self.view_settings.width_display if analysis is not None else {}
@@ -2263,11 +2276,6 @@ class MainWindow(W.QMainWindow):
         for rank,key in enumerate(order):
             values=frame['layers'][key]['polygons'] if frame and key in frame['layers'] else self.data.layers[key]
             role=roles[key];sty=self.style_for(key,role);visible=self.visible_boxes[key].isChecked()
-            polys=values
-            ids=self.viewport_index.query(key,self.view_bounds,states) if visible else np.empty(0,int)
-            replacements=(reconstruction or {}).get('replacements',{}).get(key,())
-            hidden={i for q in replacements for i in q['indices']}
-            if hidden:ids=np.array([i for i in ids if i not in hidden],int)
             mode=modes.get(role,modes.get('其他','show'))
             if mode!='show':
                 rgb=tint(sty['color'],mode,sty['alpha']);sty=dict(sty,color=rgb[:3],alpha=rgb[3])
@@ -2275,9 +2283,16 @@ class MainWindow(W.QMainWindow):
             if key not in self.layer_artists:
                 self.layer_artists[key]=PolyCollection([]);self.ax.add_collection(self.layer_artists[key])
             artist=self.layer_artists[key]
-            geometry_stamp=(id(values),ids.tobytes(),visible)
-            if getattr(artist,'_geometry_stamp',None)!=geometry_stamp:
-                artist.set_verts([polys[i] for i in ids] if visible else []);artist._visible_ids=geometry_stamp[1];artist._geometry_stamp=geometry_stamp
+            replacements=(reconstruction or {}).get('replacements',{}).get(key,())
+            hidden=frozenset(i for q in replacements for i in q['indices'])
+            coverage=(id(self.viewport_index),self.view_bounds,id(frame),id(values),visible,hidden)
+            if getattr(artist,'_coverage_stamp',None)!=coverage:
+                ids=self.viewport_index.query(key,self.view_bounds,states) if visible else np.empty(0,int)
+                if hidden:ids=np.array([i for i in ids if i not in hidden],int)
+                geometry_stamp=(id(values),ids.tobytes(),visible)
+                if getattr(artist,'_geometry_stamp',None)!=geometry_stamp:
+                    artist.set_verts([values[i] for i in ids]);artist._visible_ids=geometry_stamp[1];artist._geometry_stamp=geometry_stamp
+                artist._coverage_stamp=coverage
             zorder=2+rank/max(1,len(order)) if role in PHYSICAL else sty['z']
             paint=(sty['color'],sty['fill'],sty['alpha'],sty['width'],sty.get('linestyle','-'),visible,zorder)
             if getattr(artist,'_paint_stamp',None)!=paint:
@@ -2285,10 +2300,9 @@ class MainWindow(W.QMainWindow):
                 artist.set_alpha(sty['alpha']);artist.set_linewidth(sty['width']);artist.set_linestyle(paint[4]);artist.set_visible(visible)
                 artist.set_zorder(zorder);artist._paint_stamp=paint
             if default_motion(role)=='fixed' or frame is None or frame.get('nominal_global'):
-                artist._static_preview=(geometry_stamp,str(sty),artist.get_zorder())
+                artist._static_preview=(artist._geometry_stamp,str(sty),artist.get_zorder())
             elif hasattr(artist,'_static_preview'):del artist._static_preview
-            if visible:self.rendered_layers[key]=polys
-        self._artist_frame=stamp
+            if visible:self.rendered_layers[key]=values
         visible_layers=tuple(key for key,box in self.visible_boxes.items() if box.isChecked())
         overlay_stamp=(id(self.data), id(frame), visible_layers)
         if overlay_stamp!=getattr(self,'_layout_overlay_stamp',None):
@@ -2311,8 +2325,6 @@ class MainWindow(W.QMainWindow):
         self.draw_probability();self.draw_space()
         self.footprint_overlay.draw()
         if hasattr(self,'reconstruction_overlay'):self.reconstruction_overlay.draw()
-        if not getattr(self,'_in_animation',False):
-            self.fill_issues()
         if self.case:
             if len(self.die_labels)!=len(self.case['dies']):
                 for label_ in self.die_labels:label_.remove()
@@ -3097,17 +3109,18 @@ class MainWindow(W.QMainWindow):
         self.extreme_table.setCurrentCell(row if row or active is None else -1,0);self.extreme_table.blockSignals(False)
         self.scale_table_columns('extreme_table')
         self.extreme_table.horizontalHeader().setStretchLastSection(True)
-        if not keep_pose:self.state_table.setRowCount(0)
         self.refresh_extreme_colors()
         if redraw:self.select_preview(0,0)
     def refresh_extreme_colors(self,frame=None):
         from .extreme_validation import frame_status
         from .extreme_validation import status_for
+        if frame is None:frame=self.current_frame
         factors=(self.result or {}).get('extreme_factors') if not self.dirty else None
         if self.extremes is None:return
         rows=[(0,None),*[(i,item) for i,(_,item) in enumerate(self.page_items,1)]]
         current_key=(frame['states'].tobytes() if frame is not None else None)
         current=frame_status(frame) if current_key is not None else {}
+        current_drc=sum(not row.get('ignored') for row in getattr(self,'drc_issue_catalogue',()))
         catalog=self.scoped_catalog() or self.extremes
         approved=self.approved_drc_poses()
         scope_key=(id(catalog),id(factors),id(self.reconstruction_yield.evidence),self.reconstruction_toggle.isChecked(),self.dirty,approved)
@@ -3116,7 +3129,7 @@ class MainWindow(W.QMainWindow):
             self._zero_scope_status=catalogue_status(self.extremes,catalog,factors,self.reconstruction_yield.evidence if not self.dirty else None,
                                                     reconstruct=self.reconstruction_toggle.isChecked(),approved=approved)
             self._zero_scope_key=scope_key
-        version=(scope_key,id(self.result),self.dirty,current_key,tuple(current.items()),self.reconstruction_toggle.isChecked(),self.preview_page)
+        version=(scope_key,id(self.result),self.dirty,current_key,tuple(current.items()),current_drc,self.reconstruction_toggle.isChecked(),self.preview_page)
         if getattr(self,'_paint_pass',None)==version:return
         self._paint_pass=version
         for row,item in rows:
@@ -3136,11 +3149,12 @@ class MainWindow(W.QMainWindow):
                         self._reconstruction_row_bank=evidence;self._reconstruction_row_index=ProblemIndex(self.extremes,evidence['red_factors']);self._reconstruction_connection_index=ProblemIndex(self.extremes,evidence.get('connection_factors',()))
                     status=dict(checked=True,safe=not (moving_drc or self._reconstruction_row_index.matches(item['choices'])),connection_failures=self._reconstruction_connection_index.matches(item['choices']),reason='按实际重构规则检查')
                 else:status=dict(checked=False,safe=None,reason='重构极端核验中')
-                if item and key==current_key and frame and frame.get('reconstruction',{}).get('constraints_complete'):
-                    from .reconstruction_events import scene_failure
-                    status=dict(checked=True,safe=not (frame.get('drc') or frame['reconstruction'].get('hard_failures')),drc=len(frame.get('drc',())),connection_failures=len(frame['reconstruction'].get('hard_failures',())),reason='按当前实际铜DRC和连接检查')
+                if key==current_key and 'drc' in frame and not frame.get('drc_pending') and frame.get('reconstruction',{}).get('constraints_complete'):
+                    hard=len(frame['reconstruction'].get('hard_failures',()))
+                    status=dict(checked=True,safe=not (current_drc or hard),drc=current_drc,
+                                connection_failures=hard,reason='按当前实际铜DRC和连接检查')
             if item is None:status=self._zero_scope_status
-            elif self.page_items[row-1][0] in approved:
+            elif not status.get('connection_failures') and self.page_items[row-1][0] in approved:
                 status=dict(checked=True,safe=True,reason='该姿态剩余 DRC 均已忽略')
             safe=status.get('safe') is True
             if status.get('checked') and 'drc' in status:safe=status['drc']==0 and not status.get('connection_failures')
@@ -3192,16 +3206,9 @@ class MainWindow(W.QMainWindow):
         self.manual_states=None
         self.active_preview=next_index
         self._selected_grid_pose=self.extremes[self.active_preview]['states'] if self.active_preview is not None else None
-        self.state_table.setRowCount(0)
-        if self.active_preview is not None:
-            e=self.extremes[self.active_preview];self.state_table.setRowCount(len(e['states']))
-            for i,state in enumerate(e['states']):
-                for j,value in enumerate([i+1,fmt(state[0],6),fmt(state[1],6),fmt(math.degrees(state[2]),6),e['per_die_labels'][i]]):
-                    self.state_table.setItem(i,j,W.QTableWidgetItem(str(value)))
-            self.state_table.resizeColumnsToContents()
         self.request_preview(pose_change=True)
     def contact_entries(self,frame):
-        if frame is None:return []
+        if frame is None or frame.get('drc_pending'):return ()
         if 'drc_locations' not in frame:
             from .current_drc import locations
             frame['drc_locations']=locations(frame.get('drc',()))
@@ -3211,8 +3218,8 @@ class MainWindow(W.QMainWindow):
         from .session_cache import logical_fingerprint
         cfg=self.preview_settings();reconstruct=self.reconstruction_toggle.isChecked()
         reconstruction=cfg.reconstruction_key() if reconstruct else ()
-        return logical_fingerprint((self.data.geometry_id,self.data.top_name,self.roles(),self.ordered_layers(),
-                                    asdict(self.params()),cfg.drc_checks,cfg.drc_tolerance_um,cfg.drc_min_angle_deg,reconstruction))
+        return logical_fingerprint(('verified-waivers-v107',self.data.geometry_id,self.data.top_name,self.roles(),
+                                    self.ordered_layers(),asdict(self.params()),cfg.drc_key(),reconstruction))
 
     def drc_waiver_summary(self):
         cfg=self.view_settings
@@ -3240,25 +3247,31 @@ class MainWindow(W.QMainWindow):
         issue=self.filtered_issues[row]
         menu=W.QMenu(self.issue_table)
         action=menu.addAction('取消忽略此问题' if issue.get('ignored') else '忽略此问题')
-        if 'figure_policy' in issue:
+        from .drc_waivers import waivable
+        if not waivable(issue):
+            action.setEnabled(False)
+            menu.addAction('此问题保留在 DRC 与连接结果中').setEnabled(False)
+        elif 'figure_policy' in issue:
             action.setEnabled(False)
             menu.addAction('由图形右键菜单的 DRC 忽略设置控制').setEnabled(False)
         action.triggered.connect(lambda:self.toggle_drc_issue(issue))
         getattr(menu,'exec',getattr(menu,'exec_',None))(self.issue_table.viewport().mapToGlobal(pos))
 
     def toggle_drc_issue(self,issue):
-        from .drc_waivers import pose_id,record
+        from .drc_waivers import pose_id,record,waivable,witness_id
         frame=self.current_frame
-        if self.remote_locked or self.data is None or frame is None or 'drc' not in frame or 'figure_policy' in issue:return
+        if self.remote_locked or self.data is None or frame is None or 'drc' not in frame or 'figure_policy' in issue or not waivable(issue):return
         rows=self.contact_entries(frame);pose=pose_id(frame['states'])
+        selected_id=witness_id(issue)
+        if not any(waivable(row) and witness_id(row)==selected_id for row in rows):return
         index=-2  # A manual pose has no catalogue row.
         if not np.any(frame['states']):index=-1
         elif self.extremes is not None and self.active_preview is not None:
             if pose==pose_id(self.extremes[self.active_preview]['states']):index=self.active_preview
         if self.reconstruction_toggle.isChecked() and not frame.get('reconstruction',{}).get('constraints_complete'):
             index=-2
-        old=self.ignored_drc.get(pose,{})
-        entry=record(frame,rows,old,issue,self.drc_waiver_context(),index,self.drc_waiver_summary()[0])
+        context=self.drc_waiver_context();old=self.ignored_drc.get(pose,{})
+        entry=record(frame,rows,old if old.get('context')==context else {},issue,context,index,self.drc_waiver_summary()[0])
         self.edit_history.record()
         records=dict(self.ignored_drc)
         if entry['ignored'] or entry['retained']:records[pose]=entry
@@ -3288,23 +3301,29 @@ class MainWindow(W.QMainWindow):
         self.reconstruction_overlay.draw();self.drc_overlay.draw();self.render_scene()
 
     def fill_issues(self):
-        entries=self.contact_entries(self.current_frame);auto=self.drc_waiver_summary()[0]
+        entries=self.contact_entries(self.current_frame)
         evidence=self.reconstruction_yield.evidence if self.reconstruction_toggle.isChecked() else None
         cfg=self.view_settings
         figures=(cfg.drc_waived_refs,cfg.drc_retained_refs) if self.reconstruction_toggle.isChecked() else ((),())
-        stamp=(id(entries),cfg.drc_checks,cfg.drc_visible,id(self.ignored_drc),auto,figures,id(evidence))
-        if stamp==self._issue_table_stamp:return
+        stamp=(id(self.current_frame),id(entries),cfg.drc_key(),cfg.drc_visible,id(self.ignored_drc),figures,id(evidence),
+               self.dirty,cfg.reconstruction_auto_waive_drc,cfg.reconstruction_waiver_mantissa,cfg.reconstruction_waiver_exponent)
+        if stamp==self._issue_table_stamp:
+            if self.tabs.currentIndex()==0:self.show_issue_page(self.issue_page)
+            return
+        auto=self.drc_waiver_summary()[0]
         from .drc_policy import visible
         self._drc_cleared_figures=frozenset()
         if entries and (self.ignored_drc or auto or any(figures)):
-            from .drc_waivers import cleared_sources,event_id,figure_decision,figure_refs,pose_id,witness_id
-            saved=self.ignored_drc.get(pose_id(self.current_frame['states']),{})
+            from .drc_waivers import cleared_sources,event_id,figure_decision,figure_refs,pose_id,waivable,witness_id
+            saved=self.ignored_drc.get(pose_id(self.current_frame['states']),{}) if self.ignored_drc else {}
+            if saved and saved['context']!=self.drc_waiver_context():saved={}
             waived=set(saved.get('ignored',()));retained=set(saved.get('retained',()))
             ignored_refs,retained_refs=map(set,figures)
             flags=[];display=[]
             for row in entries:
                 decision=figure_decision(figure_refs(row),ignored_refs,retained_refs) if any(figures) else None
-                if decision is None:
+                if not waivable(row):flag=False
+                elif decision is None:
                     key=witness_id(row) if waived or retained else None
                     flag=(key in waived or bool(auto and event_id(row) in auto)) and key not in retained
                 else:flag=decision
@@ -3316,28 +3335,45 @@ class MainWindow(W.QMainWindow):
             from .drc_waivers import event_id
             probabilities=evidence['physical_event_probabilities'];unseen=evidence.get('no_observed_event')
             entries=[dict(row,physical_probability=probabilities.get(event_id(row),unseen)) for row in entries]
-        self._issue_table_stamp=stamp;self.display_issues=[q for q in entries if visible(self.view_settings,q)]
-        self.show_issue_page(self.issue_page)
+        self._issue_table_stamp=stamp;self.drc_issue_catalogue=entries
+        self.display_issues=[q for q in entries if visible(cfg,q)]
+        if self.tabs.currentIndex()==0:self.show_issue_page(self.issue_page)
     def show_issue_page(self,page):
         entries=getattr(self,'display_issues',[]);size=self.view_settings.table_page_limit
-        pages=max(1,(len(entries)+size-1)//size);self.issue_page=max(0,min(int(page),pages-1));start=self.issue_page*size
-        self.filtered_issues=entries[start:start+size];self.issue_table.blockSignals(True);self.issue_table.setRowCount(len(self.filtered_issues))
+        pages=max(1,(len(entries)+size-1)//size);page=max(0,min(int(page),pages-1));start=page*size
+        stamp=(id(entries),page,size,self.view_settings.width_yield_decimals)
+        if stamp==getattr(self,'_issue_page_stamp',None):return
+        self._issue_page_stamp=stamp;self.issue_page=page
+        self.issue_navigation.stop()
+        table=self.issue_table
+        blocked=table.blockSignals(True);table.setUpdatesEnabled(False)
+        try:
+            table.clearSelection();table.setCurrentCell(-1,-1)
+            self.filtered_issues=entries[start:start+size];table.setRowCount(len(self.filtered_issues))
+            self.populate_issue_page(start)
+        finally:
+            table.blockSignals(blocked);table.setUpdatesEnabled(True)
+        self.issue_summary.setText(f'第 {self.issue_page+1}/{pages} 页');self.issue_prev.setEnabled(self.issue_page>0);self.issue_next.setEnabled(self.issue_page+1<pages)
+
+    def populate_issue_page(self,start):
+        from .drc_waivers import waivable
+        from .reconstruction_tail import probability_text
         for i,row in enumerate(self.filtered_issues):
             required=(f"{row['required_deg']:g}°" if row.get('required_deg') is not None else f"{row['required_um']:g} μm" if row.get('required_um') is not None else '—')
             actual=(f"{row['actual_deg']:.3f}°" if row.get('actual_deg') is not None else f"{row['actual_um']:.3f} μm" if row.get('actual_um') is not None else '—')
             values=[row['kind'],'、'.join(row.get('layers',(row['layer'],))),required,actual,*[fmt(v) for v in row['point']]]
+            color='#e4f4e8' if row.get('ignored') else None if waivable(row) else '#fbe7e7'
+            tip=('已忽略，仍保留原始检查和位置。' if row.get('ignored') else
+                 '当前姿态的实际铜 DRC。' if color is None else '当前姿态的实际铜 DRC。此问题不能忽略。')
+            if prob:=row.get('physical_probability'):
+                value=probability_text(prob,self.view_settings.width_yield_decimals,level_filter=True)
+                tip+=f"\n本规则与来源位置失效概率 · {value}"
             for j,value in enumerate(values):
                 item=W.QTableWidgetItem(str(value))
-                if row.get('ignored'):
-                    item.setBackground(QtGui.QColor('#e4f4e8'));item.setToolTip('已忽略，仍保留原始检查和位置。')
-                else:item.setToolTip('当前姿态实际铜的DRC；显隐不影响检查。')
-                if prob:=row.get('physical_probability'):
-                    from .reconstruction_tail import probability_text
-                    value=probability_text(prob,self.view_settings.width_yield_decimals,level_filter=True)
-                    item.setToolTip(item.toolTip()+f"\n本规则与来源位置失效概率 · {value}")
+                if color:item.setBackground(QtGui.QColor(color))
+                item.setToolTip(tip)
                 self.issue_table.setItem(i,j,item)
-        self.issue_table.setVerticalHeaderLabels([str(start+i+1) for i in range(len(self.filtered_issues))]);self.issue_table.blockSignals(False)
-        self.issue_summary.setText(f'第 {self.issue_page+1}/{pages} 页');self.issue_prev.setEnabled(self.issue_page>0);self.issue_next.setEnabled(self.issue_page+1<pages)
+        self.issue_table.setVerticalHeaderLabels([str(start+i+1) for i in range(len(self.filtered_issues))])
     def contact_markers_changed(self,enabled):
         self.view_settings=replace(self.view_settings,show_contact_markers=bool(enabled))
         field=self.setting_fields.get('show_contact_markers')

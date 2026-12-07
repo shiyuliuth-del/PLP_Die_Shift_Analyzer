@@ -6,8 +6,10 @@ import numpy as np
 import shapely
 from shapely.geometry import Polygon
 from . import native_ops
+from .session_cache import EphemeralCache
 
 _log=logging.getLogger(__name__)
+_packed_cache=EphemeralCache(budget=24*1024**2,max_entries=2048)
 
 def executable_candidates(manual=None):
     """PATH, explicit installation variables, App Paths and usual install roots."""
@@ -200,7 +202,8 @@ def close():
     global _backend
     with _lock:
         if _backend is not None:_backend.close();_backend=None
-    compute.cache_clear();compute_width_space.cache_clear();subtract_areas.cache_clear();any_violation.cache_clear();encoded.cache_clear();native_ops._REGIONS.clear()
+    compute.cache_clear();compute_width_space.cache_clear();subtract_areas.cache_clear();any_violation.cache_clear()
+    _packed_cache.clear();native_ops.clear_regions()
 atexit.register(close)
 
 def _encode(geometry,dbu):
@@ -222,15 +225,20 @@ def _encode(geometry,dbu):
         out.append(rings)
     return out
 
-@lru_cache(maxsize=2048)
-def encoded(wkb,dbu):
-    # Adjacent width/spacing/enclosure checks reuse one immutable DBU conversion.
-    return tuple(tuple(tuple(tuple(point) for point in ring) for ring in poly) for poly in _encode(shapely.from_wkb(wkb),dbu))
-
-
 def packed(wkb,dbu):
-    value=encoded(wkb,dbu) if len(wkb)<=256000 else _encode(shapely.from_wkb(wkb),dbu)
-    return value,float(dbu).hex()+':'+hashlib.sha256(wkb).hexdigest()
+    """Reuse the immutable DBU conversion and its native Region identity."""
+    key=wkb,dbu
+    hit=_packed_cache.get(key)
+    if hit is not None:return hit
+    value=_encode(shapely.from_wkb(wkb),dbu)
+    identity=float(dbu).hex()+':'+hashlib.sha256(wkb).hexdigest()
+    if len(wkb)>256000:return value,identity
+    immutable=tuple(tuple(tuple(tuple(point) for point in ring) for ring in poly) for poly in value)
+    result=immutable,identity
+    # Each encoded coordinate consists of two Python integers and a tuple.
+    # Include the WKB retained by the key and any small ring containers.
+    _packed_cache.put(key,result,size=len(wkb)*9+512)
+    return result
 
 def _decode_result(result,dbu):
     polygons=[]

@@ -1,5 +1,13 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V107 主程序响应与结果一致性
+
+- `resources` 按拖动来源保持交互状态，工作线程最多每 16 ms 让出 1 ms。只要取消令牌置位，检查立即退出。实时预演仍处于交互优先范围。
+- `gui._plot_layout` 和 `DRCOverlay` 复用同姿态、同扩展视域的图层与诊断路径。数值没有发布前保留已显示的姿态与信息表，插值帧有独立标识。
+- `FixedRules.cut_violations` 给实测姿态全核验和离散重构目录提供同一切口见证。全组合的分解路径按本地图形姿态检查，联合路径检查修补后在画布上可见的切口。原始违规只作对照，修复后不再令姿态失败。
+- DRC 位置按规则事件、来源和实际标记去重。物理短接、连接失败及禁布区保持强制状态。逐姿态忽略的旧指纹需要按实际图纸及新规则重新确认，旧工程中的记录字段继续可读。
+- KLayout DBU 编码按估算字节限制，已合并 Region 按顶点限制。邻近 DRC 不重复编码；逐姿态规则仍使用同一整数格点。
+
 ## V106 实测输出多封装卡死问题排查与修复
 
 - `RealDataAnalyse/runner.py` 将在途提交窗口上限定为 `max_window = 16`（不超过 `local_ipc.Server` `BoundedSemaphore(32)` 的一半），`RealDataAnalyse/transport.py:wait_task` 起始轮询间隔由 `15ms` 调整为 `50ms`（`50ms→250ms`），避免高并发轮询打满 Windows `AF_PIPE` 管道与连接槽位导致 `batch.submit`/`complete`/`compute.cancel` 饿死。

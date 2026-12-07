@@ -81,9 +81,6 @@ class SceneRenderer:
     def draw(self,key,legend=None):
         self.feedback_background=None
         self.selection_background=None;self.selection_images.clear();self.unselected_key=None
-        # Line2D handles MUST be excluded while capturing the static background.
-        # Otherwise the old handle is baked into it and remains after dragging.
-        artists=[a for a in list(self.ax.collections)+list(self.ax.patches)+list(self.ax.images)+list(self.ax.texts)+list(self.ax.lines) if a.get_visible()]
         # During camera motion, the view changes every frame. A single normal
         # draw is cheaper than building background and static-run caches that
         # immediately expire. Build them only on the second stable-view draw.
@@ -92,6 +89,9 @@ class SceneRenderer:
             try:self.canvas.draw()
             finally:self.capturing=False
             self.pending_key=key;self.key=None;self.background=None;self.static_cache.clear();return
+        # Line2D handles MUST be excluded while capturing the static background.
+        # Otherwise the old handle is baked into it and remains after dragging.
+        artists=[a for a in list(self.ax.collections)+list(self.ax.patches)+list(self.ax.images)+list(self.ax.texts)+list(self.ax.lines) if a.get_visible()]
         if key!=self.key or self.background is None:
             for a in artists:a.set_visible(False)
             self.capturing=True

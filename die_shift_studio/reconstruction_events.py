@@ -86,8 +86,8 @@ def associate(pieces,violations,tol,*,clip=True):
 def current_failures(frame):
     out={}
     for q in frame.get('pieces',()):
-        issues=q.get('rule_witnesses',())
-        if issues or q.get('connection_failed',False):out[zone_key(q)]=tuple(q.get('problem_reasons',()))
+        issues=tuple(row['kind'] for row in q.get('rule_witnesses',()) if row.get('phase')!='original')
+        if issues or q.get('connection_failed',False):out[zone_key(q)]=issues
     return out
 
 
@@ -172,7 +172,6 @@ def compatible_candidates(a,b,space):
 
 def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
     entries=r._plans_for_all_poses(lambda n,t:progress(round(n*.12),t))
-    original_rows=r.rules.nominal_check()
     by_ref=defaultdict(list)
     for e in entries:by_ref[e['layer'],e['index']].append(e)
     progress(12,'复用共用路径，建立逐图形极端几何')
@@ -247,12 +246,12 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
         all_digits=[0]*count
         for i,d in zip(axes,digits):all_digits[i]=d
         index=grid.index(all_digits);term=PoseClause(tuple((i,(int(d),)) for i,d in zip(axes,digits)))
-        if all_bad or any(rows.values()):
+        if all_bad or any(zone_severity(q,rows.get(zone_key(q),()))!='green' for q in pieces):
             with record_lock:scene_records.add(term)
         if any(q.get('connection_failed') for q in pieces):
             with record_lock:connection_records.add(term)
         for q in pieces:
-            key=zone_key(q);issues=rows.get(key,())
+            key=zone_key(q);issues=tuple(row for row in rows.get(key,()) if row.get('phase')!='original')
             if not issues:continue
             rank=zone_severity(q,issues)
             geo=max((v['geometry'] for v in issues),key=lambda g:g.area,default=EMPTY)
@@ -265,10 +264,11 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
     def get(ref,digits_by_owner):
         b=bundles[ref];return b['values'][tuple(digits_by_owner[i] for i in b['owners'])]
     components=_component_groups(r,bundles)
+    from .drc_policy import enabled
     def local_table(item):
         number,(net,component,vias)=item;calls=0
         axes=tuple(sorted({i for ref in component for i in bundles[ref]['owners']}))
-        table={};digits_by_owner=[0]*count
+        table={};digits_by_owner=[0]*count;cut_cache={}
         for digits in product(*(range(grid.radices[i]) for i in axes)):
             cancel_check();states=np.zeros((count,3))
             for i,d in zip(axes,digits):digits_by_owner[i]=d;states[i]=grid.locals[i][d]
@@ -277,7 +277,8 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
             ps=tuple(q for v in items for q in v['pieces'])
             raw=r.rules.local(net,g,states,[])
             rows=[dict(kind=k,geometry=p,layers=tuple({ref[0] for ref in component}),net=net) for k,p in raw]
-            record(ps,associate(ps,[*rows,*original_rows],r.tol),axes,digits,bool(raw))
+            rows.extend(r.rules.cut_violations(states,ps,cache=cut_cache))
+            record(ps,associate(ps,rows,r.tol),axes,digits,bool(rows))
             table[digits]=(g,ps);calls+=1
         # Enclosure needs the copper owners plus ONE via owner, never every
         # independently moving via on the net in one Cartesian product.
@@ -287,7 +288,7 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
                 key=zone_key(q)
                 if key not in templates:templates[key]=shapely.union_all([r.model.nodes[r.model.ids[tuple(ref)]]['poly'] for ref in q.get('via_refs',())])
         from .ignored_motion import linked_owners
-        for ref,owner,required in vias:
+        for ref,owner,required in (vias if enabled(r.settings,'enclosure') else ()):
             linked_zero,_=linked_owners(r,np.zeros((count,3)))
             eff_owner=linked_zero.get(ref,owner)
             scope=tuple(sorted(set(axes)|({eff_owner} if eff_owner>=0 and grid.radices[eff_owner]>1 else set())))

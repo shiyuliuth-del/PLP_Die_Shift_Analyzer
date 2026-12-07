@@ -24,7 +24,7 @@ class Navigation:
         self.ids=[canvas.mpl_connect(event,fn) for event,fn in
                   [('scroll_event',self.scroll),('button_press_event',self.press),
                    ('motion_notify_event',self.motion),('button_release_event',self.release),
-                   ('figure_leave_event',self.release),('resize_event',lambda _:self.cancel_zoom())]]
+                   ('figure_leave_event',self.release),('resize_event',lambda _:self.cancel())]]
         # Widget-local Qt shortcuts take precedence over MPL history keys and
         # Qt focus traversal, without stealing arrows from tables or editors.
         from .qt_compat import Qt,QtGui,QtWidgets
@@ -66,10 +66,11 @@ class Navigation:
         if getattr(self.canvas,'ruler_active',False) and e.button!=MouseButton.MIDDLE:return
         if getattr(e,'reconstruction_cut_handled',False) or e.inaxes is not self.ax or self.busy():return
         if e.button==MouseButton.MIDDLE:
+            if self.zoom is not None:return
             from .resources import set_ui_interaction
-            set_ui_interaction(True)
+            set_ui_interaction(True,self)
             self.history();self.drag=(e.x,e.y,self.ax.get_xlim(),self.ax.get_ylim(),self.ax.transData.inverted().frozen())
-        elif e.button==MouseButton.RIGHT and not getattr(self.canvas,'die_move_active',False):
+        elif e.button==MouseButton.RIGHT and self.drag is None and not getattr(self.canvas,'die_move_active',False):
             self.cancel_zoom()
             self.zoom=(np.array([e.x,e.y],float),self.ax.transData.inverted().frozen())
 
@@ -80,6 +81,14 @@ class Navigation:
             if self.background is not None:
                 self.canvas.restore_region(self.background);self.canvas.blit(self.ax.bbox)
         self.background=None
+
+    def cancel(self):
+        self.cancel_zoom()
+        if self.drag is not None:
+            self.drag=None
+            self.history()
+            from .resources import set_ui_interaction
+            set_ui_interaction(False,self)
 
     def motion(self,e):
         if self.zoom is not None and e.x is not None and e.y is not None:
@@ -116,8 +125,5 @@ class Navigation:
             self.ax.set_xlim(center[0]+np.array([-.5,.5])*size[0]);self.ax.set_ylim(center[1]+np.array([-.5,.5])*size[1]);self.history()
             if not getattr(self.canvas,'_managed_viewport',False):self.canvas.draw_idle()
             return
-        if self.drag is not None:
-            self.history()
-            from .resources import set_ui_interaction
-            set_ui_interaction(False)
-        self.drag=None
+        if self.drag is not None and (getattr(e,'name','')=='figure_leave_event' or e.button==MouseButton.MIDDLE):
+            self.cancel()

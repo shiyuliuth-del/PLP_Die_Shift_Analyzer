@@ -65,6 +65,7 @@ class FixedRules:
         from .width_keepout import forbidden
         self.keepout=forbidden(model)
         self.contexts={};self.hard_memo={};self._nominal_rows=None;self._nominal_lock=threading.Lock()
+        self.cut_cache={}
         from .session_cache import logical_fingerprint
         self.identity=logical_fingerprint((model.data.geometry_id,model.roles,model.connections.order,self.width,self.space,p.annulus_um,p.network_rules_enabled,p.network_rules,self.border,getattr(cfg,'drc_min_angle_deg',0),cfg.drc_checks,self.adjust))
 
@@ -84,6 +85,10 @@ class FixedRules:
                 if self._nominal_rows is None:
                     self._nominal_rows=tuple(dict(v,phase='original') for v in self.check({},np.zeros((len(self.model.bound.centers),3))))
         return self._nominal_rows
+
+    def cut_violations(self,states,pieces,*,cache=None):
+        from .drc_cuts import items
+        return items(self.model,states,pieces,self.cfg,self.dbu,cache=self.cut_cache if cache is None else cache)
 
     def geometries(self,replacements):
         changed={}

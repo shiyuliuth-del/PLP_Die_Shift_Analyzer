@@ -252,6 +252,9 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
 
 def locations(items,measure=True,*,separate_shorts=False):
     """Exactly one table row and one locator per connected witness component."""
+    from .drc_actual import measured
+    from .drc_waivers import event_id, waivable
+
     def witnesses():
         for item in items:
             cancel_check()
@@ -266,17 +269,21 @@ def locations(items,measure=True,*,separate_shorts=False):
             yield item
     rows=[];seen=set()
     for item in witnesses():
+        identity=event_id(item)
+        layers=tuple(sorted(item.get('layers',(item.get('layer',''),))))
+        can_ignore=waivable(item)
         pending=[item['geometry']]
         while pending:
             geometry=pending.pop()
             if geometry.is_empty:continue
             if geometry.geom_type.startswith('Multi') or geometry.geom_type=='GeometryCollection':
                 pending.extend(geometry.geoms);continue
-            key=(tuple(sorted(item.get('layers',(item.get('layer',''),)))),item['kind'],geometry.normalize().wkb)
+            key=(layers,identity,geometry.normalize().wkb)
             if key in seen:continue
             seen.add(key)
-            from .drc_actual import measured
-            rows.append(dict({k:v for k,v in item.items() if not k.startswith('_measurement')},**(measured(item,geometry) if measure and not item.get('short_circuit') else {}),geometry=geometry,point=list(geometry.representative_point().coords[0])))
+            rows.append(dict({k:v for k,v in item.items() if not k.startswith('_measurement')},
+                             **(measured(item,geometry) if measure and not item.get('short_circuit') else {}),
+                             geometry=geometry,point=list(geometry.representative_point().coords[0]),waivable=can_ignore))
     return sorted(rows,key=lambda q:(q.get('layer',''),q['kind'],tuple(q['point'])))
 
 

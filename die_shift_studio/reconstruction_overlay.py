@@ -754,7 +754,7 @@ class ReconstructionOverlay:
                 candidates.append((status,text));boxes.append(shapely.box(*gb))
             # A fixed end or rigid figure can violate DRC without having an A region.
             remaining=selected-shown
-            for issue in w.contact_entries(w.current_frame) if remaining else ():
+            for issue in getattr(w,'drc_issue_catalogue',()) if remaining else ():
                 g=issue['geometry']
                 if g.is_empty or not _in_view(g.bounds,w.view_bounds):continue
                 for ref in sorted(remaining.intersection(refs(issue))):
@@ -969,7 +969,7 @@ class CutDrag:
         self.state['refs']={handle['ref'] for handle in handles}
         w.canvas.reconstruction_drag_active=True
         from .resources import set_ui_interaction
-        set_ui_interaction(True)
+        set_ui_interaction(True,self)
         self.latest=None;self._last_tick=0.;self.timer.start();overlay.highlight(picked)
         w.statusBar().showMessage('拖动共用动区边界；另一端保持不动，松开后更新所有工况。')
     def move(self,event):
@@ -1232,7 +1232,7 @@ class CutDrag:
         if state is None:return
         w.canvas.reconstruction_drag_active=False
         from .resources import set_ui_interaction
-        set_ui_interaction(False)
+        set_ui_interaction(False,self)
         self.state=None;self.latest=None;self.timer.stop()
         if hasattr(w,'reconstruction_yield'):w.reconstruction_yield.flush_deferred()
         updated=state['updated']
@@ -1268,7 +1268,7 @@ class CutDrag:
         w=self.w;overlay=w.reconstruction_overlay
         w.canvas.reconstruction_drag_active=False
         from .resources import set_ui_interaction
-        set_ui_interaction(False)
+        set_ui_interaction(False,self)
         original=self.state['frame'];saved=self.state['draft'];resume=self.state['resume_preview']
         self.state=None;self.latest=None;self.timer.stop()
         if hasattr(w,'reconstruction_yield'):w.reconstruction_yield.flush_deferred()

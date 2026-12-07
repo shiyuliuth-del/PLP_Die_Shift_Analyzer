@@ -176,7 +176,9 @@ def scene(r,grid,bundles,digits,diagnostics=True):
     _,out,pieces,repaired,blocked=r.complete_copper(dict(replacements=out,pieces=pieces),states)
     from .ignored_motion import add_linked_geometry
     out=add_linked_geometry(r,out,states)
-    frame=dict(replacements=out,pieces=pieces,violations=r.rules.check(out,states) if diagnostics else [],original_violations=r.rules.nominal_check() if diagnostics else (),dbu_um=r.tol,constraints_complete=bool(diagnostics),
+    violations=r.rules.check(out,states) if diagnostics else []
+    if diagnostics:violations.extend(r.rules.cut_violations(states,pieces))
+    frame=dict(replacements=out,pieces=pieces,violations=violations,original_violations=r.rules.nominal_check() if diagnostics else (),dbu_um=r.tol,constraints_complete=bool(diagnostics),
                repair_refs=repaired,hard_failures=blocked,electrically_valid=not bool(blocked))
     decorate_problems(frame);return states,frame
 
@@ -199,8 +201,11 @@ def failure_refs(r,frame):
     """Compact source identities for finding potential tails outside the A regions."""
     refs={tuple(ref) for ref,_ in frame['hard_failures']}
     for row in frame['violations']:
+        if row.get('refs'):
+            refs.update(row['refs'])
+            continue
         key=row.get('net')
-        if key is None:continue
+        if not isinstance(key,tuple) or not key:continue
         for net in key if isinstance(key[0],tuple) else (key,):
             refs.update(r.rules.nets.get(net,()))
     return refs
