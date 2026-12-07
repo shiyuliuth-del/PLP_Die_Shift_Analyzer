@@ -34,14 +34,17 @@ def capture(config, stop):
         root = Path(config['folder']).resolve()
         project = inside(root, config['project'])
         snapshot['engineering'] = json.loads(project.read_text(encoding='utf8'))
-        source = inside(root, snapshot['engineering']['gds_path'])
+        from .projects import resolve_project_source
+        is_diewarp = isinstance(controls, dict) and controls.get('backend') == 'DieWarpStudio'
+        source = resolve_project_source(root, project, snapshot['engineering'], allow_external=is_diewarp)
         paths = [source, *(Path(p['path']).resolve() for p in config['files'] if p['enabled'])]
         template = template_file(root,config.get('template'))
         if template:
             snapshot['template'] = str(template)
             paths.append(template)
         for path in dict.fromkeys(paths):
-            inside(root, path)
+            if not (is_diewarp and path == source):
+                inside(root, path)
             snapshot['inputs'].append(dict(path=str(path), sha256=sha256(path, stop), size=path.stat().st_size))
         snapshot['source'] = str(source)
     except InterruptedError:

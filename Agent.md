@@ -146,3 +146,7 @@ RealDataAnalyse 遵循 Protocol 1 对接规范，在「连接与工程」新增�
 ## V104 RealDataAnalyse ↔ DieWarpStudio 全功能对齐与多进程资源调度优化
 
 RealDataAnalyse 接入 DieWarpStudio 时全面启用并校验 `ERROR`/`ERROR2` DRC 标记、`FAIL` 问题封装边框、`create_cells`、`compress_output`、`nominal_bypass`、`allow_drc_skip` 与模板图纸；客户端 `wait_task` 改为自适应短间隔轮询（20ms 起步）并扩大在途并发窗口，配合 DieWarpStudio 多进程预分解 LU 池与单线程 BLAS 隔离显著提升吞吐与 CPU 利用率。见 [V104 使用说明](docs/V104_使用说明.md)。
+
+## V105 DieWarpStudio 纯工程文件夹支持与高并发批量提交优化
+
+使用 `DieWarpStudio` 后端时，项目文件夹只需包含 `DieWarpStudio` 工程 JSON（`.dwarp.json` 或 `schema: die_warp_studio.*`，不再要求 `.dshift.json`，并兼容外部相对 `gds_path` 及双 JSON 共存按后端自动择优）；批量运行改为合并 SQLite 回执刷盘、15ms 起步自适应轮询及不受超时截断的深在途并发窗口，进一步提升大量并行输出速度。见 [V105 使用说明](docs/V105_使用说明.md)。

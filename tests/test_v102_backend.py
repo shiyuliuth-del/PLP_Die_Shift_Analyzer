@@ -186,6 +186,35 @@ class RealDataBackendTests(unittest.TestCase):
             self.assertTrue(info['ready'])
             self.assertTrue(any(cmd == 'project.open' for cmd, _ in calls))
 
+    def test_load_folder_diewarp_only_json_and_external_gds(self):
+        import json
+        from RealDataAnalyse.projects import load_folder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ext_gds = base / 'shared.gds'
+            ext_gds.write_bytes(b'GDS')
+            job_dir = base / 'WarpOnlyJob'
+            job_dir.mkdir()
+            dwarp = job_dir / 'WarpOnlyJob.dwarp.json'
+            dwarp.write_text(json.dumps({
+                'schema': 'die_warp_studio.v9',
+                'gds_path': '../shared.gds',
+                'material': {},
+                'solver': {},
+            }), encoding='utf-8')
+            # Works with DieWarpStudio backend without any .dshift.json!
+            cfg = load_folder(job_dir, backend=BACKEND_DIE_WARP)
+            self.assertEqual(Path(cfg['project']).resolve(), dwarp.resolve())
+
+            # Even if a .dshift.json is also added, DieWarpStudio prefers .dwarp.json and DieShiftAnalyze prefers .dshift.json
+            local_gds = job_dir / 'local.gds'
+            local_gds.write_bytes(b'GDS')
+            dshift = job_dir / 'WarpOnlyJob.dshift.json'
+            dshift.write_text(json.dumps({'gds_path': 'local.gds', 'parameters': {}}), encoding='utf-8')
+            self.assertEqual(Path(load_folder(job_dir, backend=BACKEND_DIE_WARP)['project']).resolve(), dwarp.resolve())
+            self.assertEqual(Path(load_folder(job_dir, backend=BACKEND_DIE_SHIFT)['project']).resolve(), dshift.resolve())
+
 
 if __name__ == '__main__':
     unittest.main()

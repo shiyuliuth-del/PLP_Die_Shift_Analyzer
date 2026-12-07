@@ -1,5 +1,10 @@
 # 轮次协作记录
 
+## 2026-12-07 V105 DieWarpStudio 纯工程文件夹支持与高并发批量提交优化
+
+- `RealDataAnalyse` 在 `DieWarpStudio` 后端下支持仅含 `.dwarp.json`（或 `die_warp_studio.*`）的项目文件夹，不再要求 `.dshift.json`，兼容外部相对 `gds_path` 及双 JSON 共存自动按后端择优。
+- 优化高并发批处理协调循环：合并 SQLite 回执刷盘、保持深在途提交窗口、15ms 起步自适应轮询，减少协调线程磁盘与空等瓶颈。详情见 [V105 使用说明](V105_使用说明.md)。
+
 ## 2026-12-07 V104 RealDataAnalyse ↔ DieWarpStudio 全功能对齐与多进程资源调度优化
 
 - `RealDataAnalyse` 改为 20ms 起步的自适应 `wait_task` 轮询并扩大在途并发窗口，配合 `DieWarpStudio` 完整实现 `ERROR`/`ERROR2` DRC 标记、`FAIL` 问题封装边框、`create_cells`、`compress_output`（`G_COMMON`）、`nominal_bypass`、`allow_drc_skip`、模板图纸与可复用多进程预分解 LU 池（子进程 BLAS 单线程隔离）。详情见 [V104 使用说明](V104_使用说明.md)。

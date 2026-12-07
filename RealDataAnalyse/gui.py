@@ -703,10 +703,11 @@ class Window(W.QMainWindow):
                 self.log(exc)
                 return
         endpoint, timeout = self.endpoint.text(), self.timeout.value()
+        backend = self.current_backend()
         self.folder.setText(str(folder))
         accepted = False
         def load(stop, progress):
-            config = load_folder(Path(folder).expanduser())
+            config = load_folder(Path(folder).expanduser(), backend=backend)
             configure_logging(config['workspace'])
             self.conversation.set_root(config['workspace'])
             if Path(config['database']).is_file():

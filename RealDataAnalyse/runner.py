@@ -281,7 +281,8 @@ class Runner:
         # Keep a small server-side queue filled while completed receipts are
         # delivered and persisted. The server still owns the compute limit.
         queue_limit = int(begin.get('queue_limit', lanes))
-        window = lanes if self.timeout else max(lanes, min(lanes * 4, queue_limit))
+        is_diewarp = getattr(self, '_is_diewarp', False)
+        window = max(lanes, min(lanes * 4, queue_limit)) if (is_diewarp or not self.timeout) else lanes
         if self.template and begin.get('template_sha256') != self.template_sha256:
             raise ValueError('配套预演软件未确认模板图纸')
         ledger.set('batch', batch)
@@ -319,6 +320,22 @@ class Runner:
         # exception traceback even after Connection.close(). Finalize it here.
         with closing(cursor), ThreadPoolExecutor(max_workers=window, thread_name_prefix='rda-package') as pool:
             exhausted = False
+            pending_receipts = []
+            last_flush = time.monotonic()
+            flush_batch = max(4, lanes) if (is_diewarp and window >= 4) else 1
+            def flush_receipts():
+                nonlocal last_flush
+                if not pending_receipts:
+                    return
+                if completed >= self.completed_count:
+                    failed = counts['failed_packages']
+                    ledger.store_receipts(pending_receipts, dict(counts, display_progress=[completed, failed]))
+                    if (completed, failed) != (self.completed_count, self.failed_count):
+                        self.report_packages(completed, failed)
+                else:
+                    ledger.store_receipts(pending_receipts, counts)
+                pending_receipts.clear()
+                last_flush = time.monotonic()
             while pending or not exhausted:
                 if self.stop.is_set():
                     abort.set()
@@ -338,7 +355,6 @@ class Runner:
                 if not pending:
                     break
                 done, _ = wait(pending, timeout=.25, return_when=FIRST_COMPLETED)
-                receipts = []
                 for future in done:
                     seq = pending.pop(future)
                     try:
@@ -347,12 +363,12 @@ class Runner:
                         error = error or exc
                         abort.set()
                         exhausted = True
-                        receipts.append(('error', None, str(exc), seq))
+                        pending_receipts.append(('error', None, str(exc), seq))
                         self.note(f'封装序号{seq}失败：{exc}', 'ERROR')
                     else:
                         completed += 1
                         has_issues=bool(result.get('drc_count',0) or result.get('connection_failure_count',0))
-                        receipts.append(('computed_with_issues' if has_issues else 'computed', task, dumps(result), seq))
+                        pending_receipts.append(('computed_with_issues' if has_issues else 'computed', task, dumps(result), seq))
                         counts['failed_packages'] += result.get('failed_packages',0)
                         counts['nominal_packages'] += int(result.get('use_nominal',False))
                         if has_issues:
@@ -365,14 +381,11 @@ class Runner:
                                 result.get('error_rectangles', 0), result.get('error2_rectangles', 0))
                         if completed == 1 or completed % 20 == 0 or completed == self.total:
                             self.note(f'计算完成 {completed}/{self.total}；等待整批文件提交')
-                if receipts:
-                    if completed >= self.completed_count:
-                        failed = counts['failed_packages']
-                        ledger.store_receipts(receipts, dict(counts, display_progress=[completed, failed]))
-                        if (completed, failed) != (self.completed_count, self.failed_count):
-                            self.report_packages(completed, failed)
-                    else:
-                        ledger.store_receipts(receipts, counts)
+                if pending_receipts and (len(pending_receipts) >= flush_batch or time.monotonic() - last_flush >= .25 or abort.is_set() or exhausted or not pending):
+                    flush_receipts()
+                elif completed > self.completed_count:
+                    self.report_packages(completed, counts['failed_packages'])
+            flush_receipts()
         if self.stop.is_set():
             raise InterruptedError('用户停止；保留输入与任务回执，继续时补算未提交批次')
         if error:
