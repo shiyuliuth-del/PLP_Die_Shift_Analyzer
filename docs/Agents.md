@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## 2026-12-07 V104 RealDataAnalyse ↔ DieWarpStudio 全功能对齐与多进程资源调度优化
+
+- `RealDataAnalyse` 改为 20ms 起步的自适应 `wait_task` 轮询并扩大在途并发窗口，配合 `DieWarpStudio` 完整实现 `ERROR`/`ERROR2` DRC 标记、`FAIL` 问题封装边框、`create_cells`、`compress_output`（`G_COMMON`）、`nominal_bypass`、`allow_drc_skip`、模板图纸与可复用多进程预分解 LU 池（子进程 BLAS 单线程隔离）。详情见 [V104 使用说明](V104_使用说明.md)。
+
 ## 2026-12-07 V103 RealDataAnalyse ↔ DieWarpStudio 联调完善
 
 - 切换计算后端或手动选择程序目录后自动刷新 IPC 入口路径；选择项目文件夹自动定位当前后端（如 `DieWarpStudio/Jobs`）的项目目录。

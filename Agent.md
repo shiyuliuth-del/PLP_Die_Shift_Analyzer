@@ -142,3 +142,7 @@ RealDataAnalyse 遵循 Protocol 1 对接规范，在「连接与工程」新增�
 ## V103 RealDataAnalyse ↔ DieWarpStudio 联调完善
 
 切换后端或手动选择程序目录时自动刷新 IPC 入口路径；选择项目文件夹自动打开当前所选后端的 `Jobs` 目录；修复连接空闲 `DieWarpStudio` 时无限轮询 `info`（自动下发 `project.open`），并在 `Runner` 中完整兼容 `DieWarpStudio` Protocol 1 批处理回执，已完成双端实测出图联调。见 [V103 使用说明](docs/V103_使用说明.md)。
+
+## V104 RealDataAnalyse ↔ DieWarpStudio 全功能对齐与多进程资源调度优化
+
+RealDataAnalyse 接入 DieWarpStudio 时全面启用并校验 `ERROR`/`ERROR2` DRC 标记、`FAIL` 问题封装边框、`create_cells`、`compress_output`、`nominal_bypass`、`allow_drc_skip` 与模板图纸；客户端 `wait_task` 改为自适应短间隔轮询（20ms 起步）并扩大在途并发窗口，配合 DieWarpStudio 多进程预分解 LU 池与单线程 BLAS 隔离显著提升吞吐与 CPU 利用率。见 [V104 使用说明](docs/V104_使用说明.md)。

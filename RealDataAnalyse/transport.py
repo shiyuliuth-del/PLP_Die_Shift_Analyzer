@@ -267,6 +267,7 @@ class Transport:
 
     def wait_task(self, task_id, stop, timeout=0, progress=None):
         until = time.monotonic() + timeout if timeout else float('inf')
+        delay = .02
         while time.monotonic() < until:
             task = self.request('task.get', {'task_id': task_id}, stop=stop)['result']
             if progress:
@@ -275,6 +276,7 @@ class Transport:
                 return task['result']
             if task['status'] in ('error', 'cancelled'):
                 raise RemoteError(task)
-            if stop.wait(.25):
+            if stop.wait(delay):
                 raise InterruptedError('用户停止')
+            delay = min(.25, delay * 1.6)
         raise TimeoutError(f'任务 {task_id} 超时；软件可能仍在安全点前运行')

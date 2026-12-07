@@ -1,5 +1,10 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V104 RealDataAnalyse ↔ DieWarpStudio 全功能对齐与资源调度优化
+
+- `RealDataAnalyse/transport.py:wait_task` 改为自适应轮询（20ms→250ms），大幅降低单姿态 IPC 往返等待；`RealDataAnalyse/runner.py` 扩大在途提交窗口至 `min(lanes*4, queue_limit)` 并对支持 `output_policy='omit_failed_regions'` 的 DieWarpStudio 恢复严格的 `ERROR`/`ERROR2`/`FAIL` 核对。
+- 配套 `DieWarpStudio/die_warp_studio/measured_server.py` 接入 `OasStore` 完整参数（`create_cells`、`compress_output`、`template`、`ERROR`/`ERROR2`/`FAIL` 图层）、引入按 `output.configure` CPU/内存预算动态调度的可复用多进程预分解 LU 池（子进程内 `OMP/OPENBLAS/MKL_NUM_THREADS=1` 避免线程争抢）以及锁外 `store.prepare`。
+
 ## V103 RealDataAnalyse ↔ DieWarpStudio 联动联调完善
 
 - `RealDataAnalyse/gui.py` 在切换后端及「选择程序目录」后无条件刷新 `self.endpoint` 至目标后端默认 IPC 入口，`select_folder()` 按 `backend_jobs_dir()` 自动定位当前后端的 `Jobs` 目录。

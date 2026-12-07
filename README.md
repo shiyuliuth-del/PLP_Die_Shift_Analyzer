@@ -1,4 +1,6 @@
-# Die Shift Analyze V103
+# Die Shift Analyze V104
+
+V104 补齐 RealDataAnalyse 接入 DieWarpStudio 时的完整功能（`ERROR`/`ERROR2` DRC 标记、`FAIL` 问题封装标记、结果自动建 Cell、结果图纸压缩、忽略重构/忽略 DRC、模板图纸）并优化多进程资源调度与自适应 IPC 轮询，显著提升批量输出吞吐与资源利用率，与 RealDataAnalyse 联合发布。[V104 使用说明](docs/V104_使用说明.md)
 
 V103 完善 RealDataAnalyse 与 DieWarpStudio 双端联动：切换后端或手动选择程序目录时自动刷新 IPC 入口位置、选择项目文件夹自动打开对应后端的 `Jobs` 目录、修复连接 DieWarpStudio 无限轮询 `info` 并完整跑通批处理 OAS 输出，与 RealDataAnalyse 联合发布。[V103 使用说明](docs/V103_使用说明.md)
 
