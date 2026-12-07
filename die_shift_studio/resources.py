@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+from time import monotonic, sleep
 from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED,ThreadPoolExecutor,ProcessPoolExecutor,as_completed,wait
 import multiprocessing
@@ -10,11 +11,17 @@ from contextlib import contextmanager
 _local=threading.local()
 _slots=threading.Condition();_active_threads=0
 _ui_active=threading.Event()
+_ui_sources=set()
+_ui_lock=threading.Lock()
 
-def set_ui_interaction(active):
-    """Signal active foreground interaction so background threads yield the GIL."""
-    if active:_ui_active.set()
-    else:_ui_active.clear()
+def set_ui_interaction(active, source=None):
+    """Track independent foreground gestures; a project reset clears all sources."""
+    with _ui_lock:
+        if active:_ui_sources.add(source)
+        elif source is None:_ui_sources.clear()
+        else:_ui_sources.discard(source)
+        if _ui_sources:_ui_active.set()
+        else:_ui_active.clear()
 
 @contextmanager
 def ui_priority_scope():
@@ -41,8 +48,12 @@ def cancel_check():
     budget_check=getattr(_local,'budget_check',None)
     if budget_check is not None:budget_check()
     if _ui_active.is_set() and not getattr(_local,'ui_priority',False) and threading.current_thread() is not threading.main_thread():
-        import time
-        time.sleep(.004)
+        # Geometry loops may check cancellation hundreds of times per shape.
+        # Yield on a time budget, rather than sleeping at every checkpoint.
+        now=monotonic()
+        if now>=getattr(_local,'next_ui_yield',0.):
+            _local.next_ui_yield=now+.016
+            sleep(.001)
 
 
 def progress_slice(progress,start,span):

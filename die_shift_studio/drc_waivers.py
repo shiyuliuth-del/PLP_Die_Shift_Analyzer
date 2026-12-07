@@ -44,8 +44,7 @@ def witness_id(row):
     # geometry refs. Millimicron-equivalent GEOS noise must not undo a choice.
     import shapely
     geometry=shapely.set_precision(row['geometry'],1e-6,mode='pointwise')
-    identity=(row['kind'],tuple(sorted(row.get('layers',(row.get('layer',''),)))),
-              tuple(sorted((key,int(index)) for key,index in row.get('refs',()))),
+    identity=(event_id(row),tuple(sorted(row.get('layers',(row.get('layer',''),)))),
               tuple(map(int,row.get('indices',()))))
     return sha256(repr(identity).encode()+geometry.normalize().wkb).hexdigest()
 
@@ -101,9 +100,7 @@ def figure_decision(sources,ignored,retained):
 
 def figure_refs(row):
     """Connection failures and physical shorts remain explicit diagnostics."""
-    if row.get('connection_failure') or row.get('connection') or row.get('short_circuit'):return ()
-    pair=row.get('_measurement_pair')
-    return () if pair is not None and pair[0].intersects(pair[1]) else refs(row)
+    return refs(row) if waivable(row) else ()
 
 
 def event_id(row):
@@ -114,7 +111,7 @@ def event_id(row):
 
 
 def waivable(row):
-    if row.get('connection_failure') or row.get('connection') or row.get('short_circuit'):return False
+    if row.get('waivable') is False or row.get('connection_failure') or row.get('connection') or row.get('short_circuit'):return False
     if (pair:=row.get('_measurement_pair')) is not None and pair[0].intersects(pair[1]):return False
     from .drc_policy import category
     return category(row['kind']) not in (None,'keepout')

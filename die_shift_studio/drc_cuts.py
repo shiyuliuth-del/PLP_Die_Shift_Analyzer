@@ -142,6 +142,8 @@ def _item(piece,geometry,kind,required,actual,deps,dbu):
 
 def items(model,states,pieces,settings,dbu,wanted=None,cache=None):
     """Evaluate nominal manufacturability and locate findings on actual seams."""
+    from .drc_policy import enabled
+    if not enabled(settings,'cut'):return []
     edge=float(getattr(settings,'drc_cut_edge_um',20.))
     bridge=float(getattr(settings,'drc_cut_bridge_um',40.))
     if edge<=0. and bridge<=0.:return []

@@ -28,6 +28,9 @@ def run_case(root):
     folder = root / 'SH22'
     shutil.copytree(Path(os.environ.get('SH22_TEST_CASE', ROOT/'Jobs/SH22')), folder)
     config = load_folder(folder)
+    backend_dir = os.environ.get('SH22_DIEWARP_DIR')
+    backend = 'DieWarpStudio' if backend_dir else 'DieShiftAnalyze'
+    batch_size = int(os.environ.get('SH22_BATCH_PACKAGES', '0'))
     endpoint = root / 'endpoint.json'
     result = root / 'result.json'
     command = ([os.environ['REALDATA_TEST_EXE']] if os.environ.get('REALDATA_TEST_EXE')
@@ -36,12 +39,13 @@ def run_case(root):
     input_hash = {p: sha256(p) for p in paths}
     database = Path(config['database'])
     import_args = dict(paths=list(map(str, paths)), database=str(database), die_count=2, workers=0,
-                       measurement=config['measurement'], project=config['project'], endpoint=str(endpoint))
+                       measurement=config['measurement'], project=config['project'], endpoint=str(endpoint),
+                       backend=backend, app_dir=backend_dir)
 
     def client(mode, arguments):
         request = root / 'config.json'
         request.write_text(json.dumps(arguments), encoding='utf8')
-        completed = subprocess.run(command+[mode, str(request), '--result', str(result)], timeout=300)
+        completed = subprocess.run(command+[mode, str(request), '--result', str(result)], timeout=1800 if batch_size else 300)
         response = json.loads(result.read_text(encoding='utf8'))
         assert completed.returncode == 0, response
         return response
@@ -52,6 +56,29 @@ def run_case(root):
         assert imported['packages'] == 400 and imported['skipped_packages'] == 0, imported
         assert imported['die_names'] == ['101', '102']
         print(f'SH22_FULL_IMPORT_PASS: 400 packages / 800 rows in {time.monotonic()-start:.2f}s', flush=True)
+        if batch_size:
+            assert 24 <= batch_size <= imported['packages']
+            output = Path(config['output'])
+            with closing(sqlite3.connect(database)) as db, db:
+                assert db.execute('select package from packages where seq=11').fetchone() == ('0:2:3',)
+                db.execute('delete from packages where seq>?', (batch_size,))
+                db.execute("update meta set value=? where key='count'", (str(batch_size),))
+            start = time.monotonic()
+            published = client('--run', dict(database=str(database), project=config['project'], endpoint=str(endpoint),
+                                             output=str(output), workers=3, retries=0, create_cells=True,
+                                             compress_output=True, backend=backend, app_dir=backend_dir))
+            assert published['state'] == 'completed' and verify_crc(output)
+            top, = gdstk.read_oas(output).top_level()
+            assert {ref.cell_name for ref in top.references} == {f'Package_{i:09d}' for i in range(1,batch_size+1)}
+            assert list(output.parent.iterdir()) == [output]
+            with closing(sqlite3.connect(database)) as db:
+                assert db.execute("select count(*) from packages where state in ('committed','committed_with_issues')").fetchone() == (batch_size,)
+                end = json.loads(db.execute("select value from meta where key='publish'").fetchone()[0])
+                assert end['sha256'] == sha256(output)
+            elapsed = time.monotonic()-start
+            runtime = 'frozen' if os.environ.get('REALDATA_TEST_EXE') else 'source'
+            print(f'SH22_COMPLETE_BATCH_PASS: {backend} {runtime}, {batch_size} packages, {elapsed:.2f}s', flush=True)
+            return
 
         # Nominal, reconstructed without ordinary DRC, and fully checked.
         # The exact bypass limit at site 0:2 still requires reconstruction.
@@ -134,7 +161,7 @@ def run_case(root):
         assert all(sha256(path) == digest for path,digest in input_hash.items())
     finally:
         if endpoint.exists():
-            transport = Transport(endpoint)
+            transport = Transport(endpoint, backend=backend)
             if transport.alive():
                 descriptor = json.loads(endpoint.read_text(encoding='utf8'))
                 child = psutil.Process(descriptor['pid'])

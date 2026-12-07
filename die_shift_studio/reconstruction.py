@@ -940,6 +940,7 @@ class Reconstructor:
         result=dict(raw,replacements=out,pieces=pieces,repair_refs=changed,hard_failures=blocked,
                     electrically_valid=not bool(blocked),constraints_complete=bool(diagnostics))
         result['violations']=self.rules.check(out,states,progress_slice(progress,90,.09)) if diagnostics else []
+        if diagnostics:result['violations'].extend(self.rules.cut_violations(states,pieces))
         result['original_violations']=self.rules.nominal_check() if diagnostics else ()
         if diagnostics:spacing(self,out,pieces)
         if not statistics_only:decorate_problems(result)

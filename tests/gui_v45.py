@@ -26,7 +26,7 @@ def wait(timeout=180):
 try:
  assert [w.tabs.tabText(i) for i in range(w.tabs.count())]==['结果图形','结果分析']
  assert [w.preview_tabs.tabText(i) for i in range(w.preview_tabs.count())]==['极端情况','信息']
- assert w.layer_table.columnCount()==5 and w.layer_table.horizontalHeaderItem(4).text()=='补偿'
+ assert w.layer_table.columnCount()==6 and w.layer_table.horizontalHeaderItem(5).text()=='补偿'
  assert w.gds_label.isReadOnly()
  assert not any(q.text()=='DRC问题' for q in w.findChildren(W.QCheckBox))
  assert w.space_toggle.text()=='避让空间' and w.manual_button.text()=='手动偏移'
@@ -47,6 +47,14 @@ try:
   w.load_project(job);wait();w.run_evaluation();wait()
   assert not w.result['analysis_complete'] and not w.result.get('safe_ranges')
   w.problem_filter.setCurrentIndex(0);wait()
+  before=w.state_table.item(0,1).text()
+  with patch.object(w,'request_preview'):
+   w.select_preview(1,0)
+   assert w.state_table.item(0,1).text()==before, 'pose selection published before the geometry'
+  w.request_preview(pose_change=True);wait()
+  first=w.extremes[w.page_items[0][0]]
+  np.testing.assert_allclose(w.shown_states,first['states'])
+  assert w.state_table.item(0,4).text()==first['per_die_labels'][0]
   w.manual_button.click();app.processEvents();d=w.manual_preview
   assert d.isVisible() and len(d.rows)==1
   assert d.table.editTriggers()==getattr(W.QAbstractItemView,'EditTrigger',W.QAbstractItemView).NoEditTriggers

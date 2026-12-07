@@ -147,11 +147,13 @@ class BatchGeometry:
         self.db.execute('insert into compressed_packages values (?,?,?,?)',
                         (name, block_record(body) if len(body)>=64 else body, bitmap, dp_text))
 
-    def shared_body(self, excluded):
-        shared, copper = self.fixed.shared(excluded)
-        return shared, b''.join(record_at(self.reference[index]) for index in set_indices(self.common))+copper
+    def shared_body(self, excluded, origin):
+        dx, dy = (-int(coordinate) for coordinate in origin)
+        shared, copper = self.fixed.shared(excluded, dx, dy)
+        return shared, b''.join(record_at(self.reference[index], dx, dy)
+                               for index in set_indices(self.common))+copper
 
-    def packages(self, shared):
+    def packages(self, shared, rejected):
         rows = self.db.execute('select p.name,p.x,p.y,c.body,c.matches,c.die_placements from packages p '
                                'join compressed_packages c using (name) order by p.name')
         for name, x, y, block, matches, dp_text in rows:
@@ -160,4 +162,4 @@ class BatchGeometry:
             dx, dy = self.offset(x, y)
             private = b''.join(record_at(self.reference[index], dx, dy) for index in set_indices(expanded))
             die_placements = tuple(tuple(row) for row in json.loads(dp_text)) if dp_text else ()
-            yield name, x, y, block, private+b''.join(self.fixed.private(name,shared,dx,dy)), die_placements
+            yield name, x, y, block, private+b''.join(self.fixed.private(name,shared,dx,dy,rejected)), die_placements

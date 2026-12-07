@@ -130,11 +130,11 @@ def run():
             # later unpressed mouse move. Reproduce at the actual viewport.
             view=w.layer_table.viewport();old_order=w.ordered_layers()
             qtest.mousePress(view,getattr(getattr(Qt,'MouseButton',Qt),'LeftButton'),
-                             pos=w.layer_table.visualItemRect(w.layer_table.item(0,2)).center())
+                             pos=w.layer_table.visualItemRect(w.layer_table.item(0,3)).center())
             assert w.layer_drag.press is not None
             qtest.mouseRelease(w.compensation_boxes['5/0'],
                                getattr(getattr(Qt,'MouseButton',Qt),'LeftButton'))
-            qtest.mouseMove(view,w.layer_table.visualItemRect(w.layer_table.item(2,2)).center())
+            qtest.mouseMove(view,w.layer_table.visualItemRect(w.layer_table.item(2,3)).center())
             assert w.ordered_layers()==old_order and w.layer_drag.press is None
             from shapely.geometry import box
             from die_shift_studio.drc_waivers import pose_id
@@ -179,14 +179,15 @@ def run():
             assert not w.ignored_drc
             w.clear_cached_results();wait()
             assert not w.undo_button.isEnabled() and not w.redo_button.isEnabled()
-            usage=w.role_boxes['90/7'];w.layer_table.scrollToItem(w.layer_table.item(w._layer_keys.index('90/7'),2))
+            usage=w.role_boxes['90/7'];w.layer_table.scrollToItem(w.layer_table.item(w._layer_keys.index('90/7'),3))
             app.processEvents()
             qtest.mouseClick(usage,left,pos=QtCore.QPoint(usage.width()-8,usage.height()//2))
             assert usage.view().isVisible(), '用途必须单击打开'
             usage.hidePopup()
-            for role,amount in (('运动RDL',1.5),('固定RDL',1.5),('运动过孔',0.),('一并导出',0.)):
+            for role,amount in (('运动RDL',1.5),('固定RDL',1.5),('运动过孔',0.),('不参与',0.)):
                 usage.setCurrentText(role)
                 assert w.compensation_boxes['90/7'].value()==amount
+            w.export_boxes['90/7'].setChecked(True)
             assert not w.visible_boxes['90/7'].isChecked()
             for checkbox in (w.visible_boxes['90/7'],w.selectable_boxes['90/7']):
                 assert not checkbox.isChecked()
@@ -197,7 +198,7 @@ def run():
             w.compensation_boxes['90/7'].setValue(2.5)
             w.write_project(saved)
             w.load_project(saved);wait()
-            assert w.role_boxes['90/7'].currentText()=='一并导出'
+            assert w.role_boxes['90/7'].currentText()=='不参与' and w.export_boxes['90/7'].isChecked()
             assert w.output_compensation()['90/7']==2.5
             assert w.output_compensation()['5/0']==-12.345
             assert not w.visible_boxes['90/7'].isChecked()

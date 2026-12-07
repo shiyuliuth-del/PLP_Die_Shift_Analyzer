@@ -277,11 +277,21 @@ class PreviewEngine:
                 check['failures']=list(mechanical['failures'])+[dict(kind=q['kind'],point=q['point']) for q in current['issues'] if q['scheme']==scheme]
                 check['problem_percent']=100 if check['failures'] else 0
         if getattr(self,'drc_enabled',False):
-            frame['drc']=self.global_drc.frame(states,frame.get('reconstruction',{}).get('replacements'),settings=self.drc_settings,progress=progress,
-                                              pieces=frame.get('reconstruction',{}).get('pieces',()))
             from .current_drc import locations
+            from .drc_policy import category
             from .reconstruction_diagnostic import markers
-            frame['drc'].extend(markers(frame.get('reconstruction',{}),self.cache.data.dbu_um) if hasattr(self,'cache') else markers(frame.get('reconstruction',{}),self.bound.cache.data.dbu_um))
+            reconstruction=frame.get('reconstruction',{})
+            # Full reconstruction already checked the same cuts. Diagnostic
+            # copper is a different frame and needs its own witness locations.
+            diagnostic=frame.get('diagnostic_only',False)
+            reuse_cuts=(reconstruction.get('constraints_complete') and not diagnostic and
+                        reconstructor.settings.drc_key()==self.drc_settings.drc_key())
+            pieces=() if reuse_cuts else reconstruction.get('pieces',())
+            drc=self.global_drc.frame(states,reconstruction.get('replacements'),settings=self.drc_settings,
+                                      progress=progress,pieces=pieces)
+            if reuse_cuts:drc.extend(row for row in reconstruction['violations'] if category(row['kind'])=='cut')
+            drc.extend(markers(reconstruction,self.bound.cache.data.dbu_um))
+            frame['drc']=drc
             if not statistics_only:frame['drc_locations']=locations(frame['drc'])
         if deformation is not None or getattr(self,'drc_enabled',False):
             from .drc_rules import effective_rules

@@ -111,14 +111,15 @@ result = wait(endpoint, end["task_id"])
 
 - batch.begin 返回 batch_id、实际线程、内存预算、队列容量。并发接收不等于无限启动计算；活动任务受硬件、用户上限及每任务内存估计共同限制，内层不再套线程池。
 - batch.submit 和 batch.end 必须带 begin 返回的 batch_id，防止取消后旧请求混入下一批次。batch.submit 还必须有唯一 cell、封装 position_um=[x,y]、全部 dies。Cell 名为1～120个ASCII字母/数字/下划线/短横线；TopCell 与 G_ 前缀保留。坐标以**名义封装边框外接矩形的左下角**为放置基准：从info.board_bounds_um取xmin、ymin，实例平移为(position_x−xmin, position_y−ymin)。TopCell 将每个封装 Cell 放到给定位置；芯片自己的偏移相对封装独立计算。
+- DieShiftAnalyze 的批量计算固定使用工程中每颗 DIE 的实测旋转中心。旧提交中的 `rotation_center_um` 字段可保留，但批量不会采用该值。若 `batch.begin` 回执包含 `translation_at_die_center: true`，客户端可在 `batch.submit` 发送同名布尔选项，将 `dx_um`、`dy_um` 表示为实际芯片中心相对于名义中心的位移。服务换算绕工程中心旋转后的平移，使芯片仍到达测得的位置。默认 `false` 表示位移已按工程旋转中心换算。
 - 每个封装不刷新窗口，不计算其他姿态、概率或宽度良率；检查该姿态全部实际铜的DRC并返回 `fixed_rdl_drc_checked=true`、`drc_count`、完整目录。尺寸违规允许带问题标记输出，不等同工艺签核。
 - `batch.begin` 默认 `output_policy="strict"`；连接失败拒绝制造输出。显式 `output_policy="omit_failed_regions"` 时删除失败局部、保留正常铜并继续批次，返回 `partial_output`、`omitted_region_count`及位置明细。再次检查实际输出格点异网隔离。`allow_failed` 不能绕过连接门禁。低于输出格点的退化碎片直接删除，不修改源文件。
 - V63 客户端可在 `batch.begin` 显式发送 `nominal_bypass: true` 并检查回执。客户端依据全 DIE 阈值判断，符合条件的封装在 `batch.submit` 中发送 `use_nominal: true`，仍须提交完整的 `dies` 和 `position_um`。服务直接在指定位置放置共享 `G_NOMINAL`，回执包含 `use_nominal: true`、`fixed_rdl_drc_checked: false` 和 `drc_passed: null`。未指定的提交继续检查实际铜。`batch.end` 的 `nominal_packages` 包含直出数量，`cells` 仍为全部封装放置次数。
 - V68 客户端可在 `batch.begin` 协商 `allow_drc_skip: true`，并对符合阈值且仍须重构的封装发送 `skip_drc: true`。实测重构、连通、异网接触和禁布区检查继续执行。回执包含 `skip_drc: true`、`fixed_rdl_drc_checked: false` 和 `drc_passed: null`。已检测的问题仍进入诊断目录和相应 OAS 层。
 - V70 调用方可在 `batch.begin` 指定 `create_cells: false` 以直接写入 TopCell。封装名继续用于逐包回执和重复检测，`batch.end.cells` 继续统计封装次数。阶段文件与最终文件使用同样结构。模板独立保留。begin/end 回执都返回 `create_cells`。旧调用缺省保留层级。
 - V96 `batch.begin.compress_output` 为可选布尔值。true 复用实际相同的公共几何，false 直接写几何。显式传入时，`create_cells: true` 为每个封装建立一个 Cell，压缩公共 Cell 由封装直接引用。平铺模式由 TopCell 引用公共 Cell。省略压缩参数时采用旧客户端输出策略。begin/end 回执返回请求的布尔值，省略时返回 null。GUI 新任务默认发送 true。
-- V97 压缩以批次为整体，按 OAS 格点和封装相对位置提取全部封装共有的记录（保留重复数）。有公共图形时只创建一个 `G_COMMON`，每个封装引用一次。`batch.end.unique_geometry_cells` 对此模式为 0 或 1。阶段文件以当前已完成的封装为范围，随后若有封装缺少某图形，最终文件会将该图形写回原有封装的位置。模板和诊断层独立于公共图形。
-- V98 对固定 RDL 按源图形身份比较各姿态最终的格点铜面。零偏移、名义直出和重构使用同一比较方式，共有的铜面与其他不变图形同写一个 `G_COMMON`。余铜留在各封装，分割必须能在输出格点上精确还原原铜。无法安全分割的源图形沿用各封装的原始记录。
+- 压缩按输出格点提取跨封装共有的图形和固定 RDL 材料，放在以封装边框几何中心为原点的 `G_COMMON`。每颗 DIE 单独复用以名义芯片几何中心为原点的 `G_DIE_n`，包含芯片边框及其运动过孔。引用角度取实测值，引用位置按工程旋转中心变换。打开 `create_cells` 时共同引用位于封装 Cell 内，平铺时位于 TopCell。`batch.end.unique_geometry_cells` 统计上述共享 Cell。
+- 固定 RDL 的余铜留在各封装，分割必须能在输出格点上精确还原原铜。合并 B 区候选遇到拓扑异常或无法安全分割时，该源图形仍按各封装已核验的实际铜输出。模板和诊断层独立于公共图形。
 - batch.end 停止接收新任务，等已接收任务结束。若任何项失败/取消，最终文件不替换；先查错误，修正后新开批次。不要重复使用已经占用的 Cell 名试图覆盖失败项。
 - 内存MB按2²⁰字节计。最大内存是**批量计算的增量预算**，不含程序/原工程的基础占用。估算控制并发；进度安全点检查 RSS，超预算先暂存并报错。原生函数单次调用可能短暂超过预算，Python 不能安全强杀它；不是操作系统硬内存隔离。
 - 几何结果按块流式写入同一个临时 OAS，达到预算时刷盘；私有 SQLite 仅保存去重索引与封装位置。结束时补齐 TopCell 和校验尾记录，而非逐姿态重复写整个图纸。相同的量化图形（含平移等价图形）复用内容寻址 Cell，避免重复不动铜/孔盘。这里复用的是物理几何，不保留原设计的 Cell 名称、文本、属性或历史层级。
@@ -196,4 +197,4 @@ ERROR由多边形记录组成。实际倾斜在整数输出格点仍可表示时
 
 常规 DRC 的最小外包 Polygon 写入 ERROR，实际异网短接及连接失败的最小外包 Polygon 写入 ERROR2。量测目录报告 `severity`（`drc` 或 `serious`）、`short_circuit`、`connection_failure`。两层均使用实际姿态坐标及原有 DIE 归属。begin/end 回执含 `error2_layer`，pose/end 的 `error2_rectangles` 为严重层计数，`error_rectangles` 为两层总数。FAIL 轮廓和计数维持原口径。
 
-生产测量客户端使用 `info.board_bounds_um` 与 `info.dies[].center_um` 匹配理论封装锚点和实际芯片位移。转换后的 `position_um` 仍是名义封装左下角在全局 TopCell 的坐标；每颗 DIE 继续通过 `dx_um`、`dy_um`、`rotation_center_um`、`angle_deg` 放置。原有 16 条命令和旧式导入格式兼容。
+生产测量客户端使用 `info.board_bounds_um` 与 `info.dies[].center_um` 匹配理论封装锚点和实际芯片位移。转换后的 `position_um` 是名义封装左下角在全局 TopCell 的坐标。DieShiftAnalyze 批量使用工程旋转中心和厂测位移，原有命令和导入格式仍可读取。
