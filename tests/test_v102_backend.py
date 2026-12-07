@@ -215,6 +215,43 @@ class RealDataBackendTests(unittest.TestCase):
             self.assertEqual(Path(load_folder(job_dir, backend=BACKEND_DIE_WARP)['project']).resolve(), dwarp.resolve())
             self.assertEqual(Path(load_folder(job_dir, backend=BACKEND_DIE_SHIFT)['project']).resolve(), dshift.resolve())
 
+    def test_v106_ipc_window_cap_and_backoff(self):
+        import inspect
+        import threading
+        from RealDataAnalyse import runner as runner_mod
+        from RealDataAnalyse.transport import Transport
+
+        src = inspect.getsource(runner_mod.Runner.batch)
+        self.assertIn('max_window = 16', src)
+        self.assertIn('min(max_window', src)
+
+        waits = []
+        class FakeStop:
+            def is_set(self): return False
+            def wait(self, delay):
+                waits.append(delay)
+                return len(waits) >= 3
+
+        t = Transport(Path(tempfile.gettempdir()) / 'v106_dummy_ep.json')
+        with patch.object(t, 'request', return_value={'result': {'status': 'running'}}):
+            with self.assertRaises(InterruptedError):
+                t.wait_task('tid-1', FakeStop(), timeout=0)
+        self.assertGreaterEqual(len(waits), 2)
+        self.assertAlmostEqual(waits[0], 0.05, places=4)
+        self.assertAlmostEqual(waits[1], 0.08, places=4)
+
+        # Verify MeasuredOutput.jobs lock exists and off-GUI dispatch handles ping/task.get
+        from die_shift_studio import measured_ui
+        ui_src = inspect.getsource(measured_ui.MeasuredOutput.enable)
+        self.assertIn("if cmd=='ping':", ui_src)
+        self.assertIn("if cmd=='task.get':", ui_src)
+        self.assertIn('self._jobs_lock', ui_src)
+
+        from die_shift_studio import measured_workers
+        worker_src = inspect.getsource(measured_workers._initialize)
+        self.assertIn('OPENBLAS_NUM_THREADS', worker_src)
+        self.assertIn('OMP_NUM_THREADS', worker_src)
+
 
 if __name__ == '__main__':
     unittest.main()

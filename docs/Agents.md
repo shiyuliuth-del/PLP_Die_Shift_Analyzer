@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## 2026-12-07 V106 实测输出多封装卡死问题排查与修复
+
+- 排查并修复实测输出运行数个封装后卡死的根因：客户端在途窗口封顶 `16`（避免超过 `local_ipc.Server` 32 槽上限的一半）、`wait_task` 起始轮询调整为 `50ms`、`MeasuredOutput` 在 IPC 线程加锁直接响应只读 `ping`/`task.get` 解除 Qt 主线程拥堵、并在 `measured_workers` 子进程固定 BLAS 单线程避免多核争抢。详情见 [V106 使用说明](V106_使用说明.md)。
+
 ## 2026-12-07 V105 DieWarpStudio 纯工程文件夹支持与高并发批量提交优化
 
 - `RealDataAnalyse` 在 `DieWarpStudio` 后端下支持仅含 `.dwarp.json`（或 `die_warp_studio.*`）的项目文件夹，不再要求 `.dshift.json`，兼容外部相对 `gds_path` 及双 JSON 共存自动按后端择优。
