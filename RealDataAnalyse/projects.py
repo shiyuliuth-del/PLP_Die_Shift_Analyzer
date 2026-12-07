@@ -41,7 +41,28 @@ def inside(folder, value):
     return path
 
 
-def load_folder(folder):
+def is_diewarp_project(path, data):
+    return (isinstance(data, dict) and 'gds_path' in data
+            and (Path(path).name.lower().endswith('.dwarp.json')
+                 or str(data.get('schema', '')).startswith('die_warp_studio')
+                 or ('material' in data and 'solver' in data)))
+
+
+def is_dieshift_project(path, data):
+    return isinstance(data, dict) and 'gds_path' in data and 'parameters' in data
+
+
+def resolve_project_source(root, project, data, *, allow_external=False):
+    raw = data['gds_path']
+    if allow_external or is_diewarp_project(project, data):
+        p = Path(raw).expanduser()
+        return p.resolve() if p.is_absolute() else (Path(project).resolve().parent / p).resolve()
+    return inside(root, raw)
+
+
+def load_folder(folder, backend='DieShiftAnalyze'):
+    from .transport import BACKEND_DIE_WARP, normalize_backend
+    backend = normalize_backend(backend)
     root = Path(folder).resolve()
     if not root.is_dir():
         raise ValueError('请选择已有项目文件夹')
@@ -53,23 +74,37 @@ def load_folder(folder):
     saved = json.loads(manifest.read_text(encoding='utf8')) if manifest.exists() else {}
     if not isinstance(saved, dict) or saved.get('schema', 1) != 1:
         raise ValueError('不支持的客户端项目配置')
+    project = None
     if saved.get('project'):
-        project = inside(root, saved['project'])
-    else:
-        candidates = []
+        saved_project = inside(root, saved['project'])
+        if saved_project.is_file():
+            project = saved_project
+        elif backend != BACKEND_DIE_WARP:
+            project = saved_project
+    if project is None:
+        warp_candidates = []
+        shift_candidates = []
         for path in sorted(root.glob('*.json')):
             try:
                 data = json.loads(path.read_text(encoding='utf8'))
-                if isinstance(data, dict) and 'gds_path' in data and ('parameters' in data or path.name.lower().endswith('.dwarp.json')):
-                    candidates.append(path)
             except (OSError, ValueError):
                 continue
-        if len(candidates) != 1:
-            raise ValueError('项目文件夹须包含唯一的 Die Shift Analyze 工程JSON，或在客户端项目配置中明确指定')
+            if is_diewarp_project(path, data):
+                warp_candidates.append(path)
+            elif is_dieshift_project(path, data):
+                shift_candidates.append(path)
+        if backend == BACKEND_DIE_WARP:
+            candidates = warp_candidates or shift_candidates
+            if len(candidates) != 1:
+                raise ValueError('项目文件夹须包含唯一的 DieWarpStudio (.dwarp.json) 或 Die Shift Analyze 工程JSON，或在客户端项目配置中明确指定')
+        else:
+            candidates = shift_candidates or warp_candidates
+            if len(candidates) != 1:
+                raise ValueError('项目文件夹须包含唯一的 Die Shift Analyze 工程JSON，或在客户端项目配置中明确指定')
         project = candidates[0]
     project = inside(root, project)
     data = json.loads(project.read_text(encoding='utf8'))
-    source = inside(root, data['gds_path'])
+    source = resolve_project_source(root, project, data, allow_external=(backend == BACKEND_DIE_WARP))
     if not source.is_file():
         raise ValueError(f'项目图纸不存在：{source.name}')
     workspace = provision_project(root)

@@ -1,5 +1,10 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V105 DieWarpStudio 纯工程文件夹支持与高并发批量提交优化
+
+- `RealDataAnalyse/projects.py` 新增 `is_diewarp_project` / `is_dieshift_project` / `resolve_project_source`，`load_folder(folder, backend=...)` 在 `DieWarpStudio` 后端下只需 `.dwarp.json`（或 `die_warp_studio.*` schema），优先匹配当前后端工程文件并兼容未复制进目录的 `gds_path`；`gui.py` 与 `plans.py` 同步接入。
+- `RealDataAnalyse/runner.py` 在 `DieWarpStudio` 高并发批处理下保持深在途窗口（不受非零 `timeout` 截断为单路）并按批/250ms 合并 SQLite `store_receipts` 刷盘，`transport.py:wait_task` 起始轮询间隔降至 15ms，减少协调线程 fsync 与空等开销。
+
 ## V104 RealDataAnalyse ↔ DieWarpStudio 全功能对齐与资源调度优化
 
 - `RealDataAnalyse/transport.py:wait_task` 改为自适应轮询（20ms→250ms），大幅降低单姿态 IPC 往返等待；`RealDataAnalyse/runner.py` 扩大在途提交窗口至 `min(lanes*4, queue_limit)` 并对支持 `output_policy='omit_failed_regions'` 的 DieWarpStudio 恢复严格的 `ERROR`/`ERROR2`/`FAIL` 核对。
