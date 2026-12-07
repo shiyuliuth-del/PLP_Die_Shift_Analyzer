@@ -211,19 +211,36 @@ def cached_connection(r,source,current,ports,obstacles,board,width,tol,space,req
 
 def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
     """Keep material regions disjoint and attach compensation to its real A area."""
+    def union_masks(geometries):
+        try:
+            result=shapely.union_all(geometries)
+            if result.is_valid:return result
+        except shapely.errors.GEOSException:
+            pass
+        # A rotated seam can make a region mask self-touch at large layout
+        # coordinates. The accepted copper is verified independently below.
+        polygons=[p for g in geometries for p in parts(g if g.is_valid else shapely.make_valid(g))]
+        try:
+            result=shapely.union_all(polygons)
+            if result.is_valid:return result
+        except shapely.errors.GEOSException:
+            pass
+        return shapely.union_all(polygons,grid_size=tol)
+
     def overlay(a,b,op):
         operation=getattr(shapely,op)
         try:values=parts(operation(a,b))
-        except shapely.errors.GEOSException:values=parts(operation(a,b,grid_size=tol))
-        return values[0] if len(values)==1 else shapely.union_all(values)
+        except shapely.errors.GEOSException:
+            values=parts(operation(union_masks([a]),union_masks([b]),grid_size=tol))
+        return values[0] if len(values)==1 else union_masks(values)
     delta=None
     if not statistics_only:
-        before=shapely.union_all([g for q in rows for g in q['regions'].values()])
+        before=union_masks([g for q in rows for g in q['regions'].values()])
         delta=overlay(before,geometry,'symmetric_difference')
         if delta.area<=tol*tol:reason='原铜已包含当前全部连接端，保留原图；未伪装成型变'
-    fixed=overlay(shapely.union_all([q['regions']['B'] for q in rows]),geometry,'intersection')
-    moving=overlay(overlay(shapely.union_all([q['regions']['C'] for q in rows]),geometry,'intersection'),fixed,'difference')
-    remaining=overlay(geometry,shapely.union_all([fixed,moving]),'difference');assigned=shapely.Polygon();regions=[]
+    fixed=overlay(union_masks([q['regions']['B'] for q in rows]),geometry,'intersection')
+    moving=overlay(overlay(union_masks([q['regions']['C'] for q in rows]),geometry,'intersection'),fixed,'difference')
+    remaining=overlay(geometry,union_masks([fixed,moving]),'difference');assigned=shapely.Polygon();regions=[]
     support=[q['regions']['A'] if not q['regions']['A'].is_empty else q.get('missing_region',shapely.Polygon()) for q in rows]
     for g in support:
         a=overlay(overlay(remaining,g.buffer(tol*4),'intersection'),assigned,'difference')
@@ -238,7 +255,7 @@ def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
             if moving.is_empty or (not fixed.is_empty and fixed.distance(far)<=moving.distance(far)):fixed=overlay(fixed,far,'union')
             else:moving=overlay(moving,far,'union')
         else:extras[index].append(g)
-    regions=[shapely.union_all([g,*items]) if items else g for g,items in zip(regions,extras)]
+    regions=[union_masks([g,*items]) if items else g for g,items in zip(regions,extras)]
     for q,a in zip(rows,regions):
         if not statistics_only:
             q.setdefault('uncropped_cuts',(q.get('moved_cut'),q.get('extra_cut')))
