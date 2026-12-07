@@ -10,10 +10,6 @@ from .oas_stream import polygon_record, polygon_rings, record_at
 from .resources import cancel_check
 
 
-class UnsafeFixedCopper(Exception):
-    """A proposed source split could not be represented on this OAS grid."""
-
-
 def source_records(layer, blob, dbu, stats, b_blob=None):
     layer_id, datatype = map(int, layer.split('/'))
     rings = list(polygon_rings([blob], dbu, stats=stats))
@@ -190,7 +186,7 @@ class FixedCopper:
             except shapely.GEOSException:
                 del self.common[ref]
 
-    def shared(self, excluded):
+    def shared(self, excluded, dx=0, dy=0):
         selected = {}
         records = bytearray()
         for ref, common in sorted((self.common or {}).items()):
@@ -201,7 +197,7 @@ class FixedCopper:
                 geometry = inscribed(common)
                 if geometry.is_empty:
                     continue
-                body = grid_bytes(ref[0], geometry)
+                body = grid_bytes(ref[0], geometry, dx, dy)
             except (ValueError, shapely.GEOSException):
                 continue
             if body:
@@ -209,7 +205,7 @@ class FixedCopper:
                 records.extend(body)
         return selected, bytes(records)
 
-    def private(self, name, shared, dx, dy):
+    def private(self, name, shared, dx, dy, rejected):
         if not self.has_rows:
             return
         rows = self.db.execute('select layer,source,grid,original from fixed_copper where package=?', (name,))
@@ -217,7 +213,7 @@ class FixedCopper:
             cancel_check()
             ref = (layer, source)
             common = shared.get(ref)
-            if common is None:
+            if common is None or ref in rejected:
                 yield zlib.decompress(original)
                 continue
             actual = shapely.from_wkb(zlib.decompress(blob))
@@ -232,5 +228,6 @@ class FixedCopper:
                 if not residual.union(common).equals(actual) or residual.intersection(common).area:
                     raise ValueError('Common copper split changed the original shape')
                 yield grid_bytes(layer, residual, dx, dy)
-            except (ValueError, shapely.GEOSException) as exc:
-                raise UnsafeFixedCopper(ref) from exc
+            except (ValueError, shapely.GEOSException):
+                rejected.add(ref)
+                yield zlib.decompress(original)

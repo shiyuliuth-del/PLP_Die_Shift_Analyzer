@@ -140,7 +140,17 @@ class MeasuredOutput(QtCore.QObject):
                 self.finished.emit(key,result,None)
             except Exception as exc:
                 import traceback
-                self.w.log_bus.emit(traceback.format_exc(),'ERROR')
+                trace=traceback.format_exc()
+                if kind.startswith('batch.'):
+                    # The measured runtime view is intentionally disabled.
+                    try:
+                        log_dir=area/'logs';log_dir.mkdir(parents=True,exist_ok=True)
+                        with (log_dir/'MeasuredOutput-errors.log').open('a',encoding='utf8') as log:
+                            log.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {command} {key}\n{trace}\n')
+                    except OSError:
+                        traceback.print_exc()
+                else:
+                    self.w.log_bus.emit(trace,'ERROR')
                 payload=getattr(exc,'frame',None)
                 if payload is not None:
                     from .measured_issues import write
@@ -452,7 +462,8 @@ class MeasuredOutput(QtCore.QObject):
                         create_cells=create_cells,compress_output=compress_output,
                         static_layers=self.session.static_output_layers() if compress_output else (),
                         load_nominal=self.session._nominal_wkbs if compress_output else None,
-                        die_cells=self.session.die_cell_bodies() if compress_output else None)
+                        die_cells=self.session.die_cell_bodies() if compress_output else None,
+                        package_center=self.session.case['board'].centroid.coords[0])
             self.batch=dict(id=uuid.uuid4().hex,client_id=client_id,store=store,lock=threading.Lock(),path=destination,baseline=baseline,budget_lock=threading.Lock(),budget_sample=0.,over_budget=False,
                             executor=ThreadPoolExecutor(max_workers=lanes*2 if use_processes else lanes,thread_name_prefix='dsa-batch'),processes=None,pending=set(),inflight=set(),completed=0,failed=0,failures=[],ending=False,lanes=lanes,memory_mb=memory,template_sha256=template_sha256,semaphore=threading.Semaphore(lanes),output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip)
             if use_processes:
@@ -462,7 +473,7 @@ class MeasuredOutput(QtCore.QObject):
                 except Exception:
                     self.close_batch()
                     raise
-            return dict(status='completed',result=dict(batch_id=self.batch['id'],threads=lanes,execution='processes' if use_processes else 'threads',max_memory_mb=memory,queue_limit=lanes*4,template_sha256=template_sha256,output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip,create_cells=create_cells,compress_output=compress_output,error_layer=dict(layer=error_layer[0],datatype=error_layer[1],name='ERROR'),error2_layer=self.batch['store'].serious_layer_receipt(),failure_layer=dict(layer=failure_layer[0],datatype=failure_layer[1],name='FAIL')))
+            return dict(status='completed',result=dict(batch_id=self.batch['id'],threads=lanes,execution='processes' if use_processes else 'threads',max_memory_mb=memory,queue_limit=lanes*4,template_sha256=template_sha256,output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip,create_cells=create_cells,compress_output=compress_output,translation_at_die_center=True,error_layer=dict(layer=error_layer[0],datatype=error_layer[1],name='ERROR'),error2_layer=self.batch['store'].serious_layer_receipt(),failure_layer=dict(layer=failure_layer[0],datatype=failure_layer[1],name='FAIL')))
         if command=='batch.submit':
             batch=self.batch
             if batch is None or batch['ending']:raise RuntimeError('批次未开始或已结束接收')
@@ -476,8 +487,8 @@ class MeasuredOutput(QtCore.QObject):
             skip_drc=args.get('skip_drc',False)
             if type(skip_drc) is not bool or (skip_drc and (not batch['allow_drc_skip'] or use_nominal)):
                 raise ValueError('跳过普通DRC须在batch.begin明确启用，且不能与原图直出同用')
-            from .measured_core import pose_parameters
-            pose_parameters(session.case,session.p,rows)
+            from .measured_core import batch_pose_rows
+            rows=batch_pose_rows(session,rows,args.get('translation_at_die_center',False))
             if (not isinstance(name,str) or not 1<=len(name)<=120 or name=='TopCell' or name.startswith('G_')
                 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in name) or name in batch['pending']):raise ValueError('Cell名称无效、保留或重复')
             position=np.asarray(position,dtype=float)
@@ -521,7 +532,8 @@ class MeasuredOutput(QtCore.QObject):
                             else:
                                 with serial_scope():
                                     _,snapshot,details=session.run(rows,preview=False,output_policy=batch['output_policy'],
-                                                                   skip_drc=skip_drc,compress_output=store.compress_output is True)
+                                                                   skip_drc=skip_drc,compress_output=store.compress_output is True,
+                                                                   use_project_pivots=True)
                                 layers,fixed_sources,die_placements,fixed_b_regions=snapshot.layers,snapshot.fixed_sources,snapshot.die_placements,snapshot.fixed_b_regions
                             self.check_batch_memory(batch,force=True)
                     except Exception as exc:

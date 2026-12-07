@@ -284,7 +284,6 @@ class Window(W.QMainWindow):
         tabs.addTab(self.task_tab, '任务运行')
         task_layout = W.QVBoxLayout(self.task_tab)
         self.ignore_measurement_failure = W.QCheckBox('忽略测量失败')
-        self.ignore_measurement_failure.setChecked(True)
         self.ignore_measurement_failure.setEnabled(False)
         self.ignore_measurement_failure.setToolTip('勾选时跳过有芯片测量失败的封装。不勾选时采用失败行填写的 X/Y 偏移与旋转角。')
         self.create_cells = W.QCheckBox('结果自动建Cell')
@@ -401,7 +400,10 @@ class Window(W.QMainWindow):
         nxt.clicked.connect(lambda: self.change_page(1))
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(500)
-        self.timer.timeout.connect(self.refresh)
+        self.timer.timeout.connect(self.refresh_visible_tasks)
+        tabs.currentChanged.connect(self.refresh_visible_tasks)
+        self.task_table_source = None
+        self.task_table_rows = ()
         self.timer.start()
 
     @staticmethod
@@ -765,7 +767,7 @@ class Window(W.QMainWindow):
                 field.setValue(value)
             self.skip_drc_enabled.setChecked(config['controls'].get('skip_drc_enabled') is True)
             self.ignore_measurement_failure.setChecked(config.get('resume_skip_failed',
-                                                                 config['controls'].get('skip_failed_measurements',True) is True))
+                                                                 config['controls'].get('skip_failed_measurements',False) is True))
             self.create_cells.setChecked(config.get('resume_create_cells',
                                                      config['controls'].get('create_cells') is True))
             self.compress_output.setChecked(config.get('resume_compress_output',
@@ -1146,25 +1148,40 @@ class Window(W.QMainWindow):
         self.page = max(0, self.page + step)
         self.refresh()
 
+    def refresh_visible_tasks(self):
+        if self.task_tab.isVisible():
+            self.refresh()
+
     def refresh(self):
         path = Path(self.database.text())
         if not path.is_file():
+            self.task_table_source = None
+            self.task_table_rows = ()
+            self.table.setRowCount(0)
+            self.page_label.clear()
             return
         # Read-only connection: viewing an arbitrary file cannot create schema.
         import sqlite3
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
-                meta = {k: json.loads(v) for k, v in db.execute('select key,value from meta')}
+                meta = {k: json.loads(v) for k, v in db.execute(
+                    "select key,value from meta where key in ('count','die_names','state','skipped_packages','import_warning_count')")}
                 count = meta.get('count', 0)
                 self.page = min(self.page, max(0, (count - 1) // 200))
                 rows = db.execute('select seq,package,cell,state,coalesce(result,task,\'\'),payload from packages where seq>? order by seq limit 200', (self.page * 200,)).fetchall()
-            self.table.setRowCount(len(rows))
-            self.table.setVerticalHeaderLabels([str(row[0]) for row in rows])
+            names = tuple(meta.get('die_names', ()))
+            source = path, self.page, names
+            previous = self.task_table_rows if source == self.task_table_source else ()
+            if self.table.rowCount() != len(rows):
+                self.table.setRowCount(len(rows))
+            if [row[0] for row in rows] != [row[0] for row in previous]:
+                self.table.setVerticalHeaderLabels([str(row[0]) for row in rows])
             role = getattr(QtCore.Qt,'ItemDataRole',QtCore.Qt).UserRole
             for i, row in enumerate(rows):
+                if i < len(previous) and previous[i] == row:
+                    continue
                 seq, package, cell, state, result, payload = row
                 poses = json.loads(payload).get('dies', [])
-                names = meta.get('die_names', [])
                 lines = [self.die_text(pose, names) for pose in poses]
                 preview = '; '.join(lines[:20]) + (f' … 共{len(lines)}颗DIE，双击展开' if len(lines)>20 else '')
                 state={'computed_with_issues':'已计算（含问题）','committed_with_issues':'已输出（含问题）','committed':'已输出'}.get(state,state)
@@ -1185,6 +1202,7 @@ class Window(W.QMainWindow):
                     item.setToolTip(('\n'.join(lines) if j==2 else str(value))[:16000])
                     if j==2:item.setData(role, '\n'.join(lines))
                     self.table.setItem(i,j,item)
+            self.task_table_source, self.task_table_rows = source, rows
             state = {'imported': '已导入', 'running': '运行中', 'paused': '已暂停', 'blocked': '需处理', 'completed': '已完成'}.get(meta.get('state'), meta.get('state', ''))
             skipped = meta.get('skipped_packages', 0)
             warnings = meta.get('import_warning_count', 0)

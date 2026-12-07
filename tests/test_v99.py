@@ -5,6 +5,7 @@ import math
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 
 import gdstk
 import klayout.db as k
@@ -14,7 +15,7 @@ from shapely import Polygon, Point, box
 from die_shift_studio.core import GDSData, Parameters, build_case, read_gds
 from die_shift_studio.drc import rule_region
 from die_shift_studio.fast_preview import GeometryCache
-from die_shift_studio.measured_core import Session
+from die_shift_studio.measured_core import Session, batch_pose_rows, pose_parameters
 from die_shift_studio.native_backend import compute_width_space
 from die_shift_studio.oas_stream import Store, verify_crc
 from die_shift_studio.project import normalize_project
@@ -41,7 +42,7 @@ def _two_die_session():
         '5/0': '固定RDL',
         '6/0': '固定过孔',
     }
-    board = box(-300, -200, 300, 200)
+    board = box(-300, -200, 350, 250)
     die1 = box(-200, -80, -40, 80)
     die2 = box(40, -80, 200, 80)
     mv1 = Point(-120, 0).buffer(8, quad_segs=16)
@@ -81,13 +82,14 @@ class V99Tests(unittest.TestCase):
     def test_per_die_rotated_cell_compression_both_cell_modes(self):
         session = _two_die_session()
         try:
+            session.p = replace(session.p, die_pivots=[['custom', 31.5, -17.25], ['custom', 68.5, 22.85]])
             poses = [
                 # Package 0: rotated both dies around default DSA center
                 [
                     dict(die=1, dx_um=4.5, dy_um=-3.2, angle_deg=0.45),
                     dict(die=2, dx_um=-2.8, dy_um=5.1, angle_deg=-0.62),
                 ],
-                # Package 1: custom per-package rotation center + rotation
+                # Package 1: uploaded centers must not override the frozen project.
                 [
                     dict(die=1, dx_um=-3.0, dy_um=2.0, angle_deg=-0.35, rotation_center_um=[-110.0, 10.0]),
                     dict(die=2, dx_um=3.5, dy_um=-4.0, angle_deg=0.50, rotation_center_um=[130.0, -5.0]),
@@ -95,6 +97,13 @@ class V99Tests(unittest.TestCase):
                 # Package 2: zero pose / nominal bypass
                 None,
             ]
+            states, parameters = pose_parameters(session.case, session.p, batch_pose_rows(session, poses[1], True))
+            session.model(parameters)
+            bound = session._full_bound(parameters)
+            centers = np.array([die.centroid.coords[0] for die in session.case['dies']])
+            moved = bound.transform_points(centers, np.arange(len(centers)), states)
+            np.testing.assert_allclose(moved - centers, [[-3,2],[3.5,-4]], atol=1e-10)
+            np.testing.assert_allclose(bound.centers - centers, [[31.5,-17.25],[68.5,22.85]], atol=1e-10)
             origin = session.case['board'].bounds[:2]
             with tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -110,6 +119,7 @@ class V99Tests(unittest.TestCase):
                             static_layers=session.static_output_layers() if compress else (),
                             load_nominal=session._nominal_wkbs if compress else None,
                             die_cells=session.die_cell_bodies() if compress else None,
+                            package_center=session.case['board'].centroid.coords[0],
                         )
                         try:
                             for idx, rows in enumerate(poses):
@@ -124,7 +134,8 @@ class V99Tests(unittest.TestCase):
                                         load_snapshot=lambda: session.nominal_snapshot(compress_output=compress),
                                     )
                                 else:
-                                    _, snap, _ = session.run(rows, preview=False, compress_output=compress)
+                                    batch_rows = batch_pose_rows(session, rows, idx==1)
+                                    _, snap, _ = session.run(batch_rows, preview=False, compress_output=compress)
                                     store.add(
                                         name,
                                         snap.layers,
@@ -149,7 +160,7 @@ class V99Tests(unittest.TestCase):
                     self.assertIn('G_COMMON', cell_names)
                     self.assertEqual(comp_receipt['unique_geometry_cells'], 3)
 
-                    # Verify G_DIE_1 and G_DIE_2 are centered around (0, 0) (DSA rotation center)
+                    # Local origins are chip centers even with offset project pivots.
                     for die_name in ('G_DIE_1', 'G_DIE_2'):
                         die_cell = next(c for c in lib.cells if c.name == die_name)
                         layers_in_die = {(p.layer, p.datatype) for p in die_cell.polygons}
@@ -161,6 +172,9 @@ class V99Tests(unittest.TestCase):
                         self.assertLess(abs(cy), 1e-2)
 
                     top = lib.top_level()[0]
+                    common = next(c for c in lib.cells if c.name == 'G_COMMON')
+                    board, = common.get_polygons(layer=127,datatype=0)
+                    np.testing.assert_allclose(np.mean(board.bounding_box(),axis=0), (0,0), atol=.001)
                     if create_cells:
                         pkg_cells = [c for c in lib.cells if c.name.startswith('PKG_')]
                         self.assertEqual(len(pkg_cells), 3)

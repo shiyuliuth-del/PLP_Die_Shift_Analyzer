@@ -31,7 +31,7 @@ class Options:
         return available if measured else profile.get('memory_budget_mb',available)
 
 
-def pose_parameters(case,parameters,rows):
+def pose_parameters(case,parameters,rows,*,use_project_pivots=False):
     n=len(case['dies'])
     if not isinstance(rows,list) or len(rows)!=n:raise ValueError(f'必须指定全部 {n} 颗DIE，每颗恰好一次')
     states=np.zeros((n,3));pivots=[];bounds=[];seen=set()
@@ -46,12 +46,29 @@ def pose_parameters(case,parameters,rows):
         if any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) for v in xyz):raise ValueError('DX/DY/角度必须为有限数值')
         if max(abs(xyz[0]),abs(xyz[1]))>1e9 or abs(xyz[2])>360:raise ValueError('偏移超出坐标范围或角度超过±360°')
         states[i]=xyz;states[i,2]=math.radians(xyz[2])
-        if 'rotation_center_um' in row:
+        if not use_project_pivots and 'rotation_center_um' in row:
             xy=np.asarray(row['rotation_center_um'],float)
             if xy.shape!=(2,) or not np.isfinite(xy).all() or max(abs(xy))>1e9:raise ValueError('旋转中心须为有限绝对XY坐标，单位μm')
             center=np.asarray(case['dies'][i].centroid.coords[0]);pivots[i]=['custom',*(xy-center)]
     p=replace(parameters,per_die_enabled=True,die_bounds=bounds,die_pivots=pivots);p.validate()
     return states,p
+
+
+def batch_pose_rows(session, rows, translation_at_die_center):
+    """Express a measured centroid displacement about the frozen project pivot."""
+    if type(translation_at_die_center) is not bool:
+        raise ValueError('translation_at_die_center须为布尔值')
+    states, p = pose_parameters(session.case, session.p, rows, use_project_pivots=True)
+    if translation_at_die_center:
+        from .pivots import rotation_centers
+        pivots = rotation_centers(session.case, p)
+        centers = np.array([die.centroid.coords[0] for die in session.case['dies']])
+        arm = centers - pivots
+        cos, sin = np.cos(states[:, 2]), np.sin(states[:, 2])
+        turn = np.column_stack((cos * arm[:, 0] - sin * arm[:, 1], sin * arm[:, 0] + cos * arm[:, 1]))
+        states[:, :2] += arm - turn
+    return [dict(die=i+1, dx_um=float(dx), dy_um=float(dy), angle_deg=math.degrees(angle))
+            for i,(dx,dy,angle) in enumerate(states)]
 
 
 class Session:
@@ -146,16 +163,15 @@ class Session:
         return {key for key in self.export_layers if self.roles.get(key, '不参与') in roles}
 
     def die_cell_specs(self):
-        """Per-die cell definitions (chip outline + moving vias) centered at DSA rotation center."""
+        """Chip outlines and moving vias relative to their nominal DIE centroids."""
         if self._die_cell_specs is not None:
             return self._die_cell_specs
         nominal_wkbs = self._nominal_wkbs()
         with self.lock:
             if self._die_cell_specs is not None:
                 return self._die_cell_specs
-            from .pivots import rotation_centers
             dbu = self.data.dbu_um
-            centers = rotation_centers(self.case, self.p)
+            centers = [die.centroid.coords[0] for die in self.case['dies']]
             bound = self._full_bound(self.p)
             die_roles = {'芯片边框', '运动过孔'}
             per_die = {d: {} for d in range(len(centers))}
@@ -180,8 +196,8 @@ class Session:
                 layer_map = per_die[d]
                 if not layer_map:
                     continue
-                # Anchor each die Cell at DieShiftAnalyze's configured rotation center (snapped to DBU)
-                # so OASIS placement rotation never introduces spurious lever-arm displacement.
+                # Keep the DIE centroid as the local origin. The placement
+                # accounts for any offset from the project's rotation pivot.
                 c_grid = np.rint(np.asarray(centers[d], float) / dbu) * dbu
                 cx, cy = float(c_grid[0]), float(c_grid[1])
                 shifted = {}
@@ -311,9 +327,16 @@ class Session:
                             if matched and not any(q.get('connection_failed') or q.get('ignored_following') for q in matched):
                                 b_parts=[q['regions']['B'] for q in matched if not q.get('ignored') and not q['regions']['B'].is_empty]
                                 if b_parts:
-                                    b_union=b_parts[0] if len(b_parts)==1 else shapely.union_all(b_parts)
-                                    if not b_union.is_empty and b_union.is_valid:
-                                        fixed_b_regions[key,out_idx]=b_union.wkb
+                                    try:
+                                        b_union=b_parts[0] if len(b_parts)==1 else shapely.union_all(b_parts)
+                                        if not b_union.is_empty and b_union.is_valid:
+                                            fixed_b_regions[key,out_idx]=b_union.wkb
+                                        else:
+                                            fixed_b_regions[key,out_idx]=b''
+                                    except shapely.GEOSException:
+                                        # B is only a compression candidate. Keep the
+                                        # already validated pose copper as it was emitted.
+                                        fixed_b_regions[key,out_idx]=b''
                                 else:
                                     fixed_b_regions[key,out_idx]=b''
                     out_blobs.append(clean.wkb)
@@ -352,9 +375,9 @@ class Session:
             with self.lock:r.plan_pool.update(clone_plan_pool(self.plan_pool))
             r._plans_for_all_poses(progress)
             with self.lock:self.plan_pool.update(clone_plan_pool(r.plan_pool))
-    def run(self,rows,progress=None,*,preview=True,diagnostic=False,output_policy='strict',skip_drc=False,compress_output=False):
+    def run(self,rows,progress=None,*,preview=True,diagnostic=False,output_policy='strict',skip_drc=False,compress_output=False,use_project_pivots=False):
         if output_policy not in ('strict','omit_failed_regions'):raise ValueError('未知实测输出策略')
-        states,p=pose_parameters(self.case,self.p,rows);model,r=self.model(p)
+        states,p=pose_parameters(self.case,self.p,rows,use_project_pivots=use_project_pivots);model,r=self.model(p)
         checks=replace(self.settings,drc_checks=('keepout',)) if skip_drc else self.settings
         zero_key=(output_policy,skip_drc,compress_output)
         self.ensure_plans(r,progress_slice(progress,0,.2))

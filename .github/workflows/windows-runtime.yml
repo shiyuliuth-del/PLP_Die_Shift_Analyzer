@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       measured_compression:
-        description: 'With drawing_release, exercise both OAS compression settings through packaged named-pipe IPC'
+        description: 'With drawing_release, verify OAS compression and compare a complete SH22 batch on source and packaged named pipes'
         type: boolean
         default: false
       drawing_client_retry:
@@ -416,7 +416,7 @@ jobs:
   drawing-release:
     if: inputs.drawing_release
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       PYTHONUTF8: '1'
       PYTHONPATH: '.;tests'
@@ -473,6 +473,12 @@ jobs:
             $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
             python tests/gui_v44_process.py
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tests/gui_sh22_measurements.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:SH22_BATCH_PACKAGES = '24'
+            python tests/gui_sh22_measurements.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item Env:\DIE_SHIFT_TEST_EXE, Env:\REALDATA_TEST_EXE
             python tests/gui_sh22_measurements.py
             exit $LASTEXITCODE
           }

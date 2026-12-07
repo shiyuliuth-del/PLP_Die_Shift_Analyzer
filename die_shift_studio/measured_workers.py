@@ -31,7 +31,7 @@ def _compute(rows, policy, skip_drc=False, compress_output=False):
         from .reconstruction_diagnostic import DiagnosticFailure
         try:
             _, snapshot, details = _session.run(rows,preview=False,output_policy=policy,skip_drc=skip_drc,
-                                                compress_output=compress_output)
+                                                compress_output=compress_output,use_project_pivots=True)
             cancel_check()
             return True, (snapshot.layers,snapshot.fixed_sources,snapshot.die_placements,snapshot.fixed_b_regions), details
         except DiagnosticFailure as exc:
