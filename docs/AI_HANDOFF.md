@@ -1,5 +1,10 @@
 - `PairFrame` 为单动区双端运动路线保留对侧真实端孔所属 DIE。端点覆盖与鼠标命中均使用当前铜；同处的锁定中段不抢端点命中。
 
+## V103 RealDataAnalyse ↔ DieWarpStudio 联动联调完善
+
+- `RealDataAnalyse/gui.py` 在切换后端及「选择程序目录」后无条件刷新 `self.endpoint` 至目标后端默认 IPC 入口，`select_folder()` 按 `backend_jobs_dir()` 自动定位当前后端的 `Jobs` 目录。
+- `RealDataAnalyse/instances.py` 在 `prepare()` 检测到空闲服务端（`project == ''`）时主动发送 `project.open` 并等待就绪，消除无限轮询；`connect()` 可复用空闲 `DieWarpStudio` 服务端；`RealDataAnalyse/runner.py` 兼容 `DieWarpStudio` Protocol 1 回执字段（`workers`、`source_path`、派生 `session_identity` 与可选 ERROR 层计数），实测 `Runner.run()` 端到端出图通过。
+
 ## V102 RealDataAnalyse 计算后端选择与手动目录配置
 
 - `RealDataAnalyse/transport.py` 新增 `BACKENDS = ('DieShiftAnalyze', 'DieWarpStudio')`、`resolve_app(backend, app_dir)` 与 `default_endpoint(backend)`，按规范自动查找同目录或兄弟目录程序，支持手动目录覆盖及隔离 `PYTHONPATH`；`instances.py`、`runner.py`、`plans.py`、`projects.py` 贯通后端参数与 `.dwarp.json` / `.dshift.json` 工程发现。

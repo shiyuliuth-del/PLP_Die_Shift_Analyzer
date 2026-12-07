@@ -21,6 +21,8 @@ def project_matches(info, project):
 def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
     until = time.monotonic() + timeout if timeout else float('inf')
     requested = False
+    opened = False
+    empty_since = None
     restarts = 0
     while time.monotonic() < until:
         if stop.is_set():
@@ -33,10 +35,12 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
                 if restarts >= 3:
                     raise RuntimeError('预演软件准备阶段连续退出，自动重启已耗尽；请查看项目日志')
                 restarts += 1
-                progress(f'预演软件已退出，重新启动同目录程序（{restarts}/3）')
+                progress(f'预演软件已退出，重新启动目标程序（{restarts}/3）')
                 transport.launch(project)
                 if on_launch: on_launch(transport)
                 requested = False
+                opened = False
+                empty_since = None
                 continue
             if stop.wait(.2):
                 raise InterruptedError('已停止连接工程')
@@ -49,6 +53,17 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
             transport.expected_instance = info.get('instance_id')
             return info
         progress(dict(text='连接对应工程 · 等待载入 / 实测准备', current=0, total=1))
+        if not info.get('project') and not info.get('ready') and not info.get('running') and not info.get('preparing_task'):
+            if empty_since is None:
+                empty_since = time.monotonic()
+            grace = .5 if info.get('backend') == 'DieWarpStudio' else 1.5
+            if not opened and time.monotonic() - empty_since >= grace:
+                reply = transport.request('project.open', {'path': str(Path(project).resolve())}, stop=stop)
+                opened = True
+                if reply.get('task_id'):
+                    wait_cap = max(30, min(timeout, 300)) if timeout else 300
+                    transport.wait_task(reply['task_id'], stop, timeout=wait_cap, progress=progress)
+                continue
         # V47 may enable IPC without automatically preparing geometry.
         if project_matches(info, project) and not requested and not info.get('running') and not info.get('preparing_task'):
             transport.request('session.prepare', stop=stop)
@@ -74,6 +89,7 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             raise ValueError('IPC入口过多，请明确选择目标实例入口')
         candidates.extend(others)
     matches = []
+    idle_matches = []
     for endpoint in dict.fromkeys(candidates):
         if stop.is_set():
             raise InterruptedError('已停止查找实例')
@@ -90,12 +106,15 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             continue
         if project_matches(info, project):
             matches.append((transport, info))
-        elif exact:
+        elif (not info.get('project') and not info.get('batch') and not info.get('running')
+              and info.get('backend') == 'DieWarpStudio' and endpoint in (preferred, base_default)):
+            idle_matches.append((transport, info))
+        elif exact and info.get('project'):
             raise ValueError('指定IPC入口属于其他工程，未发送指令')
     chosen = next((item for item in matches if item[0].endpoint == preferred), None)
     if chosen is None and len(matches) > 1:
         raise ValueError('多个实例打开了同一工程，请在IPC入口中明确选择一个')
-    chosen = chosen or (matches[0] if matches else None)
+    chosen = chosen or (matches[0] if matches else (idle_matches[0] if idle_matches else None))
     if chosen:
         transport, info = chosen
         transport.timeout = 15

@@ -138,3 +138,7 @@ KLayout 原生 DRC 合并同几何线宽/线距并扩大编码与 Region 缓存�
 ## V102 RealDataAnalyse 计算后端选择（DieShiftAnalyze / DieWarpStudio）
 
 RealDataAnalyse 遵循 Protocol 1 对接规范，在「连接与工程」新增「计算后端」下拉菜单（默认 `DieShiftAnalyze`，可选 `DieWarpStudio`）及「选择程序目录」按钮（路径与所选后端持久化至配置）；自动查找同目录或兄弟目录 `DieWarpStudio/DieWarpStudio.exe` / `main.py`，按所选后端隔离默认与专用 IPC 入口，并以统一命令行启动。见 [V102 使用说明](docs/V102_使用说明.md)。
+
+## V103 RealDataAnalyse ↔ DieWarpStudio 联调完善
+
+切换后端或手动选择程序目录时自动刷新 IPC 入口路径；选择项目文件夹自动打开当前所选后端的 `Jobs` 目录；修复连接空闲 `DieWarpStudio` 时无限轮询 `info`（自动下发 `project.open`），并在 `Runner` 中完整兼容 `DieWarpStudio` Protocol 1 批处理回执，已完成双端实测出图联调。见 [V103 使用说明](docs/V103_使用说明.md)。

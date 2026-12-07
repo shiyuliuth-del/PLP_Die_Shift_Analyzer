@@ -1,5 +1,10 @@
 # 轮次协作记录
 
+## 2026-12-07 V103 RealDataAnalyse ↔ DieWarpStudio 联调完善
+
+- 切换计算后端或手动选择程序目录后自动刷新 IPC 入口路径；选择项目文件夹自动定位当前后端（如 `DieWarpStudio/Jobs`）的项目目录。
+- 修复连接空闲 `DieWarpStudio` 时的无限 `info` 轮询并在 `Runner` 中完整适配 `DieWarpStudio` Protocol 1 批处理回执，已完成 `RealDataAnalyse` ↔ `DieWarpStudio V7` 端到端联调与 OAS 输出验证。详情见 [V103 使用说明](V103_使用说明.md)。
+
 ## 2026-12-04 V102 RealDataAnalyse 后端选择下拉菜单与手动选目录
 
 - 按 `REALDATA_INTEGRATION.md` Protocol 1 规范，在 `RealDataAnalyse` 新增「计算后端」下拉菜单（`DieShiftAnalyze` 默认 / `DieWarpStudio`）与「选择程序目录」按钮（持久化至 `QSettings`），支持同目录/兄弟目录自动发现、按后端隔离默认与项目专用 IPC 入口，以及计划任务与批量运行全链路贯通。详情见 [V102 使用说明](V102_使用说明.md)。
