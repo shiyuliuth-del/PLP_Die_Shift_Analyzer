@@ -201,7 +201,7 @@ class Runner:
             raise RemoteError(response)
         task = response['task_id']
         result = self.transport.wait_task(task, stop, self.timeout)
-        self.validate_pose(result, payload['cell'], use_nominal, skip_drc, allow_diewarp=getattr(self, '_is_diewarp', False))
+        self.validate_pose(result, payload['cell'], use_nominal, skip_drc, allow_diewarp=getattr(self, '_legacy_diewarp', False))
         return task, result
 
     @staticmethod
@@ -280,7 +280,8 @@ class Runner:
         self.actual_lanes = lanes
         # Keep a small server-side queue filled while completed receipts are
         # delivered and persisted. The server still owns the compute limit.
-        window = lanes if self.timeout else max(lanes,min(lanes*2,int(begin.get('queue_limit',lanes))))
+        queue_limit = int(begin.get('queue_limit', lanes))
+        window = lanes if self.timeout else max(lanes, min(lanes * 4, queue_limit))
         if self.template and begin.get('template_sha256') != self.template_sha256:
             raise ValueError('配套预演软件未确认模板图纸')
         ledger.set('batch', batch)
@@ -292,15 +293,16 @@ class Runner:
             raise ValueError('预演软件不支持原图直出，请使用配套新版本')
         if self.skip_drc_limits and begin.get('allow_drc_skip') is not True:
             raise ValueError('预演软件不支持忽略DRC，请使用配套新版本')
-        is_diewarp = getattr(self, '_is_diewarp', False)
-        if not is_diewarp and begin.get('output_policy') != 'omit_failed_regions':
+        legacy_diewarp = getattr(self, '_is_diewarp', False) and begin.get('output_policy') != 'omit_failed_regions'
+        self._legacy_diewarp = legacy_diewarp
+        if not legacy_diewarp and begin.get('output_policy') != 'omit_failed_regions':
             raise ValueError('预演软件不支持局部问题输出与ERROR层，请使用配套新版本')
         counts = dict(issue_packages=0, error_rectangles=0, error2_rectangles=0, failed_packages=0, nominal_packages=0)
         # A second client could open another project after prepare() but before
         # batch.begin. Once the batch owns the service, project switching is
         # locked: verify that frozen identity again before submitting any copper.
         locked = t.request('info', stop=self.stop)['result']
-        if ((not is_diewarp and locked.get('batch') != batch) or locked.get('batch_owner') != run
+        if ((not legacy_diewarp and locked.get('batch') != batch) or locked.get('batch_owner') != run
                 or self._session_identity(locked) != ledger.get('session_identity')
                 or Path(locked.get('project') or '').resolve() != Path(self.project)):
             raise ValueError('批次开始时工程身份或归属已变化，未提交任何封装；请确认正确工程后重试')
@@ -380,9 +382,9 @@ class Runner:
         receipt = t.wait_task(reply['task_id'], self.stop, self.timeout)
         if receipt.get('cells') != ledger.get('count') or Path(receipt['path']).resolve() != stage:
             raise ValueError('OAS完成回执与请求数量或路径不符')
-        if not is_diewarp and (not isinstance(receipt.get('error_layer'),dict) or receipt['error_layer'].get('name') != 'ERROR'):
+        if not legacy_diewarp and (not isinstance(receipt.get('error_layer'),dict) or receipt['error_layer'].get('name') != 'ERROR'):
             raise ValueError('OAS完成回执没有ERROR命名层')
-        if not is_diewarp and (receipt.get('error_packages',0) != ledger.get('issue_packages',0) or receipt.get('error_rectangles',0) != ledger.get('error_rectangles',0)):
+        if not legacy_diewarp and (receipt.get('error_packages',0) != ledger.get('issue_packages',0) or receipt.get('error_rectangles',0) != ledger.get('error_rectangles',0)):
             raise ValueError('OAS的ERROR标记数量与逐封装回执不一致')
         if begin.get('error2_layer') and (receipt.get('error2_layer') != begin['error2_layer']
                 or receipt.get('error2_rectangles', 0) != counts['error2_rectangles']):
