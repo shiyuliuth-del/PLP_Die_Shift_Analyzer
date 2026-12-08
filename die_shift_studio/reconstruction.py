@@ -39,19 +39,22 @@ def _posed_failure_geometry(ps,source,tolerance):
     moving terminal side must still follow its DIE and the fixed side stays put
     instead of freezing the whole source polygon at the nominal position.
     """
-    from .reconstruction_route import EMPTY
+    from .reconstruction_route import EMPTY, union_region_masks
+    repaired={}
+    def rigid_region(geometry):
+        if geometry is None:return EMPTY
+        identity=id(geometry)
+        if identity not in repaired:
+            valid=geometry.is_valid and geometry.geom_type in ('Polygon','MultiPolygon')
+            repaired[identity]=(geometry,geometry if valid or geometry.is_empty else union_region_masks([geometry],tolerance))
+        return repaired[identity][1]
     for q in ps:
         regions=q.get('regions') or {}
-        fixed=regions.get('B');moved=regions.get('C')
-        fixed=EMPTY if fixed is None else fixed
-        moved=EMPTY if moved is None else moved
-        q.update(regions=dict(A=EMPTY,B=fixed,C=moved),bridge=EMPTY,moved=moved,fixed=fixed,
+        fixed=rigid_region(regions.get('B'));moved=rigid_region(regions.get('C'))
+        q.update(regions=dict(A=EMPTY,B=fixed,C=moved),bridge=EMPTY,moved=moved,fixed=fixed,immovable=fixed,
                  bridge_area_um2=0.,moved_area_um2=moved.area,fixed_area_um2=fixed.area)
-    geoms=[q['regions'][k] for q in ps for k in 'BC' if not q['regions'][k].is_empty]
-    geometry=shapely.union_all(geoms) if geoms else source
-    if not geometry.is_valid:geometry=shapely.make_valid(geometry)
-    polys=[g for g in shapely.get_parts(geometry) if g.geom_type=='Polygon']
-    return shapely.union_all(polys) if polys else source
+    geoms={id(g):g for q in ps for g in (q['fixed'],q['moved']) if not g.is_empty}
+    return union_region_masks(tuple(geoms.values()),tolerance) if geoms else source
 
 
 def _compose_feature(source,ps,tolerance,moving):
@@ -152,7 +155,7 @@ def compose_feature(source,ps,tolerance,moving):
         result=_compose_feature(source,ps,tolerance,moving)
         if not result[0].is_empty or source.is_empty:return result
         reason='型变后没有有效铜；保留原铜并标记失败'
-    except shapely.errors.GEOSException as exc:reason='型变布尔运算未通过；保留原铜：'+str(exc)
+    except shapely.errors.GEOSException as exc:reason='型变布尔运算未通过；保留两端铜：'+str(exc)
     for q in ps:q.update(valid=False,connection_failed=True,warning=reason)
     return _posed_failure_geometry(ps,source,tolerance),shapely.Polygon()
 

@@ -40,6 +40,22 @@ def parts(g):
     return [p for child in getattr(g,'geoms',()) for p in parts(child)]
 
 
+def union_region_masks(geometries, tolerance):
+    """Unite derived copper partitions, repairing self-touching input faces."""
+    try:
+        result=shapely.union_all(geometries)
+        if result.is_valid and (result.is_empty or result.geom_type in ('Polygon','MultiPolygon')):return result
+    except shapely.errors.GEOSException:
+        pass
+    polygons=[p for g in geometries for p in parts(g if g.is_valid else shapely.make_valid(g))]
+    try:
+        result=shapely.union_all(polygons)
+        if result.is_valid:return result
+    except shapely.errors.GEOSException:
+        pass
+    return shapely.union_all(polygons,grid_size=tolerance)
+
+
 @lru_cache(maxsize=192)
 def medial_graph(wkb,width):
     poly=shapely.from_wkb(wkb)

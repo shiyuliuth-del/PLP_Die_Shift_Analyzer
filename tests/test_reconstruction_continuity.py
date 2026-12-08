@@ -7,12 +7,14 @@ from die_shift_studio.reconstruction_route import RoutePlan
 
 
 class ContinuityTests(unittest.TestCase):
- def test_landing_margin_not_via_corner_guard_controls_point_entry(self):
+ def test_moving_point_entry_requires_center_capture_and_fixed_side_stays_linear(self):
   route=LineString([(0,0),(200,0)]);source=route.buffer(8).union(Point(0,0).buffer(30)).union(Point(200,0).buffer(30))
   plan=RoutePlan('2/0',0,0,(),source,route,Point(0,0).buffer(30),(Point(200,0).buffer(30),),.001,3.)
   plan.terminal_vias=((Point(0,0).buffer(10),),(Point(200,0).buffer(10),));plan.pad_modes=(True,True);plan.pad_trigger=5.
   self.assertTrue(plan.pad_hit((25,0),0),'valid required enclosure lies outside via+corner guard')
   part,_=plan.edit_pose(50,150,0,25,[0,0],np.zeros(3),'c2',cursor=(25,0))
+  self.assertEqual(part['near'].geom_type,'LineString')
+  part,_=plan.edit_pose(50,150,0,4,[0,0],np.zeros(3),'c2',cursor=(4,0))
   self.assertEqual(part['a'],0.)
   part,_=plan.edit_pose(50,150,1,175,[0,0],np.zeros(3),'c2',cursor=(175,0))
   self.assertLess(part['b'],plan.via_limits()[1])

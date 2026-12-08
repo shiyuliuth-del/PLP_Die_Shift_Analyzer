@@ -71,6 +71,13 @@ class PoseCheck:
         self.ignored=set(solver.settings.drc_waived_refs);self.retained=set(solver.settings.drc_retained_refs)
 
     def evaluate(self,index,state):
+        try:return self._evaluate(index,state)
+        except shapely.errors.GEOSException as exc:
+            offsets='；'.join(f'DIE {i+1} ΔX={x:.12g} μm ΔY={y:.12g} μm θ={math.degrees(angle):.12g}°'
+                             for i,(x,y,angle) in enumerate(state))
+            raise shapely.errors.GEOSException(f'连续良率抽样姿态 {index+1}（{offsets}）无法核验。{exc}') from exc
+
+    def _evaluate(self,index,state):
         from .drc_waivers import event_id,figure_decision,figure_refs,waivable
         from .reconstruction_events import associate,zone_key
         solver=self.solver

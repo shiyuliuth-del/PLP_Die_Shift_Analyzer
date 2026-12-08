@@ -1258,6 +1258,7 @@ class MainWindow(W.QMainWindow):
         self._width_grid_summary=None;self._problem_tag=None;self._coupled_key=None;self._coupled_data=None
         if self.filter_job:self.filter_job.cancelled.set()
         self.extremes=None;self.active_preview=None;self.owner_cache=None;self.page_items=[];self._extreme_paint={};self.preview_page=0;self.state_result=None
+        self._extreme_table_page=None
         self.preview_ticket+=1;self.preview_pending=None;self._prepared_motion=None;self.engine=None;self.current_frame=None;self.shown_states=None
         self.extreme_table.blockSignals(True);self.extreme_table.clearContents();self.extreme_table.setRowCount(1);self.extreme_table.setCurrentCell(0,0);self.extreme_table.blockSignals(False)
         self.state_table.setRowCount(0);self.issue_table.setRowCount(0);self._issue_table_stamp=None;self.page_summary.setText('尚未评估');self.page_prev.setEnabled(False);self.page_next.setEnabled(False);self.page_edit.setText('1')
@@ -3089,26 +3090,41 @@ class MainWindow(W.QMainWindow):
             if not waiting:catalogue=FilteredCatalog(source,self._problem_index)
         size=self.view_settings.table_page_limit-1
         pages=max(1,(catalogue.total+size-1)//size);page=max(0,min(page,pages-1))
-        self.preview_page=page;self.page_items=catalogue.page(page,size);self.active_preview=active;self._extreme_paint={};self._paint_pass=None
+        self.preview_page=page;self.page_items=catalogue.page(page,size);self.active_preview=active
         self.page_edit.setText(str(page+1));self.page_prev.setEnabled(page>0);self.page_next.setEnabled(page+1<pages)
         self.page_summary.setText(f'第 {page+1:,}/{pages:,} 页 · 共 {source.total+1:,} 行'+(' · 正在核验，暂列全部' if waiting else ''))
         self.page_summary.setToolTip('总行数按所选组合范围计，含零位；过滤只改变可见行。')
-        self.extreme_table.blockSignals(True);self.extreme_table.clearContents();self.extreme_table.setRowCount(len(self.page_items)+1)
-        for col in range(self.extreme_table.columnCount()):self.extreme_table.setItem(0,col,W.QTableWidgetItem(''))
-        for i,(index,e) in enumerate(self.page_items,1):
-            states=e['states'];values=[]
-            for j in range(3):
-                x=np.rad2deg(states[:,j]) if j==2 else states[:,j]
-                values.append(fmt(x[0],5) if np.allclose(x,x[0]) else f'{fmt(min(x),5)} ～ {fmt(max(x),5)}')
-            values.append(e['detail'])
-            detail='\n'.join(f'DIE {j+1}: DX={state[0]:.6g} μm, DY={state[1]:.6g} μm, θ={math.degrees(state[2]):.6g}°' for j,state in enumerate(states))
-            for j,value in enumerate(values):
-                item=W.QTableWidgetItem(value);item.setToolTip(detail);self.extreme_table.setItem(i,j,item)
-        self.extreme_table.setVerticalHeaderLabels(['0',*[str(page*size+i) for i in range(1,len(self.page_items)+1)]])
-        row=next((j for j,(index,_) in enumerate(self.page_items,1) if index==active),0)
-        self.extreme_table.setCurrentCell(row if row or active is None else -1,0);self.extreme_table.blockSignals(False)
-        self.scale_table_columns('extreme_table')
-        self.extreme_table.horizontalHeader().setStretchLastSection(True)
+        table=self.extreme_table
+        previous=getattr(self,'_extreme_table_page',None)
+        page_key=(page,size,tuple(index for index,_ in self.page_items))
+        rebuild=previous is None or previous[0] is not source or previous[1]!=page_key
+        blocked=table.blockSignals(True)
+        updates=table.updatesEnabled()
+        try:
+            if rebuild:
+                table.setUpdatesEnabled(False)
+                self._extreme_table_page=None
+                self._extreme_paint={};self._paint_pass=None
+                table.clearContents();table.setRowCount(len(self.page_items)+1)
+                for col in range(table.columnCount()):table.setItem(0,col,W.QTableWidgetItem(''))
+                for i,(_,episode) in enumerate(self.page_items,1):
+                    states=episode['states'];values=[]
+                    for j in range(3):
+                        x=np.rad2deg(states[:,j]) if j==2 else states[:,j]
+                        values.append(fmt(x[0],5) if np.allclose(x,x[0]) else f'{fmt(min(x),5)} ～ {fmt(max(x),5)}')
+                    values.append(episode['detail'])
+                    detail='\n'.join(f'DIE {j+1}: DX={state[0]:.6g} μm, DY={state[1]:.6g} μm, θ={math.degrees(state[2]):.6g}°' for j,state in enumerate(states))
+                    for j,value in enumerate(values):
+                        item=W.QTableWidgetItem(value);item.setToolTip(detail);table.setItem(i,j,item)
+                table.setVerticalHeaderLabels(['0',*[str(page*size+i) for i in range(1,len(self.page_items)+1)]])
+                self.scale_table_columns('extreme_table')
+                table.horizontalHeader().setStretchLastSection(True)
+                self._extreme_table_page=(source,page_key)
+            row=next((j for j,(index,_) in enumerate(self.page_items,1) if index==active),0)
+            table.setCurrentCell(row if row or active is None else -1,0)
+        finally:
+            if rebuild:table.setUpdatesEnabled(updates)
+            table.blockSignals(blocked)
         self.refresh_extreme_colors()
         if redraw:self.select_preview(0,0)
     def refresh_extreme_colors(self,frame=None):

@@ -79,10 +79,14 @@ try:
  assert w.width_yield.bank['method']=='risk' and w.width_yield.bank['total']==w.result['discrete_states']
  w.problem_filter.setCurrentIndex(0);wait()
  assert w.extreme_table.rowCount()==w.result['discrete_states']
+ first=w.extreme_table.item(1,0)
+ w.show_extreme_page(0,redraw=False,keep_pose=True)
+ assert w.extreme_table.item(1,0) is first
  revision=w.revision
  w.setting_fields['table_page_limit'].setValue(3);wait()
  assert w.extreme_table.rowCount()==3 and w.page_next.isEnabled() and w.revision==revision
  w.page_next.click();wait();assert w.extreme_table.verticalHeaderItem(1).text()=='3'
+ assert w.extreme_table.item(1,0) is not first
  assert not errors,errors
  print('GUI_EVALUATION_SCOPE_PASS focus pair coverage 9 / all 9, reconstruction/DRC/width/cache/saved mode')
 finally:close_window(app,w);tmp.cleanup()
