@@ -340,7 +340,19 @@ class Runner:
         abort = threading.Event()
         error = None
         pending = {}
-        cursor = ledger.db.execute("select seq,payload from packages where state='pending' order by seq")
+        pending_query = "select seq,payload from packages where state='pending'"
+        if self.production and self.bypass_limits:
+            # Fill the compute lanes before queuing nominal copies. With sparse
+            # outliers, input order otherwise leaves most lanes idle while it
+            # walks a long run of nominal packages between reconstructions.
+            cursor = ledger.db.execute(pending_query + """
+                order by case when json_extract(payload,'$.measured_max[0]') < ?
+                               and json_extract(payload,'$.measured_max[1]') < ?
+                               and json_extract(payload,'$.measured_max[2]') < ?
+                              then 1 else 0 end, seq
+                """, self.bypass_limits)
+        else:
+            cursor = ledger.db.execute(pending_query + ' order by seq')
         completed = 0
         # Only O(workers) Futures; never enqueue the entire lot in Python.
         # An interrupted SELECT can retain a Windows file handle through the
