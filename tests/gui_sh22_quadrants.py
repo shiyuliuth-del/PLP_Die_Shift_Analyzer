@@ -65,6 +65,13 @@ def check(root):
                 subset.append(db.execute("select package from packages where package like ? order by seq limit 1",
                                          (f'{q}:%',)).fetchone()[0])
             placeholders = ','.join('?' for _ in subset)
+            bulk = database.with_name('bulk.sqlite') if os.environ.get('SH22_QUADRANTS_BULK') else None
+            if bulk:
+                with closing(sqlite3.connect(bulk)) as baseline:
+                    db.backup(baseline)
+                    with baseline:
+                        baseline.execute('delete from packages where seq>300')
+                        baseline.execute("update meta set value='300' where key='count'")
             db.execute(f'delete from packages where package not in ({placeholders})', subset)
             db.execute("update meta set value=? where key='count'", (str(len(subset)),))
             packed = {
@@ -126,6 +133,19 @@ def check(root):
         assert all(sha256(path) == digest for path,digest in sources.items())
         print(f'SH22_QUADRANT_OAS_PASS {backend} · {len(packed)} packages · {len(saved)} reused · '
               f'{time.monotonic()-start:.2f}s · {outcome}', flush=True)
+        if bulk:
+            response = client('--run', dict(args, database=str(bulk), workers=4, create_cells=False,
+                                           bypass_limits=[1000,1000,360],
+                                           result_options=dict(angle=.1, edge=True, area=1., compact=True, level=9)))
+            assert response['state']=='completed' and verify_crc(output)
+            with closing(sqlite3.connect(bulk)) as db:
+                segments = json.loads(db.execute("select value from meta where key='sealed_segments'").fetchone()[0])
+                assert len(segments)>=2 and sum(s['receipt']['cells'] for s in segments)==300
+                assert db.execute("select count(*) from packages where state='committed'").fetchone()==(300,)
+            layout = gdstk.read_oas(output)
+            assert not any(cell.name.startswith('Package_') for cell in layout.cells)
+            assert len(layout.top_level()[0].get_polygons(layer=127,datatype=0))==300
+            print('SH22_QUADRANT_BULK_PASS', backend, len(segments), 'segments, 300 placements, flat OAS', flush=True)
     finally:
         shutdown(endpoint, backend)
 
