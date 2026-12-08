@@ -83,11 +83,13 @@ def expand(r,entries):
     crossed_routes={}
 
     def parts_for(entry,plan,is_free,polygon):
+        from .reconstruction_route import parts as _parts
         seam=entry.get('ownership_seam')
         spans=route_box_spans(plan,polygon)
+        has_holes=any(g.interiors for g in _parts(plan.source))
         for span in spans or (None,):
             part=usable_partition(plan,polygon,span) if is_free else aligned_partition(plan,polygon,span)
-            if is_free and (entry.get('graph_branch') or (seam is not None and not seam.is_empty)):
+            if is_free and (entry.get('graph_branch') or (seam is not None and not seam.is_empty) or has_holes):
                 if part is None or part.get('box_invalid') or part.get('box_complex'):
                     fitted=aligned_partition(plan,polygon,span)
                     if fitted is not None:
@@ -129,9 +131,10 @@ def expand(r,entries):
             if peer is entry:
                 for part in parts:yield is_free,polygon,part,sequence
 
-    def _clone_child(plan,identity,a,b):
+    def _clone_child(plan,identity,a,b,*,manual=False):
         child=copy.copy(plan);child.cache={};child.pose_memo=OrderedDict();child.memo_bytes=0
         child.identity=identity;child.nominal_first=float(a);child.nominal_second=float(b)
+        if manual:child.cut_mode='manual'
         return apply_via_crossing(child,via_policies)
 
     def _finish_serial(rows,entry):
@@ -150,7 +153,7 @@ def expand(r,entries):
                 policy=(getattr(previous,'via_crossing_overrides',(None,None))[0],
                         getattr(last,'via_crossing_overrides',(None,None))[1])
                 joined_plan=previous.with_via_crossing(policy)
-                joined=joined_plan.partition(a,b,angles)
+                joined=joined_plan.partition(a,b,angles,tight=True if lead['serial_part'].get('loop_cut') or e['serial_part'].get('loop_cut') else None)
                 if joined is not None:
                     joined=dict(joined,manual_angles=(lead['serial_part'].get('manual_angles',(False,False))[0],
                                                      outer.get('manual_angles',(False,False))[1]))
@@ -162,6 +165,17 @@ def expand(r,entries):
                     continue
             merged.append(e)
         usable=merged
+        if any(e['serial_part'].get('loop_cut') for e in usable):
+            out=invalid
+            plan=entry['plan']
+            for e in usable:
+                part=e.pop('serial_part',None)
+                if part is not None:e['merged_part']=part
+                e.setdefault('moving_nominal',plan.land)
+                e.setdefault('fixed_nominal',shapely.union_all(plan.anchors))
+                e['graph_branch']=True
+                out.append(e)
+            return out
         if len(usable)<=1:
             out=invalid
             for e in usable:
@@ -204,7 +218,7 @@ def expand(r,entries):
         extras=attached.get(id(entry),());seed=seeded.get(id(entry))
         if seed and plan is not None:
             x,y,identity=seed;child=copy.copy(plan);child.cache={};child.pose_memo=OrderedDict();child.memo_bytes=0
-            child.identity=plan.identity+'~'+identity
+            child.identity=plan.identity+'~'+identity;child.cut_mode='manual'
             child=apply_via_crossing(child,via_policies)
             a,b=plan.nominal_first,plan.nominal_second;pt=shapely.Point(x,y);position=float(plan.route.project(pt))
             changed=None
@@ -212,7 +226,7 @@ def expand(r,entries):
                 half=max(child.guard*2,30.)
                 for scale in (1,2,4,8):
                     lo=max(0.,position-half*scale);hi=min(plan.length,position+half*scale)
-                    part=child.partition(lo,hi)
+                    part=child.partition(lo,hi,tight=True)
                     if part is not None and part['A'].covers(pt):
                         changed=part;break
             if changed is None:
@@ -229,7 +243,7 @@ def expand(r,entries):
         split_extras=[ex for ex in extras if ex not in local_extras]
         # Step 1: Collect existing zones on this plan (unless ref was ignored before boxes).
         rows=[]
-        had_only_boxes=(ref in ignored_set and ref in r.box_refs and ref not in box_excluded) or (ref in seeded_refs and not seed and not local_extras and not split_extras)
+        had_only_boxes=(ref in ignored_set and ref in r.box_refs and ref not in box_excluded) or (ref in seeded_refs and not seed and not split_extras)
         if not had_only_boxes:
             if not split_extras:
                 if key(plan) not in deleted_set:
@@ -279,7 +293,7 @@ def expand(r,entries):
                 row.get('serial_part') is not None and not row.get('serial_explicit')
                 and row['serial_part']['a']<=lb+r.tol and la<=row['serial_part']['b']+r.tol)]
             cid=plan.identity.split('~')[0]+'~'+identity
-            child=_clone_child(plan,cid,la,lb)
+            child=_clone_child(plan,cid,la,lb,manual=True)
             if key(child) in deleted_set:continue
             part,_=r._interval_without_boxes(dict(entry,plan=child))
             if part is None:continue
@@ -302,7 +316,7 @@ def expand(r,entries):
                              and row['serial_part']['a']<=bb+r.tol and ba<=row['serial_part']['b']+r.tol]
             tag=sha256(repr((plan.identity,round(ba,4),round(bb,4),int(is_free),box_idx)).encode()).hexdigest()[:10]
             cid=plan.identity.split('~')[0]+'~box'+tag
-            child=_clone_child(plan,cid,ba,bb)
+            child=_clone_child(plan,cid,ba,bb,manual=bool(bpart.get('loop_cut')))
             if key(child) in deleted_set:
                 for i in overlapping:
                     rows[i]['box_groups']=tuple(sorted({sequence,*rows[i].get('box_groups',())}))
@@ -319,6 +333,7 @@ def expand(r,entries):
                 lead=rows[overlapping[0]]
                 new_a=min(ba,*(rows[i]['serial_part']['a'] for i in overlapping))
                 new_b=max(bb,*(rows[i]['serial_part']['b'] for i in overlapping))
+                use_tight=True if bpart.get('loop_cut') or any(rows[i]['serial_part'].get('loop_cut') for i in overlapping) else None
                 if any(rows[i].get('serial_edited') for i in overlapping):
                     # A dragged boundary owns its cut even where the old box
                     # extends by a sliver on one side of a tilted blade.
@@ -328,7 +343,7 @@ def expand(r,entries):
                     if ba<near['a']-r.tol:near=bpart
                     if bb>far['b']+r.tol:far=bpart
                     angles=(near.get('angles',(0.,0.))[0],far.get('angles',(0.,0.))[1])
-                    expanded=lead['plan'].partition(new_a,new_b,angles)
+                    expanded=lead['plan'].partition(new_a,new_b,angles,tight=use_tight)
                     if expanded is not None:
                         expanded=dict(expanded,manual_angles=(near.get('manual_angles',(False,False))[0],
                                                               far.get('manual_angles',(False,False))[1]))
@@ -338,9 +353,9 @@ def expand(r,entries):
                     if expanded is None:
                         angles=(bpart['angles'][0] if ba<=rows[overlapping[0]]['serial_part']['a'] else lead['serial_part'].get('angles',(0.,0.))[0],
                                 bpart['angles'][1] if bb>=rows[overlapping[-1]]['serial_part']['b'] else lead['serial_part'].get('angles',(0.,0.))[1])
-                        expanded=lead['plan'].partition(new_a,new_b,angles) or lead['plan'].partition(new_a,new_b)
+                        expanded=lead['plan'].partition(new_a,new_b,angles,tight=use_tight) or lead['plan'].partition(new_a,new_b,tight=use_tight)
                 else:
-                    expanded=lead['plan'].partition(new_a,new_b)
+                    expanded=lead['plan'].partition(new_a,new_b,tight=use_tight)
                     if expanded is not None:
                         expanded=apply_angles(r.settings,lead['plan'],expanded) or expanded
                 if expanded is not None:

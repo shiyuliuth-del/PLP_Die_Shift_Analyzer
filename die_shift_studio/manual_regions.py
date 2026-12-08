@@ -277,16 +277,18 @@ def aligned_partition(plan,polygon,span=None):
         span=float(marks.min()),float(marks.max())
     lo,hi=span
     if hi-lo<plan.tolerance*2:lo-=plan.tolerance*8;hi+=plan.tolerance*8
+    from .reconstruction_route import parts
+    has_holes=any(g.interiors for g in parts(plan.source))
     for expansion in (0.,plan.guard,plan.guard*4):
         a=plan.snap(max(0.,lo-expansion),0,plan.length,allow_pad=True)
         b=plan.snap(min(plan.length,hi+expansion),1,a,allow_pad=False)
         if b>a:
-            result=plan.partition(a,b)
+            result=plan.partition(a,b) or (plan.partition(a,b,tight=True) if has_holes else None)
             if result is not None:return result
     # A route can end exactly on a shared ownership seam. Recede a
     # few grid cells so the fixed face remains a real section of copper.
     if hi>=plan.fixed_start-plan.tolerance*8:
         a=plan.snap(max(0.,lo),0,plan.length,allow_pad=True)
         b=min(hi,plan.fixed_start-plan.tolerance*16)
-        if b>a:return plan.partition(a,b)
+        if b>a:return plan.partition(a,b) or (plan.partition(a,b,tight=True) if has_holes else None)
     return None

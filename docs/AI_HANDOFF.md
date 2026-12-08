@@ -1,3 +1,8 @@
+## V114 分支环路动区编辑与缩小偏移良率一致性
+
+- `reconstruction_route.split_blades` 与 `RoutePlan._loop_partition` 对含内部孔洞的多边形提供多割线同步分割，`branch_regions.transition_domains` 同步切分环路支路并保留单侧已切动区，使环路分支支持对齐框/自由框框选与依次右键「增加动区」。
+- `reconstruction.Reconstructor` 的 `classify()` 跳过一切已有手动编辑的图形（不触发自动忽略或 `safe_vias` 丢孔），`ignored_motion.complex_mode()` 要求完整输入盒邻网线距余量 `margin >= -tol` 方可自动忽略，确保缩小偏移范围时不出现反常良率下跌。
+
 ## V111 双端运动铜形
 
 V113 实测输出支持边界精简、边缘优化与紧凑编码。四象限案例位于 `Jobs/SH22_四象限验证`，机台文件放入项目的 `RealDataAnalyse/Excel`。

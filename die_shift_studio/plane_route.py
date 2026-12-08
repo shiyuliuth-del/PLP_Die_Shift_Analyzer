@@ -95,7 +95,7 @@ def live_part(r,plan,part,center,pose):
         angles.append(float(np.clip(delta*(.5 if mode=='balanced' else 1.),-max_tilt,max_tilt)))
     for i,locked in enumerate(part.get('manual_angles',(False,False))):
         if locked:angles[i]=part['angles'][i]
-    tilted=plan.partition(part['a'],part['b'],angles)
+    tilted=plan.partition(part['a'],part['b'],angles,tight=True if part.get('loop_cut') else None)
     if tilted is None:return part
     # Reject tilted blades that touch, cross, or sweep into a much wider neck.
     if tilted['near'].geom_type=='LineString' and tilted['far'].geom_type=='LineString':
