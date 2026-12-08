@@ -12,6 +12,7 @@ from die_shift_studio.contact import ContactModel
 from die_shift_studio.core import Parameters, build_case, read_gds
 from die_shift_studio.fast_preview import GeometryCache
 from die_shift_studio.gds_merge import restore_project_geometry
+from die_shift_studio.moving_pair import MultiPairFrame, PairFrame, repose
 from die_shift_studio.project import normalize_project
 from die_shift_studio.reconstruction import Reconstructor, compose_feature
 from die_shift_studio.reconstruction_sampling import PoseCheck
@@ -21,6 +22,29 @@ from die_shift_studio.topology_routing import _adopt
 
 
 class YieldRepairTests(TestCase):
+    def test_shared_moving_region_keeps_both_faces_after_rigid_motion(self):
+        x, y = -240993.537, 245024.603
+        folded = shapely.Polygon([(x, y), (x+4, y+4), (x, y+4), (x+4, y)])
+        center = np.array([x, y])
+        state = np.array([2.5, -7., .031])
+        pair = PairFrame(center, state, np.zeros(3))
+        empty = shapely.Polygon()
+        for pose in (pair, MultiPairFrame(center, state, {0:pair}, 'max', False, empty)):
+            with self.subTest(pose=type(pose).__name__):
+                rows = [dict(die=0, regions=dict(A=empty, B=empty, C=folded)) for _ in range(2)]
+                result = repose(rows, folded, pose, .001)
+                self.assertTrue(result.is_valid)
+                self.assertEqual(result.geom_type, 'MultiPolygon')
+                self.assertEqual(len(result.geoms), 2)
+                self.assertAlmostEqual(result.area, 8.)
+                delta = result.centroid
+                xy = np.array([2., 2.])
+                rotation = np.array([[np.cos(state[2]), -np.sin(state[2])],
+                                     [np.sin(state[2]), np.cos(state[2])]])
+                np.testing.assert_allclose([delta.x, delta.y], center+state[:2]+rotation@xy, rtol=0, atol=1e-8)
+                self.assertIs(rows[0]['moved'], result)
+                self.assertIs(rows[1]['regions']['C'], result)
+
     def test_failed_assembly_retains_valid_posed_ends_after_mask_error(self):
         """A failed boolean operation must not crash its own failure handler."""
         x,y=-240991.14459534493,245024.59263638395
@@ -86,7 +110,9 @@ class YieldRepairTests(TestCase):
         self.assertTrue(events)
         self.assertEqual(len(accepted), 1)
         frame = frames[0]
-        copper = next(row['geometry'] for row in frame['replacements'][ref[0]] if ref[1] in row['indices'])
+        replacement = next(row for row in frame['replacements'][ref[0]] if ref[1] in row['indices'])
+        self.assertNotIn('moved', replacement)
+        copper = replacement['geometry']
         self.assertEqual(copper.wkb, accepted[0])
         self.assertTrue(copper.is_valid)
         masks = [g for q in frame['pieces'] if (q['layer'], q['index']) == ref for g in q['regions'].values()]

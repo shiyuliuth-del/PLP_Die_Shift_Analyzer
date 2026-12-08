@@ -263,7 +263,7 @@ class GeometrySelection:
                     policy=ENDPOINT_LABELS.get(between['mode'],between['mode'])+('（强制）' if between.get('custom') else '（默认）')
                     w.statusBar().showMessage(f"已选中{kind_label} {ref[0]} #{ref[1]+1} · 当前：{policy}（右键可切换，再次点击切换整块图形）")
                 else:
-                    policy='由端点约束' if between.get('locked') else mode_label(between['mode'])+'（右键可切换，再次点击切换整块图形）'
+                    policy=between.get('constraint_label','由端点约束') if between.get('locked') else mode_label(between['mode'])+'（右键可切换，再次点击切换整块图形）'
                     w.statusBar().showMessage(f"已选中动区间图形 {ref[0]} #{ref[1]+1} · 当前随动逻辑：{policy}")
             elif self.selected:w.statusBar().showMessage(f'选中 {len(self.selected)} 个图形；'+', '.join(f'{k} #{i+1}' for k,i in self.selected[:6]))
             else:w.statusBar().showMessage('已取消图形选择')

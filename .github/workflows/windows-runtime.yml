@@ -436,7 +436,7 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Verify SH22 yield geometry recovery
         if: inputs.sh22_yield_regression
-        run: python -m unittest -v test_sh22_yield_repair
+        run: python -m unittest -v test_sh22_yield_repair test_v111_selection
       - name: Check network rules, native import, optional KLayout and snapping
         if: '!inputs.drawing_client_retry && !inputs.drawing_candidate_only'
         run: >-

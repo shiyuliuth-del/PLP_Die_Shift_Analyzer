@@ -970,13 +970,15 @@ class Reconstructor:
              statistics_only,None if targets is None else tuple(sorted(targets)))
         hit=self.cache.get(key) if diagnostics else None
         if hit is not None:return hit
-        catalogue=self._plans_for_all_poses(progress);pieces=[];features={}
+        catalogue=self._plans_for_all_poses(progress);pieces=[]
         if self._entry_catalogue is not catalogue:
             by_ref={}
             for entry in catalogue:
                 by_ref.setdefault((entry['layer'],entry['index']),[]).append(entry)
-            self._entries_by_ref=by_ref;self._entry_catalogue=catalogue
+            self._entries_by_ref=by_ref
+            self._pair_cores={}
             self._nominal_intervals={}
+            self._entry_catalogue=catalogue
         selected=None if targets is None else set(map(tuple,targets))
         entries=catalogue if selected is None else [q for ref in sorted(selected) for q in self._entries_by_ref.get(ref,())]
         nominal_intervals=self._nominal_intervals
@@ -986,7 +988,7 @@ class Reconstructor:
         entries=[q for q in entries if (selected is None or (q['layer'],q['index']) in selected) and (q['layer'],q['index']) not in retained_refs]
         from .moving_pair import MultiPairFrame,frames as paired_frames,repose
         from .reconstruction_zones import serial_boundary_states
-        references=paired_frames(entries,self.model.bound.centers,states,settings=self.settings,interval_fn=lambda e:self.interval(e))
+        references=paired_frames(entries,self.model.bound.centers,states,settings=self.settings,interval_fn=self.interval,core_cache=self._pair_cores)
         local_states={};orders={}
         from .between_motion import STATIONARY,equivalent_pose,motion_order,parse_die_mode,serial_poses,solve_serial_weights
         owner_frames={}
@@ -1127,7 +1129,6 @@ class Reconstructor:
                 part=dict(A=EMPTY,B=source,C=EMPTY);regions={k:part[k] for k in 'ABC'}
                 near=far=moved_cut=None;a=b=0.;valid=False
             shift=float(np.linalg.norm(self.model.moved(shapely.Point(entry['mine'][0]['center']),owner,states).coords[0]-entry['mine'][0]['center']))
-            feature=features.setdefault((layer,index),dict(source=source,pieces=[],net=entry['net']))
             piece=dict(ownership_seam=entry.get('ownership_seam',EMPTY),strict_box=part.get('strict_box'),box_invalid=part.get('box_invalid',False),graph_branch=entry.get('graph_branch',False) or part.get('box_complex',False),moving_nominal=entry.get('moving_nominal') if not part.get('box_complex') else plan.land,fixed_nominal=entry.get('fixed_nominal') if not part.get('box_complex') else shapely.union_all(plan.anchors),ignored=entry.get('ignored',False),ignored_following=entry.get('following',False),follow_owners=entry.get('follow_owners',(owner,)),die=owner,layer=layer,index=index,net=entry['net'],via_refs=entry['refs'],vias=[v[1] for v in entry['refs']],
                        boxed=entry.get('boxed',False),box_groups=entry.get('box_groups',()),
                        fallback_regions=fallback if part.get('near') is not None else None,connection_failed=bool(error) or not valid,
@@ -1161,7 +1162,7 @@ class Reconstructor:
                     else:
                         posed_blk=transform(blk,self.model.bound.centers[owner],left)
                     piece['serial_between_block']=dict(ref=(layer,index),id=(layer,index,*anchor_b),nominal=blk,geometry=posed_blk,mode=mode_b,custom=custom_b,weight=entry['serial_left'])
-            pieces.append(piece);feature['pieces'].append(piece)
+            pieces.append(piece)
         from .branch_regions import consolidate,fixed_between_owners
         pieces=consolidate(self,pieces,states,local_states,owner_frames)
         features={}
@@ -1195,7 +1196,7 @@ class Reconstructor:
             middle_moves=False
             paired_owners={v['owner'] for v in self.vias_by_target.get((layer,index),()) if v['owner']>=0} if ref_pose is not None else set()
             if ref_pose is not None:
-                geometry=repose(ps,geometry,ref_pose)
+                geometry=repose(ps,geometry,ref_pose,self.tol)
                 if isinstance(ref_pose,MultiPairFrame):
                     active=paired_owners & self.active_dies
                     die_mid=parse_die_mode(ref_pose.mode)
@@ -1319,7 +1320,11 @@ class Reconstructor:
                             default_mode='follow',mode=ref_pose.base_mode,custom=ref_pose.base_custom,
                             nominal=block,geometry=posed,owner=base_owner,locked=len(blocks)!=1,
                             moves=ref_pose.base_mode=='follow' and base_owner in self.active_dies))
-            out.setdefault(layer,[]).append(dict(indices=(index,),geometry=geometry,net=feature['net'],movable=occupied,moved=shapely.union_all([q['moved'] for q in ps])))
+            replacement=dict(indices=(index,),geometry=geometry,net=feature['net'])
+            if not statistics_only:
+                from .reconstruction_route import union_region_masks
+                replacement.update(movable=occupied,moved=union_region_masks([q['moved'] for q in ps],self.tol))
+            out.setdefault(layer,[]).append(replacement)
         for layer,rows in retained.items():out.setdefault(layer,[]).extend(rows)
         pieces.extend(retained_pieces)
         # Measure against final neighbouring copper, not source poses.
