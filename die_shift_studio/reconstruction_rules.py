@@ -158,7 +158,7 @@ class FixedRules:
 
     def quality(self,plan,candidate,pose):
         """Actual rule score of one candidate, without recursively optimizing it."""
-        from .native_backend import any_violation
+        from .native_backend import compute_width_space
         key,rest,vias,plane_keys,plane_geos,tree=self.context(plan)
         width,space=self.dimensions(key)
         states=np.zeros((len(self.model.bound.centers),3));states[plan.owner]=pose
@@ -167,8 +167,12 @@ class FixedRules:
         kinds=set();amount=0.
         active=candidate['A'].buffer(self.dbu*2)
         ab=active.bounds
-        for op,value in (('width',width),('space',space)):
-            if self.adjust and enabled(self.cfg,op) and any_violation(op,copper.wkb,self.dbu,value) and rule_region(copper,value,self.dbu,op).intersects(active):kinds.add(op)
+        rules=[(op,value) for op,value in (('width',width),('space',space)) if self.adjust and enabled(self.cfg,op)]
+        if len(rules)==2 and width>0. and space>0.:
+            witnesses=compute_width_space(copper.wkb,self.dbu,width,space)
+        else:witnesses=(rule_region(copper,value,self.dbu,op) for op,value in rules)
+        for (op,_),witness in zip(rules,witnesses):
+            if not witness.is_empty and witness.intersects(active):kinds.add(op)
         for ref,owner,required in (vias if enabled(self.cfg,'enclosure') else ()):
             moved_req=self.model.moved(required,owner,states)
             rb=moved_req.bounds

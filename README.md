@@ -1,4 +1,6 @@
-# Die Shift Analyze V109
+# Die Shift Analyze V110
+
+V110 修复 SH22 良率计算的几何回退异常，并减少异网裁剪、线宽线距候选检查和极端情况表重复刷新。[V110 使用说明](docs/V110_使用说明.md)
 
 V109 改进实测 OAS 的固定 RDL 复用，并支持两个后端在安全停止、完全退出后按封装续算。Die Shift Analyze 与 RealDataAnalyse 同包发布。[V109 使用说明](docs/V109_使用说明.md)
 

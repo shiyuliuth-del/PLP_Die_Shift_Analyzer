@@ -13,7 +13,7 @@ from die_shift_studio.core import Parameters, build_case, read_gds
 from die_shift_studio.fast_preview import GeometryCache
 from die_shift_studio.gds_merge import restore_project_geometry
 from die_shift_studio.project import normalize_project
-from die_shift_studio.reconstruction import Reconstructor
+from die_shift_studio.reconstruction import Reconstructor, compose_feature
 from die_shift_studio.reconstruction_sampling import PoseCheck
 from die_shift_studio.resources import serial_scope
 from die_shift_studio.settings import ViewSettings
@@ -21,6 +21,28 @@ from die_shift_studio.topology_routing import _adopt
 
 
 class YieldRepairTests(TestCase):
+    def test_failed_assembly_retains_valid_posed_ends_after_mask_error(self):
+        """A failed boolean operation must not crash its own failure handler."""
+        x,y=-240991.14459534493,245024.59263638395
+        fixed=shapely.Polygon([(x,y),(x+4,y+4),(x,y+4),(x+4,y)])
+        expected_fixed=shapely.union_all([shapely.Polygon([(x,y),(x+2,y+2),(x+4,y)]),
+                                         shapely.Polygon([(x,y+4),(x+2,y+2),(x+4,y+4)])])
+        moving=shapely.box(x+21,y+4,x+25,y+8)
+        source=shapely.box(x,y,x+25,y+4)
+        rows=[dict(regions=dict(A=shapely.box(x+4,y,x+21,y+4),B=fixed,C=moving)) for _ in range(2)]
+
+        with patch('die_shift_studio.reconstruction._compose_feature',
+                   side_effect=shapely.errors.GEOSException('initial overlay failed')):
+            copper,_=compose_feature(source,rows,.001,True)
+
+        self.assertTrue(copper.is_valid and copper.equals(expected_fixed.union(moving)))
+        for row in rows:
+            self.assertTrue(row['connection_failed'])
+            self.assertFalse(row['valid'])
+            self.assertTrue(row['regions']['A'].is_empty)
+            self.assertTrue(row['regions']['B'].equals(expected_fixed))
+            self.assertTrue(row['regions']['C'].equals(moving))
+
     def test_sh22_regression_pose_contributes_to_yield_without_changing_copper(self):
         job = Path(__file__).resolve().parents[1] / 'Jobs' / 'SH22' / 'SH22.dshift.json'
         project = normalize_project(json.loads(job.read_text(encoding='utf-8')))
@@ -39,10 +61,12 @@ class YieldRepairTests(TestCase):
                              [-4.426520040084347, 8.128857283906054, -0.01600192760911412]])
             ref = ('2/0', 21)
             accepted = []
+            failed_assembly_input = []
 
             def record_adoption(rows, copper, tolerance, reason, **kwargs):
                 if (rows[0]['layer'], rows[0]['index']) == ref:
                     accepted.append(copper.wkb)
+                    failed_assembly_input.extend(dict(q,regions=dict(q['regions'])) for q in rows)
                 _adopt(rows, copper, tolerance, reason, **kwargs)
 
             frames = []
@@ -68,6 +92,17 @@ class YieldRepairTests(TestCase):
         masks = [g for q in frame['pieces'] if (q['layer'], q['index']) == ref for g in q['regions'].values()]
         self.assertTrue(masks and all(g.is_valid for g in masks))
         self.assertLess(shapely.union_all(masks).symmetric_difference(copper).area, solver.tol * copper.length)
+
+        # Feed real posed SH22 partitions into the geometry-failure path. Some
+        # GEOS versions can round these tiny seam rings into self-intersections.
+        source = model.nodes[model.ids[ref]]['poly']
+        with patch('die_shift_studio.reconstruction._compose_feature',
+                   side_effect=shapely.errors.GEOSException('initial overlay failed')):
+            ends,_=compose_feature(source,failed_assembly_input,solver.tol,True)
+        self.assertTrue(ends.is_valid and not ends.is_empty)
+        self.assertTrue(all(q['connection_failed'] and q['regions']['A'].is_empty for q in failed_assembly_input))
+        actual_ends=shapely.union_all([q['regions'][k] for q in failed_assembly_input for k in 'BC'])
+        self.assertLess(ends.symmetric_difference(actual_ends).area, solver.tol * ends.length)
 
     def test_preview_adopts_valid_copper_from_self_intersecting_mask(self):
         # The intended fixed mask is the union of the two triangular lobes.

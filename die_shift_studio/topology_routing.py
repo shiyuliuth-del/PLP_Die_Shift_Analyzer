@@ -8,7 +8,7 @@ import math
 import numpy as np
 import shapely
 from .resources import cancel_check
-from .reconstruction_route import parts
+from .reconstruction_route import parts, union_region_masks
 from .routing_quality import Landing,pad_loss
 
 
@@ -50,26 +50,29 @@ def separate_pair(a,b,source_a,source_b,ports_a,ports_b,tol,space=0.,protected=(
     rect=shapely.get_coordinates(shapely.minimum_rotated_rectangle(overlap))
     if len(rect)>2:directions.extend(np.diff(rect,axis=0)[:2])
     gap=max(tol*8,space);size=a.length+b.length+1;patch=overlap.buffer(gap+tol*8,quad_segs=4);best=None
+    expected_a,expected_b=signature(source_a),signature(source_b)
+    area_a,area_b=a.area,b.area
+    span=np.sqrt(max(overlap.area,tol*tol))
+    def valid_side(copper,expected,ports,foreign_ports):
+        return (not copper.is_empty and copper.is_valid and signature(copper)==expected
+                and covers_ports(copper,ports,tol) and not any(copper.intersects(p) for p in foreign_ports))
     for normal in directions:
         length=np.linalg.norm(normal)
         if length<=tol:continue
         for sign in (-1.,1.):
             n=normal/length*sign;u=np.array([-n[1],n[0]])
             for shift in (0.,-.2,.2):
-                c=center+shift*np.sqrt(max(overlap.area,tol*tol))*n
+                cancel_check()
+                c=center+shift*span*n
                 edge0=c-n*gap/2;edge1=c+n*gap/2
                 ha=shapely.Polygon([edge0-u*size,edge0+u*size,edge0+u*size-n*size,edge0-u*size-n*size])
-                hb=shapely.Polygon([edge1-u*size,edge1+u*size,edge1+u*size+n*size,edge1-u*size+n*size])
                 ga=geometry('subtract',a,tol,other=shapely.difference(patch,ha,grid_size=tol))
+                if not valid_side(ga,expected_a,ports_a,ports_b):continue
+                hb=shapely.Polygon([edge1-u*size,edge1+u*size,edge1+u*size+n*size,edge1-u*size+n*size])
                 gb=geometry('subtract',b,tol,other=shapely.difference(patch,hb,grid_size=tol))
-                if (not ga.is_empty and not gb.is_empty and ga.is_valid and gb.is_valid
-                    and signature(ga)==signature(source_a) and signature(gb)==signature(source_b)
-                    and covers_ports(ga,ports_a,tol) and covers_ports(gb,ports_b,tol)
-                    and not any(ga.intersects(p) for p in ports_b)
-                    and not any(gb.intersects(p) for p in ports_a)
-                    and not ga.intersects(gb)):
+                if valid_side(gb,expected_b,ports_b,ports_a) and not ga.intersects(gb):
                     loss_a,loss_b=pad_loss(ga,protected[0],tol),pad_loss(gb,protected[1],tol)
-                    score=(loss_a+loss_b,max(loss_a,loss_b),max((a.area-ga.area)/max(a.area,tol*tol),(b.area-gb.area)/max(b.area,tol*tol)))
+                    score=(loss_a+loss_b,max(loss_a,loss_b),max((area_a-ga.area)/max(area_a,tol*tol),(area_b-gb.area)/max(area_b,tol*tol)))
                     if best is None or score<best[0]:best=(score,ga,gb)
     return None if best is None else best[1:]
 
@@ -97,6 +100,7 @@ def weld_interfaces(geometry,expected,tol):
 def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,*,require_full=False,reroute=True):
     """Clip foreign copper, then join separated material through real free space."""
     expected=signature(source);gap=max(tol*4,space)
+    allowed_board=board.buffer(tol) if board is not None else None
     forbidden=obstacles.buffer(gap,quad_segs=4) if not obstacles.is_empty else obstacles
     if require_full:
         if any(p.intersection(forbidden).area>p.length*tol for p in ports):return None
@@ -105,7 +109,7 @@ def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,
     def covers(geometry):
         return pad_loss(geometry,ports,tol)==0. if require_full else covers_ports(geometry,ports,tol)
     if (current.is_valid and signature(current)==expected and covers(current)
-        and not current.intersects(obstacles) and (board is None or board.buffer(tol).covers(current))):return current
+        and not current.intersects(obstacles) and (allowed_board is None or allowed_board.covers(current))):return current
     full=shapely.union_all([current,*ports],grid_size=tol)
     if not forbidden.is_empty:full=full.difference(forbidden,grid_size=tol)
     if board is not None:full=full.intersection(board,grid_size=tol)
@@ -128,7 +132,7 @@ def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,
         if fills and all(not h.intersects(forbidden) for h in fills):full=shapely.union_all([full,*fills],grid_size=tol)
     def acceptable(g):
         return (not g.is_empty and g.is_valid and signature(g)==expected and covers(g)
-                and not g.intersects(obstacles) and (board is None or board.buffer(tol).covers(g)))
+                and not g.intersects(obstacles) and (allowed_board is None or allowed_board.covers(g)))
     if acceptable(full):return full
     welded=weld_interfaces(full,expected,tol)
     if welded is not None and acceptable(welded):return welded
@@ -212,20 +216,7 @@ def cached_connection(r,source,current,ports,obstacles,board,width,tol,space,req
 def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
     """Keep material regions disjoint and attach compensation to its real A area."""
     def union_masks(geometries):
-        try:
-            result=shapely.union_all(geometries)
-            if result.is_valid:return result
-        except shapely.errors.GEOSException:
-            pass
-        # A rotated seam can make a region mask self-touch at large layout
-        # coordinates. The accepted copper is verified independently below.
-        polygons=[p for g in geometries for p in parts(g if g.is_valid else shapely.make_valid(g))]
-        try:
-            result=shapely.union_all(polygons)
-            if result.is_valid:return result
-        except shapely.errors.GEOSException:
-            pass
-        return shapely.union_all(polygons,grid_size=tol)
+        return union_region_masks(geometries,tol)
 
     def overlay(a,b,op):
         operation=getattr(shapely,op)
@@ -328,9 +319,9 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             if is_mutable:
                 enclosures[ref].append(private(r.model.moved(landing.enclosure,owner,states)))
                 protected[ref].append(private(r.model.moved(landing.protected,owner,states)))
-    manual_masks={ref:shapely.union_all([q['regions']['A'] for q in rows]) for ref,rows in by_ref.items() if any(q.get('strict_box') is not None for q in rows)}
+    manual_masks={ref:union_region_masks([q['regions']['A'] for q in rows],r.tol) for ref,rows in by_ref.items() if any(q.get('strict_box') is not None for q in rows)}
     manual_before={ref:objects[ref] for ref in manual_masks}
-    stationary={ref:shapely.union_all([q['stationary_regions'] for q in rows if 'stationary_regions' in q])
+    stationary={ref:union_region_masks([q['stationary_regions'] for q in rows if 'stationary_regions' in q],r.tol)
                 for ref,rows in by_ref.items() if any('stationary_regions' in q for q in rows)}
     def preserves_box(ref,g):
         return ref not in manual_masks or g.symmetric_difference(manual_before[ref]).difference(manual_masks[ref].buffer(r.tol*2)).area<=r.tol*r.tol
@@ -476,7 +467,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             else:
                 if not acceptable(ref,current) or enters_keepout(current):continue
             pieces_ref=by_ref[ref]
-            active=pieces_ref[0]['regions']['A'] if len(pieces_ref)==1 else shapely.union_all([q['regions']['A'] for q in pieces_ref])
+            active=union_region_masks([q['regions']['A'] for q in pieces_ref],r.tol)
             if active.is_empty or not any(np.any(q.get('relative_pose',states[q['die']])) for q in pieces_ref):continue
             defects=transition_defects(current,active,width,angle,r.tol)
             if all(g.is_empty for g in defects):continue
