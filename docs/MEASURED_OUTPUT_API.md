@@ -110,6 +110,7 @@ result = wait(endpoint, end["task_id"])
 ```
 
 - batch.begin 返回 batch_id、实际线程、内存预算、队列容量。并发接收不等于无限启动计算；活动任务受硬件、用户上限及每任务内存估计共同限制，内层不再套线程池。
+- DieShiftAnalyze 的 `batch.begin.write_partial_oas` 为可选布尔值，默认启用中间预览 OAS。RealDataAnalyse 在可安全封存的批次中传入 `false`，减少重复写入。安全停止只停止派发，等待在途封装结束后调用 `batch.end` 封存这一段，终态回执仍按实际收到的封装计数。
 - batch.submit 和 batch.end 必须带 begin 返回的 batch_id，防止取消后旧请求混入下一批次。batch.submit 还必须有唯一 cell、封装 position_um=[x,y]、全部 dies。Cell 名为1～120个ASCII字母/数字/下划线/短横线；TopCell 与 G_ 前缀保留。坐标以**名义封装边框外接矩形的左下角**为放置基准：从info.board_bounds_um取xmin、ymin，实例平移为(position_x−xmin, position_y−ymin)。TopCell 将每个封装 Cell 放到给定位置；芯片自己的偏移相对封装独立计算。
 - DieShiftAnalyze 的批量计算固定使用工程中每颗 DIE 的实测旋转中心。旧提交中的 `rotation_center_um` 字段可保留，但批量不会采用该值。若 `batch.begin` 回执包含 `translation_at_die_center: true`，客户端可在 `batch.submit` 发送同名布尔选项，将 `dx_um`、`dy_um` 表示为实际芯片中心相对于名义中心的位移。服务换算绕工程中心旋转后的平移，使芯片仍到达测得的位置。默认 `false` 表示位移已按工程旋转中心换算。
 - 每个封装不刷新窗口，不计算其他姿态、概率或宽度良率；检查该姿态全部实际铜的DRC并返回 `fixed_rdl_drc_checked=true`、`drc_count`、完整目录。尺寸违规允许带问题标记输出，不等同工艺签核。
