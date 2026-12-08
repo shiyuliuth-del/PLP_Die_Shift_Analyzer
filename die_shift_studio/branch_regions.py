@@ -7,7 +7,7 @@ so it is neither duplicated nor arbitrarily pinned to one endpoint.
 import numpy as np
 import shapely
 import shapely.affinity
-from .reconstruction_route import parts,clean_overlay
+from .reconstruction_route import parts,clean_overlay,split_blades
 
 
 def terminal_tree(moving,fixed):
@@ -56,7 +56,8 @@ def interior_interfaces(source,domain,rigid,tolerance,*,exterior=None):
 
 
 def path_sections(rows):
-    return [q.get('branch_section') or q['route_plan'].partition(*q['interval'],q.get('boundary_angles',(0.,0.))) for q in rows]
+    return [q.get('branch_section') or q['route_plan'].partition(*q['interval'],q.get('boundary_angles',(0.,0.)),
+            tight=True if q.get('loop_cut') else None) for q in rows]
 
 
 def transition_domains(source,rows,tol,sections=None):
@@ -91,7 +92,8 @@ def transition_domains(source,rows,tol,sections=None):
         sections=list(sections)
         for i in crossing:
             if not any(rows[i].get('manual_angles',(False,False))):
-                fallback=rows[i]['route_plan'].partition(*rows[i]['interval'],(0.,0.))
+                fallback=rows[i]['route_plan'].partition(*rows[i]['interval'],(0.,0.),
+                         tight=True if rows[i].get('loop_cut') else None)
                 if fallback is not None:sections[i]=fallback
     for row,part in zip(rows,sections):
         if row.get('strict_box') is not None:continue
@@ -106,13 +108,15 @@ def transition_domains(source,rows,tol,sections=None):
             xy=np.asarray(face.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),tol)
             blade=shapely.LineString([xy[0]-v*tol*32,xy[-1]+v*tol*32])
             blades.setdefault(blade.normalize().wkb,blade)
-    for blade in blades.values():
-        bx0,by0,bx1,by1=blade.bounds
+    blade_list=list(blades.values())
+    if blade_list:
         next_components=[]
         for g in components:
             gx0,gy0,gx1,gy1=g.bounds
-            if gx0<=bx1 and gx1>=bx0 and gy0<=by1 and gy1>=by0 and g.intersects(blade):
-                next_components.extend(parts(split(g,blade)))
+            hits=[blade for blade in blade_list
+                  if gx0<=blade.bounds[2] and gx1>=blade.bounds[0] and gy0<=blade.bounds[3] and gy1>=blade.bounds[1] and g.intersects(blade)]
+            if hits:
+                next_components.extend(split_blades(g,hits,tol))
             else:
                 next_components.append(g)
         components=next_components
@@ -216,10 +220,11 @@ def _nominal_graph(r,source,rows):
         if not m and not f and g.area<=sliver_area and 2.*g.area/max(g.length,1e-6)<=sliver_width and active.boundary.intersection(g.boundary.buffer(r.tol*.1)).length>r.tol*4:
             active=shapely.union_all([active,g]);continue
         kept_rigid.append((g,m,f))
+    keep_loop=any(q.get('strict_box') is not None or q.get('loop_cut') for q in rows)
     for g,m,f in kept_rigid:
         # Enclosure masks may overlap a cut by a sub-DBU sliver. Only actual
         # terminal bodies decide ownership; those masks cannot swallow a fork.
-        if m and f and not any(q.get('strict_box') is not None for q in rows):active=shapely.union_all([active,g]);continue
+        if m and f and not keep_loop:active=shapely.union_all([active,g]);continue
         index=len(rigid);rigid.append(g)
         if m or f:known[index]=float(m)
     domains=sorted(parts(clean_overlay(active,r.tol)),key=lambda g:g.bounds)
@@ -375,7 +380,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         q.pop('serial_between_block',None)
         q.pop('local_boundary_states',None)
         high=max((values[i] for i in ids),default=0.);low=min((values[i] for i in ids),default=0.)
-        if not complex_motion and high<=1e-10 and not any(m.get('boxed') for m in members) and not any(
+        if not complex_motion and high<=1e-10 and not any(m.get('boxed') or m.get('loop_cut') for m in members) and not any(
                 memberships[i]>1 and i not in known for i in touching):
             # A fixed-only isolated cut is not a transition. Its material
             # still belongs to the feature when another domain is emitted.

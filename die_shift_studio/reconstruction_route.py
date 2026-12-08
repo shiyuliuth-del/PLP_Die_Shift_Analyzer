@@ -40,6 +40,54 @@ def parts(g):
     return [p for child in getattr(g,'geoms',()) for p in parts(child)]
 
 
+def split_blades(geom,blades,tolerance=1e-3):
+    """Split a polygon by multiple blades, using simultaneous polygonize for hole-bounded loops."""
+    from shapely.ops import polygonize
+    valid_blades=[b for b in blades if b is not None and not b.is_empty]
+    if not valid_blades:return parts(geom)
+    if len(valid_blades)==1:
+        try:return parts(split(geom,valid_blades[0]))
+        except (ValueError,shapely.errors.GEOSException):return parts(geom)
+    out=[]
+    for poly in parts(geom):
+        px0,py0,px1,py1=poly.bounds
+        hits=[b for b in valid_blades
+              if px0<=b.bounds[2] and px1>=b.bounds[0] and py0<=b.bounds[3] and py1>=b.bounds[1] and poly.intersects(b)]
+        if not hits:out.append(poly);continue
+        if len(hits)==1 or not poly.interiors:
+            current=[poly]
+            for blade in hits:
+                bx0,by0,bx1,by1=blade.bounds
+                nxt=[]
+                for item in current:
+                    ix0,iy0,ix1,iy1=item.bounds
+                    if ix0<=bx1 and ix1>=bx0 and iy0<=by1 and iy1>=by0 and item.intersects(blade):
+                        try:nxt.extend(parts(split(item,blade)))
+                        except (ValueError,shapely.errors.GEOSException):nxt.append(item)
+                    else:nxt.append(item)
+                current=nxt
+            out.extend(current)
+            continue
+        try:
+            lines=shapely.union_all([poly.boundary,*hits])
+            faces=list(polygonize(lines))
+        except (ValueError,shapely.errors.GEOSException):
+            out.append(poly);continue
+        eps=max(tolerance*tolerance,poly.area*1e-10)
+        probe=shapely.from_wkb(poly.wkb)
+        shapely.prepare(probe)
+        pieces=[]
+        for face in faces:
+            if face.area<=eps:continue
+            if probe.covers(face):pieces.append(face)
+            elif not probe.touches(face) and probe.intersects(face):
+                pieces.extend(p for p in parts(face.intersection(poly)) if p.area>eps)
+        area_eps=max(tolerance*tolerance*4,poly.area*1e-7)
+        if pieces and abs(sum(p.area for p in pieces)-poly.area)<=area_eps:out.extend(pieces)
+        else:out.append(poly)
+    return out
+
+
 def union_region_masks(geometries, tolerance):
     """Unite derived copper partitions, repairing self-touching input faces."""
     try:
@@ -561,6 +609,40 @@ class RoutePlan:
         self.cache[mkey]=None
         return None
 
+    def _loop_partition(self,a,b,angles):
+        """Split a hole-bounded loop arm simultaneously by both near and far blades."""
+        if a==0. or not any(g.interiors for g in parts(self.source)):return None
+        near=self.section(a,angles[0]);far=self.section(b,angles[1])
+        if near is None or far is None or near.geom_type!='LineString' or far.geom_type!='LineString':return None
+        if near.distance(far)<=self.tolerance:return None
+        def _blade(face):
+            xy=np.asarray(face.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
+            return shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
+        pieces=split_blades(self.source,(_blade(near),_blade(far)),self.tolerance)
+        if len(pieces)<2:return None
+        from shapely.ops import substring
+        path,offset=self.extended_route()
+        eps_s=min(self.tolerance*8,(b-a)*.05)
+        seg=substring(path,a+eps_s-offset,b-eps_s-offset) if b-a>self.tolerance else shapely.Point(self._point_at((a+b)/2))
+        mid=shapely.Point(self._point_at((a+b)/2))
+        active=[g for g in pieces if g.covers(mid) or (seg.geom_type=='LineString' and g.intersection(seg).length>self.tolerance*4)]
+        if len(active)!=1:return None
+        a_shape=active[0]
+        if (a_shape.boundary.intersection(near.buffer(self.tolerance*4)).length<=self.tolerance*4 or
+            a_shape.boundary.intersection(far.buffer(self.tolerance*4)).length<=self.tolerance*4):
+            return None
+        rest=[g for g in pieces if g is not a_shape]
+        loop_cut=True
+        if len(rest)>=2:
+            movable=self._upstream(rest,a)
+            if len(movable)==1:
+                c=movable[0];b_shape=shapely.union_all([g for g in rest if g is not c]);loop_cut=False
+            else:
+                c=EMPTY;b_shape=shapely.union_all(rest)
+        else:
+            c=EMPTY;b_shape=rest[0]
+        return a_shape,b_shape,c,near,far,loop_cut
+
     def partition(self,a,b,angles=(0.,0.),*,tight=None):
         """Return disjoint A/B/C and their real shared boundaries, or no partition."""
         if tight is None:tight=getattr(self,'cut_mode','auto')=='manual' or bool(getattr(self,'tight_auto',False))
@@ -571,28 +653,37 @@ class RoutePlan:
         key=('partition',float(a),b,angles,bool(tight))
         cached=self.cache.get(key)
         if cached is not None:return dict(cached)
+        loop_cut=False
         outer=self.prefix(b,angles[1],tight=tight)
-        if outer is None:return None
-        moving_plus,far,b_shape=outer
-        if a==0.:
-            c=EMPTY;near=shapely.Point(self.route.coords[0]);a_shape=moving_plus
+        if outer is None:
+            loop=self._loop_partition(a,b,angles) if tight else None
+            if loop is None:return None
+            a_shape,b_shape,c,near,far,loop_cut=loop
         else:
-            near=self.section(a,angles[0])
-            if near is None:return None
-            xy=np.asarray(near.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
-            blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
-            try:pieces=parts(split(moving_plus,blade))
-            except (ValueError,shapely.errors.GEOSException):return None
-            movable=self._upstream(pieces,a)
-            if not tight:
-                land_area,land_bounds=self._land_info()
-                eps=max(self.tolerance**2,land_area*1.e-7)
-                extra=getattr(self,'cluster_moving',None)
-                movable=[g for g in pieces if self._bounds_overlap(g.bounds,land_bounds)
-                         and (g.covers(self.land) or g.intersection(self.land).area>=land_area-eps)
-                         and (extra is None or extra.difference(g).area<=max(self.tolerance**2,1.e-8))]
-            if len(movable)!=1 or len(pieces)<2:return None
-            c=movable[0];a_shape=shapely.union_all([g for g in pieces if g is not c])
+            moving_plus,far,b_shape=outer
+            if a==0.:
+                c=EMPTY;near=shapely.Point(self.route.coords[0]);a_shape=moving_plus
+            else:
+                near=self.section(a,angles[0])
+                if near is None:return None
+                xy=np.asarray(near.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
+                blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
+                try:pieces=parts(split(moving_plus,blade))
+                except (ValueError,shapely.errors.GEOSException):return None
+                movable=self._upstream(pieces,a)
+                if not tight:
+                    land_area,land_bounds=self._land_info()
+                    eps=max(self.tolerance**2,land_area*1.e-7)
+                    extra=getattr(self,'cluster_moving',None)
+                    movable=[g for g in pieces if self._bounds_overlap(g.bounds,land_bounds)
+                             and (g.covers(self.land) or g.intersection(self.land).area>=land_area-eps)
+                             and (extra is None or extra.difference(g).area<=max(self.tolerance**2,1.e-8))]
+                if len(movable)!=1 or len(pieces)<2:
+                    loop=self._loop_partition(a,b,angles) if tight else None
+                    if loop is None:return None
+                    a_shape,b_shape,c,near,far,loop_cut=loop
+                else:
+                    c=movable[0];a_shape=shapely.union_all([g for g in pieces if g is not c])
         if a_shape.is_empty:return None
         _,_,source_area,_,_=self._source_info()
         area_eps=max(self.tolerance**2,source_area*1e-8)
@@ -603,6 +694,7 @@ class RoutePlan:
             if union.symmetric_difference(self.source).area>area_eps:return None
         a_shape,b_shape,c=(clean_overlay(g,self.tolerance) for g in (a_shape,b_shape,c))
         result={'A':a_shape,'B':b_shape,'C':c,'near':near,'far':far,'a':a,'b':b,'angles':angles}
+        if loop_cut:result['loop_cut']=True
         if len(self.cache)>4096:
             for old_key in list(self.cache)[:1024]:del self.cache[old_key]
         self.cache[key]=dict(result)

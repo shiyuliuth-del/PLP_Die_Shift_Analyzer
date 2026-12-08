@@ -76,14 +76,13 @@ def complex_mode(r,ref,vias,stationary_certificate):
             expansion=reach(node['poly'],{v['owner'] for v in other})
             space=r.rules.separation(net,(plane,node['net']))
             gap=swept.distance(node['poly'])-expansion-space
-            # No physical contact may be hidden by automatic ignore. A
-            # dimensional spacing deficit is ranked, not called a short.
-            if gap+space<2*r.tol:safe=False;break
+            # Automatic ignore must never introduce a spacing violation or short
+            # against neighbouring copper across the full input displacement box.
+            if gap<-r.tol:safe=False;break
             margin=min(margin,gap)
-        if safe and not (not r.rules.keepout.is_empty and shapely.relate_pattern(swept,r.rules.keepout,'T********')):
-            # Conservative whole-input envelopes. Prefer no rule deficit,
-            # then the smallest residual dimensional deficit and larger room.
-            choices.append((-(intrinsic_bad+int(margin<0)),-max(0.,-margin),margin,not mode,mode))
+        if safe and margin>=-r.tol and not (not r.rules.keepout.is_empty and shapely.relate_pattern(swept,r.rules.keepout,'T********')):
+            # Conservative whole-input envelopes with certified clearance.
+            choices.append((-intrinsic_bad,margin,not mode,mode))
     return max(choices)[-1] if choices else None
 
 

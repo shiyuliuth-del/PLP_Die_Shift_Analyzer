@@ -385,11 +385,15 @@ class Reconstructor:
                     paired[ref]=(((va['key'],va['index']),o0),((vb['key'],vb['index']),o1))
                     paired_clusters[ref]={o0:(va,m0,m1),o1:(vb,m1,m0)}
         groups=[]
+        manual_edits={tuple(row[:2]) for name in (self.settings.reconstruction_intervals,self.settings.reconstruction_added,
+                      self.settings.reconstruction_cuts,self.settings.reconstruction_second_cuts,
+                      self.settings.reconstruction_extra_cuts,self.settings.reconstruction_deleted) for row in name}
+        manual_edits.update(self.settings.reconstruction_forced)
+        manual_edits.update(self.box_refs)
         def classify(item):
             ref,vias=item
-            if ref in paired or ref in self.settings.reconstruction_forced:return ref,[],None,None
+            if ref in paired or ref in manual_edits or ref in self.settings.reconstruction_ignored:return ref,[],None,None
             source=self.model.cache.layers[ref[0]]['geometry'][ref[1]]
-            if ref in self.box_refs:return ref,[],None,None
             if any(layer==ref[0] and source.intersects(shapely.box(*bounds)) for layer,bounds,mode in self.settings.reconstruction_regions):return ref,[],None,None
             from .drc_rules import effective_clearances
             rules=effective_clearances(self.rules.for_ref(*ref),self.settings)
@@ -398,10 +402,9 @@ class Reconstructor:
             cert=dict(certificates[0],interfaces=len(vias),minimum_margin_um=min(q['minimum_margin_um'] for q in certificates)) if vias and all(certificates) else None
             from .ignored_motion import fixed_enclosures_safe,complex_mode
             if ref in self.settings.reconstruction_following and not fixed_enclosures_safe(self,ref,vias):cert=None;safe=[]
-            manual=ref in self.settings.reconstruction_ignored or any(row[:2]==ref for row in self.settings.reconstruction_intervals)
-            mode=None if manual else complex_mode(self,ref,vias,cert)
+            mode=complex_mode(self,ref,vias,cert)
             if mode is not None:cert=dict(certified=True,scope='完整输入盒刚体包围及邻网/封装空间比较',following=mode)
-            elif not manual:cert=None;safe=[]
+            else:cert=None;safe=[]
             return ref,safe,cert,mode
         mode=self.settings.reconstruction_die_mode
         if mode!='auto':
@@ -414,11 +417,7 @@ class Reconstructor:
                 groups_by_ref={}
                 for i,owner in zip(source,owners):
                     groups_by_ref.setdefault(refs[int(i)],[]).append(int(owner))
-                manual={tuple(row[:2]) for name in (self.settings.reconstruction_intervals,self.settings.reconstruction_added,
-                          self.settings.reconstruction_cuts,self.settings.reconstruction_deleted) for row in name}
-                manual.update(self.settings.reconstruction_forced)
-                manual.update(self.settings.reconstruction_ignored)
-                manual.update(self.box_refs)
+                manual=manual_edits|set(self.settings.reconstruction_ignored)
                 for ref,who in groups_by_ref.items():
                     if len(who)!=1 or ref in paired:continue
                     rdl_net=int(self.model.nodes[self.model.ids[ref]]['net'])
@@ -434,7 +433,7 @@ class Reconstructor:
             if cert:self.auto_ignored[ref]=cert
             if mode:self.auto_following.add(ref)
         for (layer,index),vias in sorted(self.vias_by_target.items()):
-            if (layer,index) in self.auto_ignored:continue
+            if (layer,index) in self.auto_ignored or ((layer,index) in self.settings.reconstruction_ignored and (layer,index) not in self.box_refs):continue
             safe_ids={(v['key'],v['index']) for v in self.safe_vias.get((layer,index),())}
             for owner in sorted({v['owner'] for v in vias if v['owner']>=0}):
                 mine=[v for v in vias if v['owner']==owner and (v['key'],v['index']) not in safe_ids]
@@ -1129,7 +1128,7 @@ class Reconstructor:
                 part=dict(A=EMPTY,B=source,C=EMPTY);regions={k:part[k] for k in 'ABC'}
                 near=far=moved_cut=None;a=b=0.;valid=False
             shift=float(np.linalg.norm(self.model.moved(shapely.Point(entry['mine'][0]['center']),owner,states).coords[0]-entry['mine'][0]['center']))
-            piece=dict(ownership_seam=entry.get('ownership_seam',EMPTY),strict_box=part.get('strict_box'),box_invalid=part.get('box_invalid',False),graph_branch=entry.get('graph_branch',False) or part.get('box_complex',False),moving_nominal=entry.get('moving_nominal') if not part.get('box_complex') else plan.land,fixed_nominal=entry.get('fixed_nominal') if not part.get('box_complex') else shapely.union_all(plan.anchors),ignored=entry.get('ignored',False),ignored_following=entry.get('following',False),follow_owners=entry.get('follow_owners',(owner,)),die=owner,layer=layer,index=index,net=entry['net'],via_refs=entry['refs'],vias=[v[1] for v in entry['refs']],
+            piece=dict(ownership_seam=entry.get('ownership_seam',EMPTY),strict_box=part.get('strict_box'),box_invalid=part.get('box_invalid',False),loop_cut=part.get('loop_cut',False),graph_branch=entry.get('graph_branch',False) or part.get('box_complex',False) or part.get('loop_cut',False),moving_nominal=entry.get('moving_nominal') if (entry.get('moving_nominal') is not None and not part.get('box_complex')) else (plan.land if plan is not None else EMPTY),fixed_nominal=entry.get('fixed_nominal') if (entry.get('fixed_nominal') is not None and not part.get('box_complex')) else (shapely.union_all(plan.anchors) if plan is not None else EMPTY),ignored=entry.get('ignored',False),ignored_following=entry.get('following',False),follow_owners=entry.get('follow_owners',(owner,)),die=owner,layer=layer,index=index,net=entry['net'],via_refs=entry['refs'],vias=[v[1] for v in entry['refs']],
                        boxed=entry.get('boxed',False),box_groups=entry.get('box_groups',()),
                        fallback_regions=fallback if part.get('near') is not None else None,connection_failed=bool(error) or not valid,
                        missing_region=part['A'] if part.get('strict_box') is not None or getattr(plan,'plane_domain',False) else missing_area(part,plan,self.model.bound.centers[owner],pose) if plan is not None and part.get('near') is not None else (regions['C'] if entry.get('ignored') and entry.get('following') and not regions['C'].is_empty else source),

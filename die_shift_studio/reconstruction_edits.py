@@ -211,7 +211,7 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
             half=max(guard*2,min((b-a)*.2,30.));chosen=None
             for scale in (1,2,4,8,16,32):
                 left=max(0.,position-half*scale);right=min(plan.length,position+half*scale)
-                part=plan.partition(left,right)
+                part=plan.partition(left,right,tight=True)
                 if part is not None and part['A'].covers(nominal):chosen=(part['a'],part['b']);break
             if chosen is None:
                 window.statusBar().showMessage('该点击位置不能形成保持连接的动区，未在其他位置替代添加');return
@@ -228,7 +228,7 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
                 for q in automatic:
                     route=q['route_plan']
                     lo,hi=sorted(float(route.route.project(end)) for end in ends)
-                    part=route.partition(lo,hi)
+                    part=route.partition(lo,hi,tight=True)
                     if part is not None:
                         identity_key=key(route);saved[identity_key]=(*identity_key,part['a'],part['b'])
             elif use_unused or position<a-guard or position>b+guard:
