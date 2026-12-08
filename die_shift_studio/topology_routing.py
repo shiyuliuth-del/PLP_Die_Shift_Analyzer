@@ -71,8 +71,12 @@ def separate_pair(a,b,source_a,source_b,ports_a,ports_b,tol,space=0.,protected=(
                 hb=shapely.Polygon([edge1-u*size,edge1+u*size,edge1+u*size+n*size,edge1-u*size+n*size])
                 gb=geometry('subtract',b,tol,other=shapely.difference(patch,hb,grid_size=tol))
                 if valid_side(gb,expected_b,ports_b,ports_a) and not ga.intersects(gb):
+                    removed=max((area_a-ga.area)/max(area_a,tol*tol),(area_b-gb.area)/max(area_b,tol*tol))
+                    # Pad loss is nonnegative. An incumbent with intact pads
+                    # wins ties, so this candidate cannot improve its score.
+                    if best is not None and best[0][0]==0 and removed>=best[0][2]:continue
                     loss_a,loss_b=pad_loss(ga,protected[0],tol),pad_loss(gb,protected[1],tol)
-                    score=(loss_a+loss_b,max(loss_a,loss_b),max((area_a-ga.area)/max(area_a,tol*tol),(area_b-gb.area)/max(area_b,tol*tol)))
+                    score=(loss_a+loss_b,max(loss_a,loss_b),removed)
                     if best is None or score<best[0]:best=(score,ga,gb)
     return None if best is None else best[1:]
 

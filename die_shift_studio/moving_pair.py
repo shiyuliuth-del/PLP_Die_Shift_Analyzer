@@ -50,7 +50,27 @@ class MultiPairFrame:
     nominal_core: object
 
 
-def frames(entries, centers, states, *, settings=None, interval_fn=None):
+def _middle_copper(rows, interval_fn):
+    import shapely
+    from .reconstruction_route import parts
+    source = rows[0]['source']
+    occupied = []
+    if interval_fn is not None:
+        for entry in rows:
+            part, _ = interval_fn(entry)
+            if part is not None:
+                occupied.extend((part['A'], part['C']))
+    core = source.difference(shapely.union_all(occupied)) if occupied else source
+    if not core.is_empty:
+        cleaned = core.buffer(-0.004, join_style='mitre').buffer(0.005, join_style='mitre').intersection(core)
+        if not cleaned.is_empty:
+            core = cleaned
+        kept_parts = [g for g in parts(core) if g.area > 1e-4]
+        core = kept_parts[0] if len(kept_parts) == 1 else shapely.MultiPolygon(kept_parts) if kept_parts else shapely.Polygon()
+    return core
+
+
+def frames(entries, centers, states, *, settings=None, interval_fn=None, core_cache=None):
     grouped = defaultdict(list)
     for entry in entries:
         if entry.get('paired_vias') and entry['plan'] is not None:
@@ -63,23 +83,15 @@ def frames(entries, centers, states, *, settings=None, interval_fn=None):
         if len(owners) > 1 and all(via in active for via, _ in endpoints):
             # Two distinct editable zones share a middle rigid core. Move the
             # core according to the between-zone motion logic (max / min / average).
-            import shapely
             from .between_motion import lookup_mode, pair_middle_pose
             source = rows[0]['source']
-            occupied = []
-            if interval_fn is not None:
-                for entry in rows:
-                    part, _ = interval_fn(entry)
-                    if part is not None:
-                        occupied.extend((part['A'], part['C']))
-            core = source.difference(shapely.union_all(occupied)) if occupied else source
-            if not core.is_empty:
-                from .reconstruction_route import parts
-                cleaned = core.buffer(-0.004, join_style='mitre').buffer(0.005, join_style='mitre').intersection(core)
-                if not cleaned.is_empty:
-                    core = cleaned
-                kept_parts = [g for g in parts(core) if g.area > 1e-4]
-                core = kept_parts[0] if len(kept_parts) == 1 else shapely.MultiPolygon(kept_parts) if kept_parts else shapely.Polygon()
+            # All poses of a solver use the same nominal partitions. Edits
+            # install a new catalogue and discard its cached middle copper.
+            core = core_cache.get(ref) if core_cache is not None else None
+            if core is None:
+                core = _middle_copper(rows, interval_fn)
+                if core_cache is not None:
+                    core_cache[ref] = core
             mode, custom = lookup_mode(settings, ref, core) if settings is not None else ('max', False)
             owner_a, owner_b = sorted(owners)[:2]
             center_shape=source if core.is_empty else core
@@ -145,39 +157,31 @@ def _record_boundary_states(piece,owner_frame):
     piece['base_pose']=owner_frame.base
 
 
-def repose(pieces, geometry, pose):
+def repose(pieces, geometry, pose, tolerance=.001):
     """Map the assembled local copper and visible before/after witnesses to world XY."""
     from .reconstruction import transform
-    if isinstance(pose, MultiPairFrame):
-        if np.any(pose.base):
-            geometry = transform(geometry, pose.center, pose.base)
-        for q in pieces:
-            owner_frame = pose.per_owner.get(q['die'])
-            if owner_frame is not None:
-                _record_boundary_states(q,owner_frame)
-            if not np.any(pose.base):
-                continue
-            _move_branch_evidence(q,pose.center,pose.base)
-            q['regions'] = {key: transform(g, pose.center, pose.base) for key, g in q['regions'].items()}
-            q['bridge'], q['fixed'], q['moved'] = (q['regions'][key] for key in 'ABC')
-            q['immovable'] = q['fixed']
-            for name in ('moved_cut', 'extra_cut', 'missing_region', 'moving_handle_endpoint'):
-                if q.get(name) is not None:
-                    q[name] = transform(q[name], pose.center, pose.base)
-            if q.get('seam') and q['moved_cut'] is not None:
-                q['seam'] = [q['seam'][0], list(q['moved_cut'].centroid.coords[0])]
-            if q.get('fallback_regions'):
-                q['fallback_regions'] = {key: transform(g, pose.center, pose.base)
-                                         for key, g in q['fallback_regions'].items()}
-        return geometry
-    if np.any(pose.base):
-        geometry = transform(geometry, pose.center, pose.base)
+    from .reconstruction_route import union_region_masks
+    moving = bool(np.any(pose.base))
+    transformed = {}
+    def copper_in_world(g):
+        token = id(g)
+        if token not in transformed:
+            result = transform(g, pose.center, pose.base)
+            if not result.is_valid:
+                result = union_region_masks([result], tolerance)
+            transformed[token] = (g, result)
+        return transformed[token][1]
+
+    if moving:
+        geometry = copper_in_world(geometry)
     for q in pieces:
-        _record_boundary_states(q,pose)
-        if not np.any(pose.base):
+        owner_frame = pose.per_owner.get(q['die']) if isinstance(pose, MultiPairFrame) else pose
+        if owner_frame is not None:
+            _record_boundary_states(q, owner_frame)
+        if not moving:
             continue
         _move_branch_evidence(q,pose.center,pose.base)
-        q['regions'] = {key: transform(g, pose.center, pose.base) for key, g in q['regions'].items()}
+        q['regions'] = {key: copper_in_world(g) for key, g in q['regions'].items()}
         q['bridge'], q['fixed'], q['moved'] = (q['regions'][key] for key in 'ABC')
         q['immovable'] = q['fixed']
         for name in ('moved_cut', 'extra_cut', 'missing_region', 'moving_handle_endpoint'):
@@ -186,6 +190,5 @@ def repose(pieces, geometry, pose):
         if q.get('seam') and q['moved_cut'] is not None:
             q['seam'] = [q['seam'][0], list(q['moved_cut'].centroid.coords[0])]
         if q.get('fallback_regions'):
-            q['fallback_regions'] = {key: transform(g, pose.center, pose.base)
-                                     for key, g in q['fallback_regions'].items()}
+            q['fallback_regions'] = {key: copper_in_world(g) for key, g in q['fallback_regions'].items()}
     return geometry
