@@ -1,5 +1,9 @@
 ## V111 双端运动铜形
 
+## V112 四象限测量与异步回执
+
+四象限入口集中在 `RealDataAnalyse/quadrants.py`，TXT/CSV 对照将整板审计持久化进任务库。几何端继续按名义封装左下角及工程实测旋转中心解释提交。DieShiftAnalyze 批次回执宣告 `task_get_many` 后启用聚合收取。
+
 `moving_pair.frames` 按当前动区目录复用同一原图形的名义中段铜。`repose` 在每次世界坐标变换内复用共享铜形并修复无效面。`Reconstructor._raw_frame` 为完整画布帧另行合并运动分区。统计使用最终铜及逐动区诊断。比较性能时同时核对姿态、失效事件及 DRC 结果。
 
 `branch_regions._nominal_graph` 用接缝约束局部位移，但只有实际端孔才产生端点菜单；跨所有者的中间铜沿用接缝约束。局部增区的工程记录须保留基础路线、起止站位及 local 标志。

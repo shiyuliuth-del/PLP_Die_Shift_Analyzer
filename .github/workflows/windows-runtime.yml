@@ -19,6 +19,10 @@ on:
         description: 'With drawing_release, verify OAS compression and compare a complete SH22 batch on source and packaged named pipes'
         type: boolean
         default: false
+      quadrant_measured:
+        description: 'With drawing_release, verify a short SH22 four-quadrant run through the packaged named pipe'
+        type: boolean
+        default: false
       drawing_client_retry:
         description: 'With drawing_release, repeat only the packaged RealDataAnalyse startup and SH22 import'
         type: boolean
@@ -474,6 +478,13 @@ jobs:
             $app = Start-Process "$exe\Die_Shift_Analyze.exe" -ArgumentList '--smoke-test', ('"{0}"' -f $smoke) -PassThru -Wait
             if (Test-Path $smoke) { Get-Content -LiteralPath $smoke }
             if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $smoke | ConvertFrom-Json).status -ne 'PASS') { throw 'Die Shift Analyze startup smoke failed' }
+          }
+          if ('${{ inputs.quadrant_measured }}' -eq 'true') {
+            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
+            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            $env:SH22_QUADRANTS_NO_PAUSE = '1'
+            python tests/gui_sh22_quadrants.py
+            exit $LASTEXITCODE
           }
           if ('${{ inputs.measured_compression }}' -eq 'true') {
             $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'

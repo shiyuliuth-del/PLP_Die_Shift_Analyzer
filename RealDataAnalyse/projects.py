@@ -10,6 +10,7 @@ from die_shift_studio.jobs import REALDATA_DIRECTORY, atomic_save, provision_pro
 from .excel import DEFAULT_PROFILE
 from .measurements import HEADINGS, folders, measurement_root, table_file
 from .storage import sha256
+from . import quadrants
 
 SETTINGS = 'RealDataAnalyse.project.json'
 GD55_INPUTS = ('GD55_1105.gds', 'GD55.dshift.json',
@@ -20,7 +21,16 @@ GD55_INPUTS = ('GD55_1105.gds', 'GD55.dshift.json',
 GD55_1119_INPUTS = ('GD55_1119.gds', 'GD55_1119.dshift.json')
 SH22_INPUTS = ('sh22.gds', 'SH22.dshift.json', f'{REALDATA_DIRECTORY}/{SETTINGS}',
                *(f'{REALDATA_DIRECTORY}/Excel/{die}/Measurements_{part}.csv'
-                 for die in ('101', '102') for part in (1, 2)))
+                 for die in ('101', '102') for part in (1, 2)),
+               *('四象限验证/' + name for name in (
+                   'sh22_quadrants.gds', 'SH22_四象限.dshift.json',
+                   f'{REALDATA_DIRECTORY}/Template/MOBAN_NoSide.gds',
+                   '数据转换说明/TransInfo.txt', '数据转换说明/TransRecord.csv',
+               )),
+               *(f'四象限验证/数据转换说明/Partition{q}/{die}/{name}'
+                 for q in range(5) for die in ('101', '102')
+                 for name in ((quadrants.TABLE, 'All10Tolerance.csv', 'All20Tolerance.csv')
+                              if q else (quadrants.TABLE,))))
 XD46_SC9211_INPUTS = ('PDS-XD46-SC9211CFCPLR-A0_.gds', 'xd46-sc9211cfcplr.dshift.json')
 XD46_SC58512_INPUTS = ('PDS-XD46-SCT85330CPLR-A0.gds', 'xd46-sc58512acplr.dshift.json')
 XJ88_INPUTS = ('XJ88_GDM32311_Final5.gds', 'xj88.dshift.json')
@@ -112,30 +122,44 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     known = {inside(root,item['path']) for item in files}
     excluded = {inside(root,path) for path in saved.get('excluded_excel',[])}
     excel = workspace / 'Excel'
-    die_root = measurement_root(excel)
-    die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
-    measurement = None
-    if die_folders:
-        measurement = dict(saved.get('measurement') or {}, root=str(die_root))
-        files = [item for item in files if inside(root, item['path']).parent in die_folders]
-        known = {inside(root, item['path']) for item in files}
-    legacy_excel = inside(root, 'Excel')
-    directories = [excel]
-    legacy_selection = any(path.parent == legacy_excel for path in known)
-    if legacy_excel.is_dir() and (manifest.parent == root or legacy_selection):
-        directories.append(legacy_excel)
-    elif not had_workspace and 'files' not in saved and not manifest.is_file():
-        directories.append(legacy_excel if legacy_excel.is_dir() else root)
-    for directory in die_folders or directories:
-        for path in sorted(directory.iterdir()):
-            if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
-                path = inside(directory,path)
-                if path not in known and path not in excluded:
-                    files.append(dict(path=str(path),enabled=True))
-                    known.add(path)
+    panel = quadrants.discover(root, workspace)
+    die_folders = []
+    if panel is not None:
+        _, tables = quadrants.inputs(panel)
+        measurement = dict(saved.get('measurement') or {}, root=str(panel), format=quadrants.FORMAT)
+        primary = [path.resolve() for (q, _), path in tables.items() if q]
+        files_by_path = {inside(root, item['path']): item for item in files}
+        files = [files_by_path.get(path, dict(path=str(path), enabled=True)) for path in primary]
+        die_count = len({chip for q, chip in tables if q})
+        legacy_excel = inside(root, 'Excel')
+    else:
+        die_root = measurement_root(excel)
+        die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+        measurement = None
+        if die_folders:
+            measurement = dict(saved.get('measurement') or {}, root=str(die_root))
+            files = [item for item in files if inside(root, item['path']).parent in die_folders]
+            known = {inside(root, item['path']) for item in files}
+        legacy_excel = inside(root, 'Excel')
+        directories = [excel]
+        legacy_selection = any(path.parent == legacy_excel for path in known)
+        if legacy_excel.is_dir() and (manifest.parent == root or legacy_selection):
+            directories.append(legacy_excel)
+        elif not had_workspace and 'files' not in saved and not manifest.is_file():
+            directories.append(legacy_excel if legacy_excel.is_dir() else root)
+        for directory in die_folders or directories:
+            for path in sorted(directory.iterdir()):
+                if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
+                    path = inside(directory,path)
+                    if path not in known and path not in excluded:
+                        files.append(dict(path=str(path),enabled=True))
+                        known.add(path)
+        die_count = len(die_folders)
     template = template_file(root,saved.get('template'))
     if 'template' not in saved:
-        templates = [path for path in (workspace / 'Template').iterdir()
+        template_dirs = {workspace / 'Template'}
+        template_dirs.update(path for path in root.iterdir() if path.is_dir() and path.name.casefold() == 'template')
+        templates = [path for folder in template_dirs for path in folder.iterdir()
                      if path.is_file() and path.suffix.lower() in ('.gds', '.oas', '.oasis')]
         if len(templates) == 1:
             template = template_file(root, templates[0])
@@ -155,7 +179,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         output = inside(workspace, Path('Output') / f'{root.name}.oas')
     controls = dict(saved.get('controls', {}))
     if measurement:
-        controls['dies'] = len(die_folders)
+        controls['dies'] = die_count
     default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
     profile = copy.deepcopy(saved.get('profile', default_profile))
     if not measurement or not set(profile['columns']).intersection(HEADINGS):

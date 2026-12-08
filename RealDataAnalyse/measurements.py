@@ -221,41 +221,46 @@ def grid_rows(db):
 
 def infer_die_indices(db, centers, scale, tolerance, stop):
     """Identify physical DIE positions from repeated nominal patterns."""
+    with closing(grid_rows(db)) as cursor:
+        return infer_die_indices_from_grid((rows for _, rows in groupby(cursor, key=lambda entry: entry[:2])),
+                                           centers, scale, tolerance, stop)
+
+
+def infer_die_indices_from_grid(grids, centers, scale, tolerance, stop):
     count = len(centers)
     if count == 1:
         return {1: 1}
 
     votes = Counter()
-    with closing(grid_rows(db)) as cursor:
-        for _, records in groupby(cursor, key=lambda entry: entry[:2]):
-            if stop.is_set():
-                raise InterruptedError('已停止芯片位置匹配')
-            points = defaultdict(set)
-            for _, _, die, tx, ty, *_ in records:
-                points[die].add((tx * scale, ty * scale))
-            if len(points) != count:
-                continue
-            # Pick a reference by physical coordinates. Labels only track
-            # membership of a measurement file in its folder.
-            reference = min(points, key=lambda die: tuple(sorted(points[die])))
-            mappings = set()
-            for x, y in sorted(points[reference]):
-                for cx, cy in centers:
-                    expected = [(x-cx+other_x, y-cy+other_y) for other_x, other_y in centers]
-                    by_folder = []
-                    for die in range(1, count+1):
-                        matches = [i for i, center in enumerate(expected, 1)
-                                   if any(math.dist(center, point) <= tolerance for point in points[die])]
-                        if len(matches) != 1:
-                            break
-                        by_folder.append(matches[0])
-                    if len(set(by_folder)) == count:
-                        mappings.add(tuple(by_folder))
-            if len(mappings) == 1:
-                (mapping,) = mappings
-                votes[mapping] += 1
-            if votes.total() >= 32:
-                break
+    for records in grids:
+        if stop.is_set():
+            raise InterruptedError('已停止芯片位置匹配')
+        points = defaultdict(set)
+        for _, _, die, tx, ty, *_ in records:
+            points[die].add((tx * scale, ty * scale))
+        if len(points) != count:
+            continue
+        # Pick a reference by physical coordinates. Labels only track
+        # membership of a measurement file in its folder.
+        reference = min(points, key=lambda die: tuple(sorted(points[die])))
+        mappings = set()
+        for x, y in sorted(points[reference]):
+            for cx, cy in centers:
+                expected = [(x-cx+other_x, y-cy+other_y) for other_x, other_y in centers]
+                by_folder = []
+                for die in range(1, count+1):
+                    matches = [i for i, center in enumerate(expected, 1)
+                               if any(math.dist(center, point) <= tolerance for point in points[die])]
+                    if len(matches) != 1:
+                        break
+                    by_folder.append(matches[0])
+                if len(set(by_folder)) == count:
+                    mappings.add(tuple(by_folder))
+        if len(mappings) == 1:
+            (mapping,) = mappings
+            votes[mapping] += 1
+        if votes.total() >= 32:
+            break
     if votes:
         (winner, support), = votes.most_common(1)
         if support * 2 > votes.total():

@@ -1,4 +1,5 @@
 """Bounded local IPC deadlines and installation-local process recovery."""
+from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
@@ -286,9 +287,12 @@ class Transport:
             stop.wait(.3)
         raise TimeoutError(f'等待工程ready超时：{last}')
 
-    def wait_task(self, task_id, stop, timeout=0, progress=None):
+    def wait_task(self, task_id, stop, timeout=0, progress=None, *, batch_poll=False):
         until = time.monotonic() + timeout if timeout else float('inf')
-        delay = .05
+        # A faster bounded cadence is useful for the external backend's
+        # package path. Interactive and long-running control commands keep
+        # their existing cadence.
+        delay, max_delay = (.025, .12) if batch_poll else (.05, .25)
         while time.monotonic() < until:
             task = self.request('task.get', {'task_id': task_id}, stop=stop)['result']
             if progress:
@@ -299,5 +303,79 @@ class Transport:
                 raise RemoteError(task)
             if stop.wait(delay):
                 raise InterruptedError('用户停止')
-            delay = min(.25, delay * 1.6)
+            delay = min(max_delay, delay * 1.6)
         raise TimeoutError(f'任务 {task_id} 超时；软件可能仍在安全点前运行')
+
+
+
+class BatchPoller:
+    """Collect multiple package receipts in one request; the submitters keep their own deadlines."""
+
+    def __init__(self, transport, stop):
+        self.transport, self.stop = transport, stop
+        self.pending = {}
+        self.condition = threading.Condition()
+        self.closed = False
+        self.error = None
+
+    def __enter__(self):
+        self.worker = threading.Thread(target=self.collect, name='rda-receipts', daemon=True)
+        self.worker.start()
+        return self
+
+    def __exit__(self, *_):
+        with self.condition:
+            self.closed = True
+            self.condition.notify_all()
+        self.worker.join()
+
+    def wait_task(self, task_id, timeout):
+        receipt = Future()
+        with self.condition:
+            if self.error is not None:
+                raise self.error
+            self.pending[task_id] = receipt
+            self.condition.notify()
+        try:
+            task = receipt.result(timeout or None)
+            if task['status'] != 'completed':
+                raise RemoteError(task)
+            return task['result']
+        except TimeoutError:
+            raise TimeoutError(f'任务 {task_id} 超时；软件可能仍在安全点前运行') from None
+        finally:
+            with self.condition:
+                self.pending.pop(task_id, None)
+
+    def collect(self):
+        # One observer connection leaves the other named pipe slots available
+        # for submissions and cancellation. Wait when no submitted tasks exist.
+        try:
+            while True:
+                with self.condition:
+                    self.condition.wait_for(lambda: self.pending or self.closed)
+                    if self.closed:
+                        return
+                if self.stop.wait(.05):
+                    raise InterruptedError('用户停止')
+                with self.condition:
+                    keys = [key for key, receipt in self.pending.items() if not receipt.done()]
+                if not keys:
+                    continue
+                states = self.transport.request('task.get_many', {'task_ids': keys}, stop=self.stop)['result']
+                with self.condition:
+                    for key in keys:
+                        receipt = self.pending.get(key)
+                        if receipt is None or receipt.done():
+                            continue
+                        state = states.get(key)
+                        if state is None:
+                            raise ValueError(f'任务不存在或历史已过期：{key}')
+                        if state['status'] in ('completed', 'error', 'cancelled'):
+                            receipt.set_result(state)
+        except Exception as exc:
+            with self.condition:
+                self.error = exc
+                for receipt in self.pending.values():
+                    if not receipt.done():
+                        receipt.set_exception(exc)

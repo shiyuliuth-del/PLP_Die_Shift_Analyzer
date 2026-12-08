@@ -70,6 +70,7 @@ python -m die_shift_studio.ipc_client --endpoint C:\work\endpoint.json output.co
 | `app.shutdown` | `{}` | 确认收到关闭请求；取消并等待安全退出；客户端可观察入口消失/进程退出 |
 | `task.issues` | `{"task_id":"...","offset":0,"limit":128}` | 完整问题目录分页，limit为1～512；items/total/next_offset/complete |
 | `task.get` | `{"task_id":"..."}` | 查询一个任务的状态、进度、结果或错误 |
+| `task.get_many` | `{"task_ids":["..."]}`，每次 1～64 个，返回按任务编号索引的状态快照。仅在 `batch.begin` 宣告 `task_get_many: true` 时使用 |
 
 `preview.submit` 必须提供全部 DIE，每颗恰好一次，编号从1起。每行必须有 die、dx_um、dy_um、angle_deg；rotation_center_um 可省略，省略时使用工程旋转中心，提供时为**绝对中心坐标**，并非相对芯片中心。不同姿态/中心使用不同计算身份，不得复用另一中心的型变。手动指定的实测偏移可超过工程概率范围；此时是给定姿态几何结果，不代表原工艺包络已验证。
 

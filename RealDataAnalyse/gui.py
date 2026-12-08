@@ -10,6 +10,7 @@ from die_shift_studio.jobs import REALDATA_DIRECTORY
 from die_shift_studio.qt_compat import QtCore, QtGui, QtWidgets as W, Signal
 from . import __version__
 from .excel import DEFAULT_PROFILE, HEADERS, import_files
+from . import quadrants
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
 from .projects import load_folder, save_folder, inside, copy_excel, copy_inputs, template_file
 from .runner import Runner, nominal_limits
@@ -915,6 +916,9 @@ class Window(W.QMainWindow):
         if self.project_root is None:
             self.log('请先选择项目文件夹')
             return
+        if self.measurement and self.measurement.get('format') == quadrants.FORMAT:
+            self.log('四象限测量按项目目录发现，请将全部设备原始文件放入同一数据目录后重新选择项目')
+            return
         pattern = '测量表 (*.xlsx *.csv)' if self.measurement else 'Excel (*.xlsx)'
         files, _ = W.QFileDialog.getOpenFileNames(self, '添加各DIE测量表', str(self.project_root), pattern)
         if not files:
@@ -1018,10 +1022,12 @@ class Window(W.QMainWindow):
                     or (measurement and skip_failed != skips_failed_measurements(meta))):
                 raise ValueError('Excel勾选、列映射、DIE数量或测量失败选项与任务记录不符，请先创建新任务')
             from .storage import sha256
-            for index, source in enumerate(meta.get('sources', []), 1):
-                progress(dict(text=f'核对Excel输入 · {index}/{len(selected)} · {Path(source["path"]).name}', current=index - 1, total=len(selected)))
+            inputs = [*meta.get('sources', []), *meta.get('coordinate_sources', [])]
+            for index, source in enumerate(inputs, 1):
+                progress(dict(text=f'核对测量输入 · {index}/{len(inputs)} · {Path(source["path"]).name}',
+                              current=index - 1, total=len(inputs)))
                 if sha256(source['path'], stop) != source['sha256']:
-                    raise ValueError('Excel内容已修改，请先校验并创建新任务')
+                    raise ValueError('测量输入已修改，请先校验并创建新任务')
             frozen = meta.get('config') or {}
             if frozen.get('project') == kwargs['project'] and frozen.get('endpoint'):
                 kwargs['endpoint'] = frozen['endpoint']

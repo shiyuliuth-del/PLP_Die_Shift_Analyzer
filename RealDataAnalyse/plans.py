@@ -14,6 +14,7 @@ import uuid
 from die_shift_studio.jobs import REALDATA_DIRECTORY, atomic_save, provision_project
 from .excel import import_files
 from .measurements import skips_failed_measurements
+from . import quadrants
 from .instances import connect
 from .projects import inside, template_file
 from .runner import Runner, nominal_limits
@@ -38,6 +39,11 @@ def capture(config, stop):
         is_diewarp = isinstance(controls, dict) and controls.get('backend') == 'DieWarpStudio'
         source = resolve_project_source(root, project, snapshot['engineering'], allow_external=is_diewarp)
         paths = [source, *(Path(p['path']).resolve() for p in config['files'] if p['enabled'])]
+        measurement = snapshot.get('measurement') or {}
+        if measurement.get('format') == quadrants.FORMAT:
+            _, _, coordinate_paths, _ = quadrants.selected_tables(
+                inside(root, measurement['root']), paths[1:], snapshot['controls']['dies'])
+            paths.extend(coordinate_paths)
         template = template_file(root,config.get('template'))
         if template:
             snapshot['template'] = str(template)
@@ -90,9 +96,12 @@ def validate(snapshot, output, check_hash=False, stop=None):
     if measurement:
         from .measurements import SUFFIXES
         excel = inside(root, measurement['root'])
-        dies = {Path(p['path']).resolve().parent for p in selected}
-        if len(dies) != controls['dies'] or any(die.parent != excel for die in dies):
-            raise ValueError('计划所选测量文件须覆盖各芯片目录')
+        if measurement.get('format') == quadrants.FORMAT:
+            quadrants.selected_tables(excel, [inside(root, p['path']) for p in selected], controls['dies'])
+        else:
+            dies = {Path(p['path']).resolve().parent for p in selected}
+            if len(dies) != controls['dies'] or any(die.parent != excel for die in dies):
+                raise ValueError('计划所选测量文件须覆盖各芯片目录')
         suffixes = SUFFIXES
     elif len(selected) != controls['dies']:
         raise ValueError('所选Excel须与DIE数量一致，且不得重复')
@@ -364,6 +373,9 @@ class PlanRunner:
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as db:
                 batch_owner = json.loads(db.execute("select value from meta where key='run_id'").fetchone()[0])
                 sources = json.loads(db.execute("select value from meta where key='sources'").fetchone()[0])
+                coordinate_row = db.execute("select value from meta where key='coordinate_sources'").fetchone()
+                if coordinate_row:
+                    sources.extend(json.loads(coordinate_row[0]))
             expected = {item['path']: item['sha256'] for item in snapshot['inputs']}
             if any(expected.get(item['path']) != item['sha256'] for item in sources):
                 raise ValueError('Excel在计划校验与导入之间发生变化；请重新创建计划')
