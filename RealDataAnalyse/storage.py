@@ -108,10 +108,17 @@ class Ledger:
     def store_receipts(self, rows, counts, *, reset=False):
         with self.db:
             if reset:
-                self.db.execute("update packages set state='pending',task=null,result=null")
+                self.db.execute("update packages set state='pending',task=null,result=null where state not in ('saved','saved_with_issues')")
             self.db.executemany('update packages set state=?,task=?,result=? where seq=?', rows)
             self.db.executemany('insert or replace into meta values(?,?)',
                                 ((key, dumps(value)) for key, value in counts.items()))
+
+    def seal_segment(self, segments, completed, failed):
+        with self.db:
+            self.db.execute("update packages set state=case when state='computed_with_issues' then 'saved_with_issues' else 'saved' end where state in ('computed','computed_with_issues')")
+            self.db.executemany('insert or replace into meta values(?,?)',
+                                [('sealed_segments', dumps(segments)),
+                                 ('display_progress', dumps([completed, failed]))])
 
     def event(self, message, level='INFO'):
         with self.db:

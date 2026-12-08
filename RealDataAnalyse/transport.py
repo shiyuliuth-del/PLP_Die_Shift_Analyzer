@@ -98,8 +98,19 @@ class Transport:
         self.process = None
         self.starting = None
         self.descriptor = None
+        self._cached_descriptor = None
         self.backend = normalize_backend(backend)
         self.app_dir = str(Path(app_dir).expanduser().resolve()) if app_dir else ''
+
+    def read_descriptor(self):
+        st = self.endpoint.stat()
+        stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        cached = self._cached_descriptor
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        descriptor = json.loads(self.endpoint.read_text(encoding='utf8'))
+        self._cached_descriptor = stamp, descriptor
+        return descriptor
 
     def rpc(self, command, args=None, request_id=None):
         # Client() authentication itself has no timeout. Bound it too; stuck
@@ -110,7 +121,7 @@ class Transport:
         result = queue.Queue(maxsize=1)
         def invoke():
             try:
-                descriptor = json.loads(self.endpoint.read_text(encoding='utf8'))
+                descriptor = self.read_descriptor()
                 if self.expected_instance and descriptor.get('instance_id') != self.expected_instance:
                     raise RuntimeError('IPC实例已更换，请重新连接；未向新实例发送指令')
                 self.descriptor = descriptor

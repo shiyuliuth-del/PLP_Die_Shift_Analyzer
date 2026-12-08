@@ -456,8 +456,12 @@ class MeasuredOutput(QtCore.QObject):
             use_processes=(process_lanes>=2 and requested_count>=min_batch_for_spawn)
             if use_processes:
                 lanes=process_lanes
+            write_partial = args.get('write_partial_oas', True)
+            if type(write_partial) is not bool:
+                raise ValueError('write_partial_oas须为布尔值')
+            checkpoint = destination.with_name(destination.stem+'.'+uuid.uuid4().hex[:12]+'.partial.oas') if write_partial else None
             store=Store(destination.parent,self.session.data.dbu_um,max(1024**2,memory*1024**2//5),
-                        checkpoint_destination=destination.with_name(destination.stem+'.'+uuid.uuid4().hex[:12]+'.partial.oas'),
+                        checkpoint_destination=checkpoint,
                         error_layer=error_layer,error2_layer=error2_layer,failure_layer=failure_layer,template=template,
                         create_cells=create_cells,compress_output=compress_output,
                         static_layers=self.session.static_output_layers() if compress_output else (),
@@ -503,13 +507,13 @@ class MeasuredOutput(QtCore.QObject):
                         # batch['lock'] mid-batch stalls all workers and creates bursty
                         # progress jumps. Spool to SQLite periodically without blocking;
                         # store.write() writes the verified final OAS and checkpoint.
-                        if store.count==1:
+                        if store.count==1 and store.checkpoint_destination:
                             store.flush(checkpoint=True)
                         elif store.count%64==0:
                             store.flush(checkpoint=False)
-                    elif store.count==1 or store.count>=max(64,2*store.checkpoint_count):
+                    elif store.checkpoint_destination and (store.count==1 or store.count>=max(64,2*store.checkpoint_count)):
                         store.flush()
-                    return dict(cell=name,checkpoint=str(store.checkpoint_destination),
+                    return dict(cell=name,checkpoint=str(store.checkpoint_destination) if store.checkpoint_destination else None,
                                 checkpoint_cells=store.checkpoint_count,**markers)
             def produce():
                 store=batch['store']
@@ -527,14 +531,14 @@ class MeasuredOutput(QtCore.QObject):
                     try:
                         with budget_scope(lambda:self.check_batch_memory(batch)):
                             if batch['processes']:
-                                (layers,fixed_sources,die_placements,fixed_b_regions),details=batch['processes'].solve(
+                                (layers,fixed_sources,die_placements),details=batch['processes'].solve(
                                     rows,batch['output_policy'],skip_drc,store.compress_output is True)
                             else:
                                 with serial_scope():
                                     _,snapshot,details=session.run(rows,preview=False,output_policy=batch['output_policy'],
                                                                    skip_drc=skip_drc,compress_output=store.compress_output is True,
                                                                    use_project_pivots=True)
-                                layers,fixed_sources,die_placements,fixed_b_regions=snapshot.layers,snapshot.fixed_sources,snapshot.die_placements,snapshot.fixed_b_regions
+                                layers,fixed_sources,die_placements=snapshot.layers,snapshot.fixed_sources,snapshot.die_placements
                             self.check_batch_memory(batch,force=True)
                     except Exception as exc:
                         if hasattr(exc,'details'):
@@ -548,7 +552,7 @@ class MeasuredOutput(QtCore.QObject):
                 cancel_check()
                 packet=store.prepare(name,layers,position,origin,
                                      errors=details['drc_issues'],die_count=len(session.case['dies']),labels=session.labels,fixed_sources=fixed_sources,
-                                     die_placements=die_placements,fixed_b_regions=fixed_b_regions,
+                                     die_placements=die_placements,
                                      failure_outline=session.case['board'].wkb if details.get('connection_failure_count',0)>0 else None)
                 cancel_check()
                 return dict(commit(store,lambda:store.commit(packet)),**details)

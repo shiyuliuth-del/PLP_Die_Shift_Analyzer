@@ -20,7 +20,6 @@ class Snapshot:
     labels: dict = field(default_factory=dict)
     fixed_sources: dict = field(default_factory=dict)
     die_placements: tuple = ()
-    fixed_b_regions: dict = field(default_factory=dict)
 
 
 def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,progress=None,allow_partial=False,selected=None):

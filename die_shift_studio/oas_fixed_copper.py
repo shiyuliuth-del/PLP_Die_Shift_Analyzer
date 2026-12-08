@@ -10,36 +10,21 @@ from .oas_stream import polygon_record, polygon_rings, record_at
 from .resources import cancel_check
 
 
-def source_records(layer, blob, dbu, stats, b_blob=None):
+def source_records(layer, blob, dbu, stats):
     layer_id, datatype = map(int, layer.split('/'))
     rings = list(polygon_rings([blob], dbu, stats=stats))
     records = tuple(polygon_record(layer_id, datatype, ring) for ring in rings)
     if not rings:
-        return records, None, None
+        return records, None
     try:
         parts = [filled_polygon(ring, allow_winding=True) for ring in rings]
         area = parts[0] if len(parts) == 1 else shapely.MultiPolygon(parts)
         if not area.is_valid:
-            return records, None, None
-        candidate = area
-        if b_blob is not None:
-            if not b_blob:
-                candidate = shapely.Polygon()
-            else:
-                b_rings = list(polygon_rings([b_blob], dbu))
-                if b_rings:
-                    b_parts = [filled_polygon(ring, allow_winding=True) for ring in b_rings]
-                    b_area = b_parts[0] if len(b_parts) == 1 else shapely.MultiPolygon(b_parts)
-                    if b_area.is_valid and not b_area.is_empty:
-                        # Intersect with actual quantized copper to ensure exact grid subset.
-                        b_clipped = polygonal(area.intersection(b_area))
-                        candidate = b_clipped if not b_clipped.is_empty and b_clipped.is_valid else shapely.Polygon()
-                else:
-                    candidate = shapely.Polygon()
-        return records, area, candidate
+            return records, None
+        return records, area
     except (ValueError, shapely.GEOSException):
         pass  # Use the original encoded records if quantized rings cannot be split.
-    return records, None, None
+    return records, None
 
 
 def polygonal(geometry):
@@ -133,26 +118,61 @@ def inscribed(geometry):
     return shapely.Polygon()
 
 
+def lattice_chains(common):
+    """Close unchanged integer boundary runs with a chord inside the copper."""
+    for polygon in shapely.get_parts(common):
+        points = np.asarray(polygon.exterior.coords)[:-1]
+        integer = np.all(points == np.rint(points), axis=1)
+        if integer.all():
+            continue
+        start = (np.flatnonzero(~integer)[0] + 1) % len(points)
+        points = np.roll(points, -start, axis=0)
+        runs = np.split(points, np.flatnonzero(~np.roll(integer, -start)) + 1)
+        for run in sorted(runs, key=len, reverse=True):
+            vertices = run[:-1]
+            if len(vertices) < 8:
+                break
+            candidate = shapely.Polygon(vertices)
+            try:
+                if clean_simple(candidate) and common.covers(candidate):
+                    yield candidate
+                    break
+            except shapely.GEOSException:
+                continue
+
+
+def remainder(layer, actual, common, dx, dy):
+    if actual.equals(common):
+        return b''
+    if not actual.covers(common):
+        raise ValueError('Common copper extends beyond the actual pose')
+    residual = polygonal(actual.difference(common))
+    if not clean_simple(residual):
+        raise ValueError('Common copper split produced non-simple or non-grid residual')
+    if not residual.union(common).equals(actual) or residual.intersection(common).area:
+        raise ValueError('Common copper split changed the original shape')
+    return grid_bytes(layer, residual, dx, dy)
+
+
 class FixedCopper:
     """Maintain per-source geometric intersections and spool packages to disk."""
     def __init__(self, db):
         self.db = db
         self.common = None
+        self.previous = {}
         self.has_rows = False
         db.execute('create table fixed_copper(package text, layer text, source text, grid blob, original blob, '
+                   'primary key(package,layer,source)) without rowid')
+        db.execute('create index fixed_by_source on fixed_copper(layer,source,package)')
+        db.execute('create temp table fixed_residual(package text, layer text, source text, body blob, '
                    'primary key(package,layer,source)) without rowid')
 
     def add(self, name, fixed, dx, dy):
         current = {}
         self.has_rows |= bool(fixed)
-        for item in fixed:
+        for layer, source, blob, records in fixed:
             cancel_check()
-            if len(item) == 5:
-                layer, source, blob, cand_blob, records = item
-            else:
-                layer, source, blob, records = item
-                cand_blob = blob
-            current[layer, source] = cand_blob
+            current[layer, source] = blob
             direct = b''.join(record_at(record, dx, dy) for record in records)
             self.db.execute('insert into fixed_copper values(?,?,?,?,?)',
                             (name, layer, source, zlib.compress(blob,1), zlib.compress(direct,1)))
@@ -164,6 +184,7 @@ class FixedCopper:
                 geom = shapely.from_wkb(blob)
                 if not geom.is_empty:
                     self.common[ref] = geom
+                    self.previous[ref] = blob
             return
         for ref, common in list(self.common.items()):
             cancel_check()
@@ -173,7 +194,10 @@ class FixedCopper:
                 # through G_COMMON. Keep different source IDs independent.
                 if not blob:
                     del self.common[ref]
+                elif blob == self.previous[ref]:
+                    continue
                 else:
+                    self.previous[ref] = blob
                     actual = shapely.from_wkb(blob)
                     if actual.is_empty:
                         del self.common[ref]
@@ -185,49 +209,70 @@ class FixedCopper:
                             self.common[ref] = overlap
             except shapely.GEOSException:
                 del self.common[ref]
+            if ref not in self.common:
+                self.previous.pop(ref, None)
 
-    def shared(self, excluded, dx=0, dy=0):
-        selected = {}
+    def try_split(self, ref, geometry, body, offset, *, require_savings):
+        """Store the checked residuals once, and roll back an unsafe candidate."""
+        layer, source = ref
+        self.db.execute('savepoint fixed_split')
+        accepted = False
+        gain = -len(body)
+        previous = None
+        try:
+            rows = self.db.execute('select p.name,p.x,p.y,c.grid,c.original from packages p join fixed_copper c '
+                                   'on p.name=c.package where c.layer=? and c.source=? order by p.name', ref)
+            for package, x, y, blob, original in rows:
+                cancel_check()
+                dx, dy = offset(x, y)
+                key = blob, original, dx, dy
+                if key != previous:
+                    actual = shapely.from_wkb(zlib.decompress(blob))
+                    residual = remainder(layer, actual, geometry, dx, dy)
+                    saving = len(zlib.decompress(original)) - len(residual)
+                    previous = key
+                if require_savings and saving <= 0:
+                    return False
+                gain += saving
+                self.db.execute('insert into fixed_residual values(?,?,?,?)', (package,layer,source,residual))
+            accepted = not require_savings or gain > 0
+            return accepted
+        except (ValueError, shapely.GEOSException):
+            return False
+        finally:
+            if not accepted:
+                self.db.execute('rollback to fixed_split')
+            self.db.execute('release fixed_split')
+
+    def shared(self, offset, dx=0, dy=0):
+        self.db.execute('delete from fixed_residual')
         records = bytearray()
         for ref, common in sorted((self.common or {}).items()):
             cancel_check()
-            if ref in excluded:
-                continue
             try:
                 geometry = inscribed(common)
-                if geometry.is_empty:
-                    continue
-                body = grid_bytes(ref[0], geometry, dx, dy)
+                if not geometry.is_empty:
+                    body = grid_bytes(ref[0], geometry, dx, dy)
+                    if self.try_split(ref, geometry, body, offset, require_savings=False):
+                        records.extend(body)
+                        continue
             except (ValueError, shapely.GEOSException):
-                continue
-            if body:
-                selected[ref] = geometry
-                records.extend(body)
-        return selected, bytes(records)
+                pass
+            for geometry in lattice_chains(common):
+                try:
+                    body = grid_bytes(ref[0], geometry, dx, dy)
+                except (ValueError, shapely.GEOSException):
+                    continue
+                if self.try_split(ref, geometry, body, offset, require_savings=True):
+                    records.extend(body)
+                    break
+        return bytes(records)
 
-    def private(self, name, shared, dx, dy, rejected):
+    def private(self, name):
         if not self.has_rows:
             return
-        rows = self.db.execute('select layer,source,grid,original from fixed_copper where package=?', (name,))
-        for layer, source, blob, original in rows:
+        rows = self.db.execute('select c.original,r.body from fixed_copper c left join fixed_residual r '
+                               'using (package,layer,source) where c.package=?', (name,))
+        for original, body in rows:
             cancel_check()
-            ref = (layer, source)
-            common = shared.get(ref)
-            if common is None or ref in rejected:
-                yield zlib.decompress(original)
-                continue
-            actual = shapely.from_wkb(zlib.decompress(blob))
-            try:
-                if actual.equals(common):
-                    continue
-                if not actual.covers(common):
-                    raise ValueError('Common copper extends beyond the actual pose')
-                residual = polygonal(actual.difference(common))
-                if not clean_simple(residual):
-                    raise ValueError('Common copper split produced non-simple or non-grid residual')
-                if not residual.union(common).equals(actual) or residual.intersection(common).area:
-                    raise ValueError('Common copper split changed the original shape')
-                yield grid_bytes(layer, residual, dx, dy)
-            except (ValueError, shapely.GEOSException):
-                rejected.add(ref)
-                yield zlib.decompress(original)
+            yield zlib.decompress(original) if body is None else body

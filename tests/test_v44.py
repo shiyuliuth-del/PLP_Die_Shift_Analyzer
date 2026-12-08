@@ -305,12 +305,12 @@ class Contracts(unittest.TestCase):
         out = self.root / 'out.oas'
         out.write_bytes(b'previous output')
         runner = self.runner(stop=self.stop)
-        from die_shift_studio.oas_validation import verify_crc
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
         def stop_after_crc(path, **kwargs):
-            good = verify_crc(path)
+            good = verify_crc_and_sha256(path)
             self.stop.set()
             return good
-        with patch('die_shift_studio.oas_validation.verify_crc', stop_after_crc):
+        with patch('die_shift_studio.oas_validation.verify_crc_and_sha256', stop_after_crc):
             with self.assertRaises(InterruptedError):
                 runner.run()
         self.assertEqual(out.read_bytes(), b'previous output')

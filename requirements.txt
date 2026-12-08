@@ -2,7 +2,7 @@ numpy
 scipy
 matplotlib
 shapely
-gdstk
+gdstk>=1.0.0
 PyQt5
 psutil
 Pillow

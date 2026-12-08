@@ -1184,7 +1184,8 @@ class Window(W.QMainWindow):
                 poses = json.loads(payload).get('dies', [])
                 lines = [self.die_text(pose, names) for pose in poses]
                 preview = '; '.join(lines[:20]) + (f' … 共{len(lines)}颗DIE，双击展开' if len(lines)>20 else '')
-                state={'computed_with_issues':'已计算（含问题）','committed_with_issues':'已输出（含问题）','committed':'已输出'}.get(state,state)
+                state={'computed_with_issues':'已计算（含问题）','saved_with_issues':'已封存（含问题）',
+                       'saved':'已封存','committed_with_issues':'已输出（含问题）','committed':'已输出'}.get(state,state)
                 try:
                     receipt=json.loads(result)
                     if isinstance(receipt,dict) and receipt.get('use_nominal'):
