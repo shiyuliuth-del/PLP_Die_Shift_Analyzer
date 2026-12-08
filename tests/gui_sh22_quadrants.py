@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import closing
 
 from gui_sh22_measurements import ROOT, shutdown
@@ -72,6 +73,8 @@ def check(root):
                     with baseline:
                         baseline.execute('delete from packages where seq>300')
                         baseline.execute("update meta set value='300' where key='count'")
+                        baseline.execute("update meta set value=? where key='run_id'",
+                                         (json.dumps(uuid.uuid4().hex),))
             db.execute(f'delete from packages where package not in ({placeholders})', subset)
             db.execute("update meta set value=? where key='count'", (str(len(subset)),))
             packed = {
