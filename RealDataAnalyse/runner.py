@@ -341,7 +341,7 @@ class Runner:
         error = None
         pending = {}
         pending_query = "select seq,payload from packages where state='pending'"
-        if self.production and self.bypass_limits:
+        if not is_diewarp and self.production and self.bypass_limits:
             # Fill the compute lanes before queuing nominal copies. With sparse
             # outliers, input order otherwise leaves most lanes idle while it
             # walks a long run of nominal packages between reconstructions.
