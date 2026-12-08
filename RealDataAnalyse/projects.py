@@ -21,25 +21,22 @@ GD55_INPUTS = ('GD55_1105.gds', 'GD55.dshift.json',
 GD55_1119_INPUTS = ('GD55_1119.gds', 'GD55_1119.dshift.json')
 SH22_INPUTS = ('sh22.gds', 'SH22.dshift.json', f'{REALDATA_DIRECTORY}/{SETTINGS}',
                *(f'{REALDATA_DIRECTORY}/Excel/{die}/Measurements_{part}.csv'
-                 for die in ('101', '102') for part in (1, 2)),
-               *('四象限验证/' + name for name in (
-                   'sh22_quadrants.gds', 'SH22_四象限.dshift.json',
+                 for die in ('101', '102') for part in (1, 2)))
+QUADRANT_INPUTS = ('sh22_quadrants.gds', 'SH22_四象限.dshift.json',
                    f'{REALDATA_DIRECTORY}/Template/MOBAN_NoSide.gds',
-                   '数据转换说明/TransInfo.txt', '数据转换说明/TransRecord.csv',
-               )),
-               *(f'四象限验证/数据转换说明/Partition{q}/{die}/{name}'
-                 for q in range(5) for die in ('101', '102')
-                 for name in ((quadrants.TABLE, 'All10Tolerance.csv', 'All20Tolerance.csv')
-                              if q else (quadrants.TABLE,))))
+                   f'{REALDATA_DIRECTORY}/Excel/TransInfo.txt', f'{REALDATA_DIRECTORY}/Excel/TransRecord.csv',
+                   *(f'{REALDATA_DIRECTORY}/Excel/Partition{q}/{die}/{name}'
+                     for q in range(5) for die in ('101', '102')
+                     for name in ((quadrants.TABLE, 'All10Tolerance.csv', 'All20Tolerance.csv') if q else (quadrants.TABLE,))))
 XD46_SC9211_INPUTS = ('PDS-XD46-SC9211CFCPLR-A0_.gds', 'xd46-sc9211cfcplr.dshift.json')
 XD46_SC58512_INPUTS = ('PDS-XD46-SCT85330CPLR-A0.gds', 'xd46-sc58512acplr.dshift.json')
 XJ88_INPUTS = ('XJ88_GDM32311_Final5.gds', 'xj88.dshift.json')
-CASE_INPUTS = {'GD55': GD55_INPUTS, 'GD55_1119': GD55_1119_INPUTS, 'SH22': SH22_INPUTS,
+CASE_INPUTS = {'GD55': GD55_INPUTS, 'GD55_1119': GD55_1119_INPUTS, 'SH22': SH22_INPUTS, 'SH22_四象限验证': QUADRANT_INPUTS,
                'XD46_SC9211': XD46_SC9211_INPUTS, 'XD46_SC58512': XD46_SC58512_INPUTS,
                'XJ88_GDM32311': XJ88_INPUTS}
 # Only SH22 is provisioned as the shipped example; other cases remain in the
 # source package for reproduction and are copied on demand by tests/admins.
-EXAMPLE_CASES = ('SH22',)
+EXAMPLE_CASES = ('SH22', 'SH22_四象限验证')
 
 
 def inside(folder, value):
@@ -138,6 +135,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         measurement = None
         if die_folders:
             measurement = dict(saved.get('measurement') or {}, root=str(die_root))
+            measurement.pop('format', None)
             files = [item for item in files if inside(root, item['path']).parent in die_folders]
             known = {inside(root, item['path']) for item in files}
         legacy_excel = inside(root, 'Excel')

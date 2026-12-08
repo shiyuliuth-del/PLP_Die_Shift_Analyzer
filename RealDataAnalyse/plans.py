@@ -81,6 +81,9 @@ def validate(snapshot, output, check_hash=False, stop=None):
         raise ValueError('启用忽略DRC须为布尔值')
     if type(controls.get('create_cells',True)) is not bool:
         raise ValueError('结果自动建Cell须为布尔值')
+    if controls.get('compress_output') and controls.get('result_options') is not None:
+        from .result_geometry import settings
+        settings(**controls['result_options'])
     if type(controls.get('compress_output',True)) is not bool:
         raise ValueError('结果图纸压缩须为布尔值')
     skips_failed_measurements(controls)
@@ -335,7 +338,7 @@ class PlanRunner:
                                   stop=self.stop, trace=self.trace, template=snapshot.get('template'), progress=report,
                                   bypass_limits=limits, skip_drc_limits=skip_drc_limits,
                                   create_cells=controls.get('create_cells',True),
-                                  compress_output=controls.get('compress_output')).run()
+                                  result_options=controls.get('result_options'), compress_output=controls.get('compress_output')).run()
             validate(snapshot, row['output'], check_hash=True, stop=self.stop)
             project = materialize(row, self.stop)
             configure_logging(workspace)
@@ -384,7 +387,7 @@ class PlanRunner:
             return Runner(database, endpoint, project, row['output'], controls['workers'], controls['memory'], controls['retries'],
                    controls['timeout'], self.stop, report, transport=transport, trace=self.trace,
                    bypass_limits=limits, skip_drc_limits=skip_drc_limits, on_launch=launched_callback,
-                   create_cells=controls.get('create_cells',True),compress_output=controls.get('compress_output'),
+                   create_cells=controls.get('create_cells',True),result_options=controls.get('result_options'), compress_output=controls.get('compress_output'),
                    template=snapshot.get('template'), expected_template_sha256=expected.get(snapshot.get('template')),
                    backend=backend, app_dir=backend_dir).run()
         finally:

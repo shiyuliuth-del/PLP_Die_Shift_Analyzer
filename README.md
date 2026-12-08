@@ -1,4 +1,6 @@
-# Die Shift Analyze V112
+# Die Shift Analyze V113
+
+V113 实测输出支持边界精简、边缘优化与紧凑编码。四象限案例位于 `Jobs/SH22_四象限验证`，机台文件放入项目的 `RealDataAnalyse/Excel`。[V113 使用说明](docs/V113_使用说明.md)
 
 V112 支持 RealDataAnalyse 四象限机台坐标导入，随包提供 SH22 四象限验证工程、原始测量表和模板。批处理按后端能力调整回执和任务队列。[V112 使用说明](docs/V112_使用说明.md)
 

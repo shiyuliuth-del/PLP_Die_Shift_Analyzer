@@ -483,6 +483,7 @@ jobs:
             $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
             $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
             $env:SH22_QUADRANTS_NO_PAUSE = '1'
+            $env:SH22_QUADRANTS_BULK = '1'
             python tests/gui_sh22_quadrants.py
             exit $LASTEXITCODE
           }

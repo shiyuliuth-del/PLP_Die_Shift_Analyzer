@@ -115,7 +115,11 @@ class ErrorContracts(unittest.TestCase):
    import_files(files,db,2,2,threading.Event());service=LimitedService(root)
    result=Runner(db,root/'ipc.json',root/'case.json',root/'final.oas',workers=12,retries=1,transport=service).run()
    self.assertEqual(result['state'],'completed')
-   self.assertEqual(service.limits,[12,1])
+   # Memory recovery reduces both the compute lanes and the seal size.
+   self.assertEqual(service.limits,[12,1,1,1])
+   with closing(Ledger(db)) as ledger:
+    self.assertEqual([s['receipt']['cells'] for s in ledger.get('sealed_segments')],[1,1,1])
+    self.assertEqual(sum(ledger.counts().values()),3)
 
  def test_non_lock_catalogue_failure_preserves_old_output_without_retry(self):
   from RealDataAnalyse.transport import RemoteError
