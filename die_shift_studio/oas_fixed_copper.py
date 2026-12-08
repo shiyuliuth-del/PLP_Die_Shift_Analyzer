@@ -159,6 +159,7 @@ class FixedCopper:
     def __init__(self, db):
         self.db = db
         self.common = None
+        self.previous = {}
         self.has_rows = False
         db.execute('create table fixed_copper(package text, layer text, source text, grid blob, original blob, '
                    'primary key(package,layer,source)) without rowid')
@@ -183,6 +184,7 @@ class FixedCopper:
                 geom = shapely.from_wkb(blob)
                 if not geom.is_empty:
                     self.common[ref] = geom
+                    self.previous[ref] = blob
             return
         for ref, common in list(self.common.items()):
             cancel_check()
@@ -192,7 +194,10 @@ class FixedCopper:
                 # through G_COMMON. Keep different source IDs independent.
                 if not blob:
                     del self.common[ref]
+                elif blob == self.previous[ref]:
+                    continue
                 else:
+                    self.previous[ref] = blob
                     actual = shapely.from_wkb(blob)
                     if actual.is_empty:
                         del self.common[ref]
@@ -204,6 +209,8 @@ class FixedCopper:
                             self.common[ref] = overlap
             except shapely.GEOSException:
                 del self.common[ref]
+            if ref not in self.common:
+                self.previous.pop(ref, None)
 
     def try_split(self, ref, geometry, body, offset, *, require_savings):
         """Store the checked residuals once, and roll back an unsafe candidate."""
@@ -211,15 +218,19 @@ class FixedCopper:
         self.db.execute('savepoint fixed_split')
         accepted = False
         gain = -len(body)
+        previous = None
         try:
             rows = self.db.execute('select p.name,p.x,p.y,c.grid,c.original from packages p join fixed_copper c '
                                    'on p.name=c.package where c.layer=? and c.source=? order by p.name', ref)
             for package, x, y, blob, original in rows:
                 cancel_check()
                 dx, dy = offset(x, y)
-                actual = shapely.from_wkb(zlib.decompress(blob))
-                residual = remainder(layer, actual, geometry, dx, dy)
-                saving = len(zlib.decompress(original)) - len(residual)
+                key = blob, original, dx, dy
+                if key != previous:
+                    actual = shapely.from_wkb(zlib.decompress(blob))
+                    residual = remainder(layer, actual, geometry, dx, dy)
+                    saving = len(zlib.decompress(original)) - len(residual)
+                    previous = key
                 if require_savings and saving <= 0:
                     return False
                 gain += saving
