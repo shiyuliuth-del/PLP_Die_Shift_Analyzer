@@ -10,7 +10,7 @@ def compatible_template(path, digest, cache, stop):
     import gdstk
     import numpy as np
     import shapely
-    from die_shift_studio.oas_template import template_faces
+    from die_shift_studio.oas_template import simple_template_faces
 
     source = Path(path)
     cache = cache / 'Templates'
@@ -30,15 +30,12 @@ def compatible_template(path, digest, cache, stop):
                     continue
                 changed = True
                 simple = []
-                for face in template_faces(polygon):
-                    pieces = (face,) if not face.interiors else shapely.get_parts(
-                        shapely.constrained_delaunay_triangles(face))
-                    for piece in pieces:
-                        converted = gdstk.Polygon(np.asarray(piece.exterior.coords)[:-1],
-                                                  layer=shape.layer, datatype=shape.datatype)
-                        converted.properties = shape.properties
-                        converted.repetition = shape.repetition
-                        simple.append(converted)
+                for piece in simple_template_faces(polygon):
+                    converted = gdstk.Polygon(np.asarray(piece.exterior.coords)[:-1],
+                                              layer=shape.layer, datatype=shape.datatype)
+                    converted.properties = shape.properties
+                    converted.repetition = shape.repetition
+                    simple.append(converted)
                 cell.remove(shape)
                 cell.add(*simple)
     if sha256(path, stop) != digest:

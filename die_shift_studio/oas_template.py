@@ -15,7 +15,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def template_faces(polygon):
+def simple_template_faces(polygon):
     """Resolve zero-area GDS bridges while preserving the authored filled area."""
     import shapely
 
@@ -29,7 +29,10 @@ def template_faces(polygon):
     if not faces or not math.isclose(math.fsum(face.area for face in faces), polygon.area,
                                      rel_tol=1e-12, abs_tol=1e-9):
         raise ValueError('轮廓修复会改变模板的填充区域')
-    return faces
+    # Constrained triangles use the original vertices, so no rounded cut
+    # lands on a slanted edge at the output precision.
+    return tuple(piece for face in faces for piece in (
+        shapely.get_parts(shapely.constrained_delaunay_triangles(face)) if face.interiors else (face,)))
 
 
 def read_template(path, expected_sha256, dbu):
@@ -52,7 +55,7 @@ def read_template(path, expected_sha256, dbu):
         for hull, holes in geometry:
             cancel_check()
             try:
-                faces = template_faces(shapely.Polygon(hull, holes))
+                faces = simple_template_faces(shapely.Polygon(hull, holes))
             except ValueError as exc:
                 raise ValueError(f'模板图层 {key} 含有无效轮廓：{exc}') from exc
             encoded = polygons({key: [face.wkb for face in faces]}, dbu)
