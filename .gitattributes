@@ -23,6 +23,9 @@ Jobs/GD55_1119/** -export-ignore
 Jobs/SH22 -export-ignore
 Jobs/SH22/** -export-ignore
 Jobs/SH22/**/*.csv -text
+Jobs/SH22/**/数据转换说明/**/*.csv -text -diff
+Jobs/SH22/**/数据转换说明/TransInfo.txt -text -diff
+Jobs/SH22/**/数据转换说明/TransRecord.csv -text -diff
 Jobs/XD46_SC9211 -export-ignore
 Jobs/XD46_SC9211/** -export-ignore
 Jobs/XD46_SC58512 -export-ignore

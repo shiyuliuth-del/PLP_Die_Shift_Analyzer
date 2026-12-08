@@ -1,6 +1,6 @@
 """Transactional batch orchestration with durable geometry checkpoints."""
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import logging
 import math
@@ -13,7 +13,7 @@ import time
 import uuid
 
 from .storage import Ledger, Lease, dumps, sha256
-from .transport import Transport, RemoteError
+from .transport import BatchPoller, Transport, RemoteError
 
 
 def nominal_limits(values):
@@ -43,6 +43,8 @@ class Runner:
         self.project = str(Path(project).resolve())
         self.template = None
         self.template_sha256 = expected_template_sha256
+        self.backend_template = None
+        self.backend_template_sha256 = None
         if template:
             from die_shift_studio.jobs import REALDATA_DIRECTORY
             from .projects import template_file
@@ -178,7 +180,7 @@ class Runner:
             return self.transport.request(command, args, request_id=key, stop=stop, retries=0)
         return self.transport.request(command, args, request_id=key, stop=stop)
 
-    def _one(self, seq, payload, batch, attempt, abort):
+    def _one(self, seq, payload, batch, attempt, abort, poller=None, submit_slots=None):
         if abort.is_set():
             raise InterruptedError('停止提交')
         key = uuid.uuid5(uuid.UUID(self.run_id), f'{attempt}:{seq}').hex
@@ -206,11 +208,19 @@ class Runner:
             payload['dies'] = [{key: value for key, value in pose.items() if key != 'rotation_center_um'}
                                for pose in payload['dies']]
         # SQLite belongs to coordinator; worker receives immutable data only.
-        response = self.batch_request('batch.submit', dict(payload, batch_id=batch), key, stop)
+        with submit_slots if submit_slots is not None else nullcontext():
+            if stop.is_set():
+                raise InterruptedError('停止提交')
+            response = self.batch_request('batch.submit', dict(payload, batch_id=batch), key, stop)
         if response.get('status') != 'accepted':
             raise RemoteError(response)
         task = response['task_id']
-        result = self.transport.wait_task(task, stop, self.timeout)
+        if poller is not None:
+            result = poller.wait_task(task, self.timeout)
+        elif self._is_diewarp and isinstance(self.transport, Transport):
+            result = self.transport.wait_task(task, stop, self.timeout, batch_poll=True)
+        else:
+            result = self.transport.wait_task(task, stop, self.timeout)
         self.validate_pose(result, payload['cell'], use_nominal, skip_drc, allow_diewarp=getattr(self, '_legacy_diewarp', False))
         return task, result
 
@@ -294,8 +304,13 @@ class Runner:
             request['nominal_bypass'] = True
         if self.skip_drc_limits:
             request['allow_drc_skip'] = True
+        self.backend_template, self.backend_template_sha256 = self.template, self.template_sha256
+        if self.template and is_diewarp:
+            from .backend_template import compatible_template
+            path, digest = compatible_template(self.template, self.template_sha256, self.cache, self.stop)
+            self.backend_template, self.backend_template_sha256 = path, digest
         if self.template:
-            request.update(template_path=self.template,template_sha256=self.template_sha256)
+            request.update(template_path=self.backend_template,template_sha256=self.backend_template_sha256)
         begin = self.batch_request('batch.begin', request, uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, self.stop)['result']
         batch = begin['batch_id']
         self._center_translation = self.production and begin.get('translation_at_die_center') is True
@@ -305,11 +320,15 @@ class Runner:
         # Keep a small server-side queue filled while completed receipts are
         # delivered and persisted. The server still owns the compute limit.
         queue_limit = int(begin.get('queue_limit', lanes))
-        # Never exceed half of local_ipc.Server's 32 slots so batch.submit,
-        # task.get, info and compute.cancel never starve on Windows AF_PIPE.
-        max_window = 16
-        window = min(max_window, max(lanes, min(lanes * 2, queue_limit))) if (is_diewarp or not self.timeout) else min(max_window, lanes)
-        if self.template and begin.get('template_sha256') != self.template_sha256:
+        grouped_polling = begin.get('task_get_many') is True
+        # Keep legacy solo polling within half of the 32 named-pipe slots.
+        # With grouped receipts, queued work can grow while submission RPCs
+        # remain under that same connection limit.
+        max_window = 64 if grouped_polling else 16
+        depth = lanes * (3 if is_diewarp else 2)
+        window = max(1, min(max_window, queue_limit, lanes if self.timeout and not is_diewarp else depth))
+        submit_slots = threading.BoundedSemaphore(12) if grouped_polling else None
+        if self.template and begin.get('template_sha256') != self.backend_template_sha256:
             raise ValueError('配套预演软件未确认模板图纸')
         ledger.set('batch', batch)
         if begin.get('create_cells',True) is not self.create_cells:
@@ -357,7 +376,8 @@ class Runner:
         # Only O(workers) Futures; never enqueue the entire lot in Python.
         # An interrupted SELECT can retain a Windows file handle through the
         # exception traceback even after Connection.close(). Finalize it here.
-        with closing(cursor), ThreadPoolExecutor(max_workers=window, thread_name_prefix='rda-package') as pool:
+        collect = BatchPoller(t, abort) if grouped_polling else nullcontext()
+        with closing(cursor), collect as poller, ThreadPoolExecutor(max_workers=window, thread_name_prefix='rda-package') as pool:
             exhausted = False
             pending_receipts = []
             last_flush = time.monotonic()
@@ -394,7 +414,7 @@ class Runner:
                     with ledger.db:
                         ledger.db.executemany("update packages set state='running' where seq=?", ((seq,) for seq, _ in ready))
                     for seq, text in ready:
-                        pending[pool.submit(self._one, seq, json.loads(text), batch, attempt, abort)] = seq
+                        pending[pool.submit(self._one, seq, json.loads(text), batch, attempt, abort, poller, submit_slots)] = seq
                 if not pending:
                     break
                 # Persist sparse arrivals on time too, even when the next
@@ -452,7 +472,7 @@ class Runner:
                 or receipt.get('error2_rectangles', 0) != counts['error2_rectangles']):
             raise ValueError('OAS的ERROR2图层或标记数量与逐封装回执不一致')
         self.validate_failure_receipt(receipt, counts)
-        if self.template and receipt.get('template_sha256')!=self.template_sha256:
+        if self.template and receipt.get('template_sha256')!=self.backend_template_sha256:
             raise ValueError('最终OAS缺少匹配的模板回执')
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         self.note('OAS验证 · 流式CRC与SHA-256校验')

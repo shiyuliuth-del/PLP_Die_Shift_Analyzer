@@ -89,6 +89,16 @@ class MeasuredOutput(QtCore.QObject):
                 if snap is not None:
                     reply.update(status='completed',result=snap)
                     event.set();return
+            if cmd=='task.get_many':
+                keys=(request.get('args') or {}).get('task_ids')
+                if (not isinstance(keys,list) or not 1<=len(keys)<=64
+                        or any(not isinstance(key,str) or len(key)>128 for key in keys)):
+                    reply.update(status='error',error=dict(type='ValueError',message='task_ids 须包含 1～64 个任务编号'))
+                else:
+                    with self._jobs_lock:
+                        states={key:dict(self.jobs[key]) for key in keys if key in self.jobs}
+                    reply.update(status='completed',result=states)
+                event.set();return
             self.incoming.emit(request,event,reply)
         if requested:self.server=Server(requested,dispatch)
         else:
@@ -477,7 +487,7 @@ class MeasuredOutput(QtCore.QObject):
                 except Exception:
                     self.close_batch()
                     raise
-            return dict(status='completed',result=dict(batch_id=self.batch['id'],threads=lanes,execution='processes' if use_processes else 'threads',max_memory_mb=memory,queue_limit=lanes*4,template_sha256=template_sha256,output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip,create_cells=create_cells,compress_output=compress_output,translation_at_die_center=True,error_layer=dict(layer=error_layer[0],datatype=error_layer[1],name='ERROR'),error2_layer=self.batch['store'].serious_layer_receipt(),failure_layer=dict(layer=failure_layer[0],datatype=failure_layer[1],name='FAIL')))
+            return dict(status='completed',result=dict(batch_id=self.batch['id'],threads=lanes,execution='processes' if use_processes else 'threads',max_memory_mb=memory,queue_limit=lanes*4,template_sha256=template_sha256,output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip,create_cells=create_cells,compress_output=compress_output,translation_at_die_center=True,task_get_many=True,error_layer=dict(layer=error_layer[0],datatype=error_layer[1],name='ERROR'),error2_layer=self.batch['store'].serious_layer_receipt(),failure_layer=dict(layer=failure_layer[0],datatype=failure_layer[1],name='FAIL')))
         if command=='batch.submit':
             batch=self.batch
             if batch is None or batch['ending']:raise RuntimeError('批次未开始或已结束接收')

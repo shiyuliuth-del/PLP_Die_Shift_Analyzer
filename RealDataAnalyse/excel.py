@@ -133,17 +133,23 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
     if workers == 0:
         from die_shift_studio.resources import resource_profile
         workers = resource_profile()['workers']
+    from . import quadrants
+    four_quadrants = bool(measurement and measurement.get('format') == quadrants.FORMAT)
     if measurement:
         from .measurements import POSE_COLUMNS, folders, import_part, infer_die_indices, nominal_geometry, package_rows, table_file
         directory = Path(measurement['root']).resolve()
-        die_folders = folders(directory)
-        order = [folder.name for folder in die_folders]
-        if len(order) != die_count:
-            raise ValueError('芯片目录数量与工程DIE数量不一致')
-        path_dies = {folder: index + 1 for index, folder in enumerate(die_folders)}
-        if {p.parent for p in paths} != set(path_dies) or not all(map(table_file, paths)):
-            raise ValueError('请为每颗芯片选择其目录下的CSV或XLSX文件')
-        scale = numeric(measurement.get('scale_um', 1000), '坐标到μm的比例')
+        if four_quadrants:
+            names, primary, sidecars, reference = quadrants.selected_tables(directory, paths, die_count)
+            scale = 1000
+        else:
+            die_folders = folders(directory)
+            order = [folder.name for folder in die_folders]
+            if len(order) != die_count:
+                raise ValueError('芯片目录数量与工程DIE数量不一致')
+            path_dies = {folder: index + 1 for index, folder in enumerate(die_folders)}
+            if {p.parent for p in paths} != set(path_dies) or not all(map(table_file, paths)):
+                raise ValueError('请为每颗芯片选择其目录下的CSV或XLSX文件')
+            scale = numeric(measurement.get('scale_um', 1000), '坐标到μm的比例')
         tolerance = numeric(measurement.get('match_tolerance_um', 2), '封装匹配容差')
         if scale <= 0 or tolerance <= 0:
             raise ValueError('坐标比例与匹配容差须为正数')
@@ -183,50 +189,59 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                 ledger.db.execute('insert into events(created,level,message) values(?,?,?)',
                                   (time.time(), 'WARNING', message))
 
+            if four_quadrants:
+                sources, order, seq, skipped, board, metadata = quadrants.ingest(
+                    ledger.db, paths, names, primary, sidecars, reference, profiles, profile, geometry,
+                    tolerance, skip_failed_measurements, workers, stop, progress, warn)
+                ledger.set('board_summary', board)
+                ledger.set('coordinate_sources', metadata)
+            else:
+                if geometry:
+                    ledger.db.execute(f'create table production({POSE_COLUMNS})')
+                with ThreadPoolExecutor(max_workers=max(1, min(workers, len(paths), 16)), thread_name_prefix='excel') as pool:
+                    futures = []
+                    for i, path in enumerate(paths):
+                        arguments = (profiles.get(str(path), profile), Path(temp) / f'{i}.sqlite', stop, progress)
+                        futures.append(pool.submit(import_part, path, path_dies[path.parent], *arguments, not skip_failed_measurements) if geometry
+                                       else pool.submit(_read_file, path, *arguments))
+                    sources = []
+                    for future in as_completed(futures):
+                        info = future.result()
+                        with closing(sqlite3.connect(info['scratch'])) as part:
+                            try:
+                                with ledger.db:
+                                    if geometry:
+                                        ledger.db.executemany('insert into production values(?,?,?,?,?,?,?,?,?,?,?,?,?)', part.execute('select * from poses'))
+                                        path = Path(info['path'])
+                                        for line, message in part.execute('select line,message from warnings order by rowid'):
+                                            origin = f'{path.parent.name}/{path.name}'
+                                            if line is not None:
+                                                origin += f' 第{line}行'
+                                            warn(f'{origin}：{message}')
+                                    else:
+                                        ledger.db.executemany('insert into measurements values(?,?,?,?,?,?,?)', part.execute('select * from rows'))
+                            except sqlite3.IntegrityError:
+                                raise ValueError('多个Excel重复同一DIE/封装记录') from None
+                        sources.append({k: v for k, v in info.items() if k != 'scratch'})
+                        progress(dict(text=f'Excel汇入 · {len(sources)}/{len(paths)}文件 · {info["path"]} · {info["rows"]}行', current=len(sources), total=len(paths)))
+                if geometry:
+                    progress(dict(text='匹配封装 · 读取理论中心及全局坐标', current=0, total=1))
+                    indices = infer_die_indices(ledger.db, geometry['centers_um'], scale, tolerance, stop)
+                    if any(i != j for i, j in indices.items()):
+                        cases = ' '.join(f'when {i} then {j}' for i, j in indices.items())
+                        ledger.db.execute(f'update production set die=case die {cases} end')
+                        for item in sources:
+                            item['die'] = indices[item['die']]
+                        order = [name for _, name in sorted((indices[i], name) for i, name in enumerate(order, 1))]
+                    old_order = measurement.get('die_order')
+                    if old_order and old_order != order:
+                        warn(f'机台理论中心与旧工程芯片顺序不同。按图纸DIE位置匹配为 {"、".join(order)}')
+                    seq, skipped = package_rows(ledger.db, geometry, scale, tolerance, stop, progress, order, warn)
             if geometry:
-                ledger.db.execute(f'create table production({POSE_COLUMNS})')
-            with ThreadPoolExecutor(max_workers=max(1, min(workers, len(paths), 16)), thread_name_prefix='excel') as pool:
-                futures = []
-                for i, path in enumerate(paths):
-                    arguments = (profiles.get(str(path), profile), Path(temp) / f'{i}.sqlite', stop, progress)
-                    futures.append(pool.submit(import_part, path, path_dies[path.parent], *arguments, not skip_failed_measurements) if geometry
-                                   else pool.submit(_read_file, path, *arguments))
-                sources = []
-                for future in as_completed(futures):
-                    info = future.result()
-                    with closing(sqlite3.connect(info['scratch'])) as part:
-                        try:
-                            with ledger.db:
-                                if geometry:
-                                    ledger.db.executemany('insert into production values(?,?,?,?,?,?,?,?,?,?,?,?,?)', part.execute('select * from poses'))
-                                    path = Path(info['path'])
-                                    for line, message in part.execute('select line,message from warnings order by rowid'):
-                                        origin = f'{path.parent.name}/{path.name}'
-                                        if line is not None:
-                                            origin += f' 第{line}行'
-                                        warn(f'{origin}：{message}')
-                                else:
-                                    ledger.db.executemany('insert into measurements values(?,?,?,?,?,?,?)', part.execute('select * from rows'))
-                        except sqlite3.IntegrityError:
-                            raise ValueError('多个Excel重复同一DIE/封装记录') from None
-                    sources.append({k: v for k, v in info.items() if k != 'scratch'})
-                    progress(dict(text=f'Excel汇入 · {len(sources)}/{len(paths)}文件 · {info["path"]} · {info["rows"]}行', current=len(sources), total=len(paths)))
-            if geometry:
-                progress(dict(text='匹配封装 · 读取理论中心及全局坐标', current=0, total=1))
-                indices = infer_die_indices(ledger.db, geometry['centers_um'], scale, tolerance, stop)
-                if any(i != j for i, j in indices.items()):
-                    cases = ' '.join(f'when {i} then {j}' for i, j in indices.items())
-                    ledger.db.execute(f'update production set die=case die {cases} end')
-                    for item in sources:
-                        item['die'] = indices[item['die']]
-                    order = [name for _, name in sorted((indices[i], name) for i, name in enumerate(order, 1))]
-                old_order = measurement.get('die_order')
-                if old_order and old_order != order:
-                    warn(f'机台理论中心与旧工程芯片顺序不同。按图纸DIE位置匹配为 {"、".join(order)}')
-                seq, skipped = package_rows(ledger.db, geometry, scale, tolerance, stop, progress, order, warn)
                 if not seq:
                     raise ValueError(f'没有可运行的完整实测封装（跳过 {skipped} 封装）')
-                ledger.db.execute('drop table production')
+                if not four_quadrants:
+                    ledger.db.execute('drop table production')
                 ledger.db.commit()
                 ledger.set('measurement', measurement)
                 ledger.set('skip_failed_measurements', skip_failed_measurements)
@@ -262,6 +277,8 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         result.update(die_names=order, skipped_packages=skipped, warning_count=warning_count,
                       warnings=warning_preview, repaired_rows=sum(source['repaired_rows'] for source in sources),
                       rejected_rows=sum(source['rejected_rows'] for source in sources))
+    if four_quadrants:
+        result['board_summary'] = board
     return result
 
 

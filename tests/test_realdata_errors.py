@@ -93,7 +93,7 @@ class ErrorContracts(unittest.TestCase):
    self.assertTrue(all(v['text']==f'已完成 {v["current"]} / 3' for v in counters))
    with closing(Ledger(db)) as ledger:
     self.assertEqual(ledger.get('attempt'),2);self.assertEqual(ledger.counts(),{'committed':3})
-    self.assertTrue(ledger.db.execute("select 1 from events where message like '%等待后补算整批%'").fetchone())
+    self.assertTrue(ledger.db.execute("select 1 from events where message like '%等待后补算未封存封装%'").fetchone())
    import gdstk
    self.assertEqual(len(gdstk.read_oas(out).top_level()[0].references),3)
    self.assertEqual(list(out.parent.iterdir()),[out])

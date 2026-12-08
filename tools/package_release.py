@@ -61,7 +61,7 @@ def tagged_sources(ref):
         files={info.name:tar.extractfile(info).read() for info in tar if info.isfile()}
     kernels={'die_shift_studio/cuda_kernels.cu','die_shift_studio/cuda_kernels.ptx'}
     root_files={name for name in files if '/' not in name}
-    client_files={'RealDataAnalyse/'+n for n in ('__init__.py','main.py','gui.py','excel.py','measurements.py','runner.py','sealed_oas.py','storage.py','transport.py','projects.py','conversation.py','instances.py','plans.py','plan_ui.py','widgets.py','RealDataAnalyse.spec','requirements.txt','README.md')}
+    client_files={'RealDataAnalyse/'+n for n in ('__init__.py','main.py','gui.py','excel.py','measurements.py','quadrants.py','backend_template.py','runner.py','sealed_oas.py','storage.py','transport.py','projects.py','conversation.py','instances.py','plans.py','plan_ui.py','widgets.py','RealDataAnalyse.spec','requirements.txt','README.md')}
     admin_files={'LicenseManager/'+n for n in ('main.py','manager.py','LicenseManager.spec','README.md')}
     from RealDataAnalyse.projects import CASE_INPUTS
     case_files={f'Jobs/{folder}/{name}' for folder, inputs in CASE_INPUTS.items() for name in inputs}

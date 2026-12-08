@@ -4,3 +4,4 @@ psutil
 PyInstaller
 Pillow
 gdstk>=1.0.0
+shapely>=2.1
