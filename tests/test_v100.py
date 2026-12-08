@@ -50,9 +50,8 @@ class V100Tests(unittest.TestCase):
             self.assertEqual(plan.interior_corner_count(part['a'], part['b']), 0)
             self.assertLessEqual(plan.width_variation(part['a'], part['b']), 0.05)
 
-    def test_oas_compression_rejects_self_intersecting_and_uses_clean_b_boundary(self):
-        # Clean B region is [-10, 0] x [-4, 4]; A+C deforms differently across two packages.
-        b_region = box(-10, -4, 0, 4)
+    def test_oas_compression_reuses_exact_copper_beyond_b_boundary(self):
+        # Both poses include the fixed rectangle and part of the adjacent trace.
         pkg0 = Polygon([(-10, -4), (0, -4), (20, -2), (20, 6), (0, 4), (-10, 4)])
         pkg1 = Polygon([(-10, -4), (0, -4), (20, -6), (20, 2), (0, 4), (-10, 4)])
         with tempfile.TemporaryDirectory() as folder:
@@ -63,9 +62,8 @@ class V100Tests(unittest.TestCase):
                 store = Store(root, 0.001, create_cells=True, compress_output=enabled)
                 try:
                     sources = {('2/0', 0): (5,)}
-                    b_map = {('2/0', 0): b_region.wkb} if enabled else None
-                    store.add('P0', {'2/0': [pkg0.wkb]}, (0, 0), (0, 0), fixed_sources=sources, fixed_b_regions=b_map)
-                    store.add('P1', {'2/0': [pkg1.wkb]}, (100, 0), (0, 0), fixed_sources=sources, fixed_b_regions=b_map)
+                    store.add('P0', {'2/0': [pkg0.wkb]}, (0, 0), (0, 0), fixed_sources=sources)
+                    store.add('P1', {'2/0': [pkg1.wkb]}, (100, 0), (0, 0), fixed_sources=sources)
                     store.write(path)
                 finally:
                     store.close()
@@ -74,7 +72,7 @@ class V100Tests(unittest.TestCase):
             lib = gdstk.read_oas(comp)
             common = next(c for c in lib.cells if c.name == 'G_COMMON')
             self.assertEqual(len(common.polygons), 1)
-            self.assertAlmostEqual(common.polygons[0].area(), b_region.area, places=5)
+            self.assertAlmostEqual(common.polygons[0].area(), pkg0.intersection(pkg1).area, places=5)
             for cell in lib.cells:
                 for poly in cell.polygons:
                     p = Polygon(poly.points)

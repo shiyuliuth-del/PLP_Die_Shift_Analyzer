@@ -478,6 +478,12 @@ jobs:
             $env:SH22_BATCH_PACKAGES = '24'
             python tests/gui_sh22_measurements.py
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:SH22_BATCH_PACKAGES = '12'
+            $env:SH22_TEST_RESUME = '1'
+            python tests/gui_sh22_measurements.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item Env:\SH22_TEST_RESUME
+            $env:SH22_BATCH_PACKAGES = '24'
             Remove-Item Env:\DIE_SHIFT_TEST_EXE, Env:\REALDATA_TEST_EXE
             python tests/gui_sh22_measurements.py
             exit $LASTEXITCODE

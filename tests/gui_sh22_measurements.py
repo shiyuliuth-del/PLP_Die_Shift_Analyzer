@@ -57,16 +57,28 @@ def run_case(root):
         assert imported['die_names'] == ['101', '102']
         print(f'SH22_FULL_IMPORT_PASS: 400 packages / 800 rows in {time.monotonic()-start:.2f}s', flush=True)
         if batch_size:
-            assert 24 <= batch_size <= imported['packages']
+            stopping = os.environ.get('SH22_TEST_RESUME') == '1'
+            assert (12 if stopping else 24) <= batch_size <= imported['packages']
             output = Path(config['output'])
             with closing(sqlite3.connect(database)) as db, db:
                 assert db.execute('select package from packages where seq=11').fetchone() == ('0:2:3',)
                 db.execute('delete from packages where seq>?', (batch_size,))
                 db.execute("update meta set value=? where key='count'", (str(batch_size),))
             start = time.monotonic()
-            published = client('--run', dict(database=str(database), project=config['project'], endpoint=str(endpoint),
-                                             output=str(output), workers=3, retries=0, create_cells=True,
-                                             compress_output=True, backend=backend, app_dir=backend_dir))
+            options = dict(database=str(database), project=config['project'], endpoint=str(endpoint),
+                           output=str(output), workers=3, retries=0, create_cells=True,
+                           compress_output=True, backend=backend, app_dir=backend_dir)
+            if stopping:
+                options['app_dir'] = backend_dir or (str(Path(os.environ['DIE_SHIFT_TEST_EXE']).parent)
+                                                   if os.environ.get('DIE_SHIFT_TEST_EXE') else None)
+                subprocess.run([sys.executable, __file__, '--pause', json.dumps(options)],
+                               check=True, timeout=480)
+                with closing(sqlite3.connect(database)) as db:
+                    saved = dict(db.execute("select seq,task from packages where state in ('saved','saved_with_issues')"))
+                assert 0 < len(saved) < batch_size and not output.exists()
+                shutdown(endpoint, backend)
+                assert not Transport(endpoint, backend=backend).alive()
+            published = client('--run', options)
             assert published['state'] == 'completed' and verify_crc(output)
             top, = gdstk.read_oas(output).top_level()
             assert {ref.cell_name for ref in top.references} == {f'Package_{i:09d}' for i in range(1,batch_size+1)}
@@ -75,6 +87,10 @@ def run_case(root):
                 assert db.execute("select count(*) from packages where state in ('committed','committed_with_issues')").fetchone() == (batch_size,)
                 end = json.loads(db.execute("select value from meta where key='publish'").fetchone()[0])
                 assert end['sha256'] == sha256(output)
+                if stopping:
+                    assert all(db.execute('select task from packages where seq=?', (seq,)).fetchone()[0] == task
+                               for seq, task in saved.items())
+                    print(f'SH22_RESUME_PASS: {backend}, {len(saved)} reused, {batch_size-len(saved)} computed', flush=True)
             elapsed = time.monotonic()-start
             runtime = 'frozen' if os.environ.get('REALDATA_TEST_EXE') else 'source'
             print(f'SH22_COMPLETE_BATCH_PASS: {backend} {runtime}, {batch_size} packages, {elapsed:.2f}s', flush=True)
@@ -160,22 +176,39 @@ def run_case(root):
                     assert any(max(abs(a-b) for a,b in zip(center, point)) < 0.002 for point in actual), (expected, actual)
         assert all(sha256(path) == digest for path,digest in input_hash.items())
     finally:
-        if endpoint.exists():
-            transport = Transport(endpoint, backend=backend)
-            if transport.alive():
-                descriptor = json.loads(endpoint.read_text(encoding='utf8'))
-                child = psutil.Process(descriptor['pid'])
-                processes = [child]
-                parent = child.parent()
-                frozen_server = os.environ.get('DIE_SHIFT_TEST_EXE')
-                if frozen_server and parent and Path(parent.exe()).resolve() == Path(frozen_server).resolve():
-                    processes.append(parent)
-                transport.request('app.shutdown', retries=0)
-                _, alive = psutil.wait_procs(processes, timeout=60)
-                assert not alive, '配套预演服务及冻结启动进程须完整退出'
+        shutdown(endpoint, backend)
     print('SH22_POSITIONED_OAS_PASS: real measured DIE centers, varied poses, CRC, isolated Output and safe exit', flush=True)
 
 
+def shutdown(endpoint, backend):
+    transport = Transport(endpoint, backend=backend)
+    if endpoint.exists() and transport.alive():
+        descriptor = json.loads(endpoint.read_text(encoding='utf8'))
+        child = psutil.Process(descriptor['pid'])
+        processes = [child]
+        parent = child.parent()
+        frozen_server = os.environ.get('DIE_SHIFT_TEST_EXE')
+        if frozen_server and parent and Path(parent.exe()).resolve() == Path(frozen_server).resolve():
+            processes.append(parent)
+        transport.request('app.shutdown', retries=0)
+        _, alive = psutil.wait_procs(processes, timeout=60)
+        assert not alive, '配套预演服务及冻结启动进程须完整退出'
+
+
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory(prefix='sh22-measured-') as temp:
-        run_case(Path(temp).resolve())
+    if len(sys.argv) > 1 and sys.argv[1] == '--pause':
+        from threading import Event
+        from RealDataAnalyse.runner import Runner
+        stop = Event()
+        def pause(update):
+            if isinstance(update, dict) and update.get('package_count') and update.get('current'):
+                stop.set()
+        try:
+            Runner(**json.loads(sys.argv[2]), stop=stop, progress=pause).run()
+        except InterruptedError:
+            pass
+        else:
+            raise AssertionError('没有收到安全停止回执')
+    else:
+        with tempfile.TemporaryDirectory(prefix='sh22-measured-') as temp:
+            run_case(Path(temp).resolve())

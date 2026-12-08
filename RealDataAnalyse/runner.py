@@ -1,4 +1,4 @@
-"""Transactional batch orchestration with persistent receipts and whole-batch replay."""
+"""Transactional batch orchestration with durable geometry checkpoints."""
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import closing
 import json
@@ -24,19 +24,8 @@ def nominal_limits(values):
     return list(values)
 
 
-class StopToken:
-    """A peer failure or a user stop interrupts every outstanding client waiter."""
-    def __init__(self, *events):
-        self.events = events
-
-    def is_set(self):
-        return any(event.is_set() for event in self.events)
-
-    def wait(self, seconds):
-        until = time.monotonic() + seconds
-        while not self.is_set() and time.monotonic() < until:
-            self.events[0].wait(min(.05, max(0, until - time.monotonic())))
-        return self.is_set()
+COUNT_FIELDS = ('issue_packages', 'error_rectangles', 'error2_rectangles',
+                'failed_packages', 'nominal_packages')
 
 
 class Runner:
@@ -120,9 +109,13 @@ class Runner:
                             self.on_launch(t)
             else:
                 t.launch(self.project)
-            info = t.wait_ready(self.stop, self.timeout)
+            info = {}
         if not info.get('ready'):
-            info = t.wait_ready(self.stop, self.timeout)
+            if isinstance(t, Transport):
+                from .instances import prepare
+                info = prepare(t, self.project, self.stop, self.progress, self.timeout, self.on_launch)
+            else:
+                info = t.wait_ready(self.stop, self.timeout)
         if Path(info.get('project') or '').resolve() != Path(self.project):
             raise ValueError('已打开的软件工程与本任务不符；请先用调试界面打开正确工程')
         identity = self._session_identity(info)
@@ -142,6 +135,11 @@ class Runner:
         if old and old != identity:
             raise ValueError('工程几何、参数或软件版本已改变；禁止将旧任务混入新工程，请新建任务')
         source_path = info.get('source') or info.get('source_path') or ''
+        if self._is_diewarp and source_path and Path(source_path).is_file():
+            inputs = [sha256(path, self.stop) for path in (self.project, source_path)]
+            if self.ledger.get('backend_input_sha256', inputs) != inputs:
+                raise ValueError('DieWarpStudio 的工程或图纸已改变，不能继续旧批次')
+            self.ledger.set('backend_input_sha256', inputs)
         if self.managed_output and source_path and Path(source_path).resolve().is_relative_to(self.output.parent):
             raise ValueError('服务图纸位于Output内，拒绝移动输入；请重新组织项目输入')
         if source_path and self.output == Path(source_path).resolve():
@@ -151,7 +149,7 @@ class Runner:
         if info.get('batch'):
             if info.get('batch_owner') != self.ledger.get('run_id'):
                 raise ValueError('服务正在处理其他客户端的批次；不会取消该批次')
-            self.note('接管本任务未提交批次，安全取消后完整补算', 'WARNING')
+            self.note('接管本任务未封存的批次，安全取消后补算缺失封装', 'WARNING')
             self.cancel_owned()
         elif info.get('running'):
             raise ValueError('服务有其他活动任务，请完成或手动取消后继续')
@@ -181,10 +179,10 @@ class Runner:
         return self.transport.request(command, args, request_id=key, stop=stop)
 
     def _one(self, seq, payload, batch, attempt, abort):
-        if abort.is_set() or self.stop.is_set():
+        if abort.is_set():
             raise InterruptedError('停止提交')
         key = uuid.uuid5(uuid.UUID(self.run_id), f'{attempt}:{seq}').hex
-        stop = StopToken(self.stop, abort)
+        stop = abort
         measured_max = payload.pop('measured_max', None)
         use_nominal = skip_drc = False
         if self.bypass_limits or self.skip_drc_limits:
@@ -282,7 +280,12 @@ class Runner:
             preparing = t.request('session.prepare', stop=self.stop, retries=0)
             if preparing.get('task_id'):
                 t.wait_task(preparing['task_id'], self.stop, self.timeout)
-        request = dict(filename=stage_name,client_id=run,output_policy='omit_failed_regions',package_count=ledger.get('count'))
+        segments = ledger.get('sealed_segments', [])
+        sealed_count = sum(segment['receipt']['cells'] for segment in segments)
+        remaining = self.total - sealed_count
+        request = dict(filename=stage_name,client_id=run,output_policy='omit_failed_regions',package_count=remaining)
+        if not is_diewarp:
+            request['write_partial_oas'] = False
         if not self.create_cells:
             request['create_cells'] = False
         if self.compress_output is not None:
@@ -321,7 +324,8 @@ class Runner:
         self._legacy_diewarp = legacy_diewarp
         if not legacy_diewarp and begin.get('output_policy') != 'omit_failed_regions':
             raise ValueError('预演软件不支持局部问题输出与ERROR层，请使用配套新版本')
-        counts = dict(issue_packages=0, error_rectangles=0, error2_rectangles=0, failed_packages=0, nominal_packages=0)
+        counts = dict.fromkeys(COUNT_FIELDS, 0)
+        prior = {key: sum(segment['counts'][key] for segment in segments) for key in COUNT_FIELDS}
         # A second client could open another project after prepare() but before
         # batch.begin. Once the batch owns the service, project switching is
         # locked: verify that frozen identity again before submitting any copper.
@@ -331,12 +335,12 @@ class Runner:
                 or Path(locked.get('project') or '').resolve() != Path(self.project)):
             raise ValueError('批次开始时工程身份或归属已变化，未提交任何封装；请确认正确工程后重试')
         ledger.set('state', 'running')
-        ledger.store_receipts([], counts, reset=True)
-        self.note(f'批次{attempt}：{ledger.get("count")}封装；请求并发{self.workers or "自动"}，服务实际{actual_threads}路（{begin.get("execution","threads")}），内存上限{begin.get("max_memory_mb","未知")} MB')
+        ledger.store_receipts([], prior, reset=True)
+        self.note(f'批次{attempt}：待算{remaining}封装，已封存{sealed_count}封装；服务实际{actual_threads}路（{begin.get("execution","threads")}）')
         abort = threading.Event()
         error = None
         pending = {}
-        cursor = ledger.db.execute('select seq,payload from packages order by seq')
+        cursor = ledger.db.execute("select seq,payload from packages where state='pending' order by seq")
         completed = 0
         # Only O(workers) Futures; never enqueue the entire lot in Python.
         # An interrupted SELECT can retain a Windows file handle through the
@@ -351,18 +355,21 @@ class Runner:
                 nonlocal last_flush
                 if not pending_receipts:
                     return
-                if completed >= self.completed_count:
-                    failed = counts['failed_packages']
-                    ledger.store_receipts(pending_receipts, dict(counts, display_progress=[completed, failed]))
-                    if (completed, failed) != (self.completed_count, self.failed_count):
-                        self.report_packages(completed, failed)
+                current = sealed_count + completed
+                totals = {key: prior[key] + counts[key] for key in COUNT_FIELDS}
+                if current >= self.completed_count:
+                    failed = totals['failed_packages']
+                    ledger.store_receipts(pending_receipts, dict(totals, display_progress=[current, failed]))
+                    if (current, failed) != (self.completed_count, self.failed_count):
+                        self.report_packages(current, failed)
                 else:
-                    ledger.store_receipts(pending_receipts, counts)
+                    ledger.store_receipts(pending_receipts, totals)
                 pending_receipts.clear()
                 last_flush = time.monotonic()
             while pending or not exhausted:
                 if self.stop.is_set():
-                    abort.set()
+                    if not exhausted:
+                        self.note('安全停止 · 等待在途封装完成并封存图纸')
                     exhausted = True
                 ready = []
                 while not exhausted and not abort.is_set() and len(pending) + len(ready) < window:
@@ -408,40 +415,47 @@ class Runner:
                                 result.get('drc_count', 0), result.get('connection_failure_count', 0),
                                 result.get('error_rectangles', 0), result.get('error2_rectangles', 0))
                         if completed == 1 or completed % 20 == 0 or completed == self.total:
-                            self.note(f'计算完成 {completed}/{self.total}；等待整批文件提交')
+                            self.note(f'计算完成 {sealed_count + completed}/{self.total}；等待图纸提交')
                 if pending_receipts and (len(pending_receipts) >= flush_batch or time.monotonic() - last_flush >= flush_interval or abort.is_set() or not pending):
                     flush_receipts()
             flush_receipts()
-        if self.stop.is_set():
-            raise InterruptedError('用户停止；保留输入与任务回执，继续时补算未提交批次')
         if error:
             raise error
+        if not completed:
+            if self.stop.is_set():
+                raise InterruptedError('已停止，保留此前封存的图纸')
+            raise ValueError('批次没有可封存的封装')
         self.note('OAS整理 · 合并TopCell、写入校验尾部')
-        reply = self.batch_request('batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, self.stop)
-        receipt = t.wait_task(reply['task_id'], self.stop, self.timeout)
-        if receipt.get('cells') != ledger.get('count') or Path(receipt['path']).resolve() != stage:
+        # Once sealing starts, a stop waits for the OAS and its ledger row.
+        sealing = threading.Event()
+        reply = self.batch_request('batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, sealing)
+        receipt = t.wait_task(reply['task_id'], sealing, 0)
+        if receipt.get('cells') != completed or Path(receipt['path']).resolve() != stage:
             raise ValueError('OAS完成回执与请求数量或路径不符')
         if not legacy_diewarp and (not isinstance(receipt.get('error_layer'),dict) or receipt['error_layer'].get('name') != 'ERROR'):
             raise ValueError('OAS完成回执没有ERROR命名层')
-        if not legacy_diewarp and (receipt.get('error_packages',0) != ledger.get('issue_packages',0) or receipt.get('error_rectangles',0) != ledger.get('error_rectangles',0)):
+        if not legacy_diewarp and (receipt.get('error_packages',0) != counts['issue_packages'] or receipt.get('error_rectangles',0) != counts['error_rectangles']):
             raise ValueError('OAS的ERROR标记数量与逐封装回执不一致')
         if begin.get('error2_layer') and (receipt.get('error2_layer') != begin['error2_layer']
                 or receipt.get('error2_rectangles', 0) != counts['error2_rectangles']):
             raise ValueError('OAS的ERROR2图层或标记数量与逐封装回执不一致')
-        self.validate_failure_receipt(receipt)
+        self.validate_failure_receipt(receipt, counts)
         if self.template and receipt.get('template_sha256')!=self.template_sha256:
             raise ValueError('最终OAS缺少匹配的模板回执')
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         self.note('OAS验证 · 流式CRC与SHA-256校验')
-        digest = verify_crc_and_sha256(stage, stop=self.stop)
+        digest = verify_crc_and_sha256(stage)
         if digest is None:
             raise ValueError('实际OAS的CRC校验失败')
-        # Write-ahead commit record: recover a crash between rename and DB update.
-        ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
-        self.publish()
+        segments.append(dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts))
+        ledger.seal_segment(segments, sealed_count + completed, prior['failed_packages'] + counts['failed_packages'])
+        if self.stop.is_set():
+            raise InterruptedError(f'已封存 {sealed_count + completed}/{self.total} 个封装，继续时只计算缺失封装')
+        if completed != remaining:
+            raise ValueError('实际封装数量与待算数量不符')
 
-    def validate_failure_receipt(self, receipt):
-        failed=self.ledger.get('failed_packages')
+    def validate_failure_receipt(self, receipt, counts=None):
+        failed=counts['failed_packages'] if counts is not None else self.ledger.get('failed_packages')
         if failed is None:
             # Legacy pending commits must not publish a disconnected package
             # without FAIL after upgrade. This bounded-memory audit is only for
@@ -463,10 +477,53 @@ class Runner:
         if type(receipt.get('failed_packages',0)) is not int or receipt.get('failed_packages',0)!=failed:
             raise ValueError('OAS的FAIL封装数量与逐封装回执不一致')
         nominal=receipt.get('nominal_packages',0)
-        if type(nominal) is not int or nominal!=self.ledger.get('nominal_packages',0):
+        expected_nominal = counts['nominal_packages'] if counts is not None else self.ledger.get('nominal_packages',0)
+        if type(nominal) is not int or nominal!=expected_nominal:
             raise ValueError('OAS的原图直出封装数量与逐封装回执不一致')
         if failed and (not isinstance(receipt.get('failure_layer'),dict) or receipt['failure_layer'].get('name')!='FAIL'):
             raise ValueError('OAS完成回执缺少FAIL命名层')
+
+    def sealed_segments(self):
+        ledger = self.ledger
+        directory = self.cache / 'Batches' / ledger.get('run_id')
+        segments = ledger.get('sealed_segments', [])
+        for segment in segments:
+            path = Path(segment['stage'])
+            if path.resolve().parent != directory.resolve() or not path.is_file() or sha256(path, self.stop) != segment['sha256']:
+                raise ValueError('封存图纸缺失或校验不符，保留旧输出')
+        saved = ledger.db.execute("select count(*) from packages where state in ('saved','saved_with_issues')").fetchone()[0]
+        if saved != sum(segment['receipt']['cells'] for segment in segments):
+            raise ValueError('封存图纸与任务记录的封装数不一致')
+        return saved
+
+    def publish_segments(self):
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
+        ledger = self.ledger
+        segments = ledger.get('sealed_segments', [])
+        if sum(segment['receipt']['cells'] for segment in segments) != self.total:
+            raise ValueError('还有封装未封存，不能提交最终图纸')
+        receipt = dict(segments[0]['receipt'])
+        stage = Path(segments[0]['stage'])
+        digest = segments[0]['sha256']
+        if len(segments) > 1:
+            from .sealed_oas import compose
+            self.note(f'整合 {len(segments)} 段已封存图纸')
+            stage = stage.with_name('Joined.oas')
+            for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
+                if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
+                    raise ValueError('封存图纸的诊断图层或模板不一致')
+            compose(segments, stage, self.stop)
+            digest = verify_crc_and_sha256(stage, stop=self.stop)
+            if digest is None:
+                raise ValueError('整合图纸的CRC校验失败')
+            for field in ('cells', 'nominal_packages', 'failed_packages', 'error_packages',
+                          'error_rectangles', 'error2_rectangles', 'discarded_subgrid_fragments'):
+                receipt[field] = sum(segment['receipt'].get(field, 0) for segment in segments)
+            receipt.update(path=str(stage), bytes=stage.stat().st_size)
+            receipt.pop('unique_geometry_cells', None)
+        self.validate_failure_receipt(receipt)
+        ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
+        self.publish()
 
     def publish(self):
         ledger = self.ledger
@@ -520,7 +577,7 @@ class Runner:
                 os.replace(extra, destination)
                 self.note(f'旧Output附属文件归档：{extra.name} → {destination}')
         with ledger.db:
-            ledger.db.execute("update packages set state=case when state in ('computed_with_issues','committed_with_issues') then 'committed_with_issues' else 'committed' end")
+            ledger.db.execute("update packages set state=case when state in ('computed_with_issues','saved_with_issues','committed_with_issues') then 'committed_with_issues' else 'committed' end")
         ledger.set('state', 'completed')
         nominal=ledger.get('nominal_packages',0)
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}，SHA-256 {digest}')
@@ -598,8 +655,10 @@ class Runner:
                     attempt = ledger.get('attempt', 0) + 1
                     ledger.set('attempt', attempt)
                     try:
-                        self.prepare()
-                        self.batch(attempt)
+                        if self.sealed_segments() < self.total:
+                            self.prepare()
+                            self.batch(attempt)
+                        self.publish_segments()
                         return {'state': 'completed', 'output': str(self.output), 'issue_packages': ledger.get('issue_packages',0), 'error_rectangles': ledger.get('error_rectangles',0), 'error2_rectangles': ledger.get('error2_rectangles',0), 'failed_packages': ledger.get('failed_packages',0)}
                     except InterruptedError:
                         raise
@@ -615,7 +674,7 @@ class Runner:
                         if isinstance(exc, RemoteError) and exc.kind == 'MemoryError':
                             lanes = getattr(self, 'actual_lanes', self.workers or 4)
                             self.workers = max(1, lanes // 2)
-                        self.note(f'等待后补算整批（剩余自动重试{self.retries - retry}次）', 'WARNING')
+                        self.note(f'等待后补算未封存封装（剩余自动重试{self.retries - retry}次）', 'WARNING')
                         if self.stop.wait(min(5, retry + 1)):
                             raise InterruptedError('用户停止')
                 raise RuntimeError('自动恢复耗尽')

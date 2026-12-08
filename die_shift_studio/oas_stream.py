@@ -56,6 +56,11 @@ def placement(name,origin=(0.,0.),angle=0.,dbu=.001):
 
 
 def polygon_record(layer,datatype,xy,*,canonical=False):
+    if len(xy)==4 and np.all(np.any(xy==np.roll(xy,1,axis=0),axis=1)):
+        xmin,ymin=map(int,xy.min(axis=0));xmax,ymax=map(int,xy.max(axis=0))
+        corners={(xmin,ymin),(xmax,ymin),(xmax,ymax),(xmin,ymax)}
+        if len(corners)==4 and {tuple(row) for row in xy}==corners:
+            return (b'\x14\x7b'+uint(layer)+uint(datatype)+uint(xmax-xmin)+uint(ymax-ymin),xmin,ymin)
     if canonical:
         start=np.lexsort((xy[:,1],xy[:,0]))[0]
         xy=np.roll(xy,-start,axis=0)
@@ -81,7 +86,14 @@ def polygon_rings(blobs,dbu,translation=(0,0),stats=None):
             if g.is_empty:continue
             if g.geom_type!='Polygon':raise ValueError('Output copper must be polygonal')
             # Quantize before translating; ties-to-even is not translation invariant.
-            xy=np.rint(winding_outline(g)/dbu)+translation
+            if g.interiors:
+                outline=winding_outline(g)
+            else:
+                ring=g.exterior
+                outline=np.asarray(ring.coords)[:-1]
+                if not ring.is_ccw:
+                    outline=outline[::-1]
+            xy=np.rint(outline/dbu)+translation
             if not np.isfinite(xy).all() or np.max(abs(xy),initial=0)>2**52:raise ValueError('Polygon coordinates outside safe range')
             xy=xy.astype(np.int64);xy=xy[np.any(xy!=np.roll(xy,1,axis=0),axis=1)]
             # Python integers avoid shoelace overflow on the output grid.
@@ -187,8 +199,8 @@ class Store:
             self.cell('G_TEMPLATE', body)
         if not self.create_cells and self.batch_geometry is None:
             self.start_top(self.emit)
-    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=(),fixed_b_regions=None):
-        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels,fixed_sources=fixed_sources,die_placements=die_placements,fixed_b_regions=fixed_b_regions))
+    def add(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
+        return self.commit(self.prepare(name,layers,position,board_origin,errors=errors,die_count=die_count,failure_outline=failure_outline,labels=labels,fixed_sources=fixed_sources,die_placements=die_placements))
 
     def shared_geometry(self):
         if self.compressor is None:
@@ -199,7 +211,7 @@ class Store:
                     self.compressor=SharedGeometry(nominal,self.static_layers,self.dbu)
         return self.compressor
 
-    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=(),fixed_b_regions=None):
+    def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
         """Encode independent geometry before taking the shared stream lock."""
         if not name or len(name)>120 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in name):raise ValueError('Cell name must be 1–120 ASCII letters/digits/_/-')
         if name=='TopCell' or name.startswith('G_'):raise ValueError('Reserved cell name')
@@ -223,7 +235,7 @@ class Store:
                 children.append(body)
             failed=1
         if self.compress_output:
-            records,copper=self.shared_geometry().encode(layers,labels or {},stats,fixed_sources or {},fixed_b_regions=fixed_b_regions)
+            records,copper=self.shared_geometry().encode(layers,labels or {},stats,fixed_sources or {})
         elif self.legacy_hierarchy:
             # Legacy IPC clients keep the original feature-level hierarchy.
             for key,blobs in sorted(layers.items()):
@@ -317,7 +329,7 @@ class Store:
         if name in self.pending_names or self.db.execute('select 1 from packages where name=?',(name,)).fetchone():raise ValueError('Duplicate package Cell: '+name)
         self.pending.append((name,target or name,cells,body,tuple(shift),records,copper,die_placements));self.pending_names.add(name)
         self.bytes+=sum(len(b) for _,b in cells)+len(body)+sum(len(record[0])+24 for record in records)
-        self.bytes+=sum(len(item[2])+len(item[3] if len(item)==5 else b'')+sum(len(record[0])+24 for record in item[-1]) for item in copper)
+        self.bytes+=sum(len(blob)+sum(len(record[0])+24 for record in records) for _,_,blob,records in copper)
         self.count+=1;self.discarded_subgrid_fragments+=stats.get('discarded_subgrid_fragments',0);self.error_rectangles+=marker_count;self.error2_rectangles+=serious_count;self.error_packages+=bool(marker_count);self.failed_packages+=failed
         if self.bytes>=self.limit:self.flush(checkpoint=False)
         return dict(failed_packages=failed,failure_layer=(dict(layer=self.failure_layer[0],datatype=self.failure_layer[1],name='FAIL') if self.failure_layer else None),error_rectangles=marker_count,error2_rectangles=serious_count,discarded_subgrid_fragments=stats.get('discarded_subgrid_fragments',0),error_layer=(dict(layer=self.error_layer[0],datatype=self.error_layer[1],name='ERROR') if self.error_layer else None),error2_layer=self.serious_layer_receipt())
@@ -359,9 +371,9 @@ class Store:
         if self.batch_geometry is None:
             os.fsync(self.stream.fileno())
         if checkpoint and self.checkpoint_destination and self.count:self.checkpoint()
-    def compressed_layout(self,emit,progress,excluded,rejected):
+    def compressed_layout(self,emit,progress):
         from .oas_compression import COMMON_CELL
-        shared,common=self.batch_geometry.shared_body(excluded,self.package_center)
+        common=self.batch_geometry.shared_body(self.package_center)
         if common:
             emit(b'\x0e'+string(COMMON_CELL))
             emit(block_record(common))
@@ -374,23 +386,16 @@ class Store:
         if not self.create_cells:
             self.start_top(emit)
         placements=bytearray()
-        flat_private=bytearray()
-        for index,(name,x,y,block,private,die_placements) in enumerate(self.batch_geometry.packages(shared,rejected)):
+        geometry_block=bytearray()
+        for index,(name,x,y,block,private,die_placements) in enumerate(self.batch_geometry.packages()):
             shift=grid_xy((x,y),self.dbu) if not self.create_cells else 0
             if self.create_cells:
-                emit(b'\x0e'+string(name))
-            if block:
-                emit(block)
-            if private:
-                if self.create_cells:
-                    emit(block_record(private))
-                else:
-                    flat_private.extend(private)
-                    if len(flat_private)>=1024**2:
-                        emit(block_record(flat_private));flat_private.clear()
+                geometry_block.extend(b'\x0e'+string(name))
+            geometry_block.extend(block)
+            geometry_block.extend(private)
             if common:
                 if self.create_cells:
-                    emit(placement(COMMON_CELL,self.package_center,dbu=1.))
+                    geometry_block.extend(placement(COMMON_CELL,self.package_center,dbu=1.))
                 else:
                     placements.extend(placement(COMMON_CELL,self.package_center+shift,dbu=1.))
                     if len(placements)>=1024**2:
@@ -399,18 +404,20 @@ class Store:
                 if die_name not in emitted_dies:
                     continue
                 if self.create_cells:
-                    emit(placement(die_name,(px,py),angle=angle_deg,dbu=self.dbu))
+                    geometry_block.extend(placement(die_name,(px,py),angle=angle_deg,dbu=self.dbu))
                 else:
                     placements.extend(placement(die_name,grid_xy((px,py),self.dbu)+shift,angle=angle_deg,dbu=1.))
                     if len(placements)>=1024**2:
                         emit(block_record(placements));placements.clear()
+            if len(geometry_block)>=1024**2:
+                emit(block_record(geometry_block));geometry_block.clear()
             if progress and index%256==0:
                 progress(round(90*index/max(self.count,1)),'输出封装公共图形')
+        if geometry_block:
+            emit(block_record(geometry_block))
         if self.create_cells:
             self.append_top(emit,progress)
         else:
-            if flat_private:
-                emit(block_record(flat_private))
             if placements:
                 emit(block_record(placements))
         return int(bool(common))+len(emitted_dies)
@@ -421,27 +428,16 @@ class Store:
         fd,name=tempfile.mkstemp(prefix='.checkpoint-',dir=target.parent)
         try:
             with os.fdopen(fd,'wb') as out,self.stage.open('rb') as src:
-                excluded=set()
-                common=False
-                while True:
-                    shutil.copyfileobj(src,out,1024*1024)
-                    crc=self.crc
-                    def emit(data):
-                        nonlocal crc
-                        out.write(data);crc=zlib.crc32(data,crc)
-                    if self.batch_geometry is not None:
-                        rejected=set()
-                        common=self.compressed_layout(emit,progress,excluded,rejected)
-                        if not rejected:
-                            break
-                        # Find every bad split in the same pass. The discarded
-                        # draft is private; replay once with those sources inline.
-                        excluded.update(rejected)
-                        cancel_check()
-                        src.seek(0);out.seek(0);out.truncate()
-                    else:
-                        self.append_top(emit,progress)
-                        break
+                shutil.copyfileobj(src,out,1024*1024)
+                crc=self.crc
+                def emit(data):
+                    nonlocal crc
+                    out.write(data);crc=zlib.crc32(data,crc)
+                if self.batch_geometry is not None:
+                    common=self.compressed_layout(emit,progress)
+                else:
+                    self.append_top(emit,progress)
+                    common=0
                 emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc));out.flush();os.fsync(out.fileno())
             if not verify_crc(name):raise ValueError('阶段OAS校验失败')
             cancel_check()

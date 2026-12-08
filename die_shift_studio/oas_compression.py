@@ -5,7 +5,7 @@ import zlib
 
 import numpy as np
 
-from .oas_stream import label_records, polygon_records, record_at, block_record
+from .oas_stream import label_records, polygon_records, record_at
 from .oas_fixed_copper import FixedCopper, source_records
 from .resources import cancel_check
 
@@ -32,11 +32,10 @@ class SharedGeometry:
                     records = tuple(polygon_records({key: [blob]}, dbu, canonical=True, stats=stats))
                     cached[blob] = records, stats.get('discarded_subgrid_fragments', 0)
 
-    def encode(self, layers, labels, stats, fixed_sources, fixed_b_regions=None):
+    def encode(self, layers, labels, stats, fixed_sources):
         records = []
         copper = []
         discarded = 0
-        b_map = fixed_b_regions or {}
         sources = Counter((key, source) for (key, _), source in fixed_sources.items())
         for key, blobs in sorted(layers.items()):
             cancel_check()
@@ -46,17 +45,15 @@ class SharedGeometry:
                 discarded += static[2]
                 continue
             nominal = self.nominal.get(key, {})
-            layer, datatype = map(int, key.split('/'))
             for i, blob in enumerate(blobs):
                 cancel_check()
                 source = fixed_sources.get((key, i))
                 if source is not None and sources[key, source] == 1:
-                    direct, geometry, candidate = source_records(key, blob, self.dbu, stats, b_blob=b_map.get((key, i)))
+                    direct, geometry = source_records(key, blob, self.dbu, stats)
                     if geometry is None:
                         records.extend(direct)
                     else:
-                        cand_wkb = candidate.wkb if candidate is not None and not candidate.is_empty else b''
-                        copper.append((key, ','.join(map(str, source)), geometry.wkb, cand_wkb, direct))
+                        copper.append((key, ','.join(map(str, source)), geometry.wkb, direct))
                     continue
                 cached = nominal.get(blob)
                 if cached is None:
@@ -145,15 +142,15 @@ class BatchGeometry:
             self.previous_bitmap = matches, bitmap
         dp_text = json.dumps(die_placements, separators=(',', ':')) if die_placements else ''
         self.db.execute('insert into compressed_packages values (?,?,?,?)',
-                        (name, block_record(body) if len(body)>=64 else body, bitmap, dp_text))
+                        (name, body, bitmap, dp_text))
 
-    def shared_body(self, excluded, origin):
+    def shared_body(self, origin):
         dx, dy = (-int(coordinate) for coordinate in origin)
-        shared, copper = self.fixed.shared(excluded, dx, dy)
-        return shared, b''.join(record_at(self.reference[index], dx, dy)
-                               for index in set_indices(self.common))+copper
+        copper = self.fixed.shared(self.offset, dx, dy)
+        return b''.join(record_at(self.reference[index], dx, dy)
+                        for index in set_indices(self.common))+copper
 
-    def packages(self, shared, rejected):
+    def packages(self):
         rows = self.db.execute('select p.name,p.x,p.y,c.body,c.matches,c.die_placements from packages p '
                                'join compressed_packages c using (name) order by p.name')
         for name, x, y, block, matches, dp_text in rows:
@@ -162,4 +159,4 @@ class BatchGeometry:
             dx, dy = self.offset(x, y)
             private = b''.join(record_at(self.reference[index], dx, dy) for index in set_indices(expanded))
             die_placements = tuple(tuple(row) for row in json.loads(dp_text)) if dp_text else ()
-            yield name, x, y, block, private+b''.join(self.fixed.private(name,shared,dx,dy,rejected)), die_placements
+            yield name, x, y, block, private+b''.join(self.fixed.private(name)), die_placements

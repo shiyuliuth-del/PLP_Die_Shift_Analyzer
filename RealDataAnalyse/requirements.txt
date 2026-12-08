@@ -3,3 +3,4 @@ PyQt5
 psutil
 PyInstaller
 Pillow
+gdstk>=1.0.0

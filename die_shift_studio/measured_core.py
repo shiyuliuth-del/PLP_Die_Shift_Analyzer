@@ -261,11 +261,6 @@ class Session:
                 die_placements=tuple(placements)
         layers={}
         fixed_sources={}
-        fixed_b_regions={}
-        pieces_by_ref={}
-        if compress_output and frame and reconstruction:
-            for q in frame.get('reconstruction',{}).get('pieces',()):
-                pieces_by_ref.setdefault((q['layer'],int(q['index'])),[]).append(q)
         for key,values in self.data.layers.items():
             if key not in self.export_layers:continue
             if self.roles.get(key,'不参与') in NON_PARTICIPATING:
@@ -319,30 +314,11 @@ class Session:
                     if not clean.is_valid or not np.isfinite(shapely.get_coordinates(clean)).all():
                         raise ValueError('重构结果无效，拒绝输出')
                     if compare_copper:
-                        out_idx=len(out_blobs)
-                        src_ids=tuple(sorted(item['indices']))
-                        fixed_sources[key,out_idx]=src_ids
-                        if compensated is None:
-                            matched=[q for idx in src_ids for q in pieces_by_ref.get((key,int(idx)),())]
-                            if matched and not any(q.get('connection_failed') or q.get('ignored_following') for q in matched):
-                                b_parts=[q['regions']['B'] for q in matched if not q.get('ignored') and not q['regions']['B'].is_empty]
-                                if b_parts:
-                                    try:
-                                        b_union=b_parts[0] if len(b_parts)==1 else shapely.union_all(b_parts)
-                                        if not b_union.is_empty and b_union.is_valid:
-                                            fixed_b_regions[key,out_idx]=b_union.wkb
-                                        else:
-                                            fixed_b_regions[key,out_idx]=b''
-                                    except shapely.GEOSException:
-                                        # B is only a compression candidate. Keep the
-                                        # already validated pose copper as it was emitted.
-                                        fixed_b_regions[key,out_idx]=b''
-                                else:
-                                    fixed_b_regions[key,out_idx]=b''
+                        fixed_sources[key,len(out_blobs)]=tuple(sorted(item['indices']))
                     out_blobs.append(clean.wkb)
             layers[key]=tuple(out_blobs)
         return Snapshot(layers,self.data.top_name,None if frame is None else np.array(frame['states'],copy=True),
-                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels,fixed_sources,die_placements,fixed_b_regions)
+                        len(getattr(self.data,'ignored_geometry',())),minimum_edge_um,self.labels,fixed_sources,die_placements)
     def _zero_die_index(self,r):
         if self._ref_owners is not None:return self._ref_owners,self._always_active_refs
         with self.lock:
