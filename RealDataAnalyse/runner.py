@@ -32,7 +32,7 @@ class Runner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0,
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
-                 create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None):
+                 create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None):
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
         if self.output.suffix.lower() != '.oas' or self.output.is_symlink():
@@ -68,6 +68,10 @@ class Runner:
         if compress_output is not None and type(compress_output) is not bool:
             raise ValueError('结果图纸压缩须为布尔值')
         self.compress_output = compress_output
+        from .result_geometry import settings
+        self.result_options = settings(**(result_options or {})) if compress_output else None
+        self.backend_cells = self.create_cells or bool(self.result_options)
+
         self.on_launch = on_launch
         self.stop = stop if stop is not None else threading.Event()
         self.progress = progress
@@ -281,7 +285,14 @@ class Runner:
         if stage.exists():
             raise FileExistsError('批次暂存名已经存在，拒绝覆盖')
         ledger.set('stage', str(stage))
-        t.request('output.configure', {'output_directory': str(directory), 'max_threads': self.workers, 'max_memory_mb': self.memory_mb}, stop=self.stop)
+        import psutil
+        budget_mb = max(1, int(psutil.virtual_memory().available / (1024**2) * .35))
+        if self.memory_mb:
+            budget_mb = min(budget_mb, self.memory_mb)
+        lanes_requested = self.workers
+        if self.total > 256:
+            lanes_requested = max(1, min(self.workers or 64, budget_mb // 384))
+        t.request('output.configure', {'output_directory': str(directory), 'max_threads': lanes_requested, 'max_memory_mb': self.memory_mb}, stop=self.stop)
         is_diewarp = getattr(self, '_is_diewarp', False)
         if is_diewarp:
             # Warm the V11 solver as an async task. batch.begin otherwise
@@ -293,10 +304,12 @@ class Runner:
         segments = ledger.get('sealed_segments', [])
         sealed_count = sum(segment['receipt']['cells'] for segment in segments)
         remaining = self.total - sealed_count
-        request = dict(filename=stage_name,client_id=run,output_policy='omit_failed_regions',package_count=remaining)
+        limit = min(remaining, getattr(self, 'shard_limit',256), max(16, min(256,budget_mb//4)))
+        self.last_shard_limit = limit
+        request = dict(filename=stage_name,client_id=run,output_policy='omit_failed_regions',package_count=limit)
         if not is_diewarp:
             request['write_partial_oas'] = False
-        if not self.create_cells:
+        if not self.backend_cells:
             request['create_cells'] = False
         if self.compress_output is not None:
             request['compress_output'] = self.compress_output
@@ -331,7 +344,7 @@ class Runner:
         if self.template and begin.get('template_sha256') != self.backend_template_sha256:
             raise ValueError('配套预演软件未确认模板图纸')
         ledger.set('batch', batch)
-        if begin.get('create_cells',True) is not self.create_cells:
+        if begin.get('create_cells',True) is not self.backend_cells:
             raise ValueError('配套预演软件未确认所选的结果Cell输出方式')
         if begin.get('compress_output') is not self.compress_output:
             raise ValueError('配套预演软件未确认所选的结果图纸压缩方式')
@@ -372,6 +385,7 @@ class Runner:
                 """, self.bypass_limits)
         else:
             cursor = ledger.db.execute(pending_query + ' order by seq')
+        dispatched = 0
         completed = 0
         # Only O(workers) Futures; never enqueue the entire lot in Python.
         # An interrupted SELECT can retain a Windows file handle through the
@@ -410,6 +424,9 @@ class Runner:
                         exhausted = True
                         break
                     ready.append(row)
+                    dispatched += 1
+                    if dispatched >= limit:
+                        exhausted = True
                 if ready:
                     with ledger.db:
                         ledger.db.executemany("update packages set state='running' where seq=?", ((seq,) for seq, _ in ready))
@@ -471,7 +488,7 @@ class Runner:
         if begin.get('error2_layer') and (receipt.get('error2_layer') != begin['error2_layer']
                 or receipt.get('error2_rectangles', 0) != counts['error2_rectangles']):
             raise ValueError('OAS的ERROR2图层或标记数量与逐封装回执不一致')
-        self.validate_failure_receipt(receipt, counts)
+        self.validate_failure_receipt(receipt, counts, backend=True)
         if self.template and receipt.get('template_sha256')!=self.backend_template_sha256:
             raise ValueError('最终OAS缺少匹配的模板回执')
         from die_shift_studio.oas_validation import verify_crc_and_sha256
@@ -479,14 +496,41 @@ class Runner:
         digest = verify_crc_and_sha256(stage)
         if digest is None:
             raise ValueError('实际OAS的CRC校验失败')
+        if self.result_options:
+            from .result_geometry import rewrite
+            optimized = stage.with_name(stage.stem + '_result.oas')
+            project = json.loads(Path(self.project).read_text(encoding='utf8'))
+            roles = project.get('roles', {})
+            layers = [tuple(map(int, key.split('/'))) for key, role in roles.items() if role == '固定RDL']
+            self.note('OAS 边界精简与公共图形整理')
+            rewrite_args = (stage, optimized, self.result_options, is_diewarp, layers,
+                            locked.get('board_bounds_um'), self.create_cells, receipt)
+            if self.total > 256:
+                from concurrent.futures import ProcessPoolExecutor
+                from concurrent.futures.process import BrokenProcessPool
+                import multiprocessing
+                from .result_geometry import rewrite_shard
+                try:
+                    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context('spawn')) as pool:
+                        pool.submit(rewrite_shard,*rewrite_args).result()
+                except BrokenProcessPool as exc:
+                    raise MemoryError('图纸整理进程意外退出，将降低并发和封存数量重试') from exc
+            else:
+                rewrite(*rewrite_args,sealing)
+            digest = verify_crc_and_sha256(optimized)
+            if digest is None:
+                raise ValueError('整理后 OAS 校验失败')
+            os.replace(optimized, stage)
+            receipt.update(create_cells=self.create_cells, bytes=stage.stat().st_size)
+            receipt.pop('unique_geometry_cells',None)
         segments.append(dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts))
         ledger.seal_segment(segments, sealed_count + completed, prior['failed_packages'] + counts['failed_packages'])
         if self.stop.is_set():
             raise InterruptedError(f'已封存 {sealed_count + completed}/{self.total} 个封装，继续时只计算缺失封装')
-        if completed != remaining:
+        if completed != limit:
             raise ValueError('实际封装数量与待算数量不符')
 
-    def validate_failure_receipt(self, receipt, counts=None):
+    def validate_failure_receipt(self, receipt, counts=None, *, backend=False):
         failed=counts['failed_packages'] if counts is not None else self.ledger.get('failed_packages')
         if failed is None:
             # Legacy pending commits must not publish a disconnected package
@@ -502,7 +546,7 @@ class Runner:
             failed=0
         if type(failed) is not int or failed<0 or not isinstance(receipt,dict):
             raise ValueError('FAIL任务记录无效；原文件已保留')
-        if receipt.get('create_cells',True) is not self.create_cells:
+        if receipt.get('create_cells',True) is not (self.backend_cells if backend else self.create_cells):
             raise ValueError('OAS的结果Cell输出方式与任务不一致')
         if receipt.get('compress_output') is not self.compress_output:
             raise ValueError('OAS的结果图纸压缩方式与任务不一致')
@@ -544,7 +588,12 @@ class Runner:
             for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
                 if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
                     raise ValueError('封存图纸的诊断图层或模板不一致')
-            compose(segments, stage, self.stop)
+            if self.total > 256:
+                from .sealed_oas import compose_streamed
+                options = self.result_options or {}
+                compose_streamed(segments, stage, self.stop, options.get('level',6) if options.get('compact') else 6)
+            else:
+                compose(segments, stage, self.stop)
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('整合图纸的CRC校验失败')
@@ -672,7 +721,14 @@ class Runner:
                         raise ValueError('模板图纸内容已改变，请重新创建任务')
                     self.template_sha256 = digest
                     config.update(template=self.template,template_sha256=digest)
-                if ledger.get('config') and ledger.get('config') != config:
+                previous = ledger.get('config')
+                if self.result_options and (not previous or 'result_options' in previous):
+                    config['result_options'] = self.result_options
+                elif previous and self.result_options:
+                    # A resumed V112 task keeps its original geometry policy.
+                    self.result_options = None
+                    self.backend_cells = self.create_cells
+                if previous and previous != config:
                     raise ValueError('继续任务须使用原入口、工程、输出路径、阈值和结果图纸设置')
                 if not ledger.get('config'):
                     ledger.set('previous_output', sha256(self.output, self.stop) if self.output.is_file() else None)
@@ -687,25 +743,34 @@ class Runner:
                     attempt = ledger.get('attempt', 0) + 1
                     ledger.set('attempt', attempt)
                     try:
-                        if self.sealed_segments() < self.total:
+                        saved = self.sealed_segments()
+                        while saved < self.total:
                             self.prepare()
                             self.batch(attempt)
+                            saved = sum(part['receipt']['cells'] for part in ledger.get('sealed_segments', []))
+                            if saved < self.total:
+                                attempt += 1
+                                ledger.set('attempt', attempt)
+                                if self.stop.is_set():
+                                    raise InterruptedError('用户停止')
+
                         self.publish_segments()
                         return {'state': 'completed', 'output': str(self.output), 'issue_packages': ledger.get('issue_packages',0), 'error_rectangles': ledger.get('error_rectangles',0), 'error2_rectangles': ledger.get('error2_rectangles',0), 'failed_packages': ledger.get('failed_packages',0)}
                     except InterruptedError:
                         raise
-                    except (OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError) as exc:
+                    except (MemoryError, OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError) as exc:
                         self.note(f'第{attempt}批次未提交：{exc}', 'WARNING')
                         if ledger.get('publish'):
                             raise  # never overwrite a pending publication record
                         # Deterministic input/geometry failures need correction.
-                        if isinstance(exc, RemoteError) and exc.kind not in ('Busy', 'MemoryError', 'TimeoutError'):
+                        if isinstance(exc, RemoteError) and exc.kind not in ('Busy', 'MemoryError', 'BrokenProcessPool', 'TimeoutError'):
                             raise
                         if retry >= self.retries:
                             raise
-                        if isinstance(exc, RemoteError) and exc.kind == 'MemoryError':
+                        if isinstance(exc, (ConnectionError, EOFError, MemoryError)) or isinstance(exc, RemoteError) and exc.kind in ('MemoryError','BrokenProcessPool'):
                             lanes = getattr(self, 'actual_lanes', self.workers or 4)
                             self.workers = max(1, lanes // 2)
+                            self.shard_limit = max(1, getattr(self, 'last_shard_limit', 256) // 2)
                         self.note(f'等待后补算未封存封装（剩余自动重试{self.retries - retry}次）', 'WARNING')
                         if self.stop.wait(min(5, retry + 1)):
                             raise InterruptedError('用户停止')

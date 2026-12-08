@@ -296,6 +296,37 @@ class Window(W.QMainWindow):
         task_options.addWidget(self.ignore_measurement_failure)
         task_options.addWidget(self.create_cells)
         task_options.addWidget(self.compress_output)
+        self.simplify_angle = W.QDoubleSpinBox()
+        self.simplify_angle.setRange(0, 179.999)
+        self.simplify_angle.setDecimals(3)
+        self.simplify_angle.setValue(.1)
+        self.simplify_angle.setSuffix(' °')
+        self.edge_opt = W.QCheckBox('边缘优化')
+        self.area_tolerance = W.QDoubleSpinBox()
+        self.area_tolerance.setDecimals(3)
+        self.area_tolerance.setRange(0, 1000000)
+        self.area_tolerance.setValue(1)
+        self.area_tolerance.setSuffix(' μm²')
+        self.encoding = W.QCheckBox('紧凑编码')
+        self.level = W.QSpinBox()
+        self.level.setRange(1,9)
+        self.level.setValue(9)
+        angle_label, area_label, level_label = (W.QLabel(text) for text in ('精简阈值','面积容差','压缩等级'))
+        self.geometry_widgets = (angle_label,self.simplify_angle,self.edge_opt,area_label,self.area_tolerance,
+                                 self.encoding,level_label,self.level)
+        for widget in self.geometry_widgets:
+            task_options.addWidget(widget)
+        def show_options():
+            enabled = self.compress_output.isChecked()
+            for widget in self.geometry_widgets:
+                widget.setVisible(enabled)
+            for widget in (area_label,self.area_tolerance):
+                widget.setVisible(enabled and self.edge_opt.isChecked())
+            for widget in (level_label,self.level):
+                widget.setVisible(enabled and self.encoding.isChecked())
+        for toggle in (self.compress_output,self.edge_opt,self.encoding):
+            toggle.toggled.connect(show_options)
+        show_options()
         task_options.addStretch()
         task_layout.addLayout(task_options)
         controls = W.QHBoxLayout()
@@ -502,7 +533,7 @@ class Window(W.QMainWindow):
                        self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
-                       *self.path_buttons, self.bypass_enabled, self.skip_drc_enabled, self.create_cells, self.compress_output):
+                       *self.path_buttons, *self.geometry_widgets, self.bypass_enabled, self.skip_drc_enabled, self.create_cells, self.compress_output):
             widget.setEnabled(not on)
         self.sync_bypass_fields()
         self.dies.setEnabled(not on and not self.measurement)
@@ -723,6 +754,7 @@ class Window(W.QMainWindow):
                         config['resume_skip_failed'] = skips_failed_measurements(meta)
                     if meta.get('state') != 'completed' and frozen.get('project') == config['project']:
                         config['resume_endpoint'] = frozen.get('endpoint')
+                        config['resume_options'] = frozen.get('result_options')
                         config['resume_create_cells'] = frozen.get('create_cells',True)
                         config['resume_compress_output'] = frozen.get('compress_output',False)
                 except (OSError, ValueError, sqlite3.Error) as exc:
@@ -773,6 +805,12 @@ class Window(W.QMainWindow):
                                                      config['controls'].get('create_cells') is True))
             self.compress_output.setChecked(config.get('resume_compress_output',
                                                         config['controls'].get('compress_output',True) is True))
+            options = config.get('resume_options') or config['controls'].get('result_options', {})
+            self.simplify_angle.setValue(options.get('angle', .1))
+            self.area_tolerance.setValue(options.get('area', 1.))
+            self.edge_opt.setChecked(options.get('edge', False))
+            self.encoding.setChecked(options.get('compact', False))
+            self.level.setValue(options.get('level', 9))
             self.logger = configure_logging(config['workspace'])
             self.page = 0
             self.table.setRowCount(0)
@@ -880,6 +918,10 @@ class Window(W.QMainWindow):
         columns = {self.profile.item(row, 0).text(): self.profile.item(row, 1).text().strip() for row in range(self.profile.rowCount())}
         return dict(sheet=self.sheet.text().strip(), header_row=self.header_row.value(), columns=columns)
 
+    def geometry_options(self):
+        return dict(angle=self.simplify_angle.value(), area=self.area_tolerance.value(),
+                    edge=self.edge_opt.isChecked(), compact=self.encoding.isChecked(), level=self.level.value())
+
     def controls(self):
         return {**{key:getattr(self,key).value() for key in ('dies','workers','memory','retries','timeout')},
                 'bypass_limits':[field.value() for field in self.bypass_limits],
@@ -888,6 +930,7 @@ class Window(W.QMainWindow):
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
                 'skip_failed_measurements':self.ignore_measurement_failure.isChecked(),
                 'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked(),
+                'result_options':self.geometry_options(),
                 'backend':self.current_backend(), 'backend_dir':self.current_backend_dir()}
 
     def persist(self, *, check_folder=True):
@@ -1006,6 +1049,7 @@ class Window(W.QMainWindow):
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
+                      result_options=self.geometry_options(),
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
         entries = self.file_entries()
         selected = sorted(p['path'] for p in entries if p['enabled'])

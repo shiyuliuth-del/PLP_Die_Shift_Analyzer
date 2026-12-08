@@ -79,3 +79,118 @@ def compose(segments, destination, stop):
         os.replace(temp, destination)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+def compose_streamed(segments, destination, stop, level=6):
+    """Join writer-generated shards one at a time; spool only the top body on disk."""
+    import gdstk
+    import math
+    import numpy as np
+    import struct
+    import zlib
+    from die_shift_studio.oas_stream import placement, polygon_record, real, record_at, sint, string, uint
+
+    def records(cell, names, skip_template=False):
+        if cell.paths:
+            raise ValueError('封存图纸含有不支持的路径记录')
+        for item in (*cell.polygons, *cell.labels, *cell.references):
+            if stop.is_set():
+                raise InterruptedError('已停止整合封存图纸')
+            if item.properties:
+                raise ValueError('封存图纸含有未识别的属性记录')
+            rep = item.repetition
+            offsets = rep.get_offsets() if rep.size else ((0,0),)
+            for offset in offsets:
+                if isinstance(item,gdstk.Polygon):
+                    xy = np.rint((item.points+offset)/dbu).astype(np.int64)
+                    yield record_at(polygon_record(item.layer,item.datatype,xy))
+                elif isinstance(item,gdstk.Label):
+                    x,y = np.rint((np.asarray(item.origin)+offset)/dbu).astype(np.int64)
+                    data = item.text.encode('utf8')
+                    yield b'\x13\x5b'+uint(len(data))+data+uint(item.layer)+uint(item.texttype)+sint(int(x))+sint(int(y))
+                else:
+                    if skip_template and item.cell_name == 'G_TEMPLATE':
+                        continue
+                    if item.x_reflection or item.magnification != 1:
+                        raise ValueError('封存图纸实例变换超出实测输出约定')
+                    yield placement(names[item.cell_name],np.asarray(item.origin)+offset,
+                                    math.degrees(item.rotation),dbu)
+
+    def blocks(cell, names, skip_template=False):
+        body = bytearray()
+        def compress():
+            encoder = zlib.compressobj(level,zlib.DEFLATED,-15)
+            data = encoder.compress(body)+encoder.flush()
+            return b'\x22\0'+uint(len(body))+uint(len(data))+data
+        for record in records(cell,names,skip_template):
+            body.extend(record)
+            if len(body)>=1024**2:
+                yield compress()
+                body.clear()
+        if body:
+            yield compress()
+
+    shared = {}
+    signature = None
+    fd, tmp = tempfile.mkstemp(prefix='.joined-',dir=destination.parent)
+    try:
+        with os.fdopen(fd,'wb') as out, tempfile.TemporaryFile(dir=destination.parent) as top_body:
+            crc = 0
+            def emit(data):
+                nonlocal crc
+                out.write(data)
+                crc = zlib.crc32(data,crc)
+            for idx,segment in enumerate(segments):
+                layout = gdstk.read_oas(segment['stage'])
+                current = layout.unit,layout.precision,layout.layer_names
+                if signature is None:
+                    signature = current
+                    dbu = layout.precision/layout.unit
+                    emit(b'%SEMI-OASIS\r\n\x01'+string('1.0')+real(1/dbu)+b'\0'*13)
+                    for (layer,dtype),names in layout.layer_names.items():
+                        for kind,name in enumerate(names):
+                            if name:
+                                data = name.encode('utf8')
+                                emit(bytes([11+kind])+uint(len(data))+data+b'\x03'+uint(layer)+b'\x03'+uint(dtype))
+                elif current != signature:
+                    raise ValueError('封存段的图层或单位不一致')
+                names = {c.name:c.name for c in layout.cells}
+                for cell in layout.cells:
+                    if not cell.name.startswith('G_'):
+                        continue
+                    if cell.references:
+                        raise ValueError('封存的公共 Cell 含未识别的下级引用')
+                    encoded = list(blocks(cell,names))
+                    key = cell.name,hashlib.sha256(b''.join(encoded)).digest()
+                    if key not in shared:
+                        name = cell.name if cell.name not in shared.values() else f'{cell.name}_S{idx+1}'
+                        if name != cell.name and cell.name=='G_TEMPLATE':
+                            raise ValueError('封存图纸模板不一致')
+                        shared[key] = name
+                        emit(b'\x0e'+string(name))
+                        for data in encoded:
+                            emit(data)
+                    names[cell.name] = shared[key]
+                for cell in layout.cells:
+                    if cell.name.startswith('G_'):
+                        continue
+                    if cell.name == 'TopCell':
+                        for data in blocks(cell,names,idx>0):
+                            top_body.write(data)
+                    else:
+                        emit(b'\x0e'+string(cell.name))
+                        for data in blocks(cell,names):
+                            emit(data)
+            emit(b'\x0e'+string('TopCell'))
+            top_body.seek(0)
+            while data := top_body.read(1024**2):
+                if stop.is_set():
+                    raise InterruptedError('已停止整合封存图纸')
+                emit(data)
+            emit(b'\x02'+uint(248)+b'\0'*248+b'\x01')
+            out.write(struct.pack('<I',crc))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp,destination)
+    finally:
+        Path(tmp).unlink(missing_ok=True)

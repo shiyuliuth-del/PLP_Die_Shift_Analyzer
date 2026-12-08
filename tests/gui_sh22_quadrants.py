@@ -22,7 +22,7 @@ from RealDataAnalyse.storage import sha256
 
 def check(root):
     folder = root / 'SH22'
-    shutil.copytree(ROOT / 'Jobs/SH22/四象限验证', folder)
+    shutil.copytree(ROOT / 'Jobs/SH22_四象限验证', folder)
     backend_dir = os.environ.get('SH22_DIEWARP_DIR')
     backend = 'DieWarpStudio' if backend_dir else 'DieShiftAnalyze'
     config = load_folder(folder, backend)

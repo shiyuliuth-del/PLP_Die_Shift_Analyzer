@@ -1,5 +1,7 @@
 ## V111 双端运动铜形
 
+V113 实测输出支持边界精简、边缘优化与紧凑编码。四象限案例位于 `Jobs/SH22_四象限验证`，机台文件放入项目的 `RealDataAnalyse/Excel`。
+
 ## V112 四象限测量与异步回执
 
 四象限入口集中在 `RealDataAnalyse/quadrants.py`，TXT/CSV 对照将整板审计持久化进任务库。几何端继续按名义封装左下角及工程实测旋转中心解释提交。DieShiftAnalyze 批次回执宣告 `task_get_many` 后启用聚合收取。

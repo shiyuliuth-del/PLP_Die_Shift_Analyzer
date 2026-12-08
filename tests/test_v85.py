@@ -43,14 +43,14 @@ def _load_case(relative):
 
 class V85Tests(unittest.TestCase):
     def test_packaged_app_provisions_only_sh22_example(self):
-        self.assertEqual(EXAMPLE_CASES, ('SH22',))
+        self.assertEqual(EXAMPLE_CASES, ('SH22', 'SH22_四象限验证'))
         self.assertIn('SH22', CASE_INPUTS)
         self.assertIn('GD55_1119', CASE_INPUTS)
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as tmp:
             install_case(tmp)
             jobs = Path(tmp) / 'Jobs'
-            self.assertEqual(sorted(p.name for p in jobs.iterdir()), ['SH22'])
+            self.assertEqual(sorted(p.name for p in jobs.iterdir()), ['SH22', 'SH22_四象限验证'])
             install_case(tmp, ('GD55_1119',))
             self.assertTrue((jobs / 'GD55_1119' / 'GD55_1119.dshift.json').is_file())
 
