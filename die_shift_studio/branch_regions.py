@@ -188,7 +188,7 @@ def fixed_between_owners(source, rows, blocks, ref, tol):
         if len(owners)<2:continue
         ax,ay=anchor_of(cell)
         result.append(dict(ref=ref,id=(*ref,ax,ay),nominal=cell,geometry=cell,mode='average',custom=False,
-                           moves=False,locked=True))
+                           moves=False,locked=True,constraint_label='跨芯片归属接缝约束'))
     return tuple(result)
 
 
@@ -200,9 +200,11 @@ def _nominal_graph(r,source,rows):
     seam=shapely.union_all([q['ownership_seam'] for q in rows if 'ownership_seam' in q])
     # The boundary with independently owned copper stays anchored in source
     # coordinates. It is a real interface even without a fixed via on this half.
+    nominal_fixed = fixed
     fixed=shapely.union_all([fixed,seam])
     physical_moving=shapely.union_all([g for q in rows for g in getattr(q['route_plan'],'terminal_vias',((moving,),(fixed,)))[0]])
-    physical_fixed=shapely.union_all([seam,*[g for q in rows for g in getattr(q['route_plan'],'terminal_vias',((moving,),(fixed,)))[1]]])
+    fixed_vias=shapely.union_all([g for q in rows for g in getattr(q['route_plan'],'terminal_vias',((moving,),(nominal_fixed,)))[1]])
+    physical_fixed=fixed_vias if seam.is_empty else shapely.union_all([seam,fixed_vias])
     merged_rigid=merge_rigid_cells(rigid_cells,r.tol)
     # Absorb tiny non-terminal crossing-cut slivers into the adjacent active
     # domain or neighbouring rigid cell so they never steal display blades.
@@ -275,7 +277,11 @@ def _nominal_graph(r,source,rows):
     from .between_motion import STATIONARY,component_modes,endpoint_modes,parse_die_mode
     ref=(rows[0]['layer'],rows[0]['index'])
     orig_known=dict(known)
-    ep_candidates={i:rigid[i] for i in orig_known if i<physical_count and rigid[i].area>r.tol**2}
+    # Ownership seams constrain the local solve but have no physical via.
+    # Publishing them as endpoints steals hits from the inter-zone copper
+    # shared with the neighbouring DIE and misapplies endpoint overrides.
+    ep_candidates={i:rigid[i] for i,weight in orig_known.items() if i<physical_count and rigid[i].area>r.tol**2
+                   and (weight or seam.is_empty or rigid[i].intersection(fixed_vias).area>r.tol**2)}
     ep_defaults={i:('follow' if orig_known[i]>=0.5 else STATIONARY) for i in ep_candidates}
     ep_meta=endpoint_modes(r.settings,ref,ep_candidates,ep_defaults,r.tol)
     for i,(ep_mode,ep_custom) in ep_meta.items():

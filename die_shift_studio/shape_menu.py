@@ -109,7 +109,7 @@ def show_shape_menu(window,event,point):
                     menu.addAction('恢复默认端点随动（随对应过孔）',lambda:set_endpoint(None))
                 menu.addSeparator()
         else:
-            policy='由端点约束' if between.get('locked') else mode_label(cur_mode)
+            policy=between.get('constraint_label','由端点约束') if between.get('locked') else mode_label(cur_mode)
             summary=f"动区间图形 · {ref[0]} #{ref[1]+1} · 当前：{policy}"
             menu.addAction(summary).setEnabled(False)
             if between.get('locked'):

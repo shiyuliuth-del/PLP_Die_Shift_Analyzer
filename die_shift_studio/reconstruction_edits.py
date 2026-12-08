@@ -278,10 +278,10 @@ def normalize_edits(values):
                     if not all(map(math.isfinite,(x,y))):continue
                     row=(layer,index,x,y,str(identity))
                     if scope==['seed']:row+=('seed',)
-                    elif len(scope)==3:
-                        base,a,b=scope;a,b=float(a),float(b)
+                    elif len(scope)==3 or (len(scope)==4 and scope[3]=='local'):
+                        base,a,b=scope[:3];a,b=float(a),float(b)
                         if not all(map(math.isfinite,(a,b))) or not 0<=a<b:continue
-                        row+=(str(base),a,b)
+                        row+=(str(base),a,b,*scope[3:])
                 else:
                     owner,refs,identity,*rest=tail
                     refs=tuple(sorted((str(k),int(i)) for k,i in refs))
