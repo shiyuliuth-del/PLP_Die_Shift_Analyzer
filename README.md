@@ -1,4 +1,6 @@
-# Die Shift Analyze V116
+# Die Shift Analyze V117
+
+V117 修复 SH22 大批次阶段切换，按写出体积筛选固定 RDL 公共区。[V117 使用说明](docs/V117_使用说明.md)
 
 V116 修复 XJ88 环路补偿时固定端随动，并缩短极端姿态的联合核验时间。[V116 使用说明](docs/V116_使用说明.md)
 

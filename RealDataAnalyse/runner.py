@@ -87,6 +87,10 @@ class Runner:
         self.ledger.event(message, level)
         self.progress(message)
 
+    def phase(self, message):
+        self.ledger.event(message)
+        self.progress(dict(phase=True, text=message))
+
     def report_packages(self, completed, failed_packages, *, published=False):
         # A replay replaces the failed temporary OAS. Its work catches up to
         # the previous attempt without adding the same packages twice.
@@ -292,15 +296,18 @@ class Runner:
         lanes_requested = self.workers
         if self.total > 256:
             lanes_requested = max(1, min(self.workers or 64, budget_mb // 384))
-        t.request('output.configure', {'output_directory': str(directory), 'max_threads': lanes_requested, 'max_memory_mb': self.memory_mb}, stop=self.stop)
-        is_diewarp = getattr(self, '_is_diewarp', False)
-        if is_diewarp:
-            # Warm the V11 solver as an async task. batch.begin otherwise
-            # builds it synchronously under the lock and can lose its reply.
-            self.note('准备 DieWarpStudio 求解器')
-            preparing = t.request('session.prepare', stop=self.stop, retries=0)
-            if preparing.get('task_id'):
-                t.wait_task(preparing['task_id'], self.stop, self.timeout)
+        server = ledger.get('server_info', {})
+        is_diewarp = self._is_diewarp
+        configuration = (server.get('instance_id'), str(directory), lanes_requested, self.memory_mb)
+        if not configuration[0] or getattr(self, '_configured_server', None) != configuration:
+            t.request('output.configure', {'output_directory': str(directory), 'max_threads': lanes_requested,
+                                           'max_memory_mb': self.memory_mb}, stop=self.stop)
+            if is_diewarp:
+                self.phase('准备 DieWarpStudio 求解器')
+                preparing = t.request('session.prepare', stop=self.stop, retries=0)
+                if preparing.get('task_id'):
+                    t.wait_task(preparing['task_id'], self.stop, self.timeout)
+            self._configured_server = configuration
         segments = ledger.get('sealed_segments', [])
         sealed_count = sum(segment['receipt']['cells'] for segment in segments)
         remaining = self.total - sealed_count
@@ -474,7 +481,7 @@ class Runner:
             if self.stop.is_set():
                 raise InterruptedError('已停止，保留此前封存的图纸')
             raise ValueError('批次没有可封存的封装')
-        self.note('OAS整理 · 合并TopCell、写入校验尾部')
+        self.phase(f'OAS 封存第 {len(segments)+1} 段')
         # Once sealing starts, a stop waits for the OAS and its ledger row.
         sealing = threading.Event()
         reply = self.batch_request('batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, sealing)
@@ -492,38 +499,17 @@ class Runner:
         if self.template and receipt.get('template_sha256')!=self.backend_template_sha256:
             raise ValueError('最终OAS缺少匹配的模板回执')
         from die_shift_studio.oas_validation import verify_crc_and_sha256
-        self.note('OAS验证 · 流式CRC与SHA-256校验')
+        self.phase('OAS 校验 · CRC 与 SHA-256')
         digest = verify_crc_and_sha256(stage)
         if digest is None:
             raise ValueError('实际OAS的CRC校验失败')
+        part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
         if self.result_options:
-            from .result_geometry import rewrite
-            optimized = stage.with_name(stage.stem + '_result.oas')
             project = json.loads(Path(self.project).read_text(encoding='utf8'))
-            roles = project.get('roles', {})
-            layers = [tuple(map(int, key.split('/'))) for key, role in roles.items() if role == '固定RDL']
-            self.note('OAS 边界精简与公共图形整理')
-            rewrite_args = (stage, optimized, self.result_options, is_diewarp, layers,
-                            locked.get('board_bounds_um'), self.create_cells, receipt)
-            if self.total > 256:
-                from concurrent.futures import ProcessPoolExecutor
-                from concurrent.futures.process import BrokenProcessPool
-                import multiprocessing
-                from .result_geometry import rewrite_shard
-                try:
-                    with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context('spawn')) as pool:
-                        pool.submit(rewrite_shard,*rewrite_args).result()
-                except BrokenProcessPool as exc:
-                    raise MemoryError('图纸整理进程意外退出，将降低并发和封存数量重试') from exc
-            else:
-                rewrite(*rewrite_args,sealing)
-            digest = verify_crc_and_sha256(optimized)
-            if digest is None:
-                raise ValueError('整理后 OAS 校验失败')
-            os.replace(optimized, stage)
-            receipt.update(create_cells=self.create_cells, bytes=stage.stat().st_size)
-            receipt.pop('unique_geometry_cells',None)
-        segments.append(dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts))
+            layers = [tuple(map(int, key.split('/'))) for key, role in project.get('roles', {}).items()
+                      if role == '固定RDL']
+            part['optimize'] = dict(warp=is_diewarp, layers=layers, bounds=locked.get('board_bounds_um'))
+        segments.append(part)
         ledger.seal_segment(segments, sealed_count + completed, prior['failed_packages'] + counts['failed_packages'])
         if self.stop.is_set():
             raise InterruptedError(f'已封存 {sealed_count + completed}/{self.total} 个封装，继续时只计算缺失封装')
@@ -572,18 +558,73 @@ class Runner:
             raise ValueError('封存图纸与任务记录的封装数不一致')
         return saved
 
+    def optimized_segments(self, segments):
+        """Polish verified geometry after the backend finishes the full lot."""
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
+        from .result_geometry import rewrite
+
+        result = []
+        for index, segment in enumerate(segments, 1):
+            self.check_publication_stop()
+            if 'optimize' not in segment:
+                result.append(segment)
+                continue
+            settings = segment['optimize']
+            stage = Path(segment['stage'])
+            target = stage.with_name(stage.stem + '_result.oas')
+            saved_hash = segment.get('optimized_sha256')
+            if not saved_hash or not target.is_file() or sha256(target, self.stop) != saved_hash:
+                self.phase(f'OAS 边界与公共图形整理 · {index}/{len(segments)} 段')
+                args = (stage, target, self.result_options, settings['warp'], settings['layers'],
+                        settings['bounds'], self.create_cells, segment['receipt'])
+                if self.total > 256:
+                    from concurrent.futures import ProcessPoolExecutor
+                    from concurrent.futures.process import BrokenProcessPool
+                    import multiprocessing
+                    from .result_geometry import rewrite_shard, initialize_rewrite
+
+                    ctx = multiprocessing.get_context('spawn')
+                    cancel = ctx.Event()
+                    try:
+                        with ProcessPoolExecutor(1, mp_context=ctx, initializer=initialize_rewrite,
+                                                 initargs=(cancel,)) as pool:
+                            future = pool.submit(rewrite_shard, *args)
+                            while not wait([future], timeout=.25).done:
+                                if self.stop.is_set():
+                                    cancel.set()
+                            future.result()
+                    except BrokenProcessPool as exc:
+                        raise MemoryError('图纸整理进程意外退出，已保留后端封存图纸') from exc
+                else:
+                    rewrite(*args, self.stop)
+                saved_hash = verify_crc_and_sha256(target, stop=self.stop)
+                if saved_hash is None:
+                    raise ValueError('整理后 OAS 校验失败')
+                segment['optimized_sha256'] = saved_hash
+                self.ledger.set('sealed_segments', segments)
+            receipt = dict(segment['receipt'], create_cells=self.create_cells, path=str(target),
+                           bytes=target.stat().st_size)
+            receipt.pop('unique_geometry_cells', None)
+            result.append(dict(segment, stage=str(target), sha256=saved_hash, receipt=receipt))
+        return result
+
+    def check_publication_stop(self):
+        if self.stop.is_set():
+            raise InterruptedError('已停止图纸整理，封存封装可继续使用')
+
     def publish_segments(self):
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         ledger = self.ledger
         segments = ledger.get('sealed_segments', [])
         if sum(segment['receipt']['cells'] for segment in segments) != self.total:
             raise ValueError('还有封装未封存，不能提交最终图纸')
+        segments = self.optimized_segments(segments)
         receipt = dict(segments[0]['receipt'])
         stage = Path(segments[0]['stage'])
         digest = segments[0]['sha256']
         if len(segments) > 1:
             from .sealed_oas import compose
-            self.note(f'整合 {len(segments)} 段已封存图纸')
+            self.phase(f'OAS 合并 {len(segments)} 段已封存图纸')
             stage = stage.with_name('Joined.oas')
             for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
                 if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
@@ -614,7 +655,7 @@ class Runner:
         self.validate_failure_receipt(record.get('receipt'))
         if self.stop.is_set():
             raise InterruptedError('已停止发布；验证后的暂存文件保留供继续')
-        self.note('最终提交 · 校验新旧文件与原子替换')
+        self.phase('最终提交 · 校验新旧文件与原子替换')
         stage = Path(record['stage'])
         digest = record['sha256']
         if self.output.is_file() and sha256(self.output, self.stop) == digest:

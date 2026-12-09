@@ -485,6 +485,10 @@ jobs:
             $env:SH22_QUADRANTS_NO_PAUSE = '1'
             $env:SH22_QUADRANTS_BULK = '1'
             python tests/gui_sh22_quadrants.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:SH22_BATCH_PACKAGES = '400'
+            $env:SH22_BATCH_BYPASS = '40,40,1'
+            python tests/gui_sh22_measurements.py
             exit $LASTEXITCODE
           }
           if ('${{ inputs.measured_compression }}' -eq 'true') {

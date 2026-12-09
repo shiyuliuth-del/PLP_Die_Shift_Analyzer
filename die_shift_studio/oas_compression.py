@@ -144,9 +144,12 @@ class BatchGeometry:
         self.db.execute('insert into compressed_packages values (?,?,?,?)',
                         (name, body, bitmap, dp_text))
 
-    def shared_body(self, origin):
+    def shared_body(self, origin, *, share_fixed=True):
         dx, dy = (-int(coordinate) for coordinate in origin)
-        copper = self.fixed.shared(self.offset, dx, dy)
+        copper = self.fixed.shared(self.offset, dx, dy) if share_fixed else b''
+        self.fixed_shared = bool(copper)
+        if not share_fixed:
+            self.db.execute('delete from fixed_residual')
         return b''.join(record_at(self.reference[index], dx, dy)
                         for index in set_indices(self.common))+copper
 

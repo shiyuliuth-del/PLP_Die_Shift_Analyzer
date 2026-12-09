@@ -34,7 +34,7 @@ class ErrorContracts(unittest.TestCase):
    out=root/'out.oas';out.write_bytes(b'old output')
    stop=threading.Event()
    def interrupt(value):
-    if isinstance(value,dict) and value['current']==2:
+    if isinstance(value,dict) and value.get('package_count') and value['current']==2:
      self.assertEqual(value['failed_packages'],1)
      stop.set()
    args=dict(database=db,endpoint=root/'ipc.json',project=root/'case.json',output=out,transport=service,workers=1,timeout=2)
@@ -47,7 +47,7 @@ class ErrorContracts(unittest.TestCase):
    progress=[]
    result=Runner(**args,progress=progress.append).run()
    self.assertEqual(result['failed_packages'],1)
-   self.assertEqual([(v['current'],v['failed_packages'],v['published']) for v in progress if isinstance(v,dict)],
+   self.assertEqual([(v['current'],v['failed_packages'],v['published']) for v in progress if isinstance(v,dict) and v.get('package_count')],
                     [(2,1,False),(3,1,False),(3,1,True)])
 
  def test_valid_failure_valid_sequence_publishes_all_and_records_warning(self):
@@ -87,7 +87,7 @@ class ErrorContracts(unittest.TestCase):
    result=Runner(db,root/'ipc.json',root/'case.json',out,workers=1,timeout=2,retries=1,
                  transport=service,progress=progress.append).run()
    self.assertEqual(result['state'],'completed');self.assertEqual(service.begin_count,2);self.assertEqual(service.launched,0)
-   counters=[value for value in progress if isinstance(value,dict)]
+   counters=[value for value in progress if isinstance(value,dict) and value.get('package_count')]
    self.assertEqual([(v['current'],v['total'],v['published']) for v in counters],
                     [(0,3,False),(1,3,False),(2,3,False),(3,3,False),(3,3,True)])
    self.assertTrue(all(v['text']==f'已完成 {v["current"]} / 3' for v in counters))

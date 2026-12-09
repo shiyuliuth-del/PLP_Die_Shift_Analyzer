@@ -50,7 +50,7 @@ class V100Tests(unittest.TestCase):
             self.assertEqual(plan.interior_corner_count(part['a'], part['b']), 0)
             self.assertLessEqual(plan.width_variation(part['a'], part['b']), 0.05)
 
-    def test_oas_compression_reuses_exact_copper_beyond_b_boundary(self):
+    def test_oas_compression_skips_small_split_that_does_not_save_bytes(self):
         # Both poses include the fixed rectangle and part of the adjacent trace.
         pkg0 = Polygon([(-10, -4), (0, -4), (20, -2), (20, 6), (0, 4), (-10, 4)])
         pkg1 = Polygon([(-10, -4), (0, -4), (20, -6), (20, 2), (0, 4), (-10, 4)])
@@ -70,9 +70,7 @@ class V100Tests(unittest.TestCase):
                 self.assertTrue(verify_crc(path))
             # Verify every polygon in G_COMMON and P0/P1 is simple (no self-intersections / repeated vertices)
             lib = gdstk.read_oas(comp)
-            common = next(c for c in lib.cells if c.name == 'G_COMMON')
-            self.assertEqual(len(common.polygons), 1)
-            self.assertAlmostEqual(common.polygons[0].area(), pkg0.intersection(pkg1).area, places=5)
+            self.assertFalse(any(c.name == 'G_COMMON' for c in lib.cells))
             for cell in lib.cells:
                 for poly in cell.polygons:
                     p = Polygon(poly.points)

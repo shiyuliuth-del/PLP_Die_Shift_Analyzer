@@ -371,9 +371,9 @@ class Store:
         if self.batch_geometry is None:
             os.fsync(self.stream.fileno())
         if checkpoint and self.checkpoint_destination and self.count:self.checkpoint()
-    def compressed_layout(self,emit,progress):
+    def compressed_layout(self,emit,progress,*,share_fixed=True):
         from .oas_compression import COMMON_CELL
-        common=self.batch_geometry.shared_body(self.package_center)
+        common=self.batch_geometry.shared_body(self.package_center,share_fixed=share_fixed)
         if common:
             emit(b'\x0e'+string(COMMON_CELL))
             emit(block_record(common))
@@ -422,7 +422,7 @@ class Store:
                 emit(block_record(placements))
         return int(bool(common))+len(emitted_dies)
 
-    def export_snapshot(self,target,progress=None,*,copy_checkpoint=False):
+    def export_snapshot(self,target,progress=None,*,copy_checkpoint=False,check_fixed_size=False,share_fixed=True):
         """Write a readable snapshot to a private file, then atomically publish."""
         import shutil
         fd,name=tempfile.mkstemp(prefix='.checkpoint-',dir=target.parent)
@@ -434,13 +434,20 @@ class Store:
                     nonlocal crc
                     out.write(data);crc=zlib.crc32(data,crc)
                 if self.batch_geometry is not None:
-                    common=self.compressed_layout(emit,progress)
+                    common=self.compressed_layout(emit,progress,share_fixed=share_fixed)
                 else:
                     self.append_top(emit,progress)
                     common=0
                 emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc));out.flush();os.fsync(out.fileno())
             if not verify_crc(name):raise ValueError('阶段OAS校验失败')
             cancel_check()
+            if check_fixed_size and self.batch_geometry and self.batch_geometry.fixed_shared:
+                with tempfile.TemporaryDirectory(prefix='.rdl-',dir=target.parent) as folder:
+                    baseline = Path(folder)/'baseline.oas'
+                    baseline_count = self.export_snapshot(baseline,share_fixed=False)
+                    if baseline.stat().st_size <= os.stat(name).st_size:
+                        os.replace(baseline,name)
+                        common = baseline_count
             if copy_checkpoint:
                 # The private file has already been verified. Keep a readable
                 # checkpoint without replaying the full compressed lot twice.
@@ -470,7 +477,7 @@ class Store:
         destination=Path(destination)
         if self.batch_geometry is not None:
             self.flush(checkpoint=False)
-            geometry_cells=self.export_snapshot(destination,progress,copy_checkpoint=bool(self.checkpoint_destination and self.checkpoint_count!=self.count))
+            geometry_cells=self.export_snapshot(destination,progress,copy_checkpoint=bool(self.checkpoint_destination and self.checkpoint_count!=self.count),check_fixed_size=True)
             self.stream.close()
         else:
             self.flush()

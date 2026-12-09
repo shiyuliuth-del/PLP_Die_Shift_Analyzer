@@ -141,17 +141,44 @@ def lattice_chains(common):
                 continue
 
 
-def remainder(layer, actual, common, dx, dy):
+def boundary_blocks(overlap):
+    """Try a single connected region or a large unrounded boundary chain."""
+    parts = shapely.get_parts(overlap)
+    if len(parts) == 1 and clean_simple(overlap):
+        yield overlap
+    elif len(parts) > 1:
+        largest = max(parts, key=lambda part: part.area)
+        if clean_simple(largest):
+            yield largest
+    yield from lattice_chains(overlap)
+
+
+def boundary_remainder(actual, common):
+    """Require a substantial outer-edge split and exact grid reassembly."""
     if actual.equals(common):
-        return b''
-    if not actual.covers(common):
-        raise ValueError('Common copper extends beyond the actual pose')
+        return shapely.Polygon()
+    if common.area < actual.area / 4 or not actual.covers(common):
+        raise ValueError('Public copper is too small or outside the original')
+    outline = shapely.union_all([part.exterior for part in shapely.get_parts(actual)])
+    if not shapely.intersection(outline, common.boundary).length:
+        raise ValueError('Public copper must share an original boundary edge')
     residual = polygonal(actual.difference(common))
     if not clean_simple(residual):
         raise ValueError('Common copper split produced non-simple or non-grid residual')
+    original_parts = shapely.get_parts(actual)
+    remainder_parts = shapely.get_parts(residual)
+    if (len(remainder_parts) > len(original_parts)
+            or sum(len(part.interiors) for part in remainder_parts) >
+               sum(len(part.interiors) for part in original_parts)):
+        raise ValueError('Public copper would add a cutout or fragment')
     if not residual.union(common).equals(actual) or residual.intersection(common).area:
         raise ValueError('Common copper split changed the original shape')
-    return grid_bytes(layer, residual, dx, dy)
+    return residual
+
+
+def remainder(layer, actual, common, dx, dy):
+    residual = boundary_remainder(actual, common)
+    return b'' if residual.is_empty else grid_bytes(layer, residual, dx, dy)
 
 
 class FixedCopper:
@@ -212,12 +239,12 @@ class FixedCopper:
             if ref not in self.common:
                 self.previous.pop(ref, None)
 
-    def try_split(self, ref, geometry, body, offset, *, require_savings):
+    def try_split(self, ref, geometry, body, offset):
         """Store the checked residuals once, and roll back an unsafe candidate."""
         layer, source = ref
         self.db.execute('savepoint fixed_split')
         accepted = False
-        gain = -len(body)
+        gain = -len(zlib.compress(body,3))
         previous = None
         try:
             rows = self.db.execute('select p.name,p.x,p.y,c.grid,c.original from packages p join fixed_copper c '
@@ -229,13 +256,15 @@ class FixedCopper:
                 if key != previous:
                     actual = shapely.from_wkb(zlib.decompress(blob))
                     residual = remainder(layer, actual, geometry, dx, dy)
-                    saving = len(zlib.decompress(original)) - len(residual)
+                    raw = zlib.decompress(original)
+                    saving = len(zlib.compress(raw,3)) - (len(zlib.compress(residual,3)) if residual else 0)
+
                     previous = key
-                if require_savings and saving <= 0:
+                if saving <= 0:
                     return False
                 gain += saving
                 self.db.execute('insert into fixed_residual values(?,?,?,?)', (package,layer,source,residual))
-            accepted = not require_savings or gain > 0
+            accepted = gain > 0
             return accepted
         except (ValueError, shapely.GEOSException):
             return False
@@ -249,21 +278,12 @@ class FixedCopper:
         records = bytearray()
         for ref, common in sorted((self.common or {}).items()):
             cancel_check()
-            try:
-                geometry = inscribed(common)
-                if not geometry.is_empty:
-                    body = grid_bytes(ref[0], geometry, dx, dy)
-                    if self.try_split(ref, geometry, body, offset, require_savings=False):
-                        records.extend(body)
-                        continue
-            except (ValueError, shapely.GEOSException):
-                pass
-            for geometry in lattice_chains(common):
+            for geometry in boundary_blocks(common):
                 try:
                     body = grid_bytes(ref[0], geometry, dx, dy)
                 except (ValueError, shapely.GEOSException):
                     continue
-                if self.try_split(ref, geometry, body, offset, require_savings=True):
+                if self.try_split(ref, geometry, body, offset):
                     records.extend(body)
                     break
         return bytes(records)
