@@ -91,7 +91,7 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
     # Protect every contour where the changed sliver could affect a neighbor.
     # Index local and referenced geometry; keep diagnostics and templates exact.
     if not shapes:
-        return
+        return ()
     neighbors = [shapely.Polygon(p.points) for p in shapes]
     for ref in cell.references:
         neighbors.extend(shapely.Polygon(p.points) for p in ref.get_polygons())
@@ -120,9 +120,46 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
         new = gdstk.Polygon(points,layer=p.layer,datatype=p.datatype)
         new.properties, new.repetition = p.properties, p.repetition
         updated[i] = new
-    if any(a is not b for a,b in zip(updated,shapes)):
+    changes = tuple((i, polygon.points) for i, polygon in enumerate(updated) if polygon is not shapes[i])
+    if changes:
         cell.remove(*shapes)
         cell.add(*updated)
+    return changes
+
+
+def shared_boundary_chains(identities, stop):
+    """Close the largest continuous runs of edges present in every pose."""
+    def edge(a, b):
+        return tuple(a+b) if a < b else tuple(b+a)
+
+    common = None
+    for key in identities:
+        if stop.is_set():
+            raise InterruptedError('已停止提取公共图形')
+        points = np.frombuffer(key).reshape(-1, 2).tolist()
+        edges = {edge(a,b) for a,b in zip(points, points[1:] + points[:1]) if a != b}
+        common = edges if common is None else common & edges
+        if not common:
+            return []
+    points = np.frombuffer(next(iter(identities))).reshape(-1, 2).tolist()
+    flags = [edge(a,b) in common for a,b in zip(points,points[1:] + points[:1])]
+    if all(flags):
+        return [shapely.Polygon(points)]
+    # Start after a break so a run spanning the closing edge is kept intact.
+    start = flags.index(False) + 1
+    points = points[start:] + points[:start]
+    flags = flags[start:] + flags[:start]
+    chains = []
+    begin = 0
+    for end, shared in enumerate(flags):
+        if shared:
+            continue
+        if end - begin >= 2:
+            polygon = shapely.Polygon(points[begin:end+1])
+            if polygon.is_valid and not polygon.is_empty:
+                chains.append(polygon)
+        begin = end + 1
+    return sorted(chains, key=lambda polygon: polygon.area, reverse=True)[:2]
 
 
 def factor_fixed(layout, cells, layers, center, grid, stop):
@@ -130,7 +167,7 @@ def factor_fixed(layout, cells, layers, center, grid, stop):
     from collections import Counter
     import zlib
     from die_shift_studio.gds_merge import filled_polygon
-    from die_shift_studio.oas_fixed_copper import boundary_blocks, boundary_remainder, grid_bytes, lattice_outline, polygonal
+    from die_shift_studio.oas_fixed_copper import boundary_remainder, grid_bytes, lattice_outline
 
     if len(cells) < 2:
         return False
@@ -170,32 +207,16 @@ def factor_fixed(layout, cells, layers, center, grid, stop):
                 # Check their shared and residual material once per distinct ring.
                 identities = [points_bytes.tobytes() for points_bytes in points]
                 counts = Counter(identities)
-                # An unchanged DBU edge anchors a useful cut. Skip geometries
-                # with only broadly overlapping interiors before overlay work.
-                common_edges = None
-                for key in counts:
-                    vertices = np.frombuffer(key).reshape(-1, 2).tolist()
-                    first = vertices[0]
-                    edges = {tuple(a+b) if a < b else tuple(b+a)
-                             for a,b in zip(vertices, vertices[1:] + [first]) if a != b}
-                    common_edges = edges if common_edges is None else common_edges & edges
-                    if not common_edges:
-                        break
-                if not common_edges:
+                candidates = shared_boundary_chains(counts, stop)
+                if not candidates:
                     continue
                 actual = {key: filled_polygon(np.frombuffer(key).reshape(-1, 2), allow_winding=True) for key in counts}
                 required_area = max(geom.area for geom in actual.values()) / 4
-                overlap = next(iter(actual.values()))
-                for geom in actual.values():
-                    if not geom.covers(overlap):
-                        overlap = polygonal(overlap.intersection(geom))
-                    if overlap.area < required_area:
-                        break
-                if overlap.area < required_area:
+                if candidates[0].area < required_area:
                     continue
                 original_bytes = {key: len(zlib.compress(grid_bytes(layer_key, geom), 3))
                                   for key, geom in actual.items()}
-                for candidate in boundary_blocks(overlap):
+                for candidate in candidates:
                     if candidate.area < required_area:
                         continue
                     try:
@@ -294,8 +315,41 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     def simplify_ring(points):
         return ring(np.frombuffer(points).reshape(-1, 2), grid, options)
 
+    from collections import OrderedDict
+    from hashlib import sha256
+
+    package_cache = OrderedDict()
     for cell in packages:
-        simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+        if stop.is_set():
+            raise InterruptedError('已停止图纸精简')
+        shapes = cell.polygons
+        refs = cell.references
+        if any(item.repetition.size for item in (*shapes, *refs)):
+            simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+            continue
+        signature = sha256()
+        for polygon in shapes:
+            points = polygon.points
+            signature.update(f'{polygon.layer}/{polygon.datatype}/{len(points)}:'.encode())
+            signature.update(points.tobytes())
+        signature.update(repr([(r.cell_name,r.origin,r.rotation,r.magnification,r.x_reflection)
+                               for r in refs]).encode())
+        key = signature.digest()
+        if key not in package_cache:
+            package_cache[key] = simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+            if len(package_cache) > 8:
+                package_cache.popitem(last=False)
+            continue
+        package_cache.move_to_end(key)
+        changes = package_cache[key]
+        if changes:
+            for index, points in changes:
+                old = shapes[index]
+                new = gdstk.Polygon(points, layer=old.layer, datatype=old.datatype)
+                new.properties = old.properties
+                shapes[index] = new
+            cell.remove(*cell.polygons)
+            cell.add(*shapes)
     # A shared edge must be safe in every placement. Transform each
     # changed area into package coordinates and protect adjoining geometry.
     from shapely import affinity

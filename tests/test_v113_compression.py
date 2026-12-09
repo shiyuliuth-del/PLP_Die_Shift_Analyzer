@@ -60,6 +60,27 @@ class CompressionTests(unittest.TestCase):
         block = box(0,0,60,100)
         self.assertTrue(boundary_remainder(original,block).union(block).equals(original))
 
+    def test_large_boundary_split_reduces_serialized_size(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            baseline, compressed = root/'baseline.oas', root/'compressed.oas'
+            library = gdstk.Library()
+            top = library.new_cell('TopCell')
+            heights = np.random.default_rng(1).integers(42, 48, 150)
+            common_edge = list(zip(np.linspace(99, 1, len(heights)), heights))
+            for index in range(16):
+                tail = [(100+index,0),(100+index,20),(100,20),(100,40)] if index % 2 else [
+                    (100,20),(105+index,20),(105+index,40),(100,40)]
+                cell = library.new_cell(f'Package_{index}')
+                cell.add(gdstk.Polygon([*common_edge,(0,40),(0,0),(100,0),*tail],layer=2))
+                top.add(gdstk.Reference(cell,(index*150,0)))
+            library.write_oas(baseline,compression_level=9,detect_trapezoids=True)
+            rewrite(baseline,compressed,settings(0,False,1,True,9),True,[(2,0)],[0,0,100,50],True,{},Event())
+            result = gdstk.read_oas(compressed)
+            self.assertEqual(len(result['G_COMMON'].polygons),1)
+            self.assertLess(compressed.stat().st_size,baseline.stat().st_size)
+            self.assertFalse(gdstk.boolean(top.get_polygons(),result['TopCell'].get_polygons(),'xor',precision=.001))
+
     def test_standard_quadrant_folder(self):
         project=Path(__file__).resolve().parents[1]/'Jobs/SH22_四象限验证'
         meta=load_folder(project)
