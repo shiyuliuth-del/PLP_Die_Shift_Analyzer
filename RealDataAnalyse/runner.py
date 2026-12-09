@@ -504,7 +504,7 @@ class Runner:
             raise ValueError('实际OAS的CRC校验失败')
         part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
         if self.result_options:
-            project = json.loads(Path(self.project).read_text(encoding='utf8'))
+            project = json.loads(Path(self.project).read_bytes())
             layers = [tuple(map(int, key.split('/'))) for key, role in project.get('roles', {}).items()
                       if role == '固定RDL']
             part['optimize'] = dict(warp=is_diewarp, layers=layers, bounds=locked.get('board_bounds_um'))
@@ -651,6 +651,8 @@ class Runner:
                           'error_rectangles', 'error2_rectangles', 'discarded_subgrid_fragments'):
                 receipt[field] = sum(segment['receipt'].get(field, 0) for segment in segments)
             receipt.update(path=str(stage), bytes=stage.stat().st_size)
+            if template_text:
+                receipt['template_sha256'] = self.template_sha256
             receipt.pop('unique_geometry_cells', None)
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
@@ -745,7 +747,7 @@ class Runner:
                     protected = [Path(self.project), self.database]
                     protected.extend(Path(item['path']) for item in ledger.get('sources', []))
                     try:
-                        project_data = json.loads(Path(self.project).read_text(encoding='utf8'))
+                        project_data = json.loads(Path(self.project).read_bytes())
                         source = Path(project_data.get('gds_path', ''))
                         protected.append(source if source.is_absolute() else Path(self.project).parent / source)
                     except (OSError, ValueError):

@@ -112,7 +112,9 @@ def run(parent):
         with closing(sqlite3.connect(config['database'])) as db:
             assert db.execute("select count(*) from packages where state like 'committed%'").fetchone() == (4,)
             record, = db.execute("select value from meta where key='publish'").fetchone()
-            assert json.loads(record)['sha256'] == sha256(output)
+            publication = json.loads(record)
+            assert publication['sha256'] == sha256(output)
+            assert publication['receipt']['template_sha256'] == inputs[template]
         if not backend_dir:
             transport = Transport(endpoint)
             manual = workspace / 'Cache' / '单封装 图纸'

@@ -122,6 +122,6 @@ class Server:
         self.pool.shutdown(wait=False,cancel_futures=True)
         self.thread.join(.5)
         try:
-            info=json.loads(self.endpoint.read_text())
+            info=json.loads(self.endpoint.read_bytes())
             if info.get('token')==self.token.hex():self.endpoint.unlink()
         except (OSError,ValueError):pass

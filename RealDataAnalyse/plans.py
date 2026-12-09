@@ -34,7 +34,7 @@ def capture(config, stop):
             controls['skip_failed_measurements'] = skips_failed_measurements(controls, legacy_default=False)
         root = Path(config['folder']).resolve()
         project = inside(root, config['project'])
-        snapshot['engineering'] = json.loads(project.read_text(encoding='utf8'))
+        snapshot['engineering'] = json.loads(project.read_bytes())
         from .projects import resolve_project_source
         is_diewarp = isinstance(controls, dict) and controls.get('backend') == 'DieWarpStudio'
         source = resolve_project_source(root, project, snapshot['engineering'], allow_external=is_diewarp)

@@ -17,7 +17,7 @@ if not license_bypass():
     try:installed_authorization()
     except LicenseError as exc:parser.exit(1,str(exc)+'\n')
 else:print('[debug] 已启用授权绕过（DIESHIFT_SKIP_LICENSE）。',file=sys.stderr)
-path=resolve_project_path(args.project);project=normalize_project(json.loads(path.read_text(encoding='utf-8')))
+path=resolve_project_path(args.project);project=normalize_project(json.loads(path.read_bytes()))
 source=Path(project['gds_path'])
 if not source.is_absolute():source=path.parent/source
 data=read_gds(source,project.get('top_cell'))
