@@ -12,6 +12,30 @@ from RealDataAnalyse.projects import load_folder
 
 
 class CompressionTests(unittest.TestCase):
+    def test_fixed_layer_switch_preserves_other_shared_geometry(self):
+        from die_shift_studio.oas_stream import Store
+        from shapely.geometry import box
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            layout = {'2/0': [box(0, 0, 10, 5).wkb], '3/0': [box(14, 0, 16, 2).wkb]}
+            for keep in (False, True):
+                output = root / f'{keep}.oas'
+                store = Store(root, .001, create_cells=keep, compress_output=True, private_layers=('2/0',))
+                try:
+                    store.add('Package_1', layout, (0, 0), (0, 0), fixed_sources={('2/0', 0): (0,)})
+                    store.add_nominal('Package_2', (20, 0), (0, 0), lambda: layout)
+                    store.write(output)
+                finally:
+                    store.close()
+                result = gdstk.read_oas(output)
+                common = result['G_COMMON']
+                self.assertFalse(common.get_polygons(layer=2, datatype=0))
+                self.assertEqual(len(common.get_polygons(layer=3, datatype=0)), 1)
+                copper = result['TopCell'].get_polygons(layer=2, datatype=0)
+                self.assertEqual(sorted(int(p.area()) for p in copper), [50, 50])
+                self.assertEqual(sorted(p.bounding_box()[0][0] for p in copper), [0, 20])
+
     def test_simplify_and_relax(self):
         points = np.array([(0,0),(0,0),(2,0),(8,0),(10,0),(10,8),
                            (7,8.2),(6.5,8.21),(4,8.2),(0,8)],dtype=float)

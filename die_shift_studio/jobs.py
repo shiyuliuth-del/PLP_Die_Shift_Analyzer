@@ -100,3 +100,63 @@ def resolve_project_path(path):
         if len(candidates)!=1:raise ValueError('项目文件夹须包含唯一工程JSON')
         return candidates[0]
     return path
+
+
+def stored_path(value):
+    """Interpret portable separators and keep foreign Windows roots distinguishable."""
+    from pathlib import PureWindowsPath
+
+    raw = str(value)
+    windows = PureWindowsPath(raw)
+    if '\\' in raw or windows.drive:
+        return Path(raw) if os.name == 'nt' else Path(raw.replace('\\', '/'))
+    return Path(raw).expanduser()
+
+
+def project_drawing(project, raw, digest=None, *, root=None, allow_external=True):
+    """Find the original drawing by project-relative path, name or saved SHA-256."""
+    from pathlib import PureWindowsPath
+    import hashlib
+
+    folder = Path(project).resolve().parent
+    root = Path(root).resolve() if root else folder
+    hint = stored_path(raw)
+    foreign = os.name != 'nt' and bool(PureWindowsPath(str(raw)).drive)
+    source = None if foreign else (hint if hint.is_absolute() else folder / hint).resolve()
+    if source and source.is_relative_to(root) and source.is_file():
+        return source
+
+    extensions = {'.gds', '.oas', '.oasis', '.dxf'}
+    ignored = {'cache', 'output', 'tasks', 'logs', 'excel', 'template', 'realdataanalyse'}
+    candidates = []
+    for directory, children, files in os.walk(root):
+        children[:] = [name for name in children if name.casefold() not in ignored and not name.startswith('.')]
+        for name in files:
+            if name.casefold() != hint.name.casefold() and (not digest or Path(name).suffix.lower() not in extensions):
+                continue
+            candidate = (Path(directory) / name).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file() and candidate not in candidates:
+                candidates.append(candidate)
+    matching_name = [path for path in candidates if path.name.casefold() == hint.name.casefold()]
+    if digest:
+        matching_hash = []
+        for candidate in matching_name or candidates:
+            with candidate.open('rb') as stream:
+                check = hashlib.sha256()
+                while chunk := stream.read(1024**2):
+                    check.update(chunk)
+            if check.hexdigest() == digest:
+                matching_hash.append(candidate)
+        if len(matching_hash) == 1:
+            return matching_hash[0]
+        if len(matching_hash) > 1:
+            matching_name = matching_hash
+    if source and allow_external and source.is_file():
+        return source
+    if len(matching_name) == 1 and not digest:
+        return matching_name[0]
+    if len(matching_name) == 1:
+        raise ValueError(f'重定位候选图纸与工程 SHA-256 不一致：{matching_name[0]}')
+    if matching_name:
+        raise ValueError(f'找到多份候选图纸：{hint.name}。请在工程中明确指定源文件')
+    raise FileNotFoundError(f'项目图纸不存在：{hint.name}（{root}）')

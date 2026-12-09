@@ -6,13 +6,17 @@ import numpy as np
 import shapely
 
 
-def settings(angle=.1, edge=False, area=1., compact=False, level=9):
+def settings(angle=.1, edge=False, area=1., compact=False, level=9, share_fixed_rdl=True):
     if (type(angle) not in (int, float) or not 0 <= angle < 180
             or type(area) not in (int, float) or not math.isfinite(area) or area < 0
             or type(edge) is not bool or type(compact) is not bool
+            or type(share_fixed_rdl) is not bool
             or type(level) is not int or not 1 <= level <= 9):
         raise ValueError('精简角须在 [0,180) 度内，面积容差须非负，编码等级须为 1～9')
-    return dict(angle=angle, edge=edge, area=area, compact=compact, level=level)
+    result = dict(angle=angle, edge=edge, area=area, compact=compact, level=level)
+    if not share_fixed_rdl:
+        result['share_fixed_rdl'] = False
+    return result
 
 
 def ring(points, grid, options):
@@ -24,6 +28,7 @@ def ring(points, grid, options):
     original = shapely.Polygon(xy)
     if not original.is_valid or original.area == 0:
         return points  # Hole bridges and point contacts are structural vertices.
+    winding = original.exterior.is_ccw
     limit = options['angle']
     extrema = {tuple(xy[i]) for axis in xy.T for i in (axis.argmin(), axis.argmax())}
     def turns(vertices):
@@ -31,6 +36,7 @@ def ring(points, grid, options):
         b = np.roll(vertices, -1, axis=0) - vertices
         return np.degrees(np.arctan2(abs(a[:,0]*b[:,1]-a[:,1]*b[:,0]), (a*b).sum(axis=1)))
     locked = extrema | {tuple(p) for p, t in zip(xy, turns(xy)) if t >= 15.}
+    locked_vertices = np.array([tuple(p) in locked for p in xy])
     # Remove independent vertices in each sweep. Re-evaluate the resulting
     # angles until no further removal satisfies the threshold.
     for close_only in (True, False):
@@ -38,15 +44,14 @@ def ring(points, grid, options):
             candidates = (np.linalg.norm(xy-np.roll(xy,1,axis=0),axis=1) <= 1 if close_only
                           else turns(xy) <= limit)
             remove = np.zeros(len(xy), dtype=bool)
-            for i in np.flatnonzero(candidates):
-                if (tuple(xy[i]) not in locked and not remove[i-1]
-                        and not remove[(i+1) % len(xy)]):
+            for i in np.flatnonzero(candidates & ~locked_vertices):
+                if not remove[i-1] and not remove[(i+1) % len(xy)]:
                     remove[i] = True
             if not remove.any() or len(xy)-remove.sum() < 3:
                 break
             trial = xy[~remove]
             shape = shapely.Polygon(trial)
-            while (not shape.is_valid or shape.exterior.is_ccw != original.exterior.is_ccw
+            while (not shape.is_valid or shape.exterior.is_ccw != winding
                    or options['edge'] and shape.symmetric_difference(original).area * grid**2 > options['area']):
                 selected = np.flatnonzero(remove)
                 if len(selected) < 2:
@@ -55,6 +60,7 @@ def ring(points, grid, options):
                 trial = xy[~remove]
                 shape = shapely.Polygon(trial)
             else:
+                locked_vertices = locked_vertices[~remove]
                 xy = trial
                 continue
             break
@@ -86,37 +92,47 @@ def ring(points, grid, options):
     return xy * grid
 
 
+def contour_change(original, grid, options):
+    points = ring(original, grid, options)
+    if points.shape == original.shape and np.allclose(points, original, rtol=0, atol=grid*1e-5):
+        return None
+    before, after = shapely.Polygon(original), shapely.Polygon(points)
+    if not before.is_valid or not after.is_valid:
+        return None
+    return points, before.symmetric_difference(after)
+
+
 def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None):
     shapes = cell.polygons
     # Protect every contour where the changed sliver could affect a neighbor.
     # Index local and referenced geometry; keep diagnostics and templates exact.
     if not shapes:
         return ()
-    neighbors = [shapely.Polygon(p.points) for p in shapes]
-    for ref in cell.references:
-        neighbors.extend(shapely.Polygon(p.points) for p in ref.get_polygons())
-    tree = shapely.STRtree(neighbors)
+    tree = None
     updated = list(shapes)
     for i, p in enumerate(shapes):
         if stop.is_set():
             raise InterruptedError('已停止图纸精简')
-        if (p.layer,p.datatype) in protected or len(p.points) <= 3:
+        if (p.layer,p.datatype) in protected:
             continue
-        points = ring(p.points, grid, options) if ring_cache is None else ring_cache(p.points.tobytes())
-        if points.shape == p.points.shape and np.allclose(points,p.points,rtol=0,atol=grid*1e-5):
+        original = p.points
+        if len(original) <= 3:
             continue
-        geom = neighbors[i]
-        after = shapely.Polygon(points)
-        if not geom.is_valid or not after.is_valid:
+        change = (ring_cache(original.tobytes()) if ring_cache is not None and original.nbytes <= 32768
+                  else contour_change(original, grid, options))
+        if change is None:
             continue
-        delta = geom.symmetric_difference(after)
-        if touches and not delta.is_empty and touches(delta):
-            continue
-        if not delta.is_empty and options['angle'] == 0 and not options['edge']:
-            continue
-        if not delta.is_empty and any(j != i and delta.intersects(neighbors[j].boundary)
-                                      for j in tree.query(delta)):
-            continue
+        points, delta = change
+        if not delta.is_empty:
+            if (options['angle'] == 0 and not options['edge']) or (touches and touches(delta)):
+                continue
+            if tree is None:
+                contours = [shapely.Polygon(shape.points) for shape in shapes]
+                for ref in cell.references:
+                    contours.extend(shapely.Polygon(shape.points) for shape in ref.get_polygons())
+                tree = shapely.STRtree(shapely.boundary(contours))
+            if np.any(tree.query(delta, predicate='intersects') != i):
+                continue
         new = gdstk.Polygon(points,layer=p.layer,datatype=p.datatype)
         new.properties, new.repetition = p.properties, p.repetition
         updated[i] = new
@@ -307,13 +323,20 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     layout = gdstk.read_oas(source)
     grid = layout.precision/layout.unit
     packages = [c for c in layout.cells if c.name.startswith('Package_')]
+    share_fixed = options.get('share_fixed_rdl', True)
+    if not share_fixed and packages and layers:
+        restore_warp_copper(layout, packages, layers, grid, stop)
+        fixed = set(map(tuple, layers))
+        if any((p.layer, p.datatype) in fixed for cell in layout.cells
+               if cell.name == 'G_COMMON' for p in cell.polygons):
+            raise ValueError('后端公共 Cell 的放置方式无法展开固定 RDL；已保留原结果')
     protected = {(item['layer'],item['datatype']) for key in ('error_layer','error2_layer','failure_layer')
                  if (item := receipt.get(key))}
     from functools import lru_cache
 
-    @lru_cache(maxsize=256)
+    @lru_cache(maxsize=1024)
     def simplify_ring(points):
-        return ring(np.frombuffer(points).reshape(-1, 2), grid, options)
+        return contour_change(np.frombuffer(points).reshape(-1, 2), grid, options)
 
     from collections import OrderedDict
     from hashlib import sha256
@@ -353,10 +376,14 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     # A shared edge must be safe in every placement. Transform each
     # changed area into package coordinates and protect adjoining geometry.
     from shapely import affinity
+    placements = {}
+    for package in packages:
+        for ref in package.references:
+            placements.setdefault(ref.cell_name, []).append((package, ref))
     for cell in layout.cells:
         if cell.name == 'G_TEMPLATE' or not cell.name.startswith('G_'):
             continue
-        contexts = [(package,ref) for package in packages for ref in package.references if ref.cell is cell]
+        contexts = placements.get(cell.name, ())
         indices = {}
         def touches(delta):
             for package,ref in contexts:
@@ -400,7 +427,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         trial.write_oas(path, compression_level=options['level'] if options['compact'] else 3,
                         detect_rectangles=True, detect_trapezoids=options['compact'], validation='crc32')
 
-    if warp and packages and layers and bounds:
+    if share_fixed and warp and packages and layers and bounds:
         center = np.rint((np.asarray(bounds[:2])+bounds[2:])/(2*grid))*grid
         layers = restore_warp_copper(layout, packages, layers, grid, stop)
         # Compare both exports with the user's encoding and hierarchy. Keep

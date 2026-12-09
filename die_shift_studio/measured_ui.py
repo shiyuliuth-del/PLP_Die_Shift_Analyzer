@@ -425,6 +425,8 @@ class MeasuredOutput(QtCore.QObject):
             if type(create_cells) is not bool:raise ValueError('create_cells须为布尔值')
             compress_output=args.get('compress_output')
             if 'compress_output' in args and type(compress_output) is not bool:raise ValueError('compress_output须为布尔值')
+            share_fixed_rdl=args.get('share_fixed_rdl', True)
+            if type(share_fixed_rdl) is not bool:raise ValueError('share_fixed_rdl须为布尔值')
             template = None
             template_sha256 = args.get('template_sha256')
             template_path = args.get('template_path')
@@ -474,6 +476,8 @@ class MeasuredOutput(QtCore.QObject):
                         checkpoint_destination=checkpoint,
                         error_layer=error_layer,error2_layer=error2_layer,failure_layer=failure_layer,template=template,
                         create_cells=create_cells,compress_output=compress_output,
+                        private_layers=() if share_fixed_rdl else
+                            {key for key, role in self.session.roles.items() if role=='固定RDL'},
                         static_layers=self.session.static_output_layers() if compress_output else (),
                         load_nominal=self.session._nominal_wkbs if compress_output else None,
                         die_cells=self.session.die_cell_bodies() if compress_output else None,
