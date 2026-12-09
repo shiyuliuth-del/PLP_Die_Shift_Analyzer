@@ -372,7 +372,7 @@ class MeasuredOutput(QtCore.QObject):
             path=Path(args['path']).expanduser().resolve()
             if not path.is_file():raise ValueError('工程文件不存在')
             from .project import normalize_project
-            normalize_project(json.loads(path.read_text(encoding='utf8')))
+            normalize_project(json.loads(path.read_bytes()))
             key=self.new_job(command);self.transition=dict(job=key,phase='load',previous_data=w.data,previous_overlays=dict(self.saved_overlays));w.load_project(path)
             return dict(status='accepted',task_id=key)
         if command=='output.configure':

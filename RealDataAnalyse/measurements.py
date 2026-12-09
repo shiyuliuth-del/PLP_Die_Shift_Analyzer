@@ -1,5 +1,6 @@
 """Import production tables of global measured DIE centers."""
 from collections import Counter, defaultdict
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF8
 from contextlib import closing, contextmanager
 import csv
 from decimal import Decimal
@@ -73,12 +74,19 @@ def table_rows(path, profile):
         # The heading identifies the encoding. A damaged byte in a later
         # measurement must not change the decoding of every other row.
         with path.open('rb') as stream:
-            heading = next(islice(stream, header - 1, None), b'')
-        try:
-            heading.decode('utf-8-sig')
-            encoding = 'utf-8-sig'
-        except UnicodeDecodeError:
-            encoding = 'gb18030'
+            signature = stream.read(3)
+            stream.seek(0)
+            if signature.startswith((BOM_UTF16_LE, BOM_UTF16_BE)):
+                encoding = 'utf-16'
+            elif signature == BOM_UTF8:
+                encoding = 'utf-8-sig'
+            else:
+                heading = next(islice(stream, header - 1, None), b'')
+                try:
+                    heading.decode('utf-8')
+                    encoding = 'utf-8'
+                except UnicodeDecodeError:
+                    encoding = 'gb18030'
         with path.open(encoding=encoding, errors='replace', newline='') as stream:
             def machine_rows():
                 # Machine exports have one physical line per observation.

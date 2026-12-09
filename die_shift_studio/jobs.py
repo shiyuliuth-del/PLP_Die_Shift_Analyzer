@@ -50,7 +50,7 @@ def list_jobs(directory):
     folder=Path(directory);folder.mkdir(parents=True,exist_ok=True);out=[]
     for path in sorted([*folder.glob('*.json'),*folder.glob('*/*.json')],key=lambda p:p.name.casefold()):
         try:
-            data=json.loads(path.read_text(encoding='utf-8'))
+            data=json.loads(path.read_bytes())
             if isinstance(data,dict) and 'gds_path' in data and 'parameters' in data:
                 out.append((path.name.removesuffix('.json').removesuffix('.dshift'),path.resolve()))
         except (OSError,ValueError):continue
@@ -94,7 +94,7 @@ def resolve_project_path(path):
     if path.is_dir():
         candidates=[]
         for candidate in path.glob('*.json'):
-            try:value=json.loads(candidate.read_text(encoding='utf8'))
+            try:value=json.loads(candidate.read_bytes())
             except (ValueError,OSError):continue
             if isinstance(value,dict) and 'gds_path' in value and 'parameters' in value:candidates.append(candidate)
         if len(candidates)!=1:raise ValueError('项目文件夹须包含唯一工程JSON')

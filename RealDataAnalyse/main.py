@@ -32,7 +32,7 @@ def main():
         try:
             if frozen:
                 installed_authorization()
-            config = json.loads(Path(args.run or args.import_data).read_text(encoding='utf8')) if not args.run_plans else None
+            config = json.loads(Path(args.run or args.import_data).read_bytes()) if not args.run_plans else None
             if args.run_plans:
                 from RealDataAnalyse.plans import Plans, PlanRunner
                 from RealDataAnalyse.conversation import Conversation

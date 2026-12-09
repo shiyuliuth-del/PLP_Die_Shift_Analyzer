@@ -44,7 +44,7 @@ def main(argv=None):
     parser.add_argument('command');parser.add_argument('--args',default='{}');parser.add_argument('--args-file')
     args=parser.parse_args(argv)
     try:
-        params=json.loads(Path(args.args_file).read_text(encoding='utf8') if args.args_file else args.args)
+        params=json.loads(Path(args.args_file).read_bytes() if args.args_file else args.args)
         reply=start(params['app'],params.get('project'),args.endpoint,args.timeout) if args.command=='app.start' else call(args.endpoint,args.command,params)
         if args.wait and reply.get('task_id'):reply=wait(args.endpoint,reply['task_id'],args.timeout)
         print(json.dumps(reply,ensure_ascii=False,allow_nan=False))

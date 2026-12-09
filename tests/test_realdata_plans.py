@@ -12,7 +12,7 @@ from RealDataAnalyse.conversation import Conversation
 from RealDataAnalyse.excel import generate_example, import_files, DEFAULT_PROFILE
 from RealDataAnalyse.plans import Plans, PlanRunner, capture, materialize
 from RealDataAnalyse.runner import Runner
-from RealDataAnalyse.storage import Ledger, sha256
+from RealDataAnalyse.storage import Ledger, completion_text, sha256
 from RealDataAnalyse.transport import Transport
 from test_v44 import FakeService
 
@@ -64,6 +64,32 @@ class Contracts(unittest.TestCase):
         runner.run()
         self.assertEqual(runner.transport.begin_count,count)
         self.assertEqual([p.name for p in runner.output.parent.iterdir()],['final.oas'])
+
+    def test_completion_report_counts_unique_dies_per_committed_package(self):
+        from die_shift_studio.measured_issues import write
+
+        runner = self.runner()
+        issue = dict(die_ids=[1], connection_failure=False, short_circuit=False)
+        failed = dict(die_ids=[2], connection_failure=True, short_circuit=False)
+        issues = [issue] * 130 + [failed, dict(issue, die_ids=[0])]
+        receipt = write(self.root/'issues.sqlite', 'task', dict(
+            drc_issues=issues, drc_count=len(issues), connection_failure_count=1,
+            fixed_rdl_drc_checked=True))
+        assert len(receipt['drc_issues']) < len(issues)
+        with closing(Ledger(runner.database)) as ledger, ledger.db:
+            ledger.set('failed_packages', 1)
+            ledger.set('nominal_packages', 1)
+            ledger.db.executemany('update packages set state=?,result=? where seq=?', [
+                ('committed_with_issues', json.dumps(receipt), 1),
+                ('committed', json.dumps(dict(fixed_rdl_drc_checked=False, use_nominal=True)), 2),
+                ('pending', json.dumps(receipt), 3),
+            ])
+            stats = ledger.completion_counts()
+        self.assertEqual((stats['packages'], stats['dies']), (2, 4))
+        self.assertEqual((stats['drc_dies'], stats['failed_dies'], stats['unchecked_dies']), (1, 1, 2))
+        self.assertEqual((stats['unknown_drc_packages'], stats['unknown_failed_packages']), (1, 0))
+        self.assertIn('共 4 颗芯片', completion_text(stats))
+
     def test_reject_input_in_output_without_moving_any_input(self):
         runner=self.runner(); runner.output.parent.mkdir()
         source=runner.output.parent/'source.gds'; source.write_bytes(b'protected')
@@ -132,14 +158,18 @@ class Contracts(unittest.TestCase):
     def test_ordered_queue_skips_invalid_continues_after_error_and_never_repeats_completed(self):
         ids=[self.plans.add(capture(self.config,self.stop)) for _ in range(4)]
         self.plans.update(ids[1],status='error',severity='error')
-        runner=PlanRunner(self.plans); seen=[]
+        messages=[]
+        runner=PlanRunner(self.plans, progress=messages.append); seen=[]
         def run(row):
             seen.append(row['id'])
             if row['id']==ids[2]:raise ValueError('bad Excel data')
+            return {'chip_summary': {'packages': 2, 'dies': 4, 'failed_dies': 1}}
         with patch.object(runner,'run_one',run),patch.object(runner,'reconcile_archives'):
             result=runner.run();runner.run()
         self.assertEqual(seen,[ids[0],ids[2],ids[3]])
         self.assertEqual(result['completed'],2);self.assertEqual(result['failed'],1)
+        self.assertEqual(result['chip_summary']['dies'],8)
+        self.assertTrue(any(isinstance(m,str) and '共 8 颗芯片' in m for m in messages))
         completed=self.plans.get(ids[0]);self.assertEqual(completed['progress'],100);self.assertIsNotNone(completed['ended'])
     def test_plan_rejects_different_import_receipt_before_starting_server(self):
         ident=self.plans.add(capture(self.config,self.stop));row=self.plans.get(ident)

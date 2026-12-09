@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 
 import gdstk
@@ -14,6 +15,44 @@ from die_shift_studio.oas_template import digest, read_template
 
 
 class TemplateOutput(unittest.TestCase):
+    def test_unicode_template_is_restored_when_streaming_warp_segments(self):
+        from RealDataAnalyse.backend_template import compatible_template
+        from RealDataAnalyse.sealed_oas import compose_streamed
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / '中文 工程'
+            root.mkdir()
+            source = root / '模板.oas'
+            lib = gdstk.Library()
+            lib.layer_names = {(40, 0): ('切割道', '')}
+            lib.new_cell('TEMPLATE').add(gdstk.rectangle((1, 2), (5, 6), layer=40),
+                                         gdstk.Label('芯片标记', (3, 4), layer=40))
+            lib.write_oas(source)
+            stop = Event()
+            original = digest(source)
+            proxy, checksum, restore = compatible_template(source, original, root, stop)
+            template = read_template(proxy, checksum, .001)
+            self.assertTrue(all(name.isascii() for name in template[1].values()))
+            segments = []
+            for i in range(2):
+                segment = root / f'段{i}.oas'
+                store = Store(root, .001, template=template)
+                try:
+                    store.add(f'Package_{i}', {}, (i * 100, 0), (0, 0))
+                    store.write(segment)
+                finally:
+                    store.close()
+                segments.append({'stage': segment})
+            destination = root / '实测结果.oas'
+            compose_streamed(segments, destination, stop, template_text=restore)
+            self.assertTrue(verify_crc(destination))
+            result = gdstk.read_oas(destination)
+            self.assertEqual(result.layer_names[(40, 0)][0], '切割道')
+            top, = result.top_level()
+            self.assertEqual([label.text for label in top.get_labels()], ['芯片标记'])
+            self.assertEqual(len(top.references), 3)
+            self.assertEqual(digest(source), original)
+
     def test_installed_desktop_reads_template_without_python_klayout(self):
         from die_shift_studio.native_backend import executable_candidates
         if not any(Path(candidate).is_file() for candidate in executable_candidates()):

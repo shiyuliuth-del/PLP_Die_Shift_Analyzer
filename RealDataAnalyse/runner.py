@@ -12,8 +12,8 @@ import threading
 import time
 import uuid
 
-from .storage import Ledger, Lease, dumps, sha256
-from .transport import BatchPoller, Transport, RemoteError
+from .storage import Ledger, Lease, completion_text, dumps, sha256
+from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError
 
 
 def nominal_limits(values):
@@ -45,6 +45,7 @@ class Runner:
         self.template_sha256 = expected_template_sha256
         self.backend_template = None
         self.backend_template_sha256 = None
+        self._warp_template = None
         if template:
             from die_shift_studio.jobs import REALDATA_DIRECTORY
             from .projects import template_file
@@ -77,7 +78,7 @@ class Runner:
         self.progress = progress
         self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
                                                 backend=backend, app_dir=app_dir)
-        self._is_diewarp = False
+        self._is_diewarp = getattr(self.transport, 'backend', backend) == BACKEND_DIE_WARP
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -131,7 +132,7 @@ class Runner:
         identity = self._session_identity(info)
         if not identity:
             raise ValueError('可靠批量恢复需要V44或以上服务；旧版可用手动命令调试')
-        self._is_diewarp = info.get('backend') == 'DieWarpStudio'
+        self._is_diewarp = info.get('backend') == BACKEND_DIE_WARP
         if info['die_count'] != self.ledger.get('die_count'):
             raise ValueError('Excel DIE数量与冻结工程不符')
         nominal = self.ledger.get('nominal_geometry')
@@ -230,6 +231,28 @@ class Runner:
         else:
             result = self.transport.wait_task(task, stop, self.timeout)
         self.validate_pose(result, payload['cell'], use_nominal, skip_drc, allow_diewarp=getattr(self, '_legacy_diewarp', False))
+        if self._is_diewarp and 'die_issue_summary' not in result and (
+                result.get('drc_count') or result.get('connection_failure_count')):
+            from die_shift_studio.measured_issues import summarize_dies
+
+            rows = list(result.get('drc_issues') or ())
+            total = max(result.get('drc_count', 0), result.get('connection_failure_count', 0))
+            complete = len(rows) >= total and result.get('issues_complete') is not False
+            if not complete:
+                try:
+                    while True:
+                        page = self.transport.request('task.issues', {
+                            'task_id': task, 'offset': len(rows), 'limit': 256,
+                        }, stop=stop, retries=0)['result']
+                        rows.extend(page['items'])
+                        complete = page.get('complete') is True and len(rows) == page.get('total')
+                        if complete or page.get('next_offset') != len(rows) or not page['items']:
+                            break
+                except InterruptedError:
+                    raise
+                except (RemoteError, OSError, EOFError, KeyError, TypeError):
+                    pass  # The pose receipt remains valid when the catalogue is unavailable.
+            result['die_issue_summary'] = summarize_dies(dict(result, issues_complete=complete), rows)
         return task, result
 
     @staticmethod
@@ -326,9 +349,7 @@ class Runner:
             request['allow_drc_skip'] = True
         self.backend_template, self.backend_template_sha256 = self.template, self.template_sha256
         if self.template and is_diewarp:
-            from .backend_template import compatible_template
-            path, digest = compatible_template(self.template, self.template_sha256, self.cache, self.stop)
-            self.backend_template, self.backend_template_sha256 = path, digest
+            self.backend_template, self.backend_template_sha256, _ = self.warp_template()
         if self.template:
             request.update(template_path=self.backend_template,template_sha256=self.backend_template_sha256)
         begin = self.batch_request('batch.begin', request, uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, self.stop)['result']
@@ -505,7 +526,7 @@ class Runner:
             raise ValueError('实际OAS的CRC校验失败')
         part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
         if self.result_options:
-            project = json.loads(Path(self.project).read_text(encoding='utf8'))
+            project = json.loads(Path(self.project).read_bytes())
             layers = [tuple(map(int, key.split('/'))) for key, role in project.get('roles', {}).items()
                       if role == '固定RDL']
             part['optimize'] = dict(warp=is_diewarp, layers=layers, bounds=locked.get('board_bounds_um'))
@@ -612,6 +633,14 @@ class Runner:
         if self.stop.is_set():
             raise InterruptedError('已停止图纸整理，封存封装可继续使用')
 
+    def warp_template(self):
+        if self._warp_template is None:
+            from .backend_template import compatible_template
+            self._warp_template = compatible_template(self.template, self.template_sha256, self.cache, self.stop)
+        elif sha256(self.template, self.stop) != self.template_sha256:
+            raise ValueError('模板图纸已改变，请重新创建任务')
+        return self._warp_template
+
     def publish_segments(self):
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         ledger = self.ledger
@@ -622,7 +651,8 @@ class Runner:
         receipt = dict(segments[0]['receipt'])
         stage = Path(segments[0]['stage'])
         digest = segments[0]['sha256']
-        if len(segments) > 1:
+        template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
+        if len(segments) > 1 or template_text:
             from .sealed_oas import compose
             self.phase(f'OAS 合并 {len(segments)} 段已封存图纸')
             stage = stage.with_name('Joined.oas')
@@ -632,9 +662,10 @@ class Runner:
             if self.total > 256:
                 from .sealed_oas import compose_streamed
                 options = self.result_options or {}
-                compose_streamed(segments, stage, self.stop, options.get('level',6) if options.get('compact') else 6)
+                compose_streamed(segments, stage, self.stop, options.get('level',6) if options.get('compact') else 6,
+                                 template_text=template_text)
             else:
-                compose(segments, stage, self.stop)
+                compose(segments, stage, self.stop, template_text=template_text)
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('整合图纸的CRC校验失败')
@@ -642,6 +673,8 @@ class Runner:
                           'error_rectangles', 'error2_rectangles', 'discarded_subgrid_fragments'):
                 receipt[field] = sum(segment['receipt'].get(field, 0) for segment in segments)
             receipt.update(path=str(stage), bytes=stage.stat().st_size)
+            if template_text:
+                receipt['template_sha256'] = self.template_sha256
             receipt.pop('unique_geometry_cells', None)
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
@@ -709,6 +742,14 @@ class Runner:
         self.report_packages(self.total, ledger.get('failed_packages',0), published=True)
         return True
 
+    def completed_result(self):
+        ledger = self.ledger
+        stats = ledger.completion_counts()
+        self.note('完成报告\n' + completion_text(stats))
+        return {'state': 'completed', 'output': str(self.output), 'chip_summary': stats,
+                **{key: ledger.get(key, 0) for key in (
+                    'issue_packages', 'error_rectangles', 'error2_rectangles', 'failed_packages')}}
+
     def run(self):
         if not self.database.is_file():
             raise FileNotFoundError('任务数据库不存在')
@@ -736,7 +777,7 @@ class Runner:
                     protected = [Path(self.project), self.database]
                     protected.extend(Path(item['path']) for item in ledger.get('sources', []))
                     try:
-                        project_data = json.loads(Path(self.project).read_text(encoding='utf8'))
+                        project_data = json.loads(Path(self.project).read_bytes())
                         source = Path(project_data.get('gds_path', ''))
                         protected.append(source if source.is_absolute() else Path(self.project).parent / source)
                     except (OSError, ValueError):
@@ -777,7 +818,7 @@ class Runner:
                     # during the previous-file hash must leave this retryable.
                     ledger.set('config', config)
                 if self.publish():
-                    return {'state': 'completed', 'output': str(self.output), 'issue_packages': ledger.get('issue_packages',0), 'error_rectangles': ledger.get('error_rectangles',0), 'error2_rectangles': ledger.get('error2_rectangles',0), 'failed_packages': ledger.get('failed_packages',0)}
+                    return self.completed_result()
                 for retry in range(self.retries + 1):
                     if self.stop.is_set():
                         raise InterruptedError('用户停止')
@@ -796,7 +837,7 @@ class Runner:
                                     raise InterruptedError('用户停止')
 
                         self.publish_segments()
-                        return {'state': 'completed', 'output': str(self.output), 'issue_packages': ledger.get('issue_packages',0), 'error_rectangles': ledger.get('error_rectangles',0), 'error2_rectangles': ledger.get('error2_rectangles',0), 'failed_packages': ledger.get('failed_packages',0)}
+                        return self.completed_result()
                     except InterruptedError:
                         raise
                     except (MemoryError, OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError) as exc:
