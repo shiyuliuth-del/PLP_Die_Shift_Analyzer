@@ -69,7 +69,12 @@ def executable_candidates(manual=None):
             base=os.environ.get(key)
             if base:
                 for folder in ('KLayout','Programs/KLayout'):add(Path(base)/folder)
-        add(Path.home()/'KLayout')
+        try:
+            home = Path.home()
+        except RuntimeError:
+            home = None
+        if home:
+            add(home/'KLayout')
     return out
 
 class DesktopBackend:

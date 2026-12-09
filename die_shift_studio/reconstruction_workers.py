@@ -11,8 +11,25 @@ _sample_seed = None
 spawn_enabled = False
 
 
+class _WorkerResourceError(OSError):
+    """A recoverable resource error transmitted across the worker boundary."""
+
+
 def _worker_resource_error(error):
-    return isinstance(error,OSError) and getattr(error,'winerror',None) in (8,14,1450,1455)
+    return isinstance(error, _WorkerResourceError) or (
+        isinstance(error, OSError) and getattr(error, 'winerror', None) in (8, 14, 1450, 1455)
+    )
+
+
+def _compute_in_lane(compute, item, fresh):
+    try:
+        return compute(item, fresh)
+    except OSError as error:
+        # Windows does not always retain winerror when a worker exception is
+        # pickled. Classify it in the child while the original code is available.
+        if _worker_resource_error(error):
+            raise _WorkerResourceError(str(error)) from error
+        raise
 
 
 def pose_worker_memory(cache):
@@ -217,7 +234,7 @@ class _ProcessLanes:
             def submit():
                 try:item,fresh=(retries.popleft(),True) if retries else (next(queue),False)
                 except StopIteration:return
-                try:pending[self.executor.submit(self.compute,item,fresh)]=item
+                try:pending[self.executor.submit(_compute_in_lane,self.compute,item,fresh)]=item
                 except (BrokenProcessPool,OSError):
                     retries.appendleft(item)
                     raise
