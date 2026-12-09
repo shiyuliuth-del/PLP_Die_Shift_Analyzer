@@ -729,7 +729,7 @@ class ReconstructionOverlay:
             unobserved=(bank or {}).get('no_observed_event')
             def probability_line(probability):
                 value=probability_text(probability,places,level_filter=True)
-                prefix='≈ ' if value.endswith('%') and not probability['certified'] else ''
+                prefix='≈ ' if value!='--%' and value.endswith('%') and not probability['certified'] else ''
                 return prefix+value
             shown=set()
             for _,key,q,status,g,gb in visible_zones[:32]:

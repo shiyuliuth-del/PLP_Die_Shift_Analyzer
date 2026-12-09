@@ -234,3 +234,125 @@ class _ProcessLanes:
                     raise RuntimeError(f'联合核验进程反复退出，仍有 {len(pending)+len(retries)} 个待核验姿态') from exc
                 retries.extend(pending.values())
                 self.close()
+
+
+def _background_analysis(output, stop, inputs):
+    """A spawned coordinator owns the geometry, rule checks and sample banks."""
+    import traceback
+    from .contact import ContactModel
+    from .core import build_case
+    from .fast_preview import GeometryCache
+    from .reconstruction import Reconstructor
+    from .reconstruction_pipeline import analyse, stage_progress
+    from .resources import configure_limits
+    from .scheduling import job_budget
+    from .stack import Connections
+
+    data, case, roles, order, cache, parameters, settings, prepared, level, threshold, threads, processes, memory = inputs
+    import os
+    try:
+        if os.name == 'nt':
+            import psutil
+            try:
+                psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            except psutil.Error:
+                pass
+        else:
+            os.nice(5)
+    except (ImportError, OSError):
+        pass
+    enable_spawn()
+    configure_limits(threads, memory)
+    try:
+        with cancellation_scope(stop), job_budget(threads, processes):
+            if cache is None:
+                cache = GeometryCache(data)
+            connections = case.get('connections') if case is not None else None
+            if connections is None:
+                connections = Connections(data, roles, order, cache.geometries)
+                case = build_case(data, roles, connections=connections)
+            model = ContactModel(data, case, roles, connections, cache, parameters=parameters)
+            engine = Reconstructor(model, parameters, settings)
+            try:
+                from time import monotonic
+                last_time = 0.
+                last_stage = ''
+                def log_progress(_percent, message):
+                    nonlocal last_time, last_stage
+                    now = monotonic()
+                    stage = message.split(' ', 1)[0]
+                    if stage != last_stage or now-last_time >= 2.:
+                        output.send(('log', message))
+                        last_time, last_stage = now, stage
+                prepare = stage_progress(log_progress, 1)
+                prepare(0, '准备名义路线' if prepared is None else '复用当前预演路线')
+                if prepared is not None:
+                    apply_plan_snapshot(engine, prepared)
+                engine._plans_for_all_poses(prepare)
+                value = analyse(engine, parameters, settings, None, level, log_progress,
+                                threshold=threshold, publish=lambda value:output.send(('partial', value)))
+                output.send(('done', value))
+            finally:
+                engine.close()
+    except InterruptedError:
+        pass
+    except Exception as exc:
+        output.send(('failed', str(exc)+'\n'+traceback.format_exc()))
+    finally:
+        output.close()
+
+
+def run_background(inputs, cancelled, publish, log):
+    """Relay results while leaving the main progress bar and Qt event loop free."""
+    from time import monotonic
+
+    if cancelled.is_set():
+        raise InterruptedError('用户取消')
+    context = multiprocessing.get_context('spawn')
+    receiver, sender = context.Pipe(duplex=False)
+    stop = context.Event()
+    process = context.Process(target=_background_analysis, args=(sender, stop, inputs), name='DSA-ReconstructionYield')
+    stopping = None
+    value = None
+    try:
+        process.start()
+        sender.close()
+        while True:
+            if cancelled.is_set() and stopping is None:
+                stop.set()
+                stopping = monotonic()
+            if stopping is not None and monotonic()-stopping >= 5.:
+                break
+            if not receiver.poll(.1):
+                if not process.is_alive():
+                    break
+                continue
+            try:
+                kind, payload = receiver.recv()
+            except EOFError:
+                break
+            if stopping is not None:
+                continue
+            if kind == 'log':
+                log(payload)
+            elif kind == 'partial':
+                publish(payload)
+            elif kind == 'done':
+                value = payload
+            elif kind == 'failed':
+                raise RuntimeError(payload)
+        if cancelled.is_set():
+            raise InterruptedError('用户取消')
+        if value is None:
+            raise RuntimeError(f'良率后台进程提前退出（退出码 {process.exitcode}）')
+        return value
+    finally:
+        stop.set()
+        receiver.close()
+        sender.close()
+        if process.pid is not None:
+            process.join(timeout=1.)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+            process.close()

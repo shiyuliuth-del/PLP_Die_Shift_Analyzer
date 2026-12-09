@@ -390,6 +390,27 @@ class Reconstructor:
                       self.settings.reconstruction_extra_cuts,self.settings.reconstruction_deleted) for row in name}
         manual_edits.update(self.settings.reconstruction_forced)
         manual_edits.update(self.box_refs)
+        from collections import defaultdict
+        manual_routes=defaultdict(set)
+        manual_roots=defaultdict(set)
+        for name in ('reconstruction_intervals','reconstruction_angles','reconstruction_deleted'):
+            for layer,index,owner,vias,identity,*_ in getattr(self.settings,name):
+                refs=normalize_via_refs(vias)
+                root=str(identity).split('~')[0]
+                manual_routes[layer,index].update(refs)
+                manual_roots[layer,index,owner,refs].add(root)
+        added_roots=defaultdict(set)
+        for row in self.settings.reconstruction_added:
+            if len(row)>5 and row[5]!='seed':
+                added_roots[row[:2]].add(str(row[5]).split('~')[0])
+        known_roots=defaultdict(set)
+        for route_key,roots in manual_roots.items():
+            known_roots[route_key[:2]].update(roots)
+        needs_all_paths=set(self.box_refs)
+        needs_all_paths.update(ref for ref,roots in added_roots.items() if roots-known_roots[ref])
+        for name in ('reconstruction_cuts','reconstruction_extra_cuts','reconstruction_second_cuts'):
+            needs_all_paths.update(row[:2] for row in getattr(self.settings,name))
+
         def classify(item):
             ref,vias=item
             if ref in paired or ref in manual_edits or ref in self.settings.reconstruction_ignored:return ref,[],None,None
@@ -500,10 +521,18 @@ class Reconstructor:
             from .landing_geometry import embedded_pad
             width,_=self.construction((layer,index))
             annulus=self.rules.for_ref(layer,index).annulus_um
-            landing=lambda v:embedded_pad(v['poly'],source,v['poly'].buffer(annulus,quad_segs=32),self.tol).intersection(source) if source.geom_type=='Polygon' else v['poly'].buffer(annulus,quad_segs=32).intersection(source)
+            landing_cache={}
+            def landing(v):
+                key=v['key'],v['index']
+                if key not in landing_cache:
+                    pad=v['poly'].buffer(annulus,quad_segs=32)
+                    if source.geom_type=='Polygon':
+                        pad=embedded_pad(v['poly'],source,pad,self.tol)
+                    landing_cache[key]=pad.intersection(source)
+                return landing_cache[key]
             land=shapely.union_all([landing(v) for v in mine])
-            fixed=[landing(v) for v in self.stays
-                   if v['net']==net and source.intersects(v['poly'])]
+            fixed_vias=[v for v in self.stays if v['net']==net and source.intersects(v['poly'])]
+            fixed=[landing(v) for v in fixed_vias]
             other_vias=[v for v in all_vias if v['owner']!=owner] if opposite is None else opposite
             fixed.extend(landing(v) for v in other_vias)
             if not seam.is_empty and ownership_domain is None:fixed.append(seam)
@@ -540,6 +569,9 @@ class Reconstructor:
                 real_fixed=tuple(v['poly'] for v in self.stays if v['net']==net and v['poly'].intersects(source) and any(a.intersects(v['poly']) for a in fixed))
                 cluster_moving=shapely.union_all([v['poly'] for v in cluster_vias[0]]) if cluster_vias is not None else None
                 cluster_fixed=shapely.union_all(cluster_vias[1]) if cluster_vias is not None else None
+                mu,bounds=mean_and_bounds(self.p.for_die(owner),len(self.model.bound.centers))
+                radius=float(np.linalg.norm(shapely.get_coordinates(source)-self.model.bound.centers[owner],axis=1).max())
+                travel=float(np.linalg.norm(np.abs(mu[:2])+bounds[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+bounds[2])/2))
                 found_anchored=False
                 for start,endpoint in pairs:
                     if found_anchored and not with_manual and all(not g.dwithin(shapely.Point(endpoint),self.tol*8) for g in fixed):continue
@@ -569,9 +601,6 @@ class Reconstructor:
                     opposite_owner=any(v['owner']!=owner and stop.intersects(v['poly']) for v in all_vias)
                     if not allocated and (opposite_owner or not any(v['net']==net and source.intersects(v['poly']) for v in self.stays)):
                         plan.fixed_start=(plan.land_end+plan.fixed_start)*.5
-                    mu,bounds=mean_and_bounds(self.p.for_die(owner),len(self.model.bound.centers))
-                    radius=float(np.linalg.norm(shapely.get_coordinates(source)-self.model.bound.centers[owner],axis=1).max())
-                    travel=float(np.linalg.norm(np.abs(mu[:2])+bounds[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+bounds[2])/2))
                     if pair_route:plan.preferred_land=land_all
                     partition=plan.choose(travel,cross_corner=getattr(self.settings,'reconstruction_cross_corner',True))
                     if partition is not None:
@@ -585,11 +614,7 @@ class Reconstructor:
                 # A saved cut/angle belongs to its exact source route. The fast
                 # IPC ranking must not silently choose another valid trace and
                 # thereby drop the user's interval on a different route identity.
-                roots={str(row[4]).split('~')[0] for name in ('reconstruction_intervals','reconstruction_angles','reconstruction_deleted')
-                       for row in getattr(self.settings,name,())
-                       if (row[0],row[1],row[2],normalize_via_refs(row[3]))==candidates[0][2].key}
-                roots.update(str(row[5]).split('~')[0] for row in self.settings.reconstruction_added
-                             if row[:2]==(layer,index) and len(row)>5 and row[5]!='seed')
+                roots=manual_roots[candidates[0][2].key] | added_roots[layer,index]
                 saved=[q for q in candidates if q[2].identity in roots]
                 if saved:candidates=saved
                 else:
@@ -725,14 +750,21 @@ class Reconstructor:
                                     shapely.union_all(f_polys).difference(part_c['B']).area<=self.tol*self.tol):
                                     return [clustered]
                 rows=[]
+                fixed_support=shapely.union_all(fixed)
                 from .branch_regions import terminal_tree
                 pairs=terminal_tree([v['poly'] for v in mine],fixed)
-                edited=(layer,index) in self.box_refs or any(row[:2]==(layer,index) for name in ('reconstruction_intervals','reconstruction_angles','reconstruction_added','reconstruction_deleted','reconstruction_cuts','reconstruction_extra_cuts','reconstruction_second_cuts') for row in getattr(self.settings,name,()))
-                if edited:pairs=[(i,j) for i in range(len(mine)) for j in range(len(fixed))]
+                primary_pairs=set(pairs)
+                ref=layer,index
+                if ref in needs_all_paths:
+                    pairs=[(i,j) for i in range(len(mine)) for j in range(len(fixed))]
+                elif manual_routes[ref]:
+                    pairs.extend((i,j) for i,via in enumerate(mine) if (via['key'],via['index']) in manual_routes[ref]
+                                 for j in range(len(fixed)) if (i,j) not in primary_pairs)
                 for number,(i,j) in enumerate(pairs):
                     cancel_check();via,anchor=mine[i],fixed[j]
                     row=build_source(source,landing(via),[anchor],[via],pair_route=True)
-                    row.update(graph_branch=True,moving_nominal=land,fixed_nominal=shapely.union_all(fixed))
+                    row.update(graph_branch=True,moving_nominal=land,fixed_nominal=fixed_support)
+                    if (i,j) not in primary_pairs:row['alternate_path']=True
                     rows.append(row)
                     if progress and number%8==0:progress(25,f'分叉连接 {layer} #{index+1}：{number+1}/{len(pairs)}')
                 if rows and all(q['plan'] is not None for q in rows):return rows
@@ -773,12 +805,14 @@ class Reconstructor:
         # Route construction is pose-independent and reused after every handle edit.
         from .session_cache import logical_fingerprint
         base_key=logical_fingerprint((self.model.data.geometry_id,self.model.roles,self.model.connections.order,
-                                'source-routes-v100',self.settings.evaluation_scope=='risk',self.rules.identity,bool(getattr(self,'measured_only',False)),self.settings.reconstruction_allow_moving_pad,getattr(self.settings,'reconstruction_cross_corner',True),self.settings.reconstruction_pad_trigger_um,probability_parameters.__dict__,self._rule_width,'c2'))
+                                'source-routes-v115',self.settings.evaluation_scope=='risk',self.rules.identity,bool(getattr(self,'measured_only',False)),self.settings.reconstruction_allow_moving_pad,getattr(self.settings,'reconstruction_cross_corner',True),self.settings.reconstruction_pad_trigger_um,probability_parameters.__dict__,self._rule_width,'c2'))
         # Forcing/editing one source must not rebuild every source path. Mine
         # membership includes enclosure filtering; all-via ownership controls
         # allocation. Existing path identities survive later manual edits.
         keys=[logical_fingerprint((base_key,l,i,owner,[(v['key'],v['index']) for v in mine],
-                                   [(v['key'],v['index'],v['owner']) for v in all_vias]))
+                                   [(v['key'],v['index'],v['owner']) for v in all_vias],(l,i) in needs_all_paths,
+                                   tuple(sorted((key[3],tuple(sorted(roots))) for key,roots in manual_roots.items()
+                                                if key[:3]==(l,i,owner))),tuple(sorted(added_roots[l,i]))))
               for l,i,owner,mine,all_vias in groups]
         missing=[(key,task) for key,task in zip(keys,groups) if key not in self.plan_pool]
         from .resources import native_phase_profile
@@ -1175,7 +1209,7 @@ class Reconstructor:
             owners=sorted({q['die'] for q in ps}|{v['owner'] for v in self.vias_by_target.get((layer,index),()) if v['owner']>=0})
             ref_between_overrides=tuple(o for o in getattr(self.settings,'reconstruction_between_overrides',()) if (o[0],o[1])==(layer,index))
             ref_ep_overrides=tuple(o for o in getattr(self.settings,'reconstruction_endpoint_overrides',()) if (o[0],o[1])==(layer,index))
-            compose_key=('composed-continuity-v95',self.rules.identity,layer,index,quick,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,self.settings.reconstruction_allow_moving_pad,
+            compose_key=('composed-continuity-v115',self.rules.identity,layer,index,quick,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,self.settings.reconstruction_allow_moving_pad,
                          getattr(self.settings,'reconstruction_between_motion','max'),ref_between_overrides,ref_ep_overrides,
                          tuple((owner,states[owner].tobytes(),self.model.bound.centers[owner].tobytes()) for owner in owners),
                          tuple((q['route_identity'],q['interval'],q['boundary_angles'],q.get('ignored'),q.get('ignored_following'),q['endpoint_weights'],tuple(s.tobytes() for s in q.get('local_boundary_states',())),q['strict_box'].wkb if q.get('strict_box') is not None else None) for q in ps))
@@ -1185,7 +1219,11 @@ class Reconstructor:
                 moving=feature_moves(ps,pose_states,self.settings.reconstruction_style) or any(
                     np.any(s) for q in ps for s in q.get('local_boundary_states',()))
                 geometry,occupied=compose_feature(source,ps,self.tol,moving)
-                names=('regions','bridge','fixed','moved','branch_conflict','branch_rigid_unresolved','connection_failed','valid','warning','seam_repair_area_um2','bridge_area_um2','fixed_area_um2','moved_area_um2')
+                if moving and (layer,index) not in references and not (ref_between_overrides or ref_ep_overrides):
+                    from .loop_recovery import recover
+                    recovered=recover(self,(layer,index),source,ps,states,geometry)
+                    if recovered is not None:geometry=recovered
+                names=('regions','bridge','fixed','moved','immovable','branch_rigid','between_blocks','endpoint_blocks','moved_cut','extra_cut','boundary_states','boundary_center','routing_note','branch_conflict','branch_rigid_unresolved','connection_failed','valid','warning','seam_repair_area_um2','bridge_area_um2','fixed_area_um2','moved_area_um2')
                 updates=tuple({k:(dict(q[k]) if k=='regions' else q[k]) for k in names if k in q} for q in ps)
                 self.geometry_pool.put(compose_key,(geometry,occupied,updates))
             else:

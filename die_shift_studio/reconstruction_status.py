@@ -6,9 +6,7 @@ from .session_cache import logical_fingerprint
 
 class ReconstructionYieldDisplay:
     def __init__(self,w):
-        self.w=w;self.worker=None;self.pending=None;self.key=None;self.bank=None;self.evidence=None;self.plan_pool={};self._deferred=None
-        from .session_cache import EphemeralCache
-        self.geometry_pool=EphemeralCache(budget=64*1024**2,max_entries=4096)
+        self.w=w;self.worker=None;self.pending=None;self.key=None;self.bank=None;self.evidence=None;self._deferred=None
         self.timer=QtCore.QTimer(w);self.timer.setSingleShot(True);self.timer.setInterval(220);self.timer.timeout.connect(self.start)
     def reset(self,keep_label=False):
         self.key=None;self.bank=None;self.evidence=None;self.pending=None;self._deferred=None;self.timer.stop()
@@ -28,7 +26,7 @@ class ReconstructionYieldDisplay:
         except ValueError:self.reset();return
         cfg=settings or w.view_settings
         from .drc_waivers import needs_events
-        token=('reconstruction-analysis-continuous-v98',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.drc_waived_refs,cfg.drc_retained_refs,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
+        token=('reconstruction-analysis-continuous-v115',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.drc_waived_refs,cfg.drc_retained_refs,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
         key=(id(w.cache_group),token)
         if key==self.key:self.render();return
         self.reset(keep_label=True);self.key=key
@@ -42,7 +40,7 @@ class ReconstructionYieldDisplay:
         # its completed plan instead of building the same style a second time.
         if w.preview_workers or w.preview_pending or (getattr(w,'cut_drag',None) and w.cut_drag.state is not None):
             self.timer.start(120);return
-        from .scheduling import admission,job_budget,load_snapshot
+        from .scheduling import admission,load_snapshot
         from .reconstruction_workers import pose_worker_memory
         key,data,p,cfg,roles,order,cache,group,level,threshold=self.pending
         memory=pose_worker_memory(cache)
@@ -50,47 +48,33 @@ class ReconstructionYieldDisplay:
         if not admitted['start']:self.timer.start(250);return
         self.pending=None
         completed=getattr(getattr(self.w,'engine',None),'reconstructor',None)
-        prepared=None
-        if completed is not None and completed._plans is not None and not self.w.preview_workers:
-            self.plan_pool.update(clone_plan_pool(completed.plan_pool,memo=False))
-            compatible=(completed.model.data is data and completed.model.roles==roles and
-                        completed.model.connections.order==order and completed.settings.reconstruction_key()==cfg.reconstruction_key()
-                        and asdict(replace(completed.p,target_nsigma=0))==asdict(p))
-            if compatible:
-                from .reconstruction_workers import plan_snapshot
-                prepared=plan_snapshot(completed)
-        while len(self.plan_pool)>max(64,4*len(getattr(completed,'plan_pool',{}))):self.plan_pool.pop(next(iter(self.plan_pool)))
+        compatible=(completed is not None and completed._plans is not None and
+                    completed.model.data is data and completed.model.roles==roles and
+                    completed.model.connections.order==order and completed.settings.reconstruction_key()==cfg.reconstruction_key()
+                    and replace(completed.p,target_nsigma=0)==p)
         from .gui import Worker
-        def work(progress):
+        from .reconstruction_workers import run_background
+        from time import perf_counter
+        began=perf_counter()
+        def work(_):
             def calculate():
-                from .core import build_case
-                from .stack import Connections
-                from .fast_preview import GeometryCache
-                from .contact import ContactModel
-                from .reconstruction import Reconstructor
-                from .reconstruction_pipeline import analyse,stage_progress
-                prepare=stage_progress(progress,1)
-                prepare(0,'复用当前预演路线' if prepared is not None else '准备名义共用路线')
-                if prepared is not None:
-                    from .reconstruction_workers import apply_plan_snapshot
-                    model=completed.model;case=model.case
-                    engine=Reconstructor(model,p,cfg,plan_pool=self.plan_pool,geometry_pool=self.geometry_pool,reference=completed)
-                    apply_plan_snapshot(engine,prepared)
-                else:
-                    geom=cache or GeometryCache(data);con=Connections(data,roles,order,geom.geometries)
-                    case=build_case(data,roles,connections=con);model=ContactModel(data,case,roles,con,geom,parameters=p)
-                    engine=Reconstructor(model,p,cfg,plan_pool=self.plan_pool,geometry_pool=self.geometry_pool)
-                try:
-                    engine._plans_for_all_poses(prepare)
-                    prepare(100,'名义路线已就绪')
-                    return analyse(engine,p,cfg,group.values,level,progress,threshold=threshold,publish=worker.publish)
-                finally:engine.close()
-            with job_budget(admitted['threads'],admitted['processes']):
-                if key[1] in group.values:
-                    from .reconstruction_pipeline import stage_progress
-                    stage_progress(progress,4)(100,'复用已完成的预演分析')
-                return group.values.get_or_compute(key[1],calculate)
-        worker=Worker(work,self.w);self.worker=worker;self.w.watch_worker(worker,'重构良率')
+                from .reconstruction_workers import plan_snapshot
+                prepared=plan_snapshot(completed) if compatible else None
+                geometry=cache or (completed.model.cache if compatible else None)
+                case=completed.model.case if compatible else None
+                memory_limit=admitted['load']['memory_budget_mb']
+                threads=admitted['threads']
+                # The coordinator owns one address space as well as its pose workers.
+                processes=min(admitted['processes'],max(1,memory_limit//memory-1))
+                args=(data,case,roles,order,geometry,p,cfg,prepared,level,threshold,
+                      threads,processes,memory_limit)
+                return run_background(args,worker.cancelled,worker.publish,
+                                      lambda message:w.log_bus.emit('重构良率：'+message))
+            return group.values.get_or_compute(key[1],calculate)
+        worker=Worker(work,self.w)
+        worker.report_progress=False
+        self.worker=worker
+        w.log_bus.emit('重构良率：后台计算开始')
         def apply_value(value):
             if 'evidence' in value and self.evidence is not value['evidence']:
                 self.evidence=value['evidence'];self.w._problem_tag=None
@@ -111,6 +95,7 @@ class ReconstructionYieldDisplay:
                 return
             apply_value(value)
         def failed(text):
+            self.w.log_bus.emit('重构良率：'+text,'ERROR')
             if worker.cancelled.is_set() or '已取消' in text or 'CancelledError' in text:return
             if self.key==key:
                 # A failed request must not block a later identical calculation.
@@ -118,7 +103,12 @@ class ReconstructionYieldDisplay:
                 self.w.width_yield.label.set_extra('重构良率 · 无法计算',text.split('Traceback')[0])
         def finish():
             self.worker=None;worker.deleteLater()
-            if self.pending and not self.w._closing:self.timer.start()
+            state='已取消' if worker.cancelled.is_set() else '后台进程退出'
+            w.log_bus.emit(f'重构良率：{state}，耗时 {perf_counter()-began:.3f} s')
+            if w._closing:QtCore.QTimer.singleShot(0,w.close)
+            else:
+                w.cleanup_retired_sessions()
+                if self.pending:self.timer.start()
         worker.partial.connect(lambda _:accept(worker.take_partial()));worker.done.connect(accept);worker.failed.connect(failed);worker.finished.connect(finish)
         priority=QtCore.QThread.Priority.LowPriority if hasattr(QtCore.QThread,'Priority') else QtCore.QThread.LowPriority
         worker.start(priority)
@@ -132,14 +122,18 @@ class ReconstructionYieldDisplay:
         from .width_yield import percentage_text
         from .reconstruction_tail import probability_text
         b=self.bank;decimals=self.w.view_settings.width_yield_decimals
-        value='待分辨' if b['value'] is None else (' ' if b['deterministic'] else '≈')+percentage_text(b['value'],b['failure'],decimals)
-        text='重构良率 '+value
+        from math import erfc,inf,sqrt
         lo,hi=b['failure_interval']
         level=b['scale_nsigma']
-        from math import erfc,inf,sqrt
         threshold=erfc(level/sqrt(2.)) if 0.<level<inf else 0.
-        if threshold and lo<threshold<=hi:text+=' · 门限待确认'
-        failure=probability_text(dict(estimate=b['failure'] if b['failure'] or b['deterministic'] else None,log_estimate=b['failure_log']),decimals)
+        value,deterministic=b['value'],b['deterministic']
+        if value is None or (not deterministic and value<=threshold):
+            text='重构良率 --%'
+        else:
+            text='重构良率 '+('' if deterministic else '≈')+percentage_text(value,b['failure'],decimals)
+        failure=probability_text(dict(estimate=b['failure'] if b['failure'] or deterministic else None,
+            log_estimate=b['failure_log'],threshold=threshold,upper=hi,precision_pending=lo<threshold<=hi),
+            decimals,level_filter=not deterministic)
         tip=f"{b['scope']}\n联合检查 {b['total']:,} 个姿态。失效概率估计 {failure}。\n统计置信界 {percentage_text(lo,0.,decimals)} ～ {percentage_text(hi,0.,decimals)}。"
         self.w.width_yield.label.set_extra(text,tip)
         if self.w.result is not None:self.w.result['reconstruction_yield']=b

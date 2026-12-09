@@ -1,3 +1,7 @@
+## V115 环路重构与后台良率
+
+`loop_recovery.recover` 使用真实端孔包围区域约束位移场，同步恢复实际铜和编辑截面。整姿态电气检查仍在 `topology_routing`。界面以 `run_background` 启动私有良率进程，经管道接收离散结果、最终统计和阶段日志。工程切换及结束通过取消事件终止请求，迟到结果按当前工程与设置键拒绝。
+
 ## V114 分支环路动区编辑与缩小偏移良率一致性
 
 - `reconstruction_route.split_blades` 与 `RoutePlan._loop_partition` 对含内部孔洞的多边形提供多割线同步分割，`branch_regions.transition_domains` 同步切分环路支路并保留单侧已切动区，使环路分支支持对齐框/自由框框选与依次右键「增加动区」。
