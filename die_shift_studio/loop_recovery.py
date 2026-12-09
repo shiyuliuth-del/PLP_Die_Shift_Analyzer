@@ -1,4 +1,4 @@
-"""Recover a holed conductor whose independently posed partitions fold or separate."""
+"""Recover folded loop transitions while keeping stationary copper in place."""
 import numpy as np
 import shapely
 
@@ -6,108 +6,168 @@ from .reconstruction_route import union_region_masks
 from .topology_checks import same_connections
 
 
+def _weights(dist_fixed, dist_moving, dist_pads, clearance, style, tolerance):
+    # Permit additional transition length on the moving side when a tiny
+    # interval would overlap the fixed end. Real moving pads stay rigid.
+    dist_moving = np.minimum(np.maximum(dist_moving, clearance-dist_fixed), dist_pads)
+    total = dist_fixed+dist_moving
+    weight = np.divide(dist_fixed, total, out=np.zeros_like(total), where=dist_fixed>tolerance*.05)
+    if style in ('c1','arc'):
+        return weight**2*(3.-2.*weight)
+    if style == 'c2':
+        return weight**3*(10.-15.*weight+6.*weight**2)
+    return weight
+
+
+def _rigid_region(pieces, side, tolerance):
+    masks = {id(q['nominal_regions'][side]):q['nominal_regions'][side] for q in pieces}
+    return next(iter(masks.values())) if len(masks)==1 else union_region_masks(tuple(masks.values()),tolerance)
+
+
 def recover(solver, ref, source, pieces, states, failed_copper):
-    """Transport the original outline and edited cuts through one continuous field."""
+    """Use the editable graph's rigid regions as constraints for the recovery."""
     if source.geom_type != 'Polygon' or not source.interiors:
         return None
     if failed_copper.geom_type == 'Polygon' and len(failed_copper.interiors) == len(source.interiors) and not any(q['connection_failed'] for q in pieces):
         return None
     if not any(q.get('loop_cut') or any(member.get('loop_cut') for member in q.get('graph_members', ())) for q in pieces):
         return None
-    if any(q.get('strict_box') is not None or q.get('box_invalid') for q in pieces):
+    if any(q.get('strict_box') is not None or q.get('box_invalid') for q in pieces) or solver.settings.links_fixed_vias:
         return None
     moving = solver.vias_by_target.get(ref, ())
     owners = {v['owner'] for v in moving}
-    if len(owners) != 1 or next(iter(owners)) < 0:
+    if len(owners) != 1:
         return None
-    net = pieces[0]['net']
-    tol = solver.tol
     owner = next(iter(owners))
-    state, center = states[owner], solver.model.bound.centers[owner]
-    if not np.any(state):
+    if owner < 0 or not np.any(states[owner]):
         return None
     from .reconstruction import transform
 
-    key=('holed-copper-anchors',ref)
-    supports=solver.branch_nominal.get(key)
-    if supports is None:
+    tol = solver.tol
+    state, center = states[owner], solver.model.bound.centers[owner]
+    cache = solver.branch_nominal
+    key = ('loop-recovery-v116', ref, tuple((q['route_identity'],q['interval'],q['boundary_angles']) for q in pieces))
+    support = cache.get(key)
+    if support is None:
         from .drc_rules import effective_clearances
-        rules=effective_clearances(solver.rules.for_ref(*ref),solver.settings)
-        fixed = [v['poly'] for v in solver.stays if v['net']==net and v['poly'].intersects(source)]
-        mobile = [v['poly'] for v in moving]
-        if not fixed or solver.settings.links_fixed_vias:
+
+        net = pieces[0]['net']
+        rules = effective_clearances(solver.rules.for_ref(*ref),solver.settings)
+        fixed_ports = [v['poly'] for v in solver.stays
+                       if v['net']==net and v['poly'].intersection(source).area>tol*tol]
+        mobile_ports = [v['poly'] for v in moving]
+        if not fixed_ports:
             return None
-        mobile_pad = union_region_masks([g.buffer(rules.moving_annulus_um) for g in mobile],tol)
-        fixed_pad = union_region_masks([g.buffer(rules.annulus_um) for g in fixed],tol)
-        if mobile_pad.intersects(fixed_pad):
+        mobile_pad = union_region_masks([g.buffer(rules.moving_annulus_um) for g in mobile_ports],tol)
+        fixed_pad = union_region_masks([g.buffer(rules.annulus_um) for g in fixed_ports],tol)
+        static = union_region_masks([_rigid_region(pieces,'B',tol), source.intersection(fixed_pad)],tol)
+        mobile = _rigid_region(pieces,'C',tol)
+        if mobile_pad.intersection(static).area>tol*tol:
             return None
-        supports=mobile,fixed,mobile_pad,fixed_pad
-        solver.branch_nominal.put(key,supports)
-    mobile,fixed,mobile_pad,fixed_pad=supports
-    style=solver.settings.reconstruction_style
-    step=max(tol*16,min(solver.construction(ref)[0]/3,5.))
+        dragging = union_region_masks([mobile, mobile_pad],tol)
+        cuts = [q[name] for q in pieces for name in ('cut','nominal_extra_cut') if q.get(name) is not None]
+        nodes = shapely.get_coordinates(shapely.GeometryCollection([static.boundary,*cuts]))
+        outline = shapely.snap(source,shapely.MultiPoint(nodes),tol*.1) if len(nodes) else source
+        corners = np.asarray(dragging.bounds).reshape(2,2)
+        radius = float(np.linalg.norm(np.max(abs(corners-center),axis=0)))
+        support = static, mobile_pad, dragging, outline, mobile_ports, fixed_ports, radius
+        cache.put(key,support)
+    static, mobile_pad, dragging, outline, mobile_ports, fixed_ports, radius = support
+    style = solver.settings.reconstruction_style
+    step = max(tol*16,min(solver.construction(ref)[0]/3,5.))
+
     def field(geometry):
-        # Every mask and outline uses the same displacement at any shared point.
-        cache_key=('holed-copper-field',ref,style,geometry.wkb)
-        ready=solver.branch_nominal.get(cache_key)
-        if ready is not None:
-            return ready
-        dense=shapely.segmentize(geometry,step)
-        coords=shapely.get_coordinates(dense)
-        points=shapely.points(coords)
-        a=shapely.distance(points,mobile_pad)
-        b=shapely.distance(points,fixed_pad)
-        weight=b/(a+b)
-        if style in ('c1','arc'):
-            weight=weight**2*(3.-2.*weight)
-        elif style=='c2':
-            weight=weight**3*(10.-15.*weight+6.*weight**2)
-        xy=coords-center
-        ready=(dense,xy,weight)
-        solver.branch_nominal.put(cache_key,ready)
+        # Cache nominal distances once for all X/Y/angle poses. Identical
+        # vertices of the outline, masks and handles share the same field.
+        field_key = (key, geometry.wkb)
+        ready = cache.get(field_key)
+        if ready is None:
+            dense = shapely.segmentize(geometry,step)
+            coords = shapely.get_coordinates(dense)
+            points = shapely.points(coords)
+            fixed_distance = shapely.distance(points,static)
+            moving_distance = shapely.distance(points,dragging)
+            pad_distance = shapely.distance(points,mobile_pad)
+            ready = dense, coords, fixed_distance, moving_distance, pad_distance
+            cache.put(field_key,ready)
         return ready
 
-    def pose(geometry):
+    def transport(geometry, clearance):
         if geometry.is_empty:
             return geometry
-        dense,xy,weight=field(geometry)
-        theta=weight*state[2]
-        c,s=np.cos(theta),np.sin(theta)
-        points=np.column_stack((xy[:,0]*c-xy[:,1]*s,xy[:,0]*s+xy[:,1]*c))
-        return shapely.set_coordinates(dense,points+center+weight[:,None]*state[:2])
+        dense, coords, *distances = field(geometry)
+        weight = _weights(*distances,clearance,style,tol)
+        moved = weight>0.
+        if not np.any(moved):
+            return geometry
+        xy = coords[moved]-center
+        scale = weight[moved]
+        theta = scale*state[2]
+        c,s = np.cos(theta),np.sin(theta)
+        points = coords.copy()
+        points[moved] = np.column_stack((xy[:,0]*c-xy[:,1]*s,xy[:,0]*s+xy[:,1]*c))+center+scale[:,None]*state[:2]
+        return shapely.set_coordinates(dense,points)
 
+    ports = [*(transform(g,center,state) for g in mobile_ports), *fixed_ports]
+    travel = float(np.linalg.norm(state[:2])) + 2*radius*abs(np.sin(state[2]/2))
+    # Check the original cuts first. Widen the effective corridor only if a
+    # pose cannot retain connectivity and the original rigid stationary area.
     try:
-        candidate=pose(source)
-        if not candidate.is_valid or not same_connections(source,candidate,(),[*(transform(g,center,state) for g in mobile),*fixed],tol):
+        candidate = None
+        for clearance in (0.,1.15*travel,2.3*travel):
+            posed = transport(outline,clearance)
+            if not posed.is_valid:
+                continue
+            # Noding an original long edge at the cut can leave a chord
+            # within a fraction of one grid unit. Restore exact static copper.
+            missing = static.difference(posed)
+            if not missing.is_empty:
+                if missing.area>tol*static.length:
+                    continue
+                posed = union_region_masks([posed,static],tol)
+            if posed.is_valid and same_connections(source,posed,(),ports,tol):
+                candidate = posed
+                break
+        if candidate is None:
             return None
-        zones=[union_region_masks([pose(q['nominal_regions']['A'])],tol).intersection(candidate) for q in pieces]
+
+        adaptive = candidate.difference(static)
+        zones = [union_region_masks([transport(q['nominal_regions']['A'],clearance)],tol).intersection(adaptive)
+                 for q in pieces]
         if any(g.is_empty for g in zones):
             return None
-        active=union_region_masks(zones,tol)
-        rigid=candidate.difference(active)
-        nominal_moving=union_region_masks([q['nominal_regions']['C'] for q in pieces],tol)
-        mobile_copper=union_region_masks([pose(nominal_moving)],tol).intersection(rigid)
-        fixed_copper=rigid.difference(mobile_copper)
-        controls=[]
+        active = union_region_masks(zones,tol)
+        moving_copper = adaptive.difference(active)
+        controls = []
         for q in pieces:
-            boundary=[]
-            boundary_states=[]
-            for key in ('cut','nominal_extra_cut'):
-                cut=q.get(key)
-                cut_state=state*field(cut.centroid)[2][0] if cut is not None and not cut.is_empty else np.zeros(3)
+            boundary = []
+            boundary_states = []
+            for name in ('cut','nominal_extra_cut'):
+                cut = q.get(name)
+                cut_state = np.zeros(3)
+                if cut is not None and not cut.is_empty:
+                    cut_state = state*_weights(*field(cut.centroid)[2:],clearance,style,tol)[0]
                 boundary_states.append(cut_state)
-                boundary.append(transform(cut,center,cut_state) if cut is not None else None)
+                boundary.append(transform(cut,center,cut_state) if cut is not None and np.any(cut_state) else cut)
             controls.append((*boundary,tuple(boundary_states)))
+        def reposed_block(block):
+            geometry = block['nominal']
+            if static.covers(geometry):
+                return dict(block,geometry=geometry)
+            return dict(block,geometry=union_region_masks([transport(geometry,clearance)],tol).intersection(candidate))
+        block_updates = [
+            {name:tuple(reposed_block(block) for block in q.get(name,())) for name in ('between_blocks','endpoint_blocks')}
+            for q in pieces
+        ]
     except shapely.errors.GEOSException:
         return None
-    for q,active,(near,far,boundary_states) in zip(pieces,zones,controls):
+    for q,active,(near,far,boundary_states),blocks in zip(pieces,zones,controls,block_updates):
         q.pop('branch_conflict',None)
         q.pop('branch_rigid_unresolved',None)
-        q.update(regions=dict(A=active,B=fixed_copper,C=mobile_copper), bridge=active,
-                 fixed=fixed_copper, moved=mobile_copper, immovable=fixed_copper,
-                 bridge_area_um2=active.area, fixed_area_um2=fixed_copper.area, moved_area_um2=mobile_copper.area,
+        q.update(regions=dict(A=active,B=static,C=moving_copper), bridge=active,
+                 fixed=static, moved=moving_copper, immovable=static,
+                 bridge_area_um2=active.area, fixed_area_um2=static.area, moved_area_um2=moving_copper.area,
                  moved_cut=near,extra_cut=far,boundary_states=boundary_states,boundary_center=center,
-                 connection_failed=False,valid=True,
-                 branch_rigid=(),between_blocks=(),endpoint_blocks=(),
-                 warning='',routing_note='环路铜面按全部端孔共同型变')
+                 connection_failed=False,valid=True,stationary_regions=static,branch_rigid=(),
+                 warning='',routing_note='环路铜面保持固定端，按名义分区型变',**blocks)
     return candidate

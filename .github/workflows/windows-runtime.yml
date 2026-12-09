@@ -440,7 +440,7 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Verify reconstruction geometry and background yield
         if: inputs.sh22_yield_regression
-        run: python -m unittest -v test_v115_background_yield test_v114_branch_and_yield.V114BranchAndYieldTests.test_hole_loop_branch_supports_right_click_add_and_box_select
+        run: python -m unittest -v test_v116_loop_motion test_v115_background_yield.RigidFringeTests test_v114_branch_and_yield.V114BranchAndYieldTests.test_hole_loop_branch_supports_right_click_add_and_box_select
       - name: Check network rules, native import, optional KLayout and snapping
         if: '!inputs.drawing_client_retry && !inputs.drawing_candidate_only'
         run: >-
