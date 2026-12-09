@@ -91,7 +91,9 @@ class PoseCheck:
         pieces=result['pieces']
         shapes=result['replacements']
         replacements={(layer,i):row['geometry'] for layer,batch in shapes.items() for row in batch for i in row['indices']}
-        events=set();current=[];figures={tuple(ref) for ref,_ in result['hard_failures']};protected=set()
+        current=[];figures={tuple(ref) for ref,_ in result['hard_failures']}
+        protected={event_id(dict(kind='重构连接失败',connection_failure=True,refs=(ref,))) for ref in figures}
+        events=set(protected)
         for row in rows:
             event=event_id(row);events.add(event)
             if not waivable(row):protected.add(event)
@@ -322,14 +324,21 @@ def measure(solver,p,cfg,progress,*,evidence=None,target_level=None,pipeline=Non
 
 
 def attach_probabilities(evidence,result,threshold):
+    from .drc_waivers import below_yield_level
     catalogs=result['catalogs']
     def decorate(row):
         pending=bool(threshold and row['lower']<threshold<=row['upper'])
         return dict(row,threshold=threshold,certified=result['deterministic'],precision_pending=pending)
     unseen=decorate(result['unobserved'])
+    probabilities={key:decorate(row) for key,row in catalogs['events'].items()}
+    protected=evidence.get('protected_events',())
+    def low_only(events):
+        return all(key not in protected and below_yield_level(probabilities.get(key,unseen)) for key in events)
     return dict(evidence,
                 zones={key:dict(row,probability=decorate(catalogs['zones'][key]) if key in catalogs['zones'] else unseen)
                        for key,row in evidence['zones'].items()},
                 figure_probabilities={key:decorate(row) for key,row in catalogs['figures'].items()},
-                physical_event_probabilities={key:decorate(row) for key,row in catalogs['events'].items()},
+                physical_event_probabilities=probabilities,
+                low_probability_poses=frozenset(index for index,events in evidence.get('classifiable_event_poses',{}).items()
+                                                if low_only(events)),
                 no_observed_event=unseen,drc_event_probability=result['drc_event_probability'])

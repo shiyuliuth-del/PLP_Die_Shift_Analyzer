@@ -211,7 +211,7 @@ def failure_refs(r,frame):
     return refs
 
 
-def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None):
+def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None,classify_events=False):
     from .drc_waivers import needs_events
     from .reconstruction_events import zone_key,active_region,current_failures,zone_severity,RANK
     from .width_keepout import routing_violations
@@ -224,8 +224,10 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None):
     from .evaluation_scope import digits_for
     visits=(digits_for(grid,i) for i in indices) if indices is not None else product(*(range(n) for n in grid.radices))
     total=len(indices) if indices is not None else grid.total+1
-    collect_events=needs_events(r.settings)
+    collect_waivers=needs_events(r.settings)
+    collect_events=classify_events or collect_waivers
     waiver_poses={};source_events={};event_refs={};mass=defaultdict(float);protected=set()
+    event_poses={};protected_events=set()
     if r.settings.reconstruction_auto_waive_drc:
         from .reconstruction_probability import extreme_weights
         from .evaluation_scope import conditional_weights
@@ -274,7 +276,8 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None):
             frame=solver.frame(states)
         if collect_events:
             from .drc_waivers import scene_events
-            frame['waiver_events']=scene_events(solver,states,frame)
+            frame['waiver_events']=(scene_events(solver,states,frame) if collect_waivers else
+                                    scene_events(solver,states,frame,include_waivers=False))
         edges=routing_violations(r.model,states,r.p,r.settings,frame['replacements'])
         return digits,states,frame,edges
     import time
@@ -295,8 +298,8 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None):
     with ExitStack() as cleanup:
       cleanup.callback(lambda:[s.close() for s in solvers])
       if isolated:
-        values=(pipeline.joint(grid,bundles,visits,isolated,idle) if pipeline is not None else
-                reconstruction_workers.isolated_scenes(r,grid,bundles,visits,isolated,idle))
+        values=(pipeline.joint(grid,bundles,visits,isolated,idle,classify_events=classify_events) if pipeline is not None else
+                reconstruction_workers.isolated_scenes(r,grid,bundles,visits,isolated,idle,classify_events=classify_events))
       else:
         values=parallel_iter(evaluate,visits,dict(profile,workers=workers),ordered=False,idle=idle)
       cleanup.callback(values.close)
@@ -319,11 +322,14 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None):
         if 'waiver_events' in frame:
             events,unsafe,sources,hard,sources_by_event=frame['waiver_events']
             if events:
+                if classify_events:scene_records.add(clause)
+                if classify_events and not hard and not unsafe:event_poses[index]=events
+                if classify_events:protected_events.update(unsafe)
                 if r.settings.reconstruction_auto_waive_drc:
                     value=weight(index,digits)
                     for event in events:mass[event]+=value
                     protected.update(unsafe)
-                if not hard:waiver_poses[index]=events
+                if collect_waivers and not hard:waiver_poses[index]=events
                 for event,refs in sources_by_event.items():
                     if event not in event_refs or not refs:event_refs[event]=refs
                 for ref,required in sources.items():
@@ -349,7 +355,8 @@ def scan(r,grid,bundles,progress=lambda *_:None,indices=None,*,pipeline=None):
         zones[key]=dict(complete=True,has_failure=bool(clauses),clauses=clauses,failing_states=idx.total+idx.zero,kinds=tuple(sorted(reasons[key])),
                         witness=witnesses.get(key),severity=severity.get(key,'green'),
                         probability=dict(lower=0.,upper=1.,certified=False,reason='有限离散极端不能证明连续概率上界'))
-    waiver_data=dict(drc_event_poses=waiver_poses,drc_event_sources=source_events,drc_event_refs=event_refs) if collect_events else {}
+    waiver_data=dict(drc_event_poses=waiver_poses,drc_event_sources=source_events,drc_event_refs=event_refs) if collect_waivers else {}
+    if classify_events:waiver_data.update(classifiable_event_poses=event_poses,protected_events=frozenset(protected_events))
     if r.settings.reconstruction_auto_waive_drc:
         waiver_data['drc_event_probability']={key:min(1.,value+error) for key,value in mass.items() if key not in protected}
     return dict(complete=True,grid=grid,grid_key=tuple(v.tobytes() for v in grid.locals),zones=zones,figure_witnesses=figure_witnesses,
