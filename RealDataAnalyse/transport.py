@@ -39,6 +39,10 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
     names = _backend_candidates(backend, frozen)
     if app_dir:
         base = Path(app_dir).expanduser().resolve()
+        if not base.is_dir():
+            # An installation copied to a new directory can still carry a
+            # saved path from the old one. Use the current sibling in that case.
+            return resolve_app(backend)
         roots = (base, base / 'dist', base / 'DieWarpStudio') if backend == BACKEND_DIE_WARP else (base,)
         for root in roots:
             if not root.is_dir():

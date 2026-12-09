@@ -16,12 +16,13 @@ from openpyxl import Workbook
 
 from gui_sh22_measurements import ROOT, shutdown
 from die_shift_studio.oas_validation import verify_crc
+from RealDataAnalyse.instances import project_endpoint
 from RealDataAnalyse.projects import load_folder
 from RealDataAnalyse.storage import sha256
-from RealDataAnalyse.transport import Transport
+from RealDataAnalyse.transport import Transport, default_endpoint
 
 
-def run(parent):
+def run(parent, *, relocated=False, share_fixed=True):
     root = parent / '生产 验证' / '中文封装'
     source = ROOT / 'Jobs/SH22'
     workspace = root / 'RealDataAnalyse'
@@ -33,10 +34,14 @@ def run(parent):
     backend_dir = os.environ.get('SH22_DIEWARP_DIR')
     backend = 'DieWarpStudio' if backend_dir else 'DieShiftAnalyze'
     data = json.loads((source / 'SH22.dshift.json').read_bytes())
-    data['gds_path'] = drawing.name
+    data['gds_path'] = f'Z:/旧安装/已移除项目/{drawing.name}' if relocated else drawing.name
     project.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8' if backend_dir else 'utf-8-sig')
-    (workspace / 'RealDataAnalyse.project.json').write_text(
-        json.dumps({'measurement': {'scale_um': 1000}}, ensure_ascii=False), encoding='utf-8-sig')
+    manifest = {'measurement': {'scale_um': 1000}}
+    if relocated:
+        manifest.update(project='Z:/旧安装/已移除项目/旧工程.dshift.json',
+                        template='Z:/旧安装/已移除项目/RealDataAnalyse/Template/切割道 标记.oas')
+    (workspace / 'RealDataAnalyse.project.json').write_text(json.dumps(manifest, ensure_ascii=False),
+                                                           encoding='utf-8-sig')
 
     lib = gdstk.Library()
     lib.layer_names = {(60000, 0): ('切割道', ''), (60001, 0): ('', '对准层')}
@@ -77,12 +82,16 @@ def run(parent):
     api = parent / '实时通信'
     api.mkdir()
     endpoint, request, response = (api / name for name in ('连接.json', '配置.json', '回执.json'))
+    if relocated:
+        endpoint = project_endpoint(project, backend)
     exe = os.environ.get('REALDATA_TEST_EXE')
     command = [exe] if exe else [sys.executable, str(ROOT / 'RealDataAnalyse/main.py')]
 
     def client(mode, **payload):
-        data = dict(payload, endpoint=str(endpoint), project=str(project),
-                    database=config['database'], backend=backend, app_dir=backend_dir)
+        app_dir = 'Z:/旧安装/已移除软件' if relocated and not backend_dir else backend_dir
+        entry = default_endpoint(backend) if relocated and mode == '--import-data' else endpoint
+        data = dict(payload, endpoint=str(entry), project=str(project),
+                    database=config['database'], backend=backend, app_dir=app_dir)
         request.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8-sig')
         process = subprocess.run([*command, mode, str(request), '--result', str(response)], timeout=240)
         result = json.loads(response.read_bytes())
@@ -96,7 +105,8 @@ def run(parent):
         assert imported['packages'] == 4 and imported['skipped_packages'] == 0, imported
         assert imported['die_names'] == ['芯片甲', '芯片乙'], imported
         published = client('--run', output=str(output), workers=2, retries=0,
-                           create_cells=True, compress_output=True, template=str(template))
+                           create_cells=True, compress_output=True, template=str(template),
+                           result_options={'share_fixed_rdl': share_fixed})
         assert published['state'] == 'completed' and verify_crc(output), published
         assert published['chip_summary']['dies'] == 8, published
         layout = gdstk.read_oas(output)
@@ -109,6 +119,11 @@ def run(parent):
         assert (marker.text, marker.origin) == ('对准标记：甲', (12.0, 24.0))
         shape, = top.get_polygons(layer=60000, datatype=0)
         assert shape.area() == 8
+        if not share_fixed:
+            assert all(not cell.get_polygons(layer=2, datatype=0)
+                       for cell in layout.cells if cell.name.startswith('G_'))
+            assert all(cell.get_polygons(layer=2, datatype=0)
+                       for cell in layout.cells if cell.name.startswith('Package_'))
         assert list(output.parent.iterdir()) == [output]
         with closing(sqlite3.connect(config['database'])) as db:
             assert db.execute("select count(*) from packages where state like 'committed%'").fetchone() == (4,)

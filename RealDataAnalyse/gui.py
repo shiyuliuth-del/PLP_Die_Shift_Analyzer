@@ -2,6 +2,8 @@
 import json
 import copy
 from contextlib import closing
+from hashlib import sha256
+import os
 from pathlib import Path
 import threading
 import time
@@ -155,6 +157,7 @@ class Window(W.QMainWindow):
         self.mapping_mode = True
         self.mapping_guard = False
         self.settings = QtCore.QSettings('DieShiftAnalyze', 'RealDataAnalyse')
+        self.installation_key = sha256(os.path.normcase(str(installation().resolve())).encode()).hexdigest()[:24]
         self.logger = configure_logging(installation())
         self.logger.info('RealDataAnalyse %s started', __version__)
         self.conversation = Conversation(message_limit=4000, display=False)
@@ -293,6 +296,9 @@ class Window(W.QMainWindow):
         self.compress_output = W.QCheckBox('结果图纸压缩')
         self.compress_output.setChecked(True)
         self.compress_output.setToolTip('相同的名义图形和可安全分割的固定铜在 OAS 中共用 Cell。')
+        self.share_fixed_rdl = W.QCheckBox('固定 RDL 拆分到 Cell')
+        self.share_fixed_rdl.setChecked(True)
+        self.share_fixed_rdl.setToolTip('将适合复用的固定 RDL 放入公共 Cell。关闭后固定 RDL 随各封装输出。')
         task_options = W.QHBoxLayout()
         task_options.addWidget(self.ignore_measurement_failure)
         task_options.addWidget(self.create_cells)
@@ -313,7 +319,7 @@ class Window(W.QMainWindow):
         self.level.setRange(1,9)
         self.level.setValue(9)
         angle_label, area_label, level_label = (W.QLabel(text) for text in ('精简阈值','面积容差','压缩等级'))
-        self.geometry_widgets = (angle_label,self.simplify_angle,self.edge_opt,area_label,self.area_tolerance,
+        self.geometry_widgets = (self.share_fixed_rdl,angle_label,self.simplify_angle,self.edge_opt,area_label,self.area_tolerance,
                                  self.encoding,level_label,self.level)
         for widget in self.geometry_widgets:
             task_options.addWidget(widget)
@@ -620,7 +626,15 @@ class Window(W.QMainWindow):
 
     def current_backend_dir(self, backend=None):
         name = normalize_backend(backend or self.current_backend())
-        return str(self.settings.value(f'backend/{name}/dir', '') or '').strip()
+        selected = str(self.settings.value(f'backend/{self.installation_key}/{name}/dir', '') or '').strip()
+        if not selected and name != BACKEND_DIE_SHIFT:
+            # Older installations allowed choosing a separately installed
+            # DieWarpStudio. Keep that preference when no sibling is present.
+            try:
+                resolve_app(name)
+            except FileNotFoundError:
+                selected = str(self.settings.value(f'backend/{name}/dir', '') or '').strip()
+        return selected
 
     def current_backend_root(self, backend=None):
         name = normalize_backend(backend or self.current_backend())
@@ -671,7 +685,7 @@ class Window(W.QMainWindow):
         except FileNotFoundError as exc:
             self.log(exc)
             return
-        self.settings.setValue(f'backend/{backend}/dir', str(app.parent))
+        self.settings.setValue(f'backend/{self.installation_key}/{backend}/dir', str(app.parent))
         self.endpoint.setText(str(default_endpoint(backend)))
         self.connect_button.setStyleSheet('')
         self.start_button.setStyleSheet('')
@@ -810,6 +824,7 @@ class Window(W.QMainWindow):
             self.compress_output.setChecked(config.get('resume_compress_output',
                                                         config['controls'].get('compress_output',True) is True))
             options = config.get('resume_options') or config['controls'].get('result_options', {})
+            self.share_fixed_rdl.setChecked(options.get('share_fixed_rdl', True))
             self.simplify_angle.setValue(options.get('angle', .1))
             self.area_tolerance.setValue(options.get('area', 1.))
             self.edge_opt.setChecked(options.get('edge', False))
@@ -924,7 +939,8 @@ class Window(W.QMainWindow):
 
     def geometry_options(self):
         return dict(angle=self.simplify_angle.value(), area=self.area_tolerance.value(),
-                    edge=self.edge_opt.isChecked(), compact=self.encoding.isChecked(), level=self.level.value())
+                    edge=self.edge_opt.isChecked(), compact=self.encoding.isChecked(), level=self.level.value(),
+                    share_fixed_rdl=self.share_fixed_rdl.isChecked())
 
     def controls(self):
         return {**{key:getattr(self,key).value() for key in ('dies','workers','memory','retries','timeout')},

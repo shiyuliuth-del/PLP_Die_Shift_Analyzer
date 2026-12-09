@@ -9,7 +9,7 @@ from .recognition import automatic_parameters
 from .stack import stack_order,resolve_stages
 parser=argparse.ArgumentParser(description='Die Shift Analyze：GDS工程评估')
 parser.add_argument('--project',required=True);parser.add_argument('--json')
-from .jobs import resolve_project_path
+from .jobs import project_drawing, resolve_project_path
 args=parser.parse_args()
 from .license_debug import enabled as license_bypass
 from .license_core import LicenseError,installed_authorization
@@ -18,8 +18,7 @@ if not license_bypass():
     except LicenseError as exc:parser.exit(1,str(exc)+'\n')
 else:print('[debug] 已启用授权绕过（DIESHIFT_SKIP_LICENSE）。',file=sys.stderr)
 path=resolve_project_path(args.project);project=normalize_project(json.loads(path.read_bytes()))
-source=Path(project['gds_path'])
-if not source.is_absolute():source=path.parent/source
+source=project_drawing(path,project['gds_path'],project.get('sha256'))
 data=read_gds(source,project.get('top_cell'))
 if isinstance(data,dict):parser.error('工程须选择顶层Cell')
 if project.get('sha256') and data.sha256!=project['sha256']:parser.error('源GDS已改变，请重新核对工程')

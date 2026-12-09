@@ -110,8 +110,10 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             continue
         if project_matches(info, project):
             matches.append((transport, info))
+            if endpoint == preferred:
+                break
         elif (not info.get('project') and not info.get('batch') and not info.get('running')
-              and info.get('backend') == 'DieWarpStudio' and endpoint in (preferred, base_default)):
+              and info.get('backend') == 'DieWarpStudio' and exact):
             idle_matches.append((transport, info))
         elif exact and info.get('project'):
             raise ValueError('指定IPC入口属于其他工程，未发送指令')

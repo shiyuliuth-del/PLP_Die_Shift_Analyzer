@@ -3861,9 +3861,9 @@ class MainWindow(W.QMainWindow):
         if progress:progress(100,'工程保存完成')
     def load_project(self,path):
         try:
-            from .jobs import resolve_project_path
-            path=resolve_project_path(path);project=normalize_project(json.loads(path.read_bytes()));gds=Path(project['gds_path'])
-            if not gds.is_absolute():gds=path.parent/gds
+            from .jobs import project_drawing, resolve_project_path
+            path=resolve_project_path(path);project=normalize_project(json.loads(path.read_bytes()))
+            gds=project_drawing(path,project['gds_path'],project.get('sha256'))
             if self.remote_locked:
                 saved=project['overlays']
                 self.measured_output.saved_overlays={name:saved.get('footprint' if name=='probability' else name,False) for name in self.measured_output.saved_overlays}

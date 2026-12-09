@@ -343,6 +343,8 @@ class Runner:
             request['create_cells'] = False
         if self.compress_output is not None:
             request['compress_output'] = self.compress_output
+        if not is_diewarp and self.result_options and not self.result_options.get('share_fixed_rdl', True):
+            request['share_fixed_rdl'] = False
         if self.bypass_limits:
             request['nominal_bypass'] = True
         if self.skip_drc_limits:
@@ -580,53 +582,99 @@ class Runner:
         return saved
 
     def optimized_segments(self, segments):
-        """Polish verified geometry after the backend finishes the full lot."""
+        """Polish sealed shards with bounded memory and verify each independently."""
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         from .result_geometry import rewrite
 
-        result = []
-        for index, segment in enumerate(segments, 1):
+        jobs = []
+        result = list(segments)
+
+        def accepted(index, target, digest):
+            segment = segments[index]
+            receipt = dict(segment['receipt'], create_cells=self.create_cells,
+                           path=str(target), bytes=target.stat().st_size)
+            receipt.pop('unique_geometry_cells', None)
+            result[index] = dict(segment, stage=str(target), sha256=digest, receipt=receipt)
+
+        def verified(index, target):
+            digest = verify_crc_and_sha256(target, stop=self.stop)
+            if digest is None:
+                raise ValueError('整理后 OAS 校验失败')
+            segments[index]['optimized_sha256'] = digest
+            self.ledger.set('sealed_segments', segments)
+            accepted(index, target, digest)
+
+        for index, segment in enumerate(segments):
             self.check_publication_stop()
             if 'optimize' not in segment:
-                result.append(segment)
                 continue
-            settings = segment['optimize']
+            geometry = segment['optimize']
             stage = Path(segment['stage'])
             target = stage.with_name(stage.stem + '_result.oas')
-            saved_hash = segment.get('optimized_sha256')
-            if not saved_hash or not target.is_file() or sha256(target, self.stop) != saved_hash:
-                self.phase(f'OAS 边界与公共图形整理 · {index}/{len(segments)} 段')
-                args = (stage, target, self.result_options, settings['warp'], settings['layers'],
-                        settings['bounds'], self.create_cells, segment['receipt'])
-                if self.total > 256:
-                    from concurrent.futures import ProcessPoolExecutor
-                    from concurrent.futures.process import BrokenProcessPool
-                    import multiprocessing
-                    from .result_geometry import rewrite_shard, initialize_rewrite
+            digest = segment.get('optimized_sha256')
+            if digest and target.is_file() and sha256(target, self.stop) == digest:
+                accepted(index, target, digest)
+            else:
+                args = (stage, target, self.result_options, geometry['warp'], geometry['layers'],
+                        geometry['bounds'], self.create_cells, segment['receipt'])
+                jobs.append((index, args))
 
-                    ctx = multiprocessing.get_context('spawn')
-                    cancel = ctx.Event()
+        if self.total > 256 and jobs:
+            from concurrent.futures import ProcessPoolExecutor
+            from concurrent.futures.process import BrokenProcessPool
+            import multiprocessing
+            from die_shift_studio.resources import resource_profile
+            from .result_geometry import rewrite_shard, initialize_rewrite
+
+            profile = resource_profile()
+            budget = profile['memory_budget_mb']
+            if self.memory_mb:
+                budget = min(budget, self.memory_mb)
+            # Avoid loading all shards into memory or spawning one frozen
+            # runtime per shard. Cap two processes and reserve expanded geometry.
+            largest = max(args[0].stat().st_size for _, args in jobs)
+            per_worker = max(192, math.ceil(largest * 32 / 1024**2))
+            lanes = max(1, min(2, len(jobs), profile['cpu'], self.workers or 2,
+                               budget // per_worker, getattr(self, '_polish_lanes', 2)))
+            remaining = iter(jobs)
+            pending = {}
+            finished = len(segments) - len(jobs)
+            ctx = multiprocessing.get_context('spawn')
+            cancel = ctx.Event()
+            try:
+                with ProcessPoolExecutor(lanes, mp_context=ctx, initializer=initialize_rewrite,
+                                         initargs=(cancel,)) as pool:
+                    def submit():
+                        item = next(remaining, None)
+                        if item is not None:
+                            index, args = item
+                            pending[pool.submit(rewrite_shard, *args)] = (index, args[1])
+
                     try:
-                        with ProcessPoolExecutor(1, mp_context=ctx, initializer=initialize_rewrite,
-                                                 initargs=(cancel,)) as pool:
-                            future = pool.submit(rewrite_shard, *args)
-                            while not wait([future], timeout=.25).done:
-                                if self.stop.is_set():
-                                    cancel.set()
-                            future.result()
-                    except BrokenProcessPool as exc:
-                        raise MemoryError('图纸整理进程意外退出，已保留后端封存图纸') from exc
-                else:
-                    rewrite(*args, self.stop)
-                saved_hash = verify_crc_and_sha256(target, stop=self.stop)
-                if saved_hash is None:
-                    raise ValueError('整理后 OAS 校验失败')
-                segment['optimized_sha256'] = saved_hash
-                self.ledger.set('sealed_segments', segments)
-            receipt = dict(segment['receipt'], create_cells=self.create_cells, path=str(target),
-                           bytes=target.stat().st_size)
-            receipt.pop('unique_geometry_cells', None)
-            result.append(dict(segment, stage=str(target), sha256=saved_hash, receipt=receipt))
+                        self.phase(f'OAS 边界与公共图形整理 · {finished}/{len(segments)} 段，{lanes} 并发')
+                        for _ in range(lanes):
+                            submit()
+                        while pending:
+                            self.check_publication_stop()
+                            done = wait(pending, timeout=.25, return_when=FIRST_COMPLETED).done
+                            for future in done:
+                                index, target = pending.pop(future)
+                                future.result()
+                                verified(index, target)
+                                finished += 1
+                                self.phase(f'OAS 边界与公共图形整理 · {finished}/{len(segments)} 段，{lanes} 并发')
+                                submit()
+                    finally:
+                        cancel.set()
+            except BrokenProcessPool as exc:
+                self._polish_lanes = 1
+                raise MemoryError('图纸整理进程意外退出，已保留后端封存图纸') from exc
+        else:
+            for index, args in jobs:
+                self.check_publication_stop()
+                self.phase(f'OAS 边界与公共图形整理 · {index+1}/{len(segments)} 段')
+                rewrite(*args, self.stop)
+                verified(index, args[1])
         return result
 
     def check_publication_stop(self):
@@ -827,8 +875,14 @@ class Runner:
                     try:
                         saved = self.sealed_segments()
                         while saved < self.total:
-                            self.prepare()
-                            self.batch(attempt)
+                            backend_lock = nullcontext()
+                            if isinstance(self.transport, Transport):
+                                endpoint = self.transport.endpoint
+                                endpoint.parent.mkdir(parents=True, exist_ok=True)
+                                backend_lock = Lease(str(endpoint) + '.batch-run')
+                            with backend_lock:
+                                self.prepare()
+                                self.batch(attempt)
                             saved = sum(part['receipt']['cells'] for part in ledger.get('sealed_segments', []))
                             if saved < self.total:
                                 attempt += 1

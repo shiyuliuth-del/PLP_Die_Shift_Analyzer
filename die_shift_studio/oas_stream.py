@@ -150,13 +150,15 @@ class Store:
     the package index and, when compressing, spools private geometry on disk.
     Compressed snapshots resolve the common Cell against all included packages.
     """
-    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None,die_cells=None,package_center=(0.,0.)):
+    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None,die_cells=None,package_center=(0.,0.),private_layers=()):
         if not math.isfinite(dbu) or dbu<=0:raise ValueError('Output DBU must be finite and positive')
         self.template=template is not None
         self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={};self.nominal_records=();self.nominal_copper=();self.nominal_die_placements=()
         self.compress_output=compress_output
         self.legacy_hierarchy=create_cells and compress_output is None
         self.static_layers=frozenset(static_layers)
+        self.private_layers=frozenset(private_layers)
+        self.nominal_private=()
         self.load_nominal=load_nominal
         self.die_cells=dict(die_cells) if (compress_output and die_cells) else {}
         self.package_center=grid_xy(package_center,dbu)
@@ -209,8 +211,19 @@ class Store:
                 if self.compressor is None:
                     from .oas_compression import SharedGeometry
                     nominal=self.load_nominal() if self.load_nominal else {}
+                    nominal={key: blobs for key, blobs in nominal.items() if key not in self.private_layers}
                     self.compressor=SharedGeometry(nominal,self.static_layers,self.dbu)
         return self.compressor
+
+    def encode_shared(self,layers,labels,stats,fixed_sources):
+        private = ()
+        if self.private_layers:
+            private = tuple(polygon_records({key: blobs for key, blobs in layers.items()
+                                             if key in self.private_layers},self.dbu,stats=stats))
+            layers = {key: blobs for key, blobs in layers.items() if key not in self.private_layers}
+            fixed_sources = {ref: source for ref,source in fixed_sources.items() if ref[0] not in self.private_layers}
+        records,copper = self.shared_geometry().encode(layers,labels,stats,fixed_sources)
+        return records,copper,private
 
     def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
         """Encode independent geometry before taking the shared stream lock."""
@@ -236,7 +249,10 @@ class Store:
                 children.append(body)
             failed=1
         if self.compress_output:
-            records,copper=self.shared_geometry().encode(layers,labels or {},stats,fixed_sources or {})
+            records,copper,private=self.encode_shared(layers,labels or {},stats,fixed_sources or {})
+            if private:
+                dx,dy=grid_xy(offset,self.dbu)
+                children.append(b''.join(record_at(record,dx,dy) for record in private))
         elif self.legacy_hierarchy:
             # Legacy IPC clients keep the original feature-level hierarchy.
             for key,blobs in sorted(layers.items()):
@@ -305,10 +321,13 @@ class Store:
                 layers=snapshot.layers if snapshot is not None else load_layers()
                 sources=snapshot.fixed_sources if snapshot is not None else {}
                 self.nominal_die_placements=tuple(getattr(snapshot,'die_placements',())) if snapshot is not None else ()
-                self.nominal_records,self.nominal_copper=self.shared_geometry().encode(layers,labels or {},stats,sources)
-                if not (self.nominal_records or self.nominal_copper or self.nominal_die_placements):raise ValueError('名义封装在输出格点上没有有效图形')
+                self.nominal_records,self.nominal_copper,self.nominal_private=self.encode_shared(layers,labels or {},stats,sources)
+                if not (self.nominal_records or self.nominal_copper or self.nominal_private or self.nominal_die_placements):raise ValueError('名义封装在输出格点上没有有效图形')
                 self.nominal_stats=stats
             records=self.nominal_records;copper=self.nominal_copper;stats=self.nominal_stats;die_placements=self.nominal_die_placements
+            if self.nominal_private:
+                dx,dy=grid_xy((0.,0.) if self.create_cells else shift,self.dbu)
+                body=b''.join(record_at(record,dx,dy) for record in self.nominal_private)
         elif not self.legacy_hierarchy:
             if self.nominal_layers is None:
                 self.nominal_layers=load_layers()

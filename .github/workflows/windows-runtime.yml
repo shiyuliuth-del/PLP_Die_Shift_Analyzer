@@ -456,9 +456,9 @@ jobs:
       - name: Verify template encoding and Unicode project with the source programs
         if: inputs.unicode_project
         run: |
-          python -m unittest -q test_oas_template test_v113_compression test_realdata_plans
+          python -m unittest -q test_oas_template test_v113_compression test_realdata_plans test_v102_backend.RealDataBackendTests.test_resolve_app_auto_and_manual_dir test_v102_backend.RealDataBackendTests.test_gui_backend_dropdown_and_directory_persistence test_v102_backend.RealDataBackendTests.test_load_folder_diewarp_only_json_and_external_gds
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/gui_unicode_project.py
+          python tests/gui_v119_parallel_projects.py
       - name: Build the two user programs from the candidate source archive
         shell: pwsh
         run: |
@@ -499,7 +499,7 @@ jobs:
           if ('${{ inputs.unicode_project }}' -eq 'true') {
             $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
             $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
-            python tests/gui_unicode_project.py
+            python tests/gui_v119_parallel_projects.py
             exit $LASTEXITCODE
           }
           if ('${{ inputs.quadrant_measured }}' -eq 'true') {

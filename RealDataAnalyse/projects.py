@@ -2,11 +2,11 @@
 import copy
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import tempfile
 
-from die_shift_studio.jobs import REALDATA_DIRECTORY, atomic_save, provision_project
+from die_shift_studio.jobs import REALDATA_DIRECTORY, atomic_save, project_drawing, provision_project, stored_path
 from .excel import DEFAULT_PROFILE
 from .measurements import HEADINGS, folders, measurement_root, table_file
 from .storage import sha256
@@ -60,11 +60,28 @@ def is_dieshift_project(path, data):
 
 
 def resolve_project_source(root, project, data, *, allow_external=False):
-    raw = data['gds_path']
-    if allow_external or is_diewarp_project(project, data):
-        p = Path(raw).expanduser()
-        return p.resolve() if p.is_absolute() else (Path(project).resolve().parent / p).resolve()
-    return inside(root, raw)
+    return project_drawing(project, data['gds_path'], data.get('sha256'), root=root,
+                           allow_external=allow_external or is_diewarp_project(project, data))
+
+
+def relocated_setting(root, value):
+    """Recover references stored by an older installation as absolute paths."""
+    path = stored_path(value)
+    foreign = os.name != 'nt' and bool(PureWindowsPath(str(value)).drive)
+    if not foreign and (not path.is_absolute() or path.resolve().is_relative_to(root)):
+        return inside(root, path)
+    parts = path.parts
+    for anchor in (root.name, REALDATA_DIRECTORY, 'Template', 'Excel', 'Tasks', 'Output', 'Cache'):
+        indices = [i for i, name in enumerate(parts) if name.casefold() == anchor.casefold()]
+        if not indices:
+            continue
+        suffix = parts[indices[-1]+(1 if anchor == root.name else 0):]
+        if suffix:
+            local = inside(root, Path(*suffix))
+            if local.exists() or anchor in (root.name, REALDATA_DIRECTORY):
+                return local
+            return inside(root, Path(REALDATA_DIRECTORY, *suffix))
+    return inside(root, path.name)
 
 
 def load_folder(folder, backend='DieShiftAnalyze'):
@@ -83,11 +100,14 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         raise ValueError('不支持的客户端项目配置')
     project = None
     if saved.get('project'):
-        saved_project = inside(root, saved['project'])
+        saved_project = relocated_setting(root, saved['project'])
         if saved_project.is_file():
-            project = saved_project
-        elif backend != BACKEND_DIE_WARP:
-            project = saved_project
+            try:
+                saved_data = json.loads(saved_project.read_bytes())
+            except (OSError, ValueError):
+                saved_data = None
+            if is_dieshift_project(saved_project, saved_data) or is_diewarp_project(saved_project, saved_data):
+                project = saved_project
     if project is None:
         warp_candidates = []
         shift_candidates = []
@@ -112,12 +132,23 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     project = inside(root, project)
     data = json.loads(project.read_bytes())
     source = resolve_project_source(root, project, data, allow_external=(backend == BACKEND_DIE_WARP))
-    if not source.is_file():
-        raise ValueError(f'项目图纸不存在：{source.name}')
+    if backend == BACKEND_DIE_WARP and source.is_relative_to(root):
+        recorded = Path(data['gds_path']).expanduser()
+        recorded = (project.parent / recorded).resolve()
+        if recorded != source:
+            # An external backend still reads the JSON directly. Repair only
+            # the resolved drawing reference, without touching the drawing.
+            repaired = dict(data, gds_path=Path(os.path.relpath(source, project.parent)).as_posix())
+            if json.loads(project.read_bytes()) != data:
+                raise ValueError('工程在重定位期间被修改，请重新打开项目')
+            atomic_save(project, repaired)
+    for key in ('template', 'database', 'output'):
+        if saved.get(key):
+            saved[key] = str(relocated_setting(root, saved[key]))
     workspace = provision_project(root)
-    files = list(saved.get('files') or [])
+    files = [dict(item, path=str(relocated_setting(root, item['path']))) for item in saved.get('files', ())]
     known = {inside(root,item['path']) for item in files}
-    excluded = {inside(root,path) for path in saved.get('excluded_excel',[])}
+    excluded = {relocated_setting(root,path) for path in saved.get('excluded_excel',[])}
     excel = workspace / 'Excel'
     panel = quadrants.discover(root, workspace)
     die_folders = []
