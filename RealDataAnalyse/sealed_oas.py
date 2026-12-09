@@ -18,7 +18,7 @@ def definition(cell):
     return digest.digest()
 
 
-def compose(segments, destination, stop):
+def compose(segments, destination, stop, *, template_text=None):
     """Keep each package hierarchy and merge the shard roots at TopCell."""
     import gdstk
 
@@ -70,6 +70,16 @@ def compose(segments, destination, stop):
         top_cell.add(*(ref for ref in top.references if ref.cell_name != 'G_TEMPLATE'))
     if stop.is_set():
         raise InterruptedError('已停止整合封存图纸')
+    if template_text:
+        template = cells.get('G_TEMPLATE')
+        if template is None:
+            raise ValueError('封存图纸缺少模板 Cell')
+        for label in template.labels:
+            label.text = template_text.get(label.text, label.text)
+        combined.layer_names = {
+            key: tuple(template_text.get(name, name) for name in names)
+            for key, names in combined.layer_names.items()
+        }
     fd, temp = tempfile.mkstemp(prefix='.resume-', suffix='.oas', dir=destination.parent)
     os.close(fd)
     try:
@@ -81,7 +91,7 @@ def compose(segments, destination, stop):
         Path(temp).unlink(missing_ok=True)
 
 
-def compose_streamed(segments, destination, stop, level=6):
+def compose_streamed(segments, destination, stop, level=6, *, template_text=None):
     """Join writer-generated shards one at a time; spool only the top body on disk."""
     import gdstk
     import math
@@ -89,6 +99,8 @@ def compose_streamed(segments, destination, stop, level=6):
     import struct
     import zlib
     from die_shift_studio.oas_stream import placement, polygon_record, real, record_at, sint, string, uint
+
+    template_text = template_text or {}
 
     def records(cell, names, skip_template=False):
         if cell.paths:
@@ -106,8 +118,8 @@ def compose_streamed(segments, destination, stop, level=6):
                     yield record_at(polygon_record(item.layer,item.datatype,xy))
                 elif isinstance(item,gdstk.Label):
                     x,y = np.rint((np.asarray(item.origin)+offset)/dbu).astype(np.int64)
-                    data = item.text.encode('utf8')
-                    yield b'\x13\x5b'+uint(len(data))+data+uint(item.layer)+uint(item.texttype)+sint(int(x))+sint(int(y))
+                    text = template_text.get(item.text, item.text) if cell.name == 'G_TEMPLATE' else item.text
+                    yield b'\x13\x5b'+string(text)+uint(item.layer)+uint(item.texttype)+sint(int(x))+sint(int(y))
                 else:
                     if skip_template and item.cell_name == 'G_TEMPLATE':
                         continue
@@ -150,11 +162,12 @@ def compose_streamed(segments, destination, stop, level=6):
                     for (layer,dtype),names in layout.layer_names.items():
                         for kind,name in enumerate(names):
                             if name:
-                                data = name.encode('utf8')
-                                emit(bytes([11+kind])+uint(len(data))+data+b'\x03'+uint(layer)+b'\x03'+uint(dtype))
+                                emit(bytes([11+kind])+string(template_text.get(name,name))+b'\x03'+uint(layer)+b'\x03'+uint(dtype))
                 elif current != signature:
                     raise ValueError('封存段的图层或单位不一致')
                 names = {c.name:c.name for c in layout.cells}
+                if template_text and 'G_TEMPLATE' not in names:
+                    raise ValueError('封存图纸缺少模板 Cell')
                 for cell in layout.cells:
                     if not cell.name.startswith('G_'):
                         continue

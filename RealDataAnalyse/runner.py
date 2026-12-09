@@ -13,7 +13,7 @@ import time
 import uuid
 
 from .storage import Ledger, Lease, dumps, sha256
-from .transport import BatchPoller, Transport, RemoteError
+from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError
 
 
 def nominal_limits(values):
@@ -45,6 +45,7 @@ class Runner:
         self.template_sha256 = expected_template_sha256
         self.backend_template = None
         self.backend_template_sha256 = None
+        self._warp_template = None
         if template:
             from die_shift_studio.jobs import REALDATA_DIRECTORY
             from .projects import template_file
@@ -77,7 +78,7 @@ class Runner:
         self.progress = progress
         self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
                                                 backend=backend, app_dir=app_dir)
-        self._is_diewarp = False
+        self._is_diewarp = getattr(self.transport, 'backend', backend) == BACKEND_DIE_WARP
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -131,7 +132,7 @@ class Runner:
         identity = self._session_identity(info)
         if not identity:
             raise ValueError('可靠批量恢复需要V44或以上服务；旧版可用手动命令调试')
-        self._is_diewarp = info.get('backend') == 'DieWarpStudio'
+        self._is_diewarp = info.get('backend') == BACKEND_DIE_WARP
         if info['die_count'] != self.ledger.get('die_count'):
             raise ValueError('Excel DIE数量与冻结工程不符')
         nominal = self.ledger.get('nominal_geometry')
@@ -326,9 +327,7 @@ class Runner:
             request['allow_drc_skip'] = True
         self.backend_template, self.backend_template_sha256 = self.template, self.template_sha256
         if self.template and is_diewarp:
-            from .backend_template import compatible_template
-            path, digest = compatible_template(self.template, self.template_sha256, self.cache, self.stop)
-            self.backend_template, self.backend_template_sha256 = path, digest
+            self.backend_template, self.backend_template_sha256, _ = self.warp_template()
         if self.template:
             request.update(template_path=self.backend_template,template_sha256=self.backend_template_sha256)
         begin = self.batch_request('batch.begin', request, uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, self.stop)['result']
@@ -612,6 +611,14 @@ class Runner:
         if self.stop.is_set():
             raise InterruptedError('已停止图纸整理，封存封装可继续使用')
 
+    def warp_template(self):
+        if self._warp_template is None:
+            from .backend_template import compatible_template
+            self._warp_template = compatible_template(self.template, self.template_sha256, self.cache, self.stop)
+        elif sha256(self.template, self.stop) != self.template_sha256:
+            raise ValueError('模板图纸已改变，请重新创建任务')
+        return self._warp_template
+
     def publish_segments(self):
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         ledger = self.ledger
@@ -622,7 +629,8 @@ class Runner:
         receipt = dict(segments[0]['receipt'])
         stage = Path(segments[0]['stage'])
         digest = segments[0]['sha256']
-        if len(segments) > 1:
+        template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
+        if len(segments) > 1 or template_text:
             from .sealed_oas import compose
             self.phase(f'OAS 合并 {len(segments)} 段已封存图纸')
             stage = stage.with_name('Joined.oas')
@@ -632,9 +640,10 @@ class Runner:
             if self.total > 256:
                 from .sealed_oas import compose_streamed
                 options = self.result_options or {}
-                compose_streamed(segments, stage, self.stop, options.get('level',6) if options.get('compact') else 6)
+                compose_streamed(segments, stage, self.stop, options.get('level',6) if options.get('compact') else 6,
+                                 template_text=template_text)
             else:
-                compose(segments, stage, self.stop)
+                compose(segments, stage, self.stop, template_text=template_text)
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('整合图纸的CRC校验失败')

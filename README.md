@@ -1,4 +1,6 @@
-# Die Shift Analyze V117
+# Die Shift Analyze V118
+
+V118 支持 Windows 中文工程、图纸、测量表及输出路径，并在实测 OAS 中保留模板中文图层名和标注。[V118 使用说明](docs/V118_使用说明.md)
 
 V117 修复 SH22 大批次阶段切换，按写出体积筛选固定 RDL 公共区。[V117 使用说明](docs/V117_使用说明.md)
 

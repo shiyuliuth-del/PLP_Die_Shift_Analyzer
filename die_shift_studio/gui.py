@@ -3837,7 +3837,7 @@ class MainWindow(W.QMainWindow):
             # engineering parameters. Never save that frame as a matching normal
             # project result. Keep a valid existing engineering sidecar instead.
             try:
-                old=json.loads(path.read_text(encoding='utf8'));clean=clean_json(project)
+                old=json.loads(path.read_bytes());clean=clean_json(project)
                 keys=('sha256','top_cell','roles','parameters','settings','node_edits','deleted_shapes','layer_order')
                 if all(old.get(k)==clean.get(k) for k in keys) and old.get('saved_results'):project['saved_results']=old['saved_results']
             except (OSError,ValueError):pass
@@ -3862,7 +3862,7 @@ class MainWindow(W.QMainWindow):
     def load_project(self,path):
         try:
             from .jobs import resolve_project_path
-            path=resolve_project_path(path);project=normalize_project(json.loads(path.read_text(encoding='utf-8')));gds=Path(project['gds_path'])
+            path=resolve_project_path(path);project=normalize_project(json.loads(path.read_bytes()));gds=Path(project['gds_path'])
             if not gds.is_absolute():gds=path.parent/gds
             if self.remote_locked:
                 saved=project['overlays']

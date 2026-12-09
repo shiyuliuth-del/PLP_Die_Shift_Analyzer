@@ -78,7 +78,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     manifest = inside(workspace, SETTINGS)
     if not manifest.is_file():
         manifest = inside(root, SETTINGS)  # V51 and earlier
-    saved = json.loads(manifest.read_text(encoding='utf8')) if manifest.exists() else {}
+    saved = json.loads(manifest.read_bytes()) if manifest.exists() else {}
     if not isinstance(saved, dict) or saved.get('schema', 1) != 1:
         raise ValueError('不支持的客户端项目配置')
     project = None
@@ -93,7 +93,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         shift_candidates = []
         for path in sorted(root.glob('*.json')):
             try:
-                data = json.loads(path.read_text(encoding='utf8'))
+                data = json.loads(path.read_bytes())
             except (OSError, ValueError):
                 continue
             if is_diewarp_project(path, data):
@@ -110,7 +110,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
                 raise ValueError('项目文件夹须包含唯一的 Die Shift Analyze 工程JSON，或在客户端项目配置中明确指定')
         project = candidates[0]
     project = inside(root, project)
-    data = json.loads(project.read_text(encoding='utf8'))
+    data = json.loads(project.read_bytes())
     source = resolve_project_source(root, project, data, allow_external=(backend == BACKEND_DIE_WARP))
     if not source.is_file():
         raise ValueError(f'项目图纸不存在：{source.name}')

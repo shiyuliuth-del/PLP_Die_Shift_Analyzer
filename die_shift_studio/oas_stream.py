@@ -20,7 +20,9 @@ def uint(value):
 
 def sint(n):return uint((abs(int(n))<<1)|(n<0))
 def string(s):
-    data=s.encode('ascii');return uint(len(data))+data
+    # Match the template and label encoding read by gdstk and KLayout.
+    # Generated Cell names still use the ASCII identifiers validated in Store.
+    data=s.encode('utf-8');return uint(len(data))+data
 def real(v):return b'\x07'+struct.pack('<d',float(v))
 
 
@@ -128,8 +130,7 @@ def label_records(layers,dbu,offset=(0.,0.)):
                 raise ValueError('OAS文字位置超出格点范围')
             # OAS TEXT stores origin and string only. Hierarchical placement
             # supplies the common package translation in cell mode.
-            data=name.encode('utf-8')
-            yield b'\x13\x5b'+uint(len(data))+data+uint(layer)+uint(texttype),int(xy[0]),int(xy[1])
+            yield b'\x13\x5b'+string(name)+uint(layer)+uint(texttype),int(xy[0]),int(xy[1])
 
 
 def text_records(layers,dbu,offset=(0.,0.)):

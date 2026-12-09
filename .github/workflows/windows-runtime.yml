@@ -23,6 +23,10 @@ on:
         description: 'With drawing_release, verify a short SH22 four-quadrant run through the packaged named pipe'
         type: boolean
         default: false
+      unicode_project:
+        description: 'With drawing_release, build in a Chinese directory and exercise a Unicode SH22 project'
+        type: boolean
+        default: false
       drawing_client_retry:
         description: 'With drawing_release, repeat only the packaged RealDataAnalyse startup and SH22 import'
         type: boolean
@@ -449,14 +453,24 @@ jobs:
       - name: Verify probability colors and bounded measured compression
         if: inputs.quadrant_measured
         run: python -m unittest -q test_v117_drc_yield test_v113_compression test_v100
+      - name: Verify template encoding and Unicode project with the source programs
+        if: inputs.unicode_project
+        run: |
+          python -m unittest -q test_oas_template test_v113_compression
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/gui_unicode_project.py
       - name: Build the two user programs from the candidate source archive
         shell: pwsh
         run: |
           python tools/package_release.py make-source --output "$env:RUNNER_TEMP\candidate"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $file = (Get-ChildItem "$env:RUNNER_TEMP\candidate\*.zip").FullName
-          Expand-Archive -LiteralPath $file -DestinationPath "$env:RUNNER_TEMP\extract"
-          $source = (Get-ChildItem "$env:RUNNER_TEMP\extract" -Directory).FullName
+          $extract = Join-Path $env:RUNNER_TEMP 'extract'
+          if ('${{ inputs.unicode_project }}' -eq 'true') {
+            $extract = Join-Path $extract '中文 软件目录'
+          }
+          Expand-Archive -LiteralPath $file -DestinationPath $extract
+          $source = (Get-ChildItem -LiteralPath $extract -Directory).FullName
           $env:DIE_SHIFT_PYTHON = (Get-Command python).Source
           python tools/qa_license.py
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path qa-hardware-valid)) {
@@ -481,6 +495,12 @@ jobs:
             $app = Start-Process "$exe\Die_Shift_Analyze.exe" -ArgumentList '--smoke-test', ('"{0}"' -f $smoke) -PassThru -Wait
             if (Test-Path $smoke) { Get-Content -LiteralPath $smoke }
             if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $smoke | ConvertFrom-Json).status -ne 'PASS') { throw 'Die Shift Analyze startup smoke failed' }
+          }
+          if ('${{ inputs.unicode_project }}' -eq 'true') {
+            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
+            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            python tests/gui_unicode_project.py
+            exit $LASTEXITCODE
           }
           if ('${{ inputs.quadrant_measured }}' -eq 'true') {
             $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
