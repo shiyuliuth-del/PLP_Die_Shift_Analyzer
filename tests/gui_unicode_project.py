@@ -98,6 +98,7 @@ def run(parent):
         published = client('--run', output=str(output), workers=2, retries=0,
                            create_cells=True, compress_output=True, template=str(template))
         assert published['state'] == 'completed' and verify_crc(output), published
+        assert published['chip_summary']['dies'] == 8, published
         layout = gdstk.read_oas(output)
         top, = layout.top_level()
         assert len([ref for ref in top.references if ref.cell_name.startswith('Package_')]) == 4
@@ -112,6 +113,8 @@ def run(parent):
         with closing(sqlite3.connect(config['database'])) as db:
             assert db.execute("select count(*) from packages where state like 'committed%'").fetchone() == (4,)
             record, = db.execute("select value from meta where key='publish'").fetchone()
+            report, = db.execute("select message from events where message like '完成报告%'").fetchone()
+            assert '8 颗芯片' in report and '普通 DRC 问题' in report and '连接失败' in report
             publication = json.loads(record)
             assert publication['sha256'] == sha256(output)
             assert publication['receipt']['template_sha256'] == inputs[template]

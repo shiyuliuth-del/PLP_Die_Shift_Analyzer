@@ -92,6 +92,32 @@ def place(details,position):
     return dict(details,drc_issues=[dict(q,top_cell_marker_corners_um=(np.asarray(q['marker_corners_um'])-np.asarray(q['bounds_um'][:2])+np.asarray(q['package_relative_bounds_um'][:2])+xy).tolist() if 'marker_corners_um' in q else None,top_cell_bounds_um=(np.asarray(q['package_relative_bounds_um'])+np.tile(xy,2)).tolist()) for q in details['drc_issues']])
 
 
+def summarize_dies(details, rows):
+    """Distinct affected DIEs in one package, with package-only issues kept separate."""
+    drc, failed = set(), set()
+    unknown_drc = unknown_failed = False
+    for row in rows:
+        dies = {i for i in row.get('die_ids', ()) if type(i) is int and i > 0}
+        # DieWarpStudio's receipts expose severity in place of electrical flags.
+        electrical = (row.get('connection_failure') or row.get('short_circuit')
+                      if 'connection_failure' in row or 'short_circuit' in row
+                      else row.get('severity') == 'serious')
+        if electrical:
+            failed.update(dies)
+            unknown_failed |= not dies
+        else:
+            drc.update(dies)
+            unknown_drc |= not dies
+    if details.get('drc_count', 0) > len(rows):
+        unknown_drc = True
+    if details.get('connection_failure_count', 0) and not failed:
+        unknown_failed = True
+    if details.get('issues_complete') is False and details.get('connection_failure_count', 0):
+        unknown_failed = True
+    return dict(drc=sorted(drc), failed=sorted(failed), unknown_drc=unknown_drc,
+                unknown_failed=unknown_failed)
+
+
 def write(path,task_id,details):
     from .core import clean_json
     details=clean_json(details)
@@ -106,6 +132,7 @@ def write(path,task_id,details):
             raise ValueError('已有问题目录描述无效，拒绝用截断问题页覆盖完整记录')
         return details
     if details.get('issues_complete') is False:raise ValueError('截断的问题页缺少完整目录，拒绝丢失后续问题')
+    details['die_issue_summary'] = summarize_dies(details, rows)
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     # Encode outside the single-writer section. SQLite already serializes
     # writers; geometry workers remain fully independent of this short commit.

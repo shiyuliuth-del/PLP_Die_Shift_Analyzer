@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from .storage import Ledger, Lease, dumps, sha256
+from .storage import Ledger, Lease, completion_text, dumps, sha256
 from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError
 
 
@@ -231,6 +231,28 @@ class Runner:
         else:
             result = self.transport.wait_task(task, stop, self.timeout)
         self.validate_pose(result, payload['cell'], use_nominal, skip_drc, allow_diewarp=getattr(self, '_legacy_diewarp', False))
+        if self._is_diewarp and 'die_issue_summary' not in result and (
+                result.get('drc_count') or result.get('connection_failure_count')):
+            from die_shift_studio.measured_issues import summarize_dies
+
+            rows = list(result.get('drc_issues') or ())
+            total = max(result.get('drc_count', 0), result.get('connection_failure_count', 0))
+            complete = len(rows) >= total and result.get('issues_complete') is not False
+            if not complete:
+                try:
+                    while True:
+                        page = self.transport.request('task.issues', {
+                            'task_id': task, 'offset': len(rows), 'limit': 256,
+                        }, stop=stop, retries=0)['result']
+                        rows.extend(page['items'])
+                        complete = page.get('complete') is True and len(rows) == page.get('total')
+                        if complete or page.get('next_offset') != len(rows) or not page['items']:
+                            break
+                except InterruptedError:
+                    raise
+                except (RemoteError, OSError, EOFError, KeyError, TypeError):
+                    pass  # The pose receipt remains valid when the catalogue is unavailable.
+            result['die_issue_summary'] = summarize_dies(dict(result, issues_complete=complete), rows)
         return task, result
 
     @staticmethod
@@ -720,6 +742,14 @@ class Runner:
         self.report_packages(self.total, ledger.get('failed_packages',0), published=True)
         return True
 
+    def completed_result(self):
+        ledger = self.ledger
+        stats = ledger.completion_counts()
+        self.note('完成报告\n' + completion_text(stats))
+        return {'state': 'completed', 'output': str(self.output), 'chip_summary': stats,
+                **{key: ledger.get(key, 0) for key in (
+                    'issue_packages', 'error_rectangles', 'error2_rectangles', 'failed_packages')}}
+
     def run(self):
         if not self.database.is_file():
             raise FileNotFoundError('任务数据库不存在')
@@ -788,7 +818,7 @@ class Runner:
                     # during the previous-file hash must leave this retryable.
                     ledger.set('config', config)
                 if self.publish():
-                    return {'state': 'completed', 'output': str(self.output), 'issue_packages': ledger.get('issue_packages',0), 'error_rectangles': ledger.get('error_rectangles',0), 'error2_rectangles': ledger.get('error2_rectangles',0), 'failed_packages': ledger.get('failed_packages',0)}
+                    return self.completed_result()
                 for retry in range(self.retries + 1):
                     if self.stop.is_set():
                         raise InterruptedError('用户停止')
@@ -807,7 +837,7 @@ class Runner:
                                     raise InterruptedError('用户停止')
 
                         self.publish_segments()
-                        return {'state': 'completed', 'output': str(self.output), 'issue_packages': ledger.get('issue_packages',0), 'error_rectangles': ledger.get('error_rectangles',0), 'error2_rectangles': ledger.get('error2_rectangles',0), 'failed_packages': ledger.get('failed_packages',0)}
+                        return self.completed_result()
                     except InterruptedError:
                         raise
                     except (MemoryError, OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError) as exc:

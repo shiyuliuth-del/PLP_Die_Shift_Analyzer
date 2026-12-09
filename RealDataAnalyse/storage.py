@@ -31,6 +31,20 @@ def read_task_metadata(path):
         return {key: json.loads(value) for key, value in db.execute('select key,value from meta')}
 
 
+def completion_text(stats):
+    lines = [
+        f'输出 {stats["packages"]} 个封装，共 {stats["dies"]} 颗芯片',
+        f'普通 DRC 问题 {stats["drc_dies"]} 颗芯片，连接失败 {stats["failed_dies"]} 颗芯片，'
+        f'FAIL {stats["failed_packages"]} 个封装',
+        f'原图直出 {stats["nominal_packages"]} 个封装，未做普通 DRC 检查 {stats["unchecked_dies"]} 颗芯片，'
+        f'导入时跳过 {stats["skipped_packages"]} 个封装',
+    ]
+    if stats['unknown_drc_packages'] or stats['unknown_failed_packages']:
+        lines.append(f'无法归属到具体芯片的封装：DRC {stats["unknown_drc_packages"]}，'
+                     f'连接失败 {stats["unknown_failed_packages"]}')
+    return '\n'.join(lines)
+
+
 class Lease:
     """OS lifetime lock, automatically released after process death."""
     def __init__(self, path):
@@ -127,6 +141,40 @@ class Ledger:
 
     def counts(self):
         return dict(self.db.execute('select state,count(*) from packages group by state'))
+
+    def completion_counts(self):
+        from die_shift_studio.measured_issues import summarize_dies
+
+        die_count = self.get('die_count', 0)
+        stats = dict(packages=0, dies=0, drc_dies=0, failed_dies=0, unchecked_dies=0,
+                     unknown_drc_packages=0, unknown_failed_packages=0,
+                     failed_packages=self.get('failed_packages', 0),
+                     nominal_packages=self.get('nominal_packages', 0),
+                     skipped_packages=self.get('skipped_packages', 0))
+        for compact, checked, legacy in self.db.execute("""
+            select json_extract(result,'$.die_issue_summary'),
+                   json_extract(result,'$.fixed_rdl_drc_checked'),
+                   case when state='committed_with_issues' and
+                             json_type(result,'$.die_issue_summary') is null then result end
+            from packages where state in ('committed','committed_with_issues')
+        """):
+            stats['packages'] += 1
+            if checked == 0:
+                stats['unchecked_dies'] += die_count
+            if compact:
+                summary = json.loads(compact)
+            elif legacy:
+                result = json.loads(legacy)
+                summary = summarize_dies(result, result.get('drc_issues', ()))
+            else:
+                continue
+            for kind, field in (('drc', 'drc_dies'), ('failed', 'failed_dies')):
+                dies = summary[kind]
+                stats[field] += len({i for i in dies if 1 <= i <= die_count})
+                if summary['unknown_' + kind] or any(not 1 <= i <= die_count for i in dies):
+                    stats['unknown_' + kind + '_packages'] += 1
+        stats['dies'] = stats['packages'] * die_count
+        return stats
 
     def close(self):
         self.db.close()

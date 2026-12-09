@@ -1,7 +1,9 @@
 """Durable ordered plans with immutable configuration, input snapshots and owned IPC."""
+from collections import Counter
 from contextlib import closing, nullcontext
 import copy
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +20,7 @@ from . import quadrants
 from .instances import connect
 from .projects import inside, template_file
 from .runner import Runner, nominal_limits
-from .storage import Lease, sha256, configure_logging
+from .storage import Lease, completion_text, sha256, configure_logging
 from .transport import default_endpoint
 
 TERMINAL = ('completed', 'error')
@@ -436,6 +438,7 @@ class PlanRunner:
 
     def run(self):
         totals = dict(completed=0, failed=0, skipped=0)
+        chips = Counter()
         completed_failures = 0
         with Lease(str(self.plans.path)+'.execution'):
             # This lock proves no previous queue executor remains alive.
@@ -479,8 +482,14 @@ class PlanRunner:
                                       message=f'OAS已校验并提交 · 含问题{summary.get("issue_packages",0)}封装 · '
                                               f'ERROR {ordinary} · ERROR2 {serious} · FAIL {summary.get("failed_packages",0)}封装')
                     totals['completed'] += 1
+                    chips.update(summary.get('chip_summary', {}))
                     completed_failures += summary.get('failed_packages',0)
                     report_queue(totals['completed']==total)
         self.queue_progress = None
         state = 'paused' if self.stop.is_set() else ('completed_with_errors' if totals['failed'] or totals['skipped'] else 'completed')
-        return dict(state=state, **totals)
+        if state != 'paused':
+            report = (f'本次计划任务完成报告 · 完成 {totals["completed"]} 项，失败 {totals["failed"]} 项，'
+                      f'跳过 {totals["skipped"]} 项\n' + completion_text(chips))
+            self.progress(report)
+            logging.getLogger('RealDataAnalyse').info('%s', report)
+        return dict(state=state, chip_summary=dict(chips), **totals)

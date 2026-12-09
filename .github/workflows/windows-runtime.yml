@@ -456,7 +456,7 @@ jobs:
       - name: Verify template encoding and Unicode project with the source programs
         if: inputs.unicode_project
         run: |
-          python -m unittest -q test_oas_template test_v113_compression
+          python -m unittest -q test_oas_template test_v113_compression test_realdata_plans
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/gui_unicode_project.py
       - name: Build the two user programs from the candidate source archive
