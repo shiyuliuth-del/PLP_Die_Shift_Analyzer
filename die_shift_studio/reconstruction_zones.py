@@ -244,7 +244,7 @@ def expand(r,entries):
         # Step 1: Collect existing zones on this plan (unless ref was ignored before boxes).
         rows=[]
         had_only_boxes=(ref in ignored_set and ref in r.box_refs and ref not in box_excluded) or (ref in seeded_refs and not seed and not split_extras)
-        if not had_only_boxes:
+        if not had_only_boxes and (not entry.get('alternate_path') or seed or split_extras or key(plan) in stored_intervals):
             if not split_extras:
                 if key(plan) not in deleted_set:
                     part,manual=r._interval_without_boxes(entry)

@@ -1237,7 +1237,7 @@ class MainWindow(W.QMainWindow):
             from .reconstruction_enclosure import reachable_enclosure
             reachable_enclosure.cache_clear()
             from .reconstruction_ownership import divide
-            divide.cache_clear();self.reconstruction_yield.plan_pool.clear();self.reconstruction_yield.geometry_pool.clear();self.constraint_feedback.context=None
+            divide.cache_clear();self.constraint_feedback.context=None
         for group_ in dict.fromkeys(self.parked_groups):
             if group_ is self.cache_group:continue
             group_.park()
@@ -3870,7 +3870,7 @@ class MainWindow(W.QMainWindow):
         running=[w for w in self.findChildren(Worker) if w.isRunning()]
         # The physical thread may have returned before Qt delivers its queued
         # finished handlers. Keep their QObject parent alive through delivery.
-        if running or self._tasks:
+        if running or self._tasks or self.reconstruction_yield.worker is not None:
             self._closing=True
             if not self._tasks:QtCore.QTimer.singleShot(10,self.close)
             self.preview_pending=None;self.preview_ticket+=1;self.motion_pending=None;self.motion_generation+=1;self.coverage_timer.stop();self._coverage_pending=False

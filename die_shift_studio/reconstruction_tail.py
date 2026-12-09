@@ -98,10 +98,9 @@ class GaussianStrata:
 def probability_text(probability, decimals, *, level_filter=False):
     """Format a single estimate, including positive probabilities below float range."""
     from .width_yield import percentage_text
-    if probability is None:return '未检出'
+    if probability is None:return '--%' if level_filter else '未检出'
     if level_filter and probability.get('threshold',0.)>0.:
-        if probability['upper']<probability['threshold']:return '低于良率门限'
-        if probability.get('precision_pending'):return '门限附近，精度待确认'
+        if probability['upper']<probability['threshold'] or probability.get('precision_pending'):return '--%'
     log_mass=probability.get('log_estimate')
     value=probability['estimate']
     if log_mass is not None and not value:
@@ -110,5 +109,5 @@ def probability_text(probability, decimals, *, level_filter=False):
         rounded=round(mantissa,decimals)
         if rounded>=10:rounded/=10;exponent+=1
         return f'{rounded:.{decimals}f}e{exponent:+d}%'
-    if value is None:return '未检出'
+    if value is None:return '--%' if level_filter else '未检出'
     return percentage_text(value,0.,decimals)
