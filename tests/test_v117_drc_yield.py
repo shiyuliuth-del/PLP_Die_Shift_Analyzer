@@ -74,7 +74,7 @@ class V117Tests(TestCase):
         failed.winerror=1450
         _memory_snapshot.cache_clear()
         self.addCleanup(_memory_snapshot.cache_clear)
-        with patch('psutil.virtual_memory',side_effect=failed) as probe, patch('os.sysconf',side_effect=OSError), \
+        with patch('psutil.virtual_memory',side_effect=failed) as probe, patch('os.sysconf',side_effect=OSError,create=True), \
                 patch('die_shift_studio.resources.monotonic',return_value=1.):
             self.assertEqual(resource_profile()['process_workers'],1)
             self.assertEqual(resource_profile()['process_workers'],1)

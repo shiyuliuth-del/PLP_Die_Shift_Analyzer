@@ -289,8 +289,8 @@ class Runner:
         if stage.exists():
             raise FileExistsError('批次暂存名已经存在，拒绝覆盖')
         ledger.set('stage', str(stage))
-        import psutil
-        budget_mb = max(1, int(psutil.virtual_memory().available / (1024**2) * .35))
+        from die_shift_studio.resources import resource_profile
+        budget_mb = resource_profile()['memory_budget_mb']
         if self.memory_mb:
             budget_mb = min(budget_mb, self.memory_mb)
         lanes_requested = self.workers
