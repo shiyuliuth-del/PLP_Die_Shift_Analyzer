@@ -106,7 +106,8 @@ def figure_refs(row):
 def event_id(row):
     """One rule on the same source objects, across different poses."""
     sources=refs(row)
-    return sha256(repr((row['kind'],sources,row.get('source_layer'),row.get('source_index'),
+    kind='重构连接失败' if row.get('connection_failure') else row['kind']
+    return sha256(repr((kind,sources,row.get('source_layer'),row.get('source_index'),
                         tuple(map(int,row.get('dependencies',()))) if not sources else ())).encode()).hexdigest()
 
 
@@ -154,20 +155,24 @@ def cleared_sources(frame,rows,ignored):
     return frozenset(ref for ref,requirements in needed.items() if waived.issuperset(requirements))
 
 
-def scene_events(solver,states,reconstruction):
+def scene_events(solver,states,reconstruction,*,include_waivers=True):
     """Collect compact source/rule events from the same copper as the table."""
     from .drc import GlobalDRC
+    from .drc_policy import category
     if not hasattr(solver,'_waiver_drc'):solver._waiver_drc=GlobalDRC(solver.model,solver.p)
+    reuse_cuts=reconstruction.get('constraints_complete') and not reconstruction.get('diagnostic_only')
     rows=solver._waiver_drc.frame(states,reconstruction['replacements'],solver.settings,
-                                  pieces=reconstruction.get('pieces',()))
+                                  pieces=() if reuse_cuts else reconstruction.get('pieces',()))
+    if reuse_cuts:rows.extend(row for row in reconstruction['violations'] if category(row['kind'])=='cut')
     keys=[event_id(row) for row in rows]
     hard=bool(reconstruction.get('hard_failures'))
     protected={key for row,key in zip(rows,keys) if not waivable(row)}
-    source=source_requirements(reconstruction,rows,keys)
+    source=source_requirements(reconstruction,rows,keys) if include_waivers else {}
     sources={}
-    for key,row in zip(keys,rows):
-        related=figure_refs(row)
-        if key not in sources or not related:sources[key]=related
+    if include_waivers:
+        for key,row in zip(keys,rows):
+            related=figure_refs(row)
+            if key not in sources or not related:sources[key]=related
     return tuple(sorted(set(keys))),tuple(sorted(protected)),source,hard,sources
 
 
@@ -176,6 +181,11 @@ def automatic_ignores(settings,bank):
         return frozenset()
     threshold=settings.reconstruction_waiver_mantissa*10.**settings.reconstruction_waiver_exponent
     return frozenset(key for key,upper in bank.get('drc_event_probability',{}).items() if upper<threshold)
+
+
+def below_yield_level(probability):
+    threshold=(probability or {}).get('threshold',0.)
+    return bool(threshold and probability['upper']<threshold)
 
 
 def summary(settings,bank,waivers,context,grid,states_at):

@@ -30,9 +30,10 @@ def analyse(engine,p,cfg,cache,level,progress,*,threshold=0.,publish=None):
     model=engine.model;data=model.data
     config=(data.geometry_id,data.top_name,model.roles,model.connections.order,asdict(p),
             cfg.reconstruction_key(),cfg.drc_key())
-    event_key=('reconstruction-extreme-events-v98',logical_fingerprint(
-        (*config,needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.drc_waived_refs,cfg.drc_retained_refs)))
-    physical_key=('reconstruction-physical-v95',logical_fingerprint(
+    classify_events=threshold>0.
+    event_key=('reconstruction-extreme-events-v117',logical_fingerprint(
+        (*config,classify_events,needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.drc_waived_refs,cfg.drc_retained_refs)))
+    physical_key=('reconstruction-physical-v117',logical_fingerprint(
         (*config,cfg.reconstruction_grid_nodes,cfg.random_seed,cfg.drc_waived_refs,cfg.drc_retained_refs,level)))
 
     preparation = stage_progress(progress,2)
@@ -45,12 +46,14 @@ def analyse(engine,p,cfg,cache,level,progress,*,threshold=0.,publish=None):
             def report(n,message):
                 if n<=40:preparation(n*2.5,message)
                 else:verification((n-40)/.6,message)
-            return scan(engine,ExtremeCatalog(model.case,p),report,source_cache=cache,pipeline=lanes)
+            return scan(engine,ExtremeCatalog(model.case,p),report,source_cache=cache,pipeline=lanes,
+                        classify_events=classify_events)
         grid,indices=focused_catalog(model,p,scope=cfg.evaluation_scope)
         bundles=prepare(engine,grid,preparation,indices=indices) if len(indices)>1 else None
         preparation(100,'组合几何已就绪')
         verification(0)
-        return joint_scan(engine,grid,bundles,indices=indices,progress=verification,pipeline=lanes)
+        return joint_scan(engine,grid,bundles,indices=indices,progress=verification,pipeline=lanes,
+                          classify_events=classify_events)
     def continuous():
         return measure(engine,p,cfg,yield_progress,evidence=evidence,target_level=level,pipeline=lanes)
 

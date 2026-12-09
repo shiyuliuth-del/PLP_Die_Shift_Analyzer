@@ -170,7 +170,7 @@ def compatible_candidates(a,b,space):
             yield ia[x],ib[y]
 
 
-def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
+def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None,classify_events=False):
     entries=r._plans_for_all_poses(lambda n,t:progress(round(n*.12),t))
     by_ref=defaultdict(list)
     for e in entries:by_ref[e['layer'],e['index']].append(e)
@@ -211,8 +211,9 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None):
     from . import reconstruction_joint
     r._joint_catalog=((tuple(v.tobytes() for v in grid.locals),None),bundles)
     from .drc_waivers import needs_events
-    if needs_events(r.settings) or reconstruction_joint.needed(r,bundles,grid):
-        return reconstruction_joint.scan(r,grid,bundles,lambda n,t:progress(40+round(n*.6),t),pipeline=pipeline)
+    if classify_events or needs_events(r.settings) or reconstruction_joint.needed(r,bundles,grid):
+        return reconstruction_joint.scan(r,grid,bundles,lambda n,t:progress(40+round(n*.6),t),
+                                         pipeline=pipeline,classify_events=classify_events)
     from .width_keepout import routing_violations
     from .width_witness import edge_witness
     from .width_analysis import BLOCKED

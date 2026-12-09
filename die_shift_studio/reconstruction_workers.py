@@ -11,6 +11,27 @@ _sample_seed = None
 spawn_enabled = False
 
 
+class _WorkerResourceError(OSError):
+    """A recoverable resource error transmitted across the worker boundary."""
+
+
+def _worker_resource_error(error):
+    return isinstance(error, _WorkerResourceError) or (
+        isinstance(error, OSError) and getattr(error, 'winerror', None) in (8, 14, 1450, 1455)
+    )
+
+
+def _compute_in_lane(compute, item, fresh):
+    try:
+        return compute(item, fresh)
+    except OSError as error:
+        # Windows does not always retain winerror when a worker exception is
+        # pickled. Classify it in the child while the original code is available.
+        if _worker_resource_error(error):
+            raise _WorkerResourceError(str(error)) from error
+        raise
+
+
 def pose_worker_memory(cache):
     """Budget an interpreter, a private native engine and decoded geometry."""
     layout_mb=getattr(cache,'bytes',0)/1024**2
@@ -23,7 +44,7 @@ def enable_spawn():
     spawn_enabled = True
 
 
-def _initialize(data, case, roles, order, cache, parameters, settings, plans, prepared, grid, bundles, stop):
+def _initialize(data, case, roles, order, cache, parameters, settings, plans, prepared, grid, bundles, classify_events, stop):
     global _worker
     from .contact import ContactModel
     from .reconstruction import Reconstructor
@@ -36,14 +57,14 @@ def _initialize(data, case, roles, order, cache, parameters, settings, plans, pr
         model = ContactModel(data, case, roles, connections, cache, parameters=parameters)
         solver = Reconstructor(model, parameters, settings, plan_pool=plans)
         apply_plan_snapshot(solver,prepared)
-    _worker = solver, grid, bundles, stop
+    _worker = solver, grid, bundles, classify_events, stop
 
 
 def _verify(digits, fresh=False):
     from .reconstruction_joint import failure_refs,scene
     from .width_keepout import routing_violations
 
-    solver, grid, bundles, stop = _worker
+    solver, grid, bundles, classify_events, stop = _worker
     with cancellation_scope(stop), serial_scope():
         cancel_check()
         if fresh:
@@ -67,6 +88,8 @@ def _verify(digits, fresh=False):
         from .drc_waivers import needs_events,scene_events
         if needs_events(solver.settings):
             summary['waiver_events']=scene_events(solver,states,frame)
+        elif classify_events:
+            summary['waiver_events']=scene_events(solver,states,frame,include_waivers=False)
         return digits, states, summary, edges
 
 
@@ -89,10 +112,10 @@ def worker_copy(solver):
 
 
 def _initialize_samples(data,case,roles,order,cache,parameters,settings,prepared,stop):
-    _initialize(data,case,roles,order,cache,parameters,settings,{},prepared,None,None,stop)
+    _initialize(data,case,roles,order,cache,parameters,settings,{},prepared,None,None,False,stop)
     from .reconstruction_sampling import PoseCheck
     global _worker
-    solver,_,_,_=_worker
+    solver,_,_,_,_=_worker
     # The spawned process has no GUI and evaluates one pose at a time.
     solver.private_geometry=True
     _worker=PoseCheck(solver),stop
@@ -105,9 +128,9 @@ def _sample(item,fresh=False):
         return checker.evaluate(*item)
 
 
-def _initialize_pipeline(data,case,roles,order,cache,p,settings,prepared,grid,bundles,stop):
+def _initialize_pipeline(data,case,roles,order,cache,p,settings,prepared,grid,bundles,classify_events,stop):
     global _sample_seed
-    _initialize(data,case,roles,order,cache,p,settings,{},prepared,grid,bundles,stop)
+    _initialize(data,case,roles,order,cache,p,settings,{},prepared,grid,bundles,classify_events,stop)
     # Start the continuous stage with independent evidence and mutable rule
     # caches. Keep only the original nominal plan and shared input geometry.
     _sample_seed=(data,case,roles,order,cache,p,settings,plan_snapshot(_worker[0]),stop)
@@ -118,7 +141,7 @@ def _pipeline_task(job,fresh=False):
     stage,item=job
     if stage=='joint':return _verify(item,fresh)
     if _sample_seed is not None:
-        solver,_,_,stop=_worker
+        solver,_,_,_,stop=_worker
         prepared=_sample_seed[7]
         apply_plan_snapshot(solver,prepared)
         solver.private_geometry=True
@@ -132,11 +155,11 @@ class PipelineLanes:
     """Use the same native child processes for successive verification phases."""
     def __init__(self,solver):
         self.solver=solver;self.pool=None
-    def joint(self,grid,bundles,visits,workers,idle):
+    def joint(self,grid,bundles,visits,workers,idle,*,classify_events=False):
         model=self.solver.model
         self.inputs=(model.data,model.case,model.roles,model.connections.order,model.cache,
                      self.solver.p,self.solver.settings,plan_snapshot(self.solver))
-        self.pool=_ProcessLanes(_initialize_pipeline,_pipeline_task,(*self.inputs,grid,bundles),workers)
+        self.pool=_ProcessLanes(_initialize_pipeline,_pipeline_task,(*self.inputs,grid,bundles,classify_events),workers)
         return self.pool.run((('joint',item) for item in visits),idle)
     def samples(self,visits,idle):
         # On a crash, the replacement pool only needs the continuous data.
@@ -154,10 +177,10 @@ def pose_lanes(solver,workers):
     return _ProcessLanes(_initialize_samples,_sample,inputs,workers)
 
 
-def isolated_scenes(r, grid, bundles, visits, workers, idle):
+def isolated_scenes(r, grid, bundles, visits, workers, idle, *, classify_events=False):
     model=r.model
     inputs=(model.data,model.case,model.roles,model.connections.order,model.cache,
-            r.p,r.settings,r.plan_pool,plan_snapshot(r),grid,bundles)
+            r.p,r.settings,r.plan_pool,plan_snapshot(r),grid,bundles,classify_events)
     return _parallel_processes(_initialize,_verify,inputs,visits,workers,idle)
 
 
@@ -206,18 +229,18 @@ class _ProcessLanes:
     def run(self,visits,idle=lambda:None):
         queue,retries=iter(visits),deque()
         for restart in range(3):
-            if self.executor is None:self._start()
             pending=self.pending
 
             def submit():
                 try:item,fresh=(retries.popleft(),True) if retries else (next(queue),False)
                 except StopIteration:return
-                try:pending[self.executor.submit(self.compute,item,fresh)]=item
-                except BrokenProcessPool:
+                try:pending[self.executor.submit(_compute_in_lane,self.compute,item,fresh)]=item
+                except (BrokenProcessPool,OSError):
                     retries.appendleft(item)
                     raise
 
             try:
+                if self.executor is None:self._start()
                 for _ in range(self.workers*2):submit()
                 while pending:
                     cancel_check()
@@ -229,11 +252,13 @@ class _ProcessLanes:
                         yield value
                         submit()
                 return
-            except BrokenProcessPool as exc:
+            except (BrokenProcessPool,OSError) as exc:
+                if not isinstance(exc,BrokenProcessPool) and not _worker_resource_error(exc):raise
                 if restart==2:
                     raise RuntimeError(f'联合核验进程反复退出，仍有 {len(pending)+len(retries)} 个待核验姿态') from exc
                 retries.extend(pending.values())
                 self.close()
+                self.workers=max(1,self.workers//2)
 
 
 def _background_analysis(output, stop, inputs):

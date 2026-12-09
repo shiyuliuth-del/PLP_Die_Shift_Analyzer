@@ -308,7 +308,7 @@ class PlanRunner:
             nonlocal live_failures
             if isinstance(value, dict):
                 text = value.get('text','')
-                fraction = value.get('current',0)/max(1,value.get('total',1))
+                fraction = None if value.get('phase') else value.get('current',0)/max(1,value.get('total',1))
                 if self.queue_progress and value.get('package_count') and value['failed_packages'] != live_failures:
                     live_failures = value['failed_packages']
                     self.queue_progress(live_failures=live_failures)

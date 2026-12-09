@@ -446,6 +446,9 @@ jobs:
         run: >-
           python -m unittest -v test_v93 test_v92 test_v87 test_v45 test_v13.V13Tests.test_missing_klayout_does_not_prevent_startup
           test_v67.V67Tests.test_snap_has_exact_capture_and_release_distance test_v86_startup
+      - name: Verify probability colors and bounded measured compression
+        if: inputs.quadrant_measured
+        run: python -m unittest -q test_v117_drc_yield test_v113_compression test_v100
       - name: Build the two user programs from the candidate source archive
         shell: pwsh
         run: |
@@ -485,6 +488,10 @@ jobs:
             $env:SH22_QUADRANTS_NO_PAUSE = '1'
             $env:SH22_QUADRANTS_BULK = '1'
             python tests/gui_sh22_quadrants.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:SH22_BATCH_PACKAGES = '400'
+            $env:SH22_BATCH_BYPASS = '1000,1000,10'
+            python tests/gui_sh22_measurements.py
             exit $LASTEXITCODE
           }
           if ('${{ inputs.measured_compression }}' -eq 'true') {

@@ -575,7 +575,16 @@ class MeasuredOutput(QtCore.QObject):
             def finish():
                 while batch['inflight']:cancel_check();time.sleep(.05)
                 if batch['failed']:raise ValueError(f"批次有{batch['failed']}项失败/取消任务，保留旧输出文件。前100任务："+','.join(batch['failures']))
-                with batch['lock']:return dict(batch['store'].write(batch['path']),template_sha256=batch['template_sha256'])
+                with batch['lock']:
+                    receipt = batch['store'].write(batch['path'])
+                # Complete worker shutdown before reporting the stage sealed.
+                # Joining spawned workers on the Qt thread stalls subsequent
+                # IPC requests and makes the boundary appear frozen.
+                processes = batch['processes']
+                if processes:
+                    processes.close()
+                    batch['processes'] = None
+                return dict(receipt, template_sha256=batch['template_sha256'])
             return self.submit(command,finish,'batch.end')
         raise ValueError('未知命令：'+command)
     def destination(self,name,extension):

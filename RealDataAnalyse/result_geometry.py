@@ -86,12 +86,12 @@ def ring(points, grid, options):
     return xy * grid
 
 
-def simplify(cell, grid, options, protected, stop, touches=None):
+def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None):
     shapes = cell.polygons
     # Protect every contour where the changed sliver could affect a neighbor.
     # Index local and referenced geometry; keep diagnostics and templates exact.
     if not shapes:
-        return
+        return ()
     neighbors = [shapely.Polygon(p.points) for p in shapes]
     for ref in cell.references:
         neighbors.extend(shapely.Polygon(p.points) for p in ref.get_polygons())
@@ -102,7 +102,7 @@ def simplify(cell, grid, options, protected, stop, touches=None):
             raise InterruptedError('已停止图纸精简')
         if (p.layer,p.datatype) in protected or len(p.points) <= 3:
             continue
-        points = ring(p.points, grid, options)
+        points = ring(p.points, grid, options) if ring_cache is None else ring_cache(p.points.tobytes())
         if points.shape == p.points.shape and np.allclose(points,p.points,rtol=0,atol=grid*1e-5):
             continue
         geom = neighbors[i]
@@ -120,148 +120,185 @@ def simplify(cell, grid, options, protected, stop, touches=None):
         new = gdstk.Polygon(points,layer=p.layer,datatype=p.datatype)
         new.properties, new.repetition = p.properties, p.repetition
         updated[i] = new
-    if any(a is not b for a,b in zip(updated,shapes)):
+    changes = tuple((i, polygon.points) for i, polygon in enumerate(updated) if polygon is not shapes[i])
+    if changes:
         cell.remove(*shapes)
         cell.add(*updated)
+    return changes
+
+
+def shared_boundary_chains(identities, stop):
+    """Close the largest continuous runs of edges present in every pose."""
+    def edge(a, b):
+        return tuple(a+b) if a < b else tuple(b+a)
+
+    common = None
+    for key in identities:
+        if stop.is_set():
+            raise InterruptedError('已停止提取公共图形')
+        points = np.frombuffer(key).reshape(-1, 2).tolist()
+        edges = {edge(a,b) for a,b in zip(points, points[1:] + points[:1]) if a != b}
+        common = edges if common is None else common & edges
+        if not common:
+            return []
+    points = np.frombuffer(next(iter(identities))).reshape(-1, 2).tolist()
+    flags = [edge(a,b) in common for a,b in zip(points,points[1:] + points[:1])]
+    if all(flags):
+        return [shapely.Polygon(points)]
+    # Start after a break so a run spanning the closing edge is kept intact.
+    start = flags.index(False) + 1
+    points = points[start:] + points[:start]
+    flags = flags[start:] + flags[:start]
+    chains = []
+    begin = 0
+    for end, shared in enumerate(flags):
+        if shared:
+            continue
+        if end - begin >= 2:
+            polygon = shapely.Polygon(points[begin:end+1])
+            if polygon.is_valid and not polygon.is_empty:
+                chains.append(polygon)
+        begin = end + 1
+    return sorted(chains, key=lambda polygon: polygon.area, reverse=True)[:2]
 
 
 def factor_fixed(layout, cells, layers, center, grid, stop):
-    """Move verified common material from corresponding final copper islands into G_COMMON."""
+    """Extract whole polygons and large outer-boundary cuts from final copper."""
+    from collections import Counter
+    import zlib
+    from die_shift_studio.gds_merge import filled_polygon
+    from die_shift_studio.oas_fixed_copper import boundary_remainder, grid_bytes, lattice_outline
+
+    if len(cells) < 2:
+        return False
     common = next((cell for cell in layout.cells if cell.name == 'G_COMMON'), None)
-    if common is None:
-        common = layout.new_cell('G_COMMON')
-    # WarpStudio 17 writes the common body's coordinates relative to project zero.
-    refs = []
-    for cell in cells:
-        match = [ref for ref in cell.references if ref.cell_name == common.name]
-        if len(match) > 1 or any(ref.rotation or ref.x_reflection or ref.magnification != 1 for ref in match):
-            return
-        refs.extend(match)
-    if ((common.polygons or common.labels or refs) and len(refs) != len(cells)) or any(
-            ref.cell_name == common.name for cell in layout.cells if cell not in cells for ref in cell.references):
-        return
-    origin = refs[0].origin if refs else (0.,0.)
-    if any(ref.origin != origin for ref in refs):
-        return
+    refs = [ref for cell in cells for ref in cell.references if ref.cell is common]
+    if common and (
+            len(refs) != len(cells)
+            or any(sum(ref.cell is common for ref in cell.references) != 1 for cell in cells)
+            or any(ref.cell is common for cell in layout.cells if cell not in cells for ref in cell.references)
+            or any(ref.rotation or ref.x_reflection or ref.magnification != 1
+                   or ref.origin != refs[0].origin or ref.repetition.size for ref in refs)):
+        return False
+    origin = refs[0].origin if refs else center
+    additions = []
+
     for layer, datatype in layers:
-        groups = [[p for p in cell.polygons if (p.layer,p.datatype)==(layer,datatype)]
+        groups = [[p for p in cell.polygons if (p.layer, p.datatype) == (layer, datatype)]
                   for cell in cells]
-        if not groups or not all(groups):
+        if not groups[0] or any(len(group) != len(groups[0]) for group in groups):
             continue
-        # The backend emits in source order. Changed counts or unrelated
-        # islands can only reduce sharing; containment is checked per pose.
+        layer_key = f'{layer}/{datatype}'
         for items in zip(*groups):
             if stop.is_set():
-                raise InterruptedError('已停止提取固定 RDL')
-            base = np.rint(items[0].points/grid)
-            if all(np.array_equal(base,np.rint(item.points/grid)) for item in items[1:]):
-                common.add(items[0].copy().translate(-origin[0],-origin[1]))
-                for cell, item in zip(cells,items):
+                raise InterruptedError('已停止提取公共图形')
+            if any(item.properties or item.repetition.size for item in items):
+                continue
+            points = [np.rint(item.points / grid) for item in items]
+            if all(np.array_equal(points[0], other) for other in points[1:]):
+                additions.append(items[0].copy().translate(-origin[0], -origin[1]))
+                for cell, item in zip(cells, items):
                     cell.remove(item)
                 continue
-            def clip(a, b, operation):
-                return gdstk.boolean(a,b,operation,precision=grid,layer=layer,datatype=datatype)
-            overlap = [items[0]]
-            for shape in items[1:]:
-                overlap = clip(overlap, shape, 'and')
-                if not overlap:
-                    break
-            if not overlap:
+            if any(len(p) < 8 for p in points):
                 continue
-            def residuals(candidate):
-                result = []
-                for shape in items:
-                    if stop.is_set():
-                        raise InterruptedError('已停止提取固定 RDL')
-                    rest = clip(shape,candidate,'not')
-                    if clip([*candidate,*rest],shape,'xor'):
-                        return None
-                    result.append(rest)
-                return result
-            # GEOS on integer coordinates retains exact witnesses when a
-            # clipper boolean introduces a one-grid sliver around an input edge.
-            from die_shift_studio.gds_merge import filled_polygon
-            rest = residuals(overlap)
-            if rest is None or sum(len(p.points) for row in rest for p in row) > sum(len(p.points) for p in items):
-                # Boundary intersections may lie between DBU grid points. Use
-                # a simple interior island, verified against every output. A
-                # rectangle adds only four vertices to a private cutout.
-                face = max(overlap,key=lambda p:p.area())
-                surface = shapely.Polygon(face.points)
-                if not surface.is_valid:
-                    surface = shapely.make_valid(surface)
-                if surface.geom_type != 'Polygon':
-                    faces = [g for g in shapely.get_parts(surface) if g.geom_type=='Polygon']
-                    if not faces:
+            try:
+                # Nominal packages can outnumber actual poses by hundreds.
+                # Check their shared and residual material once per distinct ring.
+                identities = [points_bytes.tobytes() for points_bytes in points]
+                counts = Counter(identities)
+                candidates = shared_boundary_chains(counts, stop)
+                if not candidates:
+                    continue
+                actual = {key: filled_polygon(np.frombuffer(key).reshape(-1, 2), allow_winding=True) for key in counts}
+                required_area = max(geom.area for geom in actual.values()) / 4
+                if candidates[0].area < required_area:
+                    continue
+                original_bytes = {key: len(zlib.compress(grid_bytes(layer_key, geom), 3))
+                                  for key, geom in actual.items()}
+                for candidate in candidates:
+                    if candidate.area < required_area:
                         continue
-                    surface = max(faces,key=lambda g:g.area)
-                point = surface.representative_point()
-                radius = math.floor(point.distance(surface.boundary)/(grid*math.sqrt(2)))-2
-                if radius < 2:
-                    continue
-                x,y = np.rint(np.asarray(point.coords[0])/grid)
-                overlap = [gdstk.rectangle(((x-radius)*grid,(y-radius)*grid),
-                                           ((x+radius)*grid,(y+radius)*grid),layer=layer,datatype=datatype)]
-                core = shapely.Polygon(np.rint(overlap[0].points/grid))
-                # A low-vertex inset follows the stationary material along the
-                # route. Only accept it if it lies strictly inside every pose.
-                inner = surface.buffer(-.5,join_style='mitre').simplify(.25)
-                faces = [g for g in shapely.get_parts(inner) if g.geom_type=='Polygon' and not g.interiors]
-                if faces:
-                    face = max(faces,key=lambda g:g.area)
-                    proposal = shapely.Polygon(np.rint(np.asarray(face.exterior.coords)/grid))
-                    if (proposal.is_valid and 3 <= len(proposal.exterior.coords)-1 <= 16
-                            and surface.contains_properly(shapely.Polygon(np.asarray(proposal.exterior.coords)*grid))):
-                        core = proposal
-                rest = []
-                hole = np.asarray(core.exterior.coords)[:-1]
-                overlap = [gdstk.Polygon(hole*grid,layer=layer,datatype=datatype)]
-                for item in items:
-                    raw = np.rint(item.points/grid)
                     try:
-                        shape = filled_polygon(raw,allow_winding=True)
-                        if not shape.contains_properly(core):
-                            break
-                        rem = shape.difference(core)
-                        # A doubled visible edge encodes a hole without
-                        # interpolating or rounding any original edge.
-                        ordered = hole if shapely.LinearRing(raw).is_ccw != core.exterior.is_ccw else hole[::-1]
-                        p0,p1 = np.asarray(shapely.shortest_line(core,shape.exterior).coords)
-                        hidx = np.argsort(np.linalg.norm(ordered-p0,axis=1))[:4]
-                        ridx = np.argsort(np.linalg.norm(raw-p1,axis=1))[:8]
-                        bridge = next(((i,j) for i in ridx for j in hidx
-                                       if rem.covers(shapely.LineString([raw[i],ordered[j]]))),None)
-                        if bridge is None:
-                            break
-                        i,j = bridge
-                        ring_points = np.vstack((raw[:i+1],np.roll(ordered,-j,axis=0),ordered[j],raw[i:]))
-                        rest.append([gdstk.Polygon(ring_points*grid,layer=layer,datatype=datatype)])
-                    except (shapely.GEOSException,ValueError):
+                        residuals = {}
+                        gain = -len(zlib.compress(grid_bytes(layer_key, candidate), 3))
+                        for key, geom in actual.items():
+                            if stop.is_set():
+                                raise InterruptedError('已停止提取公共图形')
+                            rest = boundary_remainder(geom, candidate)
+                            saving = original_bytes[key] - (0 if rest.is_empty else
+                                                             len(zlib.compress(grid_bytes(layer_key, rest), 3)))
+                            if saving <= 0:
+                                break
+                            gain += saving * counts[key]
+                            residuals[key] = rest
+                        if len(residuals) != len(actual) or gain <= 0:
+                            continue
+                        # The grid encoder has already validated the faces and hole bridges.
+                        def polygons(shape):
+                            return [gdstk.Polygon(lattice_outline(part) * grid, layer=layer, datatype=datatype)
+                                    for part in shapely.get_parts(shape) if not part.is_empty]
+                        additions.extend(poly.translate(-origin[0], -origin[1]) for poly in polygons(candidate))
+                        encoded_residuals = {key: polygons(rest) for key, rest in residuals.items()}
+                        for cell, item, key in zip(cells, items, identities):
+                            cell.remove(item)
+                            cell.add(*(poly.copy() for poly in encoded_residuals[key]))
                         break
-                if len(rest) != len(items):
-                    continue
-            if rest is None:
+                    except (ValueError, shapely.GEOSException):
+                        continue
+            except (ValueError, shapely.GEOSException):
                 continue
-            for poly in overlap:
-                common.add(poly.translate(-origin[0],-origin[1]))
-            for cell,shape,remaining in zip(cells,items,rest):
-                cell.remove(shape)
-                cell.add(*remaining)
-    if common.polygons:
-        shift = np.rint(np.asarray(center)/grid)*grid - origin
-        for item in (*common.polygons,*common.labels):
-            if hasattr(item,'translate'):
-                item.translate(*(-shift))
-            else:
-                item.origin = np.asarray(item.origin)-shift
+    if not additions:
+        return False
+    if common is None:
+        common = layout.new_cell('G_COMMON')
         for cell in cells:
-            ref = next((r for r in cell.references if r.cell_name==common.name),None)
-            if ref is None:
-                cell.add(gdstk.Reference(common, origin=center))
+            cell.add(gdstk.Reference(common, origin=center))
+    common.add(*additions)
+    return True
+
+def restore_warp_copper(layout, packages, layers, grid, stop):
+    """Restore WarpStudio's inserted RDL cuts before trying local sharing."""
+    from die_shift_studio.gds_merge import filled_polygon
+    from die_shift_studio.oas_fixed_copper import grid_bytes, lattice_outline
+
+    common = next((cell for cell in layout.cells if cell.name == 'G_COMMON'), None)
+    if common is None:
+        return layers
+    if any(ref.cell is common for cell in layout.cells if cell not in packages for ref in cell.references):
+        return ()
+    links = [(cell, ref) for cell in packages for ref in cell.references if ref.cell is common]
+    if any(ref.rotation or ref.x_reflection or ref.magnification != 1 or ref.repetition.size for _, ref in links):
+        return ()
+    eligible = []
+    for layer, datatype in layers:
+        key = f'{layer}/{datatype}'
+        fixed = [p for p in common.polygons if (p.layer, p.datatype) == (layer,datatype)]
+        if not fixed:
+            eligible.append((layer,datatype))
+            continue
+        restored = True
+        for cell, ref in links:
+            if stop.is_set():
+                raise InterruptedError('已停止恢复固定 RDL')
+            private = [p for p in cell.polygons if (p.layer, p.datatype) == (layer,datatype)]
+            copied = [p.copy().translate(*ref.origin) for p in fixed]
+            try:
+                shape = shapely.union_all([filled_polygon(np.rint(p.points/grid), allow_winding=True)
+                                           for p in (*private, *copied)])
+                grid_bytes(key, shape)
+                merged = [gdstk.Polygon(lattice_outline(p)*grid,layer=layer,datatype=datatype)
+                          for p in shapely.get_parts(shape)]
+            except (ValueError, shapely.GEOSException):
+                cell.add(*copied)
+                restored = False
             else:
-                ref.origin = np.asarray(ref.origin)+shift
-    elif not refs:
-        layout.remove(common)
+                cell.remove(*private)
+                cell.add(*merged)
+        common.remove(*fixed)
+        if restored:
+            eligible.append((layer,datatype))
+    return eligible
 
 
 def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop):
@@ -269,12 +306,50 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     from pathlib import Path
     layout = gdstk.read_oas(source)
     grid = layout.precision/layout.unit
-    top, = layout.top_level()
     packages = [c for c in layout.cells if c.name.startswith('Package_')]
     protected = {(item['layer'],item['datatype']) for key in ('error_layer','error2_layer','failure_layer')
                  if (item := receipt.get(key))}
+    from functools import lru_cache
+
+    @lru_cache(maxsize=256)
+    def simplify_ring(points):
+        return ring(np.frombuffer(points).reshape(-1, 2), grid, options)
+
+    from collections import OrderedDict
+    from hashlib import sha256
+
+    package_cache = OrderedDict()
     for cell in packages:
-        simplify(cell,grid,options,protected,stop)
+        if stop.is_set():
+            raise InterruptedError('已停止图纸精简')
+        shapes = cell.polygons
+        refs = cell.references
+        if any(item.repetition.size for item in (*shapes, *refs)):
+            simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+            continue
+        signature = sha256()
+        for polygon in shapes:
+            points = polygon.points
+            signature.update(f'{polygon.layer}/{polygon.datatype}/{len(points)}:'.encode())
+            signature.update(points.tobytes())
+        signature.update(repr([(r.cell_name,r.origin,r.rotation,r.magnification,r.x_reflection)
+                               for r in refs]).encode())
+        key = signature.digest()
+        if key not in package_cache:
+            package_cache[key] = simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+            if len(package_cache) > 8:
+                package_cache.popitem(last=False)
+            continue
+        package_cache.move_to_end(key)
+        changes = package_cache[key]
+        if changes:
+            for index, points in changes:
+                old = shapes[index]
+                new = gdstk.Polygon(points, layer=old.layer, datatype=old.datatype)
+                new.properties = old.properties
+                shapes[index] = new
+            cell.remove(*cell.polygons)
+            cell.add(*shapes)
     # A shared edge must be safe in every placement. Transform each
     # changed area into package coordinates and protect adjoining geometry.
     from shapely import affinity
@@ -299,10 +374,9 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                     return True
             return False
         simplify(cell,grid,options if contexts else settings(0,False,0),protected,stop,touches)
-    if warp and packages and layers and bounds:
-        center = np.rint((np.asarray(bounds[:2])+bounds[2:])/(2*grid))*grid
-        factor_fixed(layout, packages, layers, center, grid, stop)
-    if not keep_cells:
+    def flatten(trial):
+        top = trial['TopCell']
+        packages = [c for c in trial.cells if c.name.startswith('Package_')]
         targets = set(packages)
         for ref in list(top.references):
             if ref.cell not in targets:
@@ -320,14 +394,53 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                 top.add(clone)
             top.remove(ref)
         if packages:
-            layout.remove(*packages)
-    layout.write_oas(target, compression_level=options['level'] if options['compact'] else 3,
-                     detect_rectangles=True, detect_trapezoids=options['compact'], validation='crc32')
+            trial.remove(*packages)
+
+    def write(trial, path):
+        trial.write_oas(path, compression_level=options['level'] if options['compact'] else 3,
+                        detect_rectangles=True, detect_trapezoids=options['compact'], validation='crc32')
+
+    if warp and packages and layers and bounds:
+        center = np.rint((np.asarray(bounds[:2])+bounds[2:])/(2*grid))*grid
+        layers = restore_warp_copper(layout, packages, layers, grid, stop)
+        # Compare both exports with the user's encoding and hierarchy. Keep
+        # the trial only when moving copper actually reduces the file.
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory(prefix='.fixed-rdl-',dir=Path(target).parent) as folder:
+            baseline = Path(folder)/'baseline.oas'
+            trial = Path(folder)/'common.oas'
+            write(layout, baseline)
+            changed = factor_fixed(layout, packages, layers, center, grid, stop)
+            if changed:
+                if not keep_cells:
+                    flatten(layout)
+                write(layout, trial)
+            if changed and keep_cells and trial.stat().st_size < baseline.stat().st_size:
+                os.replace(trial,target)
+            elif changed and not keep_cells:
+                original = gdstk.read_oas(baseline)
+                flatten(original)
+                write(original,baseline)
+                os.replace(trial if trial.stat().st_size < baseline.stat().st_size else baseline,target)
+            elif keep_cells:
+                os.replace(baseline,target)
+            else:
+                flatten(layout)
+                write(layout,target)
+    else:
+        if not keep_cells:
+            flatten(layout)
+        write(layout,target)
+    if stop.is_set():
+        raise InterruptedError('已停止图纸整理')
     with Path(target).open('rb+') as stream:
         os.fsync(stream.fileno())
 
 
-def rewrite_shard(source,target,options,warp,layers,bounds,keep_cells,receipt):
-    # This is a spawn entry point, including for the frozen Windows client.
-    from threading import Event
-    rewrite(source,target,options,warp,layers,bounds,keep_cells,receipt,Event())
+def initialize_rewrite(stop):
+    global _rewrite_stop
+    _rewrite_stop = stop
+
+
+def rewrite_shard(source, target, options, warp, layers, bounds, keep_cells, receipt):
+    rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, _rewrite_stop)

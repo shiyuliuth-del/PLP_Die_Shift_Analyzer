@@ -68,6 +68,8 @@ def run_case(root):
             options = dict(database=str(database), project=config['project'], endpoint=str(endpoint),
                            output=str(output), workers=3, retries=0, create_cells=True,
                            compress_output=True, backend=backend, app_dir=backend_dir)
+            if os.environ.get('SH22_BATCH_BYPASS'):
+                options['bypass_limits'] = list(map(float, os.environ['SH22_BATCH_BYPASS'].split(',')))
             if stopping:
                 options['app_dir'] = backend_dir or (str(Path(os.environ['DIE_SHIFT_TEST_EXE']).parent)
                                                    if os.environ.get('DIE_SHIFT_TEST_EXE') else None)
@@ -87,6 +89,13 @@ def run_case(root):
                 assert db.execute("select count(*) from packages where state in ('committed','committed_with_issues')").fetchone() == (batch_size,)
                 end = json.loads(db.execute("select value from meta where key='publish'").fetchone()[0])
                 assert end['sha256'] == sha256(output)
+                if batch_size > 256:
+                    segments = json.loads(db.execute("select value from meta where key='sealed_segments'").fetchone()[0])
+                    assert len(segments) > 1 and all(seg.get('optimized_sha256') for seg in segments)
+                    events = [message for message, in db.execute("select message from events order by seq")]
+                    first_polish = next(i for i, message in enumerate(events) if '边界与公共图形整理' in message)
+                    assert sum(message.startswith('OAS 封存第') for message in events[:first_polish]) == len(segments)
+
                 if stopping:
                     assert all(db.execute('select task from packages where seq=?', (seq,)).fetchone()[0] == task
                                for seq, task in saved.items())

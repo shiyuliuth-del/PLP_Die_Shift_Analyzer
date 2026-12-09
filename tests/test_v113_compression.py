@@ -30,9 +30,12 @@ class CompressionTests(unittest.TestCase):
             source=root/'source.oas'
             lib=gdstk.Library()
             top=lib.new_cell('TopCell')
-            for i in range(2):
+            x = np.arange(200, dtype=float) / 10
+            y = np.random.default_rng(27).uniform(20, 29, len(x))
+            contour = np.vstack((np.column_stack((10 + x, y)), [[29.9,10],[10,10]]))
+            for i in range(12):
                 p=lib.new_cell(f'Package_{i}')
-                p.add(gdstk.rectangle((10,20),(20,30),layer=2))
+                p.add(gdstk.Polygon(contour,layer=2))
                 p.add(gdstk.rectangle((50+i,60),(70,80+i),layer=2))
                 top.add(gdstk.Reference(p,(i*100,0)))
             lib.write_oas(source)
@@ -42,8 +45,41 @@ class CompressionTests(unittest.TestCase):
                 result=gdstk.read_oas(out)
                 common=next(c for c in result.cells if c.name=='G_COMMON')
                 self.assertTrue(common.polygons)
-                self.assertEqual(sum(c.name.startswith('Package_') for c in result.cells),2 if keep else 0)
+                self.assertEqual(sum(c.name.startswith('Package_') for c in result.cells),12 if keep else 0)
                 self.assertFalse(gdstk.boolean(top.get_polygons(),result.top_level()[0].get_polygons(),'xor',precision=.001))
+
+    def test_partial_reuse_requires_large_boundary_contact(self):
+        from shapely.geometry import box
+        from die_shift_studio.oas_fixed_copper import boundary_remainder
+
+        original = box(0,0,100,100)
+        with self.assertRaises(ValueError):
+            boundary_remainder(original, box(20,20,80,80))
+        with self.assertRaises(ValueError):
+            boundary_remainder(original, box(0,0,5,100))
+        block = box(0,0,60,100)
+        self.assertTrue(boundary_remainder(original,block).union(block).equals(original))
+
+    def test_large_boundary_split_reduces_serialized_size(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            baseline, compressed = root/'baseline.oas', root/'compressed.oas'
+            library = gdstk.Library()
+            top = library.new_cell('TopCell')
+            heights = np.random.default_rng(1).integers(42, 48, 150)
+            common_edge = list(zip(np.linspace(99, 1, len(heights)), heights))
+            for index in range(16):
+                tail = [(100+index,0),(100+index,20),(100,20),(100,40)] if index % 2 else [
+                    (100,20),(105+index,20),(105+index,40),(100,40)]
+                cell = library.new_cell(f'Package_{index}')
+                cell.add(gdstk.Polygon([*common_edge,(0,40),(0,0),(100,0),*tail],layer=2))
+                top.add(gdstk.Reference(cell,(index*150,0)))
+            library.write_oas(baseline,compression_level=9,detect_trapezoids=True)
+            rewrite(baseline,compressed,settings(0,False,1,True,9),True,[(2,0)],[0,0,100,50],True,{},Event())
+            result = gdstk.read_oas(compressed)
+            self.assertEqual(len(result['G_COMMON'].polygons),1)
+            self.assertLess(compressed.stat().st_size,baseline.stat().st_size)
+            self.assertFalse(gdstk.boolean(top.get_polygons(),result['TopCell'].get_polygons(),'xor',precision=.001))
 
     def test_standard_quadrant_folder(self):
         project=Path(__file__).resolve().parents[1]/'Jobs/SH22_四象限验证'

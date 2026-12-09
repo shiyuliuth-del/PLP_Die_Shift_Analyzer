@@ -10,27 +10,54 @@ from .session_cache import EphemeralCache
 
 _log=logging.getLogger(__name__)
 _packed_cache=EphemeralCache(budget=24*1024**2,max_entries=2048)
+_EXECUTABLES=('klayout_app.exe','klayout.exe','klayout')
+_INSTALL_VARIABLES=('DIE_SHIFT_KLAYOUT','KLAYOUT_EXE','KLAYOUT_BIN','KLAYOUT_INSTALL_DIR',
+                    'KLAYOUT_ROOT','KLAYOUT_PATH','KLAYOUT_HOME')
+
+
+def _windows_install_environment(registry):
+    # Explorer and a previously running GUI can retain an older PATH than
+    # the one just saved through Windows' Environment Variables dialog.
+    for hive,location in (
+        (registry.HKEY_CURRENT_USER,r'Environment'),
+        (registry.HKEY_LOCAL_MACHINE,r'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'),
+    ):
+        try:
+            with registry.OpenKey(hive,location) as key:
+                for name in (*_INSTALL_VARIABLES,'Path'):
+                    try:value,kind=registry.QueryValueEx(key,name)
+                    except OSError:continue
+                    if kind in (registry.REG_SZ,registry.REG_EXPAND_SZ):yield value
+        except OSError:continue
 
 def executable_candidates(manual=None):
     """PATH, explicit installation variables, App Paths and usual install roots."""
-    out=[]
+    out=[];seen=set()
     def add(value):
         if not value:return
         p=Path(os.path.expandvars(str(value).strip().strip('"'))).expanduser()
-        if p.is_dir():
-            for name in ('klayout_app.exe','klayout.exe','klayout'):add(p/name)
-        elif p.is_file() and str(p) not in out:out.append(str(p))
+        try:paths=[p/name for name in _EXECUTABLES] if p.is_dir() else [p]
+        except OSError:return
+        for candidate in paths:
+            try:
+                if not candidate.is_file():continue
+                resolved=str(candidate.resolve())
+            except OSError:continue
+            key=os.path.normcase(resolved)
+            if key not in seen:seen.add(key);out.append(resolved)
+    def add_paths(value):
+        if not value:return
+        for part in os.path.expandvars(value).split(os.pathsep):
+            if part.strip().strip('"'):add(part)
     if manual is not None:
         add(manual)
         return out
-    for key in ('DIE_SHIFT_KLAYOUT','KLAYOUT_EXE','KLAYOUT_BIN','KLAYOUT_INSTALL_DIR'):add(os.environ.get(key))
-    for name in ('klayout_app.exe','klayout.exe','klayout'):add(shutil.which(name))
-    # Some configurations put the install directory in KLAYOUT_PATH/HOME.
-    for key in ('KLAYOUT_PATH','KLAYOUT_HOME'):
-        for value in os.environ.get(key,'').split(os.pathsep):add(value)
+    for key in _INSTALL_VARIABLES:add_paths(os.environ.get(key))
+    for name in _EXECUTABLES:add(shutil.which(name))
     if sys.platform=='win32':
         try:
             import winreg
+            for value in _windows_install_environment(winreg):add_paths(value)
             for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
                 for name in ('klayout_app.exe','klayout.exe'):
                     for flags in (winreg.KEY_READ,winreg.KEY_READ|winreg.KEY_WOW64_32KEY):
@@ -42,12 +69,22 @@ def executable_candidates(manual=None):
             base=os.environ.get(key)
             if base:
                 for folder in ('KLayout','Programs/KLayout'):add(Path(base)/folder)
-        add(Path.home()/'KLayout')
+        try:
+            home = Path.home()
+        except RuntimeError:
+            home = None
+        if home:
+            add(home/'KLayout')
     return out
 
 class DesktopBackend:
     def __init__(self,executable):
         self.lock=threading.RLock();self.sock=None;self.process=None;self.log_file=None
+        self.executable=executable
+        self._start()
+
+    def _start(self):
+        executable=self.executable
         # This process owns the directory. A TemporaryDirectory finalizer can
         # run before our atexit handler while Windows still has the log open.
         self.directory=Path(tempfile.mkdtemp(prefix='die-shift-klayout-'))
@@ -94,7 +131,7 @@ class DesktopBackend:
         data=[]
         while n:
             value=self.sock.recv(n)
-            if not value:raise RuntimeError('KLayout 批处理连接已断开')
+            if not value:raise EOFError('KLayout 批处理连接已断开')
             data.append(value);n-=len(value)
         return b''.join(data)
     def _receive(self):
@@ -102,9 +139,19 @@ class DesktopBackend:
         if n>256*1024*1024:raise RuntimeError('KLayout response too large')
         return json.loads(self._read(n))
     def execute(self,request):
+        data=json.dumps(request,separators=(',',':')).encode('utf-8')
+        payload=struct.pack('!I',len(data))+data
         with self.lock:
-            data=json.dumps(request,separators=(',',':')).encode('utf-8')
-            self.sock.sendall(struct.pack('!I',len(data))+data);response=self._receive()
+            for attempt in range(2):
+                if self.sock is None:self._start()
+                try:
+                    self.sock.sendall(payload)
+                    response=self._receive()
+                    break
+                except (OSError,EOFError) as exc:
+                    self.close()
+                    if attempt:raise RuntimeError(f'KLayout 批处理重新连接后仍失败：{self.executable}') from exc
+                    _log.warning('KLayout 批处理连接中断，重新启动：%s',self.executable)
             if not response['ok']:raise RuntimeError('KLayout 后端计算失败：\n'+response['error'])
             return response['result']
     def close(self):

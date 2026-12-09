@@ -129,9 +129,10 @@ class ProgressBar(W.QProgressBar):
 
     def package_status(self, completed, total, published, failed_packages=0):
         self.count_only = True
+        self.package_label = f'已完成 {completed} / {total}'
         self.failed_packages = failed_packages
         fill = round(10000 * completed / max(1,total))
-        self.status(f'已完成 {completed} / {total}', 10000 if published else min(fill, 9900), 10000)
+        self.status(self.package_label, 10000 if published else min(fill, 9900), 10000)
 
 
 class Window(W.QMainWindow):
@@ -507,6 +508,9 @@ class Window(W.QMainWindow):
             if message.get('package_count'):
                 self.progress.package_status(message['current'], message['total'], message['published'],
                                              message.get('failed_packages',0))
+                return
+            if message.get('phase') and self.progress.count_only:
+                self.progress.status(f'{self.progress.package_label} · {message["text"]}')
                 return
             if not self.progress.count_only:
                 self.progress.status(message.get('text', ''), message.get('current'), message.get('total'))
