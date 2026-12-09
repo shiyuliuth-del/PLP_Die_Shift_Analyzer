@@ -2,7 +2,7 @@
 from collections import defaultdict
 import numpy as np
 import shapely
-from .resources import parallel_map,resource_profile
+from .resources import parallel_map,resource_profile,serial_active
 
 
 BRANCH_CONTACT='同网不同支路在型变后产生非名义接触'
@@ -87,8 +87,8 @@ def inspect_many(r,objects,original,ports,manual_masks,manual_before,terminal_so
         if cached is not None:found[ref]=cached
         else:rows.append((ref,key))
     if not rows:return found
-    profile=resource_profile()
-    if len(rows)<12 or profile['workers']<=1:
+    profile=resource_profile() if len(rows)>=12 and not serial_active() else None
+    if profile is None or profile['workers']<=1:
         for ref,key in rows:
             copper=objects[ref];initial=original[ref];tol=r.tol
             nom_ports=[p for _,_,p in terminal_sources[ref]] if initial.geom_type!='Polygon' else ()

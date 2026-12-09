@@ -26,7 +26,7 @@ class ReconstructionYieldDisplay:
         except ValueError:self.reset();return
         cfg=settings or w.view_settings
         from .drc_waivers import needs_events
-        token=('reconstruction-analysis-continuous-v115',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.drc_waived_refs,cfg.drc_retained_refs,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
+        token=('reconstruction-analysis-continuous-v117',logical_fingerprint((w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),asdict(p),cfg.reconstruction_key(),cfg.drc_key(),needs_events(cfg),cfg.reconstruction_auto_waive_drc,cfg.drc_waived_refs,cfg.drc_retained_refs,cfg.reconstruction_grid_nodes,cfg.random_seed,current.target_nsigma)))
         key=(id(w.cache_group),token)
         if key==self.key:self.render();return
         self.reset(keep_label=True);self.key=key

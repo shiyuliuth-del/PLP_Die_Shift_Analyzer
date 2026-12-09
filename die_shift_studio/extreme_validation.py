@@ -163,6 +163,10 @@ def catalogue_status(grid,catalogue,base,evidence=None,*,reconstruct=False,appro
     rules=filter_rules(1,reconstruct,base,evidence)
     if rules is None:
         rules=current_drc_factors(base,moving_only=reconstruct)
-    if has(rules,approved) or reconstruct and evidence and has(evidence.get('red_factors',()),approved):
+    low=evidence.get('low_probability_poses',frozenset()) if reconstruct and evidence else frozenset()
+    excluded=frozenset(approved)|low
+    if has(rules,excluded) or reconstruct and evidence and has(evidence.get('red_factors',()),excluded):
         return dict(checked=True,safe=False)
+    if low.difference(approved) and (indices is None or not low.isdisjoint(set(indices).difference(approved))):
+        return dict(checked=True,safe=False,low_probability=True)
     return dict(checked=source_ok and (not reconstruct or complete),safe=True if source_ok and (not reconstruct or complete) else None)

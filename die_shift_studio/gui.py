@@ -118,7 +118,7 @@ QPushButton, QComboBox, QLineEdit, QDoubleSpinBox {padding: 1px 4px; min-height:
 TABLE_WIDTHS={
     'layer_table':(38,38,38,80,128,98), 'per_die_table':(72,72,72,72,190),
     'per_die_sigma_table':(72,82,82,82),
-    'issue_table':(142,76,90,100,100), 'extreme_table':(99,94,94,81),
+    'issue_table':(142,76,90,100,92,100), 'extreme_table':(99,94,94,81),
     'scheme_table':(230,120,65),
 }
 
@@ -447,7 +447,7 @@ class MainWindow(W.QMainWindow):
         self.issue_page=0
         self.display_issues=[];self.filtered_issues=[];self.drc_issue_catalogue=()
         self.issue_prev.clicked.connect(lambda:self.show_issue_page(self.issue_page-1));self.issue_next.clicked.connect(lambda:self.show_issue_page(self.issue_page+1))
-        self.issue_table=table(['规则问题','图层','要求','实际','X / μm','Y / μm']);self.issue_table.verticalHeader().setVisible(True);iv.addWidget(self.issue_table)
+        self.issue_table=table(['规则问题','图层','要求','实际','概率','X / μm','Y / μm']);self.issue_table.verticalHeader().setVisible(True);iv.addWidget(self.issue_table)
         self.scale_table_columns('issue_table')
         self.issue_table.horizontalHeader().setStretchLastSection(True)
         self.issue_table.currentCellChanged.connect(self.issue_row_changed);self.issue_table.cellClicked.connect(lambda *_:self.issue_navigation.start())
@@ -3136,7 +3136,9 @@ class MainWindow(W.QMainWindow):
         rows=[(0,None),*[(i,item) for i,(_,item) in enumerate(self.page_items,1)]]
         current_key=(frame['states'].tobytes() if frame is not None else None)
         current=frame_status(frame) if current_key is not None else {}
-        current_drc=sum(not row.get('ignored') for row in getattr(self,'drc_issue_catalogue',()))
+        current_issues=[row for row in getattr(self,'drc_issue_catalogue',()) if not row.get('ignored')]
+        current_drc=len(current_issues)
+        current_low=bool(current_issues and all(row.get('low_probability') for row in current_issues))
         catalog=self.scoped_catalog() or self.extremes
         approved=self.approved_drc_poses()
         scope_key=(id(catalog),id(factors),id(self.reconstruction_yield.evidence),self.reconstruction_toggle.isChecked(),self.dirty,approved)
@@ -3145,10 +3147,11 @@ class MainWindow(W.QMainWindow):
             self._zero_scope_status=catalogue_status(self.extremes,catalog,factors,self.reconstruction_yield.evidence if not self.dirty else None,
                                                     reconstruct=self.reconstruction_toggle.isChecked(),approved=approved)
             self._zero_scope_key=scope_key
-        version=(scope_key,id(self.result),self.dirty,current_key,tuple(current.items()),current_drc,self.reconstruction_toggle.isChecked(),self.preview_page)
+        version=(scope_key,id(self.result),self.dirty,current_key,tuple(current.items()),current_drc,current_low,self.reconstruction_toggle.isChecked(),self.preview_page)
         if getattr(self,'_paint_pass',None)==version:return
         self._paint_pass=version
         for row,item in rows:
+            index=self.page_items[row-1][0] if item else -1
             key=item['states'].tobytes() if item else bytes(24*len(self.extremes.locals))
             status=status_for(factors,item['choices'] if item else [0]*len(self.extremes.locals))
             known=getattr(self,'_cached_row_checks',{}).get(key) if item else None
@@ -3164,13 +3167,15 @@ class MainWindow(W.QMainWindow):
                     if getattr(self,'_reconstruction_row_bank',None) is not evidence:
                         self._reconstruction_row_bank=evidence;self._reconstruction_row_index=ProblemIndex(self.extremes,evidence['red_factors']);self._reconstruction_connection_index=ProblemIndex(self.extremes,evidence.get('connection_factors',()))
                     status=dict(checked=True,safe=not (moving_drc or self._reconstruction_row_index.matches(item['choices'])),connection_failures=self._reconstruction_connection_index.matches(item['choices']),reason='按实际重构规则检查')
+                    if index in evidence.get('low_probability_poses',()):
+                        status.update(safe=False,low_probability=True)
                 else:status=dict(checked=False,safe=None,reason='重构极端核验中')
                 if key==current_key and 'drc' in frame and not frame.get('drc_pending') and frame.get('reconstruction',{}).get('constraints_complete'):
                     hard=len(frame['reconstruction'].get('hard_failures',()))
                     status=dict(checked=True,safe=not (current_drc or hard),drc=current_drc,
-                                connection_failures=hard,reason='按当前实际铜DRC和连接检查')
+                                connection_failures=hard,low_probability=current_low,reason='按当前实际铜DRC和连接检查')
             if item is None:status=self._zero_scope_status
-            elif not status.get('connection_failures') and self.page_items[row-1][0] in approved:
+            elif not status.get('connection_failures') and index in approved:
                 status=dict(checked=True,safe=True,reason='该姿态剩余 DRC 均已忽略')
             safe=status.get('safe') is True
             if status.get('checked') and 'drc' in status:safe=status['drc']==0 and not status.get('connection_failures')
@@ -3179,16 +3184,16 @@ class MainWindow(W.QMainWindow):
                 zero=(self.result or {}).get('nominal_discrete_check',{}) if not self.dirty else {}
                 if zero.get('checked'):check+=' · 零位几何'+('通过' if zero['safe'] else '存在问题')
             if status.get('reason'):check+=' · '+status['reason']
-            failed=bool(status.get('connection_failures'));known=bool(status.get('checked'))
-            signature=(check,safe,failed,known)
+            failed=bool(status.get('connection_failures'));known=bool(status.get('checked'));low=status.get('low_probability',False)
+            signature=(check,safe,failed,known,low)
             if self._extreme_paint.get(row)==signature:continue
             self._extreme_paint[row]=signature
             if known or failed:
-                color='#fbe7e7' if failed else '#eaf5ed' if safe else '#fff3d9'
+                color='#fbe7e7' if failed else '#eaf5ed' if safe else '#e2f5f6' if low else '#fff3d9'
                 brush=QtGui.QBrush(QtGui.QColor(color))
             else:
                 brush=QtGui.QBrush(QtGui.QColor('#f2f3f5')) if not item and self.reconstruction_toggle.isChecked() else QtGui.QBrush()
-            detail=f'{check}；浅绿：已检查无问题；浅黄：尺寸DRC违规但连通；浅红：重构连接失败。未检查行不着色。'
+            detail=f'{check}；浅绿表示通过，浅青表示仅有低概率 DRC，浅黄表示其他 DRC，浅红表示连接失败。'
             for col in range(self.extreme_table.columnCount()):
                 cell=self.extreme_table.item(row,col)
                 if cell is not None:
@@ -3348,9 +3353,14 @@ class MainWindow(W.QMainWindow):
             self._drc_cleared_figures=cleared_sources(self.current_frame,entries,flags)
             entries=display
         if evidence and evidence.get('physical_event_probabilities') is not None:
-            from .drc_waivers import event_id
+            from .drc_waivers import below_yield_level,event_id,waivable
             probabilities=evidence['physical_event_probabilities'];unseen=evidence.get('no_observed_event')
-            entries=[dict(row,physical_probability=probabilities.get(event_id(row),unseen)) for row in entries]
+            display=[]
+            for row in entries:
+                probability=probabilities.get(event_id(row),unseen)
+                display.append(dict(row,physical_probability=probability,
+                                    low_probability=waivable(row) and below_yield_level(probability)))
+            entries=display
         self._issue_table_stamp=stamp;self.drc_issue_catalogue=entries
         self.display_issues=[q for q in entries if visible(cfg,q)]
         if self.tabs.currentIndex()==0:self.show_issue_page(self.issue_page)
@@ -3377,13 +3387,17 @@ class MainWindow(W.QMainWindow):
         for i,row in enumerate(self.filtered_issues):
             required=(f"{row['required_deg']:g}°" if row.get('required_deg') is not None else f"{row['required_um']:g} μm" if row.get('required_um') is not None else '—')
             actual=(f"{row['actual_deg']:.3f}°" if row.get('actual_deg') is not None else f"{row['actual_um']:.3f} μm" if row.get('actual_um') is not None else '—')
-            values=[row['kind'],'、'.join(row.get('layers',(row['layer'],))),required,actual,*[fmt(v) for v in row['point']]]
-            color='#e4f4e8' if row.get('ignored') else None if waivable(row) else '#fbe7e7'
-            tip=('已忽略，仍保留原始检查和位置。' if row.get('ignored') else
-                 '当前姿态的实际铜 DRC。' if color is None else '当前姿态的实际铜 DRC。此问题不能忽略。')
-            if prob:=row.get('physical_probability'):
-                value=probability_text(prob,self.view_settings.width_yield_decimals,level_filter=True)
-                tip+=f"\n本规则与来源位置失效概率 · {value}"
+            prob=row.get('physical_probability')
+            value=(probability_text(prob,self.view_settings.width_yield_decimals)
+                   if prob and (prob.get('estimate') is not None or prob.get('log_estimate') is not None) else '--%')
+            values=[row['kind'],'、'.join(row.get('layers',(row['layer'],))),required,actual,value,*[fmt(v) for v in row['point']]]
+            can_ignore=waivable(row)
+            color=('#fbe7e7' if not can_ignore else '#e2f5f6' if row.get('low_probability')
+                   else '#e4f4e8' if row.get('ignored') else '#fff3d9')
+            tip='当前姿态的实际铜 DRC。'
+            if not can_ignore:tip+='此问题不能忽略。'
+            if row.get('ignored'):tip+='已忽略，仍保留原始检查和位置。'
+            if row.get('low_probability'):tip+='此规则事件的概率低于良率级别门限。'
             for j,value in enumerate(values):
                 item=W.QTableWidgetItem(str(value))
                 if color:item.setBackground(QtGui.QColor(color))

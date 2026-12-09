@@ -2,6 +2,7 @@
 import os
 import sys
 import threading
+from functools import lru_cache
 from time import monotonic, sleep
 from pathlib import Path
 from concurrent.futures import FIRST_COMPLETED,ThreadPoolExecutor,ProcessPoolExecutor,as_completed,wait
@@ -76,7 +77,12 @@ def configure_limits(threads=0,memory_mb=0):
         raise ValueError('资源上限必须为非负整数')
     _limits=(threads,memory_mb)
 
-def resource_profile(*,process_memory_mb=768):
+def serial_active():
+    return getattr(_local,'nested',False)
+
+
+@lru_cache(maxsize=1)
+def _cpu_capacity():
     cpu=os.cpu_count() or 1
     try:cpu=min(cpu,len(os.sched_getaffinity(0)))
     except (AttributeError,OSError):pass
@@ -84,16 +90,28 @@ def resource_profile(*,process_memory_mb=768):
         quota,period=Path('/sys/fs/cgroup/cpu.max').read_text().split()
         if quota!='max':cpu=min(cpu,max(1,int(quota)//int(period)))
     except (OSError,ValueError):pass
+    return cpu
+
+
+@lru_cache(maxsize=2)
+def _memory_snapshot(_epoch):
+    """Keep a transient system-query failure out of geometry workers."""
     try:
         import psutil
         mem=psutil.virtual_memory();available=mem.available;total=mem.total
-    except ImportError:
+    except (ImportError,OSError):
         try:available=os.sysconf('SC_AVPHYS_PAGES')*os.sysconf('SC_PAGE_SIZE');total=os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')
         except (ValueError,OSError,AttributeError):available=total=768*1024**2
     try:
         limit=Path('/sys/fs/cgroup/memory.max').read_text().strip()
         if limit!='max':total=min(total,int(limit));available=min(available,max(0,int(limit)-int(Path('/sys/fs/cgroup/memory.current').read_text())))
     except (OSError,ValueError):pass
+    return available,total
+
+
+def resource_profile(*,process_memory_mb=768):
+    cpu=_cpu_capacity()
+    available,total=_memory_snapshot(int(monotonic()))
     threads,cap_mb=_limits
     budget=max(1,min(int(available/1024**2) if cap_mb else int(available*.35/1024**2),cap_mb or 2**31))
     workers=max(1,min(cpu,threads or max(1,cpu-max(2,(cpu+9)//10)),budget//384))
