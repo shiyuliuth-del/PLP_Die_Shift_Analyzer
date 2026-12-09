@@ -33,3 +33,24 @@ class BackgroundYieldTests(TestCase):
                             dict(estimate=1e-8,upper=1e-7,threshold=1e-8,precision_pending=True)):
             self.assertEqual(probability_text(probability,3,level_filter=True),'--%')
         self.assertEqual(probability_text(dict(estimate=.03,upper=.04,threshold=1e-8),2,level_filter=True),'3.00%')
+
+
+class RigidFringeTests(TestCase):
+    def test_batch_assignment_keeps_sequential_nearest_side_and_ties(self):
+        from shapely import box, union_all
+        from die_shift_studio.topology_routing import _attach_rigid_fringe
+
+        fixed, moving = box(0, 0, 1, 1), box(10, 0, 11, 1)
+        # Earlier fragments can change which original side is nearest. Test
+        # both orders as well as the tie between the two original sides.
+        fragments = [box(x, 0, x+.4, .04) for x in (3, 5.3, 6.7, 8.3, 5.8, 5.9)]
+        for fringe in (fragments, list(reversed(fragments))):
+            left, right = fixed, moving
+            for fragment in fringe:
+                if left.distance(fragment) <= right.distance(fragment):
+                    left=left.union(fragment)
+                else:
+                    right=right.union(fragment)
+            actual_left,actual_right=_attach_rigid_fringe(fixed,moving,fringe,union_all)
+            self.assertTrue(actual_left.equals(left))
+            self.assertTrue(actual_right.equals(right))

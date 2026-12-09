@@ -217,10 +217,38 @@ def cached_connection(r,source,current,ports,obstacles,board,width,tol,space,req
     return result
 
 
+def _attach_rigid_fringe(fixed,moving,fringe,union_masks):
+    """Assign in order using distances to individual polygons, then union once."""
+    if moving.is_empty:return union_masks([fixed,*fringe]),moving
+    if fixed.is_empty:return fixed,union_masks([moving,*fringe])
+    tree=shapely.STRtree(fringe)
+    sides=np.empty(len(fringe),dtype=bool)
+    fixed_distance=shapely.distance(fixed,fringe)
+    moving_distance=shapely.distance(moving,fringe)
+    for i,g in enumerate(fringe):
+        a,b=fixed_distance[i],moving_distance[i]
+        # A union's distance is the minimum over its members. Include only
+        # preceding fragments so the original assignment and tie order hold.
+        nearby=tree.query(g,predicate='dwithin',distance=min(a,b))
+        previous=nearby[nearby<i]
+        if len(previous):
+            distances=shapely.distance(g,tree.geometries[previous])
+            is_fixed=sides[previous]
+            if is_fixed.any():a=min(a,float(distances[is_fixed].min()))
+            if not is_fixed.all():b=min(b,float(distances[~is_fixed].min()))
+        sides[i]=a<=b
+    return (union_masks([fixed,*(g for g,take in zip(fringe,sides) if take)]),
+            union_masks([moving,*(g for g,take in zip(fringe,sides) if not take)]))
+
+
 def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
     """Keep material regions disjoint and attach compensation to its real A area."""
     def union_masks(geometries):
-        return union_region_masks(geometries,tol)
+        unique={id(g):g for g in geometries if not g.is_empty}
+        if len(unique)==1:
+            geom=next(iter(unique.values()))
+            if geom.is_valid and geom.geom_type in ('Polygon','MultiPolygon'):return geom
+        return union_region_masks(tuple(unique.values()),tol)
 
     def overlay(a,b,op):
         operation=getattr(shapely,op)
@@ -241,23 +269,28 @@ def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
         a=overlay(overlay(remaining,g.buffer(tol*4),'intersection'),assigned,'difference')
         regions.append(a);assigned=overlay(assigned,a,'union')
     extras=[[] for _ in rows]
+    fringe=[]
+    fringe_limits=[g.buffer(tol*8) for g in support]
     for g in parts(overlay(remaining,assigned,'difference')):
         index=min(range(len(rows)),key=lambda i:support[i].distance(g) if not support[i].is_empty else float('inf'))
         # Sub-grid residuals adjacent to rigid copper stay assigned to it.
         if g.area<=tol*g.length*2 and not (fixed.is_empty and moving.is_empty):
-            near=overlay(g,support[index].buffer(tol*8),'intersection') if not support[index].is_empty else shapely.Polygon()
-            far=overlay(g,near,'difference');extras[index].append(near)
-            if moving.is_empty or (not fixed.is_empty and fixed.distance(far)<=moving.distance(far)):fixed=overlay(fixed,far,'union')
-            else:moving=overlay(moving,far,'union')
+            near=overlay(g,fringe_limits[index],'intersection')
+            if not near.is_empty:extras[index].append(near)
+            far=overlay(g,near,'difference')
+            if not far.is_empty:fringe.append(far)
         else:extras[index].append(g)
+    if fringe:
+        fixed,moving=_attach_rigid_fringe(fixed,moving,fringe,union_masks)
     regions=[union_masks([g,*items]) if items else g for g,items in zip(regions,extras)]
+    outline=geometry.buffer(tol*.05) if not statistics_only else None
     for q,a in zip(rows,regions):
         if not statistics_only:
             q.setdefault('uncropped_cuts',(q.get('moved_cut'),q.get('extra_cut')))
             for name in ('moved_cut','extra_cut'):
                 cut=q.get(name)
                 if cut is not None and cut.geom_type not in ('Point','MultiPoint'):
-                    q[name]=cut.intersection(geometry.buffer(tol*.05))
+                    q[name]=cut.intersection(outline)
         q.update(regions=dict(A=a,B=fixed,C=moving),bridge=a,fixed=fixed,moved=moving,
                  bridge_area_um2=a.area,fixed_area_um2=fixed.area,moved_area_um2=moving.area,
                  connection_failed=False,valid=True,routing_recovered=True,routing_note=reason,
