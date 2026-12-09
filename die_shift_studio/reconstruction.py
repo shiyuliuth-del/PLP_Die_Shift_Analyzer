@@ -1209,7 +1209,7 @@ class Reconstructor:
             owners=sorted({q['die'] for q in ps}|{v['owner'] for v in self.vias_by_target.get((layer,index),()) if v['owner']>=0})
             ref_between_overrides=tuple(o for o in getattr(self.settings,'reconstruction_between_overrides',()) if (o[0],o[1])==(layer,index))
             ref_ep_overrides=tuple(o for o in getattr(self.settings,'reconstruction_endpoint_overrides',()) if (o[0],o[1])==(layer,index))
-            compose_key=('composed-continuity-v115',self.rules.identity,layer,index,quick,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,self.settings.reconstruction_allow_moving_pad,
+            compose_key=('composed-continuity-v116',self.rules.identity,layer,index,quick,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,self.settings.reconstruction_allow_moving_pad,
                          getattr(self.settings,'reconstruction_between_motion','max'),ref_between_overrides,ref_ep_overrides,
                          tuple((owner,states[owner].tobytes(),self.model.bound.centers[owner].tobytes()) for owner in owners),
                          tuple((q['route_identity'],q['interval'],q['boundary_angles'],q.get('ignored'),q.get('ignored_following'),q['endpoint_weights'],tuple(s.tobytes() for s in q.get('local_boundary_states',())),q['strict_box'].wkb if q.get('strict_box') is not None else None) for q in ps))
@@ -1223,7 +1223,7 @@ class Reconstructor:
                     from .loop_recovery import recover
                     recovered=recover(self,(layer,index),source,ps,states,geometry)
                     if recovered is not None:geometry=recovered
-                names=('regions','bridge','fixed','moved','immovable','branch_rigid','between_blocks','endpoint_blocks','moved_cut','extra_cut','boundary_states','boundary_center','routing_note','branch_conflict','branch_rigid_unresolved','connection_failed','valid','warning','seam_repair_area_um2','bridge_area_um2','fixed_area_um2','moved_area_um2')
+                names=('regions','bridge','fixed','moved','immovable','branch_rigid','between_blocks','endpoint_blocks','moved_cut','extra_cut','boundary_states','boundary_center','routing_note','stationary_regions','branch_conflict','branch_rigid_unresolved','connection_failed','valid','warning','seam_repair_area_um2','bridge_area_um2','fixed_area_um2','moved_area_um2')
                 updates=tuple({k:(dict(q[k]) if k=='regions' else q[k]) for k in names if k in q} for q in ps)
                 self.geometry_pool.put(compose_key,(geometry,occupied,updates))
             else:
@@ -1284,7 +1284,9 @@ class Reconstructor:
                 between_blocks.extend(fixed_between_owners(source,ps,between_blocks[between_start:],(layer,index),self.tol))
             stationary=[b for b in between_blocks[between_start:] if b['mode']==STATIONARY]
             if stationary:
-                ps[0]['stationary_regions']=shapely.union_all([b['nominal'] for b in stationary])
+                locked=[b['nominal'] for b in stationary]
+                if 'stationary_regions' in ps[0]:locked.append(ps[0]['stationary_regions'])
+                ps[0]['stationary_regions']=shapely.union_all(locked)
                 for block in stationary:block['geometry']=block['nominal']
             graph_eps=[b for q in ps for b in q.pop('endpoint_blocks',())]
             if graph_eps:

@@ -261,8 +261,16 @@ def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
         before=union_masks([g for q in rows for g in q['regions'].values()])
         delta=overlay(before,geometry,'symmetric_difference')
         if delta.area<=tol*tol:reason='原铜已包含当前全部连接端，保留原图；未伪装成型变'
-    fixed=overlay(union_masks([q['regions']['B'] for q in rows]),geometry,'intersection')
-    moving=overlay(overlay(union_masks([q['regions']['C'] for q in rows]),geometry,'intersection'),fixed,'difference')
+    # A compensated outline often contains the complete rigid partitions.
+    # Reuse those masks without re-noding their grids.
+    fixed=union_masks([q['regions']['B'] for q in rows])
+    if not fixed.is_empty and not geometry.covers(fixed):
+        fixed=overlay(fixed,geometry,'intersection')
+    moving=union_masks([q['regions']['C'] for q in rows])
+    if not moving.is_empty and not geometry.covers(moving):
+        moving=overlay(moving,geometry,'intersection')
+    if moving.intersects(fixed):
+        moving=overlay(moving,fixed,'difference')
     remaining=overlay(geometry,union_masks([fixed,moving]),'difference');assigned=shapely.Polygon();regions=[]
     support=[q['regions']['A'] if not q['regions']['A'].is_empty else q.get('missing_region',shapely.Polygon()) for q in rows]
     for g in support:
