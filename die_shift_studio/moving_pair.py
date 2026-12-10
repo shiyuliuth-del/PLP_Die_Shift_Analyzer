@@ -187,6 +187,8 @@ def repose(pieces, geometry, pose, tolerance=.001):
         for name in ('moved_cut', 'extra_cut', 'missing_region', 'moving_handle_endpoint'):
             if q.get(name) is not None:
                 q[name] = transform(q[name], pose.center, pose.base)
+        if q.get('hinge_edges'):
+            q['hinge_edges']=tuple(dict(edge,geometry=transform(edge['geometry'],pose.center,pose.base)) for edge in q['hinge_edges'])
         if q.get('seam') and q['moved_cut'] is not None:
             q['seam'] = [q['seam'][0], list(q['moved_cut'].centroid.coords[0])]
         if q.get('fallback_regions'):

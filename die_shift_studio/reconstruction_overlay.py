@@ -20,7 +20,7 @@ from .edit_history import record
 
 CUT_COLOR='#237ab9'
 SECOND_CUT_COLOR=CUT_COLOR
-FREE_CUT_COLOR='#008c99'
+FREE_CUT_COLOR='#29985a'
 WARNING_COLOR='#b570b8'
 FOLLOW_COLOR='#c9b3eb'
 FOLLOW_ALPHA=.45
@@ -77,7 +77,7 @@ def between_color(rgb,mode):
 class ReconstructionOverlay:
     def __init__(self,window):
         self.draft_frame=self.draft_data=self.draft_key=None;self.staged_overlay=None;self._stage_worker=None;self._stage_pending=None;self._stage_ref_keys={}
-        self._stage_frame=None;self.between_views={};self.endpoint_views={}
+        self._stage_frame=None;self.between_views={};self.endpoint_views={};self.edge_views={};self.selected_edge=None
         self.w=window;self.artists={};self.stationary_artists={};self.cuts=None;self.stamp=self.table_stamp=None
         self.selected=self.selected_kind=None;self.hover=None;self.hover_key=None
         self.end_artists=[];self.region_artists=[];self.arrow_artists=[];self.path_cache={};self.handles={};self.union_cache={};self.labels=[];self.staged_tags=[];self.text_sizes={};self.zone_views={};self.zone_low={};self.zone_clips={}
@@ -128,7 +128,7 @@ class ReconstructionOverlay:
             else:
                 _,layer,vertices=row
                 staged_boxes.append((layer,shapely.Polygon(vertices)))
-        for name in ('ignored','following','forced','angles','intervals','added','deleted','regions','boxes','angle_boxes','box_starts','box_excluded','cuts','extra_cuts','second_cuts','dropped_cuts','fixed_via_follows','between_overrides','endpoint_overrides','via_crossing_overrides'):
+        for name in ('ignored','following','forced','angles','intervals','added','deleted','regions','boxes','angle_boxes','box_starts','box_excluded','cuts','extra_cuts','second_cuts','dropped_cuts','fixed_via_follows','between_overrides','endpoint_overrides','via_crossing_overrides','hinge_edge_overrides'):
             field='reconstruction_'+name
             cur=set(getattr(cfg,field));prev=set(getattr(previous,field))
             for row in cur^prev:
@@ -149,6 +149,7 @@ class ReconstructionOverlay:
                     elif name=='added' and row in cur:tag(ref,'新增动区')
                     elif name=='angles':tag(ref,'旋转边界')
                     elif name=='via_crossing_overrides':tag(ref,'边界过孔位置限制')
+                    elif name=='hinge_edge_overrides':tag(ref,'单侧边线随动')
                     elif name in ('intervals','cuts','extra_cuts','second_cuts'):tag(ref,'调整动区')
                     elif name=='box_excluded' and row in cur:tag(ref,'删除动区')
         if cfg.reconstruction_two_moving_zones!=previous.reconstruction_two_moving_zones and solver is not None:
@@ -167,6 +168,7 @@ class ReconstructionOverlay:
                         tuple(r for r in cfg.reconstruction_intervals if (r[0],r[1])==target),
                         tuple(r for r in cfg.reconstruction_angles if (r[0],r[1])==target),
                         tuple(r for r in cfg.reconstruction_via_crossing_overrides if r[:2]==target),
+                        tuple(r for r in cfg.reconstruction_hinge_edge_overrides if r[:2]==target),
                         tuple(r for r in cfg.reconstruction_added if (r[0],r[1])==target),
                         tuple(r for r in cfg.reconstruction_deleted if (r[0],r[1])==target),
                         tuple(r for r in cfg.reconstruction_cuts if (r[0],r[1])==target),
@@ -415,7 +417,7 @@ class ReconstructionOverlay:
         if policies is None:policies=via_crossing_map(cfg)
         side=1 if kind=='extra' else 0
         plan=piece.get('route_plan')
-        allowed=policies.get((key(plan),side),False) if plan is not None else False
+        allowed=policies.get((key(plan),side),plan.crosses_vias(side)) if plan is not None else False
         return FREE_CUT_COLOR if allowed else SECOND_CUT_COLOR if side else CUT_COLOR
 
     def draw(self):
@@ -433,6 +435,8 @@ class ReconstructionOverlay:
             self.free_points=Line2D([],[],ls='none',marker='o',markersize=8,color=FREE_CUT_COLOR,markeredgecolor='white',markeredgewidth=.8,zorder=12);w.ax.add_line(self.free_points)
             self.hinge_points=Line2D([],[],ls='none',marker='o',markersize=5,markerfacecolor='white',markeredgecolor='#36536e',markeredgewidth=1.,zorder=12.2);w.ax.add_line(self.hinge_points)
             self.painted_hinges=None
+            self.edge_lines=LineCollection([],linewidths=1.7,zorder=11.8);w.ax.add_collection(self.edge_lines)
+            self.edge_selected=LineCollection([],colors='#147dad',linewidths=3.2,zorder=12.4);w.ax.add_collection(self.edge_selected)
             self.stamp=None
         if self.active() and getattr(w,'reconstruction_pending',False) and self._stage_frame is not w.current_frame:
             self.stage()
@@ -479,7 +483,7 @@ class ReconstructionOverlay:
                 lines=_lines(component)
                 segments,palette=(second,second_colors) if kind=='extra' else (first,first_colors)
                 segments.extend(lines);palette.extend([color]*len(lines))
-        self.between_views={};self.endpoint_views={};active_by_ref=defaultdict(list)
+        self.between_views={};self.endpoint_views={};self.edge_views={};active_by_ref=defaultdict(list)
         old_unions=self.union_cache;self.union_cache={};old_cache=self.path_cache;self.path_cache={};self.zone_views={};self.zone_low={}
         old_clips=self.zone_clips;self.zone_clips={}
         def patch(g):
@@ -532,6 +536,8 @@ class ReconstructionOverlay:
                     (low_red if is_low else red).extend(_lines(gactive.boundary if outline is None else outline))
                 if q.get('routing_recovered') and not waived:warnings.append(patch(gactive))
             if q.get('box_invalid'):continue
+            for edge in q.get('hinge_edges',()):
+                if not edge['geometry'].is_empty:self.edge_views[edge['id']]=edge
             if (pin:=q.get('hinge')) is not None and not any(self.original_handles(q,kind,edit) for kind in ('moved','extra')):
                 hinges.add(tuple(pin.coords[0]))
             for kind,target in (('moved','moved_cut'),('extra','extra_cut')):
@@ -704,7 +710,35 @@ class ReconstructionOverlay:
         self.second_points.set_data(np.array(far_dots).T if far_dots else [[],[]]);self.second_points.set_visible(bool(far_dots))
         self.free_points.set_data(np.array(free_dots).T if free_dots else [[],[]]);self.free_points.set_visible(bool(free_dots))
         self.show_hinges(hinges)
+        edge_rows=tuple(self.edge_views.values())
+        self.edge_index=shapely.STRtree([edge['geometry'] for edge in edge_rows])
+        self.edge_ids=tuple(edge['id'] for edge in edge_rows)
+        from .between_motion import STATIONARY
+        segments=[]
+        for edge in edge_rows:
+            segments.extend((xy, '#596979' if edge['mode']==STATIONARY else '#8f62ae')
+                            for xy in _lines(edge['geometry']) if edge['mode'] is not None)
+        self.edge_lines.set_segments([xy for xy,_ in segments])
+        self.edge_lines.set_colors([color for _,color in segments])
+        self.edge_selection(self.selected_edge if self.selected_edge in self.edge_views else None,redraw=False)
         self.draw_labels()
+
+    def pick_edge(self,point,tolerance):
+        if not self.active() or not getattr(self,'edge_ids',()):return None
+        target=shapely.Point(point)
+        nearby=self.edge_index.query(target,predicate='dwithin',distance=tolerance)
+        if not len(nearby):return None
+        return min((self.edge_views[self.edge_ids[int(i)]] for i in nearby),
+                   key=lambda item:(item['geometry'].distance(target),item['id']))
+
+    def edge_selection(self,identity,*,redraw=True):
+        if self.selected_edge==identity and redraw:return
+        self.selected_edge=identity
+        artist=getattr(self,'edge_selected',None)
+        if artist is None:return
+        edge=self.edge_views.get(identity)
+        artist.set_segments(_lines(edge['geometry']) if edge else [])
+        if redraw:self.w.render_scene()
 
     def show_hinges(self,points):
         points=frozenset(points)
@@ -862,7 +896,7 @@ class ReconstructionOverlay:
         self.w.cut_drag.retained=None
         self.staged_overlay=None;self._stage_frame=None;self.between_views={}
         self.clear_hover();self.stamp=None;self.handles={};self.zone_views={};self.zone_clips={};self.hit_items=[];self.hit_geometry=None
-        for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points','free_points','hinge_points')]]:
+        for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points','free_points','hinge_points','edge_lines','edge_selected')]]:
             if artist is not None:artist.set_visible(False)
         self.w.scene_renderer.external_draw(None)
 
@@ -872,12 +906,13 @@ class ReconstructionOverlay:
         self.artists.clear();self.stationary_artists.clear();self.path_cache.clear();self.union_cache.clear()
         for items in (self.labels,self.staged_tags,self.end_artists,self.region_artists,self.arrow_artists):items.clear()
         self.cuts=self.second_cuts=self.points=self.second_points=self.free_points=self.warning=self.problems=self.low_problems=self.staged=self.hover=None
+        self.selected_edge=None;self.edge_views={};self.edge_ids=()
 
 
 class CutDrag:
     def __init__(self,window):
         self.w=window;self.state=None;self.line=None;self.latest=None;self._last_tick=0.
-        self.worker=None;self.pending=None;self.retained=None
+        self.worker=None;self.pending=None;self.retained=None;self._live_started=0.
         self.timer=QtCore.QTimer(window);self.timer.setInterval(16);self.timer.timeout.connect(self._tick)
         for event,fn in [('button_press_event',self.press),('motion_notify_event',self.move),('button_release_event',self.release),('figure_leave_event',self.leave),('scroll_event',self.scroll)]:window.canvas.mpl_connect(event,fn)
     def _tolerance(self):
@@ -892,6 +927,11 @@ class CutDrag:
         if picked is None:return
         overlay=w.reconstruction_overlay
         region,xy,kind=picked
+        edge=overlay.pick_edge((event.xdata,event.ydata),self._tolerance())
+        if edge is not None and kind in ('moved','extra'):
+            probe=shapely.Point(event.xdata,event.ydata)
+            if edge['geometry'].distance(probe)+self._tolerance()*.04<shapely.LineString(xy).distance(probe):
+                return
         from .branch_regions import editable_piece
         piece=editable_piece(region,(event.xdata,event.ydata),kind)
         if piece.get('route_plan') is not None:
@@ -984,6 +1024,8 @@ class CutDrag:
                                     identities={control['identity'][-1] for control in controls},original_marker=visible))
         self.state['edited_handles']=handles
         self.state['refs']={handle['ref'] for handle in handles}
+        if w.view_settings.reconstruction_align_drag:
+            self.state['alignment_input']=(overlay.hit_items,{id(q) for q in linked})
         w.canvas.reconstruction_drag_active=True
         from .resources import set_ui_interaction
         set_ui_interaction(True,self)
@@ -1019,13 +1061,16 @@ class CutDrag:
 
     def _move_boundaries(self,state,world):
         from .reconstruction_edits import apply_angles,apply_via_crossing,blade_angles,rotate,via_crossing_map
-        from .reconstruction_snap import node_snap
+        from .reconstruction_snap import AlignmentGuides,node_snap
         from .selection import inverse_geometry
         options=state['settings'];frame=state['frame'];cfg=state['updated']
         displacement=world-state['press_world']
         pixel_um=abs(self.w.ax.get_xlim()[1]-self.w.ax.get_xlim()[0])/max(1.,self.w.ax.bbox.width)
         radius=options.reconstruction_node_snap_um
         if radius==0:radius=5*pixel_um
+        if (snap_input:=state.pop('alignment_input',None)) is not None:
+            state['alignment_guides']=AlignmentGuides(*snap_input)
+        guides=state.get('alignment_guides');group_shift=np.zeros(2)
         preview=[];updates={};policies=via_crossing_map(cfg);pending_controls=[]
         for item in state['edited_handles']:
             side=item['side'];primary_part=None
@@ -1034,7 +1079,7 @@ class CutDrag:
                 center,pose=boundary_pose(piece,frame,side)
                 origin=control['origin']
                 basis=transform(shapely.Point(origin),center,pose)
-                cursor=np.asarray(inverse_geometry(shapely.Point(np.asarray(basis.coords[0])+displacement),center,pose).coords[0])
+                cursor=np.asarray(inverse_geometry(shapely.Point(np.asarray(basis.coords[0])+displacement+group_shift),center,pose).coords[0])
                 projected=route.drag_projection(cursor,control['projection'],control['cursor'],side)
                 target=projected
                 # Free boxes retain their two nominal blade orientations. The
@@ -1050,9 +1095,21 @@ class CutDrag:
                 if angle is not None:
                     from .manual_regions import translated_station
                     target=translated_station(route,origin,cursor-origin,angle,projected)
+                unsnapped=target
                 target=node_snap(route,target,radius,options.reconstruction_node_snap_strength,
                                  state['node_snap_cache'].setdefault(control['identity'],{}),
                                  angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side])
+                previous=control.get('part')
+                interval=(previous['a'],previous['b']) if previous is not None else piece['interval']
+                defaults=(previous or {}).get('angles',piece.get('boundary_angles',(0.,0.)))
+                angle_at=(lambda a,b:blade_angles(cfg,route,a,b,defaults)[0]) if angle is not None or any(defaults) or (control['identity'],1-side) in explicit else None
+                aligned=None
+                if guides is not None and not pending_controls and target==unsnapped:
+                    def blade_at(s):
+                        stations=(interval[0],s) if side else (s,interval[1])
+                        return angle_at(*stations)[side] if angle_at is not None else 0.
+                    snapped=guides.station(route,target,blade_at,center,pose,pixel_um)
+                    if snapped!=target:aligned,target=snapped,snapped
                 if not getattr(cfg,'reconstruction_cross_corner',True):
                     eff_angle=angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side]
                     nodes=route.node_stations(eff_angle)
@@ -1072,16 +1129,17 @@ class CutDrag:
                         target=max(seg_lo,min(seg_hi,target))
                 if item is state['edited_handles'][0] and side and state.get('peer_limit') is not None:
                     target=min(target,state['peer_limit'])
-                previous=control.get('part')
-                interval=(previous['a'],previous['b']) if previous is not None else piece['interval']
-                defaults=(previous or {}).get('angles',piece.get('boundary_angles',(0.,0.)))
-                angle_at=(lambda a,b:blade_angles(cfg,route,a,b,defaults)[0]) if angle is not None or any(defaults) or (control['identity'],1-side) in explicit else None
                 part,_=route.edit_pose(*interval,side,target,*relative_pose(piece,frame),
                                        options.reconstruction_style,cursor=cursor,corner_snap=0.,
                                        angles_at=angle_at)
                 part=apply_angles(cfg,route,part)
                 if part is None:return
                 actual_station=part['b'] if side else part['a']
+                if aligned is not None and abs(actual_station-aligned)<=route.tolerance:
+                    from .preview import rigid_transform
+                    positions=np.asarray([route._point_at(unsnapped),route._point_at(aligned)])
+                    displayed=rigid_transform(positions,center,pose)
+                    group_shift=displayed[1]-displayed[0]
                 pending_controls.append((control,actual_station,cursor,part))
                 updates[control['identity']]=(*control['identity'],part['a'],part['b'])
                 if primary_part is None:primary_part=part
@@ -1178,6 +1236,11 @@ class CutDrag:
         if state.get('live_key')==key:return
         state['live_key']=key
         self.pending=(state,key,state['updated'],state['solver'],tuple(row.get('marker') for row in state['edited_handles']))
+        # A complex polygon can keep a superseded frame running well after
+        # the cursor has moved. Leave short jobs time to finish and reclaim
+        # the worker when a newer frame has already made a long job obsolete.
+        if self.worker is not None and time.monotonic()-self._live_started>.18:
+            self.worker.cancelled.set()
         self._start_live()
 
     def _start_live(self):
@@ -1201,7 +1264,9 @@ class CutDrag:
             return frame
 
         worker=Worker(work,self.w)
+        worker.report_progress=False
         self.worker=worker
+        self._live_started=time.monotonic()
         failed=False
 
         def accepted(frame):

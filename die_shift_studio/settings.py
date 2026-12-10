@@ -33,6 +33,7 @@ class ViewSettings:
     max_memory_mb:int=0
     reconstruction_pad_trigger_um:float=5.
     reconstruction_node_snap_um:float=0.
+    reconstruction_align_drag:bool=True
     drc_waived_refs:tuple=()
     drc_retained_refs:tuple=()
     reconstruction_node_snap_strength:float=0.4
@@ -109,6 +110,7 @@ class ViewSettings:
     reconstruction_fixed_via_follows:tuple=()
     reconstruction_between_motion:str="max"
     reconstruction_between_overrides:tuple=()
+    reconstruction_hinge_edge_overrides:tuple=()
     reconstruction_endpoint_overrides:tuple=()
     reconstruction_box_excluded:tuple=()
 
@@ -301,7 +303,7 @@ class ViewSettings:
             v=getattr(q,key)
             if not isinstance(v,(int,float)) or not math.isfinite(v) or not lo<=v<=hi or (key in integers and int(v)!=v):
                 raise ValueError(f'设置 {key} 超出范围 {lo}—{hi}')
-        for key in ('reconstruction_auto','save_project_results','show_contact_markers','reconstruction_live','reconstruction_allow_moving_pad','reconstruction_drc_trim','reconstruction_cross_corner','width_show_probability','show_annulus_range','show_spacing_range','show_low_contact','show_low_width','animation_enabled','animation_return_zero','probability_show_ranges','contact_marker_absolute','unadapted_marker_absolute'):
+        for key in ('reconstruction_auto','save_project_results','show_contact_markers','reconstruction_live','reconstruction_align_drag','reconstruction_allow_moving_pad','reconstruction_drc_trim','reconstruction_cross_corner','width_show_probability','show_annulus_range','show_spacing_range','show_low_contact','show_low_width','animation_enabled','animation_return_zero','probability_show_ranges','contact_marker_absolute','unadapted_marker_absolute'):
             if not isinstance(getattr(q,key),bool):raise ValueError(key+'必须为布尔值')
         import re
         color=lambda v:isinstance(v,str) and re.fullmatch(r'#[0-9a-fA-F]{6}',v)
@@ -331,7 +333,7 @@ class ViewSettings:
 
     def reconstruction_key(self):
         """Everything the reconstruction result depends on besides the pose."""
-        return (True,'nominal-route-continuity-v107',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,
+        return (True,'nominal-route-continuity-v121',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,self.reconstruction_hinge_edge_overrides,
                 tuple(self.reconstruction_intervals),
                 self.reconstruction_forced,self.reconstruction_angles,self.reconstruction_deleted,self.reconstruction_added,self.reconstruction_via_crossing_overrides,
                 tuple(self.reconstruction_regions),tuple(self.reconstruction_boxes),tuple(self.reconstruction_angle_boxes),self.reconstruction_box_order,self.reconstruction_box_starts,tuple(self.reconstruction_cuts),

@@ -12,18 +12,27 @@ def via_crossing_map(settings):
 
 def apply_via_crossing(plan,values):
     ident=key(plan)
-    return plan.with_via_crossing(tuple(values.get((ident,side)) for side in (0,1)))
+    defaults=getattr(plan,'via_crossing_overrides',(None,None))
+    return plan.with_via_crossing(tuple(values.get((ident,side),defaults[side]) for side in (0,1)))
+
+
+def inferred_via_crossing(plan,a,b):
+    """Retain the requested section when it is already across a terminal."""
+    lo,hi=plan.restricted_cut_limits()
+    prior=getattr(plan,'via_crossing_overrides',(None,None))
+    return tuple(allowed if allowed is not None else (True if outside else None)
+                 for allowed,outside in zip(prior,(a<lo-plan.tolerance,b>hi+plan.tolerance)))
 
 
 def toggle_via_crossing(settings,piece,side):
     """Keep the existing nominal line until the chosen constraint requires a move."""
-    plan=piece['route_plan'];identity=key(plan);values=via_crossing_map(settings)
-    allowed=not values.get((identity,side),False)
+    plan=piece['route_plan'];values=via_crossing_map(settings)
+    sides=(0,1) if side is None else (side,)
+    effective=apply_via_crossing(plan,values)
+    allowed=not all(effective.crosses_vias(edge) for edge in sides)
     members=(piece,*piece.get('drag_members',()))
     for member in members:
-        ref=(key(member['route_plan']),side)
-        if allowed:values[ref]=True
-        else:values.pop(ref,None)
+        for edge in sides:values[key(member['route_plan']),edge]=allowed
     updated=replace(settings,reconstruction_via_crossing_overrides=tuple(
         (*ident,edge,state) for (ident,edge),state in sorted(values.items())))
     if allowed:return updated
@@ -31,16 +40,23 @@ def toggle_via_crossing(settings,piece,side):
     for member in members:
         plan=member['route_plan'];probe=apply_via_crossing(plan,values)
         a,b=member['interval'];angles=member.get('boundary_angles',(0.,0.))
-        if side==0 and a==0. and probe.allows_pad_point:continue
-        pos=(a,b)[side];limit=probe.cut_limits()[side]
-        in_range=pos>=limit if side==0 else pos<=limit
-        if in_range:continue
+        lo,hi=probe.cut_limits()
+        left=max(a,lo) if 0 in sides and not (a==0. and probe.allows_pad_point) else a
+        right=min(b,hi) if 1 in sides else b
+        if (left,right)==(a,b):continue
         eps=max(probe.tolerance*16,1.e-4)
-        start=probe.snap(pos,side,b if side==0 else a,allow_pad=False,corner_snap=0.)
-        end=b-eps if side==0 else a+eps
-        for candidate in linspace(start,end,33):
-            candidate=probe.snap(candidate,side,b if side==0 else a,allow_pad=False,corner_snap=0.)
-            placed=probe.partition(a,candidate,angles,tight=True) if side else probe.partition(candidate,b,angles,tight=True)
+        if side is None:
+            if left!=a:left=probe.snap(a,0,right,allow_pad=False,corner_snap=0.)
+            if right!=b:right=probe.snap(b,1,left,allow_pad=False,corner_snap=0.)
+            intervals=((left,right),)
+        else:
+            other=b if side==0 else a
+            start=probe.snap((a,b)[side],side,other,allow_pad=False,corner_snap=0.)
+            end=b-eps if side==0 else a+eps
+            candidates=(probe.snap(x,side,other,allow_pad=False,corner_snap=0.) for x in linspace(start,end,33))
+            intervals=((candidate,b) if side==0 else (a,candidate) for candidate in candidates)
+        for first,last in intervals:
+            placed=probe.partition(first,last,angles,tight=True)
             if placed is None:continue
             if member.get('strict_box') is not None:
                 for edge in (0,1):
@@ -157,7 +173,7 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
         refs={tuple(ref) for ref in refs}
         if not refs:return
         fields=('reconstruction_intervals','reconstruction_angles','reconstruction_deleted','reconstruction_added','reconstruction_via_crossing_overrides',
-                'reconstruction_cuts','reconstruction_extra_cuts','reconstruction_second_cuts','reconstruction_dropped_cuts','reconstruction_between_overrides','reconstruction_endpoint_overrides')
+                'reconstruction_cuts','reconstruction_extra_cuts','reconstruction_second_cuts','reconstruction_dropped_cuts','reconstruction_between_overrides','reconstruction_endpoint_overrides','reconstruction_hinge_edge_overrides')
         edits={name:tuple(row for row in getattr(cfg,name) if row[:2] not in refs) for name in fields}
         updated=replace(cfg,**edits,reconstruction_ignored=tuple(sorted(ignored|refs)),
                         reconstruction_forced=tuple(sorted(forced-refs)),
@@ -275,7 +291,8 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
 
 
 def normalize_edits(values):
-    result={name:[] for name in ('reconstruction_forced','reconstruction_angles','reconstruction_deleted','reconstruction_added','reconstruction_via_crossing_overrides')}
+    from .between_motion import is_valid_mode
+    result={name:[] for name in ('reconstruction_forced','reconstruction_angles','reconstruction_deleted','reconstruction_added','reconstruction_via_crossing_overrides','reconstruction_hinge_edge_overrides')}
     for name in result:
         for raw in values.get(name,()) or ():
             try:
@@ -303,6 +320,10 @@ def normalize_edits(values):
                         side,allowed=rest
                         if int(side) not in (0,1) or type(allowed) is not bool:continue
                         row+=int(side),allowed
+                    if name=='reconstruction_hinge_edge_overrides':
+                        side,tip,mode=rest
+                        if type(side) is not int or type(tip) is not int or side not in (0,1) or tip not in (0,1) or not is_valid_mode(mode):continue
+                        row+=side,tip,mode
                 if row not in result[name]:result[name].append(row)
             except (ValueError,TypeError,IndexError):continue
     return {k:tuple(v) for k,v in result.items()}

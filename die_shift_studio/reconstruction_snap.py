@@ -1,5 +1,6 @@
-"""Snap a dragged cross-section to a local contour vertex within its radius."""
+"""Local contour-vertex and neighboring-blade snapping during dragging."""
 import numpy as np
+import shapely
 
 
 def node_snap(plan, target, radius, strength, cache, angle=0.):
@@ -49,3 +50,85 @@ def node_snap(plan, target, radius, strength, cache, angle=0.):
         cache['held']=station
         return station
     return target
+
+
+class AlignmentGuides:
+    """A frozen snapshot of nearby straight blades, indexed in display coordinates."""
+    def __init__(self, handles, excluded):
+        self.lines=[];self.axes=[]
+        for piece,_,geometry in handles:
+            if id(piece) in excluded:continue
+            for line in shapely.get_parts(geometry):
+                if line.geom_type!='LineString':continue
+                xy=np.asarray(line.coords);v=xy[-1]-xy[0];length=float(np.linalg.norm(v))
+                if length<1.e-8:continue
+                unit=v/length;normal=np.array([-unit[1],unit[0]])
+                angle=np.arctan2(unit[1],unit[0])
+                error=angle-round(angle/(np.pi/4))*(np.pi/4)
+                if abs(error)>np.deg2rad(5) or np.max(abs((xy-xy[0])@normal))>max(1.e-7,length*.002):
+                    continue
+                self.lines.append(line);self.axes.append((xy[0],unit,normal,length))
+        self.tree=shapely.STRtree(self.lines) if self.lines else None
+
+    def station(self, plan, station, angle_at, center, pose, pixel):
+        """Translate the original cut so a contour end reaches a neighboring guide."""
+        if self.tree is None or pixel<=0:return station
+        from .manual_regions import translated_station
+        from .preview import rigid_transform
+
+        capture=3.5*pixel;neighbor=48*pixel
+        origin=np.asarray(plan._point_at(station))
+        angle=angle_at(station)
+        face=plan.section(station,angle)
+        if face is None or face.is_empty or face.geom_type!='LineString':return station
+        ends=np.asarray(face.coords)[[0,-1]]
+        world=rigid_transform(ends,center,pose)
+        direction=world[1]-world[0]
+        length=float(np.linalg.norm(direction))
+        if length<max(plan.tolerance*8,pixel*2):return station
+        direction/=length
+        probes=[]
+        current=shapely.LineString(world)
+        for i in self.tree.query(current,predicate='dwithin',distance=neighbor):
+            base,axis,normal,span=self.axes[int(i)]
+            coordinates=(world-base)@axis
+            offset=(world-base)@normal
+            collinear=abs(direction@normal)<1.e-5
+            if collinear and max(abs(offset))<=capture:
+                gap=max(0.,min(coordinates)-span,-max(coordinates))
+                if gap<=neighbor:probes.append((abs(offset[0])+.035*gap,True,0,base,axis,normal))
+            elif not collinear:
+                for end,(u,v) in enumerate(zip(coordinates,offset)):
+                    gap=max(-u,u-span)
+                    if 0.<=gap<=neighbor and abs(v)<=capture:
+                        probes.append((abs(v)+.035*gap,False,end,base,axis,normal))
+        if not probes:return station
+        cos,sin=np.cos(pose[2]),np.sin(pose[2])
+        inverse=np.array([[cos,-sin],[sin,cos]])
+        tangent=plan.tangent(station)
+        absolute=np.arctan2(tangent[1],tangent[0])+np.pi/2+angle
+        for _,parallel,end,base,axis,normal in sorted(probes,key=lambda q:q[0])[:6]:
+            point=world[end]
+            projected=point-((point-base)@normal)*normal
+            if parallel:
+                correction=(projected-point)@inverse
+            else:
+                nearest=np.vstack((projected-axis*capture*2,projected+axis*capture*2))
+                nominal=(nearest-center-pose[:2])@inverse+center
+                crosses=plan.source.boundary.intersection(shapely.LineString(nominal))
+                xy=shapely.get_coordinates(crosses)
+                if not len(xy):continue
+                distances=np.linalg.norm(xy-ends[end],axis=1)
+                closest=int(np.argmin(distances))
+                if distances[closest]>capture*1.5:continue
+                correction=xy[closest]-ends[end]
+            if np.linalg.norm(correction)<=1.e-9:continue
+            target=translated_station(plan,origin,correction,absolute,station)
+            if abs(target-station)>capture*2 or target==station:continue
+            adjusted=plan.section(target,angle_at(target))
+            if adjusted is None or adjusted.geom_type!='LineString':continue
+            actual=rigid_transform(np.asarray(adjusted.coords)[[0,-1]],center,pose)
+            errors=abs((actual-base)@normal)
+            if (max(errors) if parallel else min(errors))<=max(plan.tolerance*2,pixel*.08):
+                return target
+        return station

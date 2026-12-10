@@ -40,6 +40,8 @@ class GeometrySelection:
             self._between_id=block['id']
             self._between_kind='endpoint' if 'kind' in block else 'between'
     def clear(self):
+        overlay=getattr(self.w,'reconstruction_overlay',None)
+        if hasattr(overlay,'edge_selection'):overlay.edge_selection(None,redraw=False)
         self.selected=[];self.selected_between=None;self.cycle=[];self.last_pixel=None;self.press=None
         if self.rubber is not None:
             self.rubber.remove();self.rubber=None
@@ -146,6 +148,8 @@ class GeometrySelection:
                                                              getattr(overlay,'endpoint_views',{}).values()),point)
 
     def apply_hits(self,hits,mode):
+        overlay=getattr(self.w,'reconstruction_overlay',None)
+        if hasattr(overlay,'edge_selection'):overlay.edge_selection(None,redraw=False)
         self.selected_between=None
         if mode=='add':
             self.selected=list(dict.fromkeys((*self.selected,*hits)))
@@ -158,6 +162,13 @@ class GeometrySelection:
     def click(self,point,pixel,mode='replace'):
         w=self.w;tol=np.ptp(w.ax.get_xlim())/max(1,w.ax.bbox.width)*3
         if mode=='replace' and w.reconstruction_toggle.isChecked():
+            overlay=w.reconstruction_overlay
+            edge=overlay.pick_edge(point,tol) if hasattr(overlay,'pick_edge') else None
+            if edge is not None:
+                self.selected=[];self.selected_between=None;self.cycle=[];self.last_pixel=None
+                overlay.edge_selection(edge['id'],redraw=False)
+                self.draw();return
+            if hasattr(overlay,'edge_selection'):overlay.edge_selection(None,redraw=False)
             sub=self.find_subregion(point)
             if sub is not None:
                 repeat=self.last_pixel is not None and np.linalg.norm(np.asarray(pixel)-self.last_pixel)<=4

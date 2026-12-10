@@ -6,6 +6,7 @@ import numpy as np
 import shapely
 
 from .reconstruction_route import EMPTY, RoutePlan
+from .resources import cancel_check
 
 
 def _candidate_axes(source, point, tolerance):
@@ -22,13 +23,15 @@ def _candidate_axes(source, point, tolerance):
         axes.extend(ends[eligible[order]]-xy[eligible[order]])
     unique=[]
     for axis in axes:
+        cancel_check()
         norm=np.linalg.norm(axis)
         if norm>tolerance and not any(abs(v@(axis/norm))>1.-1e-6 for v in unique):unique.append(axis/norm)
     return unique
 
 
-def _make_plan(r, ref, source, site, moving, fixed, owner):
+def _make_plan(r, ref, source, site, moving, fixed, owner, box=None):
     from .reconstruction_route import terminal_marks
+    from .manual_regions import usable_partition
 
     xy=np.asarray(site.coords[0])
     x0,y0,x1,y1=source.bounds
@@ -37,7 +40,13 @@ def _make_plan(r, ref, source, site, moving, fixed, owner):
     moving_shapes=tuple(v['poly'] for v in moving if v['owner']==owner)
     fixed_shapes=tuple(v['poly'] for v in fixed)+tuple(v['poly'] for v in moving if v['owner']!=owner)
     candidates=[]
-    for axis in _candidate_axes(source,site,r.tol):
+    axes=_candidate_axes(source,site,r.tol)
+    if box is not None:
+        corners=np.asarray(box.minimum_rotated_rectangle.exterior.coords)
+        box_axes=[v/np.linalg.norm(v) for v in np.diff(corners,axis=0)[:2]]
+        axes=[*box_axes,*(v for v in axes if all(abs(v@u)<1.-1e-6 for u in box_axes))]
+        from_box=source.intersection(box)
+    for axis in axes:
         chord=source.intersection(shapely.LineString([xy-reach*axis,xy+reach*axis]))
         for line in shapely.get_parts(chord):
             if line.geom_type!='LineString' or line.length<=r.tol*32 or not line.dwithin(site,r.tol):continue
@@ -67,8 +76,15 @@ def _make_plan(r, ref, source, site, moving, fixed, owner):
             part=plan.partition(a,b,tight=True)
             if not part or not part['A'].covers(site):continue
             plan.nominal_first,plan.nominal_second=part['a'],part['b']
-            candidates.append((len(movers)+len(stops),min(place,route.length-place),route.length,plan))
-    return max(candidates,key=lambda row:row[:3])[-1] if candidates else None
+            if box is None:
+                rank=(len(movers)+len(stops),min(place,route.length-place),route.length)
+            else:
+                trial=usable_partition(plan.with_via_crossing((True,True)),box)
+                valid=trial is not None and not (trial.get('box_invalid') or trial.get('box_complex'))
+                rank=(valid,-trial['A'].symmetric_difference(from_box).area if valid else -float('inf'),
+                      min(place,route.length-place),route.length)
+            candidates.append((*rank,plan))
+    return max(candidates,key=lambda row:row[:-1])[-1] if candidates else None
 
 
 def add_explicit_paths(r, entries):
@@ -98,6 +114,7 @@ def add_explicit_paths(r, entries):
         complete=[e for e in peers if e['plan'] is not None]
         made=[]
         for point,box,identity,scope in sites:
+            cancel_check()
             if box is None:
                 if scope=='seed' and complete:continue
                 choices=[p for p in parts(original) if p.dwithin(point,r.tol*8)]
@@ -112,11 +129,12 @@ def add_explicit_paths(r, entries):
                     owner=min(local,key=lambda v:v['poly'].distance(site))['owner']
                 else:
                     owner=int(np.argmin(np.linalg.norm(r.model.bound.centers-np.asarray(site.coords[0]),axis=1)))
-                token=('manual-floating-v120',r.model.data.geometry_id,ref,source.wkb,tuple(site.coords[0]),owner,
+                token=('manual-floating-v121',r.model.data.geometry_id,ref,source.wkb,tuple(site.coords[0]),owner,
+                       None if box is None else box.wkb,
                        tuple((v['key'],v['index'],v['owner']) for v in (*local,*local_fixed)))
                 cached=r.geometry_pool.get(token)
                 if cached is None:
-                    plan=_make_plan(r,ref,source,site,local,local_fixed,owner)
+                    plan=_make_plan(r,ref,source,site,local,local_fixed,owner,box)
                     r.geometry_pool.put(token,(plan,))
                 else:plan=cached[0]
                 if plan is None:continue
