@@ -28,11 +28,24 @@ def contour_runs(source,sections):
     for polygon in parts(source):
         for contour in (polygon.exterior,*polygon.interiors):
             ring=shapely.LineString(contour.coords)
-            points=[shapely.Point(line.coords[i]) for index in tree.query(ring,predicate='dwithin',distance=1e-6)
-                    for line in (blades[int(index)],) for i in (0,-1)]
-            stations=sorted({ring.project(point) % ring.length for point in points if ring.distance(point)<=1e-6})
+            stations={}
+            for index in tree.query(ring,predicate='dwithin',distance=1e-6):
+                xy=np.asarray(blades[int(index)].coords)[[0,-1]]
+                for point in shapely.points(xy):
+                    if ring.distance(point)<=1e-6:
+                        stations.setdefault(ring.project(point)%ring.length,tuple(xy[1]-xy[0]))
             rings.append((ring,stations))
     return rings
+
+
+def _corner_axis(ring,point,tolerance):
+    station=ring.project(point)
+    before=ring.interpolate((station-tolerance)%ring.length)
+    after=ring.interpolate((station+tolerance)%ring.length)
+    xy=np.asarray(point.coords[0]);a=xy-np.asarray(before.coords[0]);b=np.asarray(after.coords[0])-xy
+    direction=a-b
+    if np.linalg.norm(direction)<=tolerance*.001:direction=np.array([-a[1],a[0]])
+    return tuple(direction)
 
 
 def controls(plan,part,width,contours=None):
@@ -49,20 +62,22 @@ def controls(plan,part,width,contours=None):
             station=ring.project(point)
             candidates=[]
             for direction in (1,-1):
-                gaps=[(direction*(stop-station))%ring.length for stop in stations]
-                gaps=[gap for gap in gaps if tol*.1<gap<ring.length-tol*.1]
+                gaps=[((direction*(stop-station))%ring.length,stop) for stop in stations]
+                gaps=[(gap,stop) for gap,stop in gaps if tol*.1<gap<ring.length-tol*.1]
                 if not gaps:continue
-                extent=min(gaps)
+                extent,end=min(gaps)
                 sample=ring.interpolate((station+direction*min(extent*.1,tol*16))%ring.length)
                 # The tip with a shared contact has two legal directions.
                 # Only the one on this rigid side belongs to this control.
                 if not material.dwithin(sample,tol*.5):continue
                 run=_run(ring,station,direction,extent)
-                if run.geom_type=='LineString' and extent>tol*8:candidates.append(run)
+                if run.geom_type=='LineString' and extent>tol*8:candidates.append((run,stations[end]))
             if candidates:
-                geometry=max(candidates,key=lambda g:g.length)
+                geometry,end_axis=max(candidates,key=lambda row:row[0].length)
+                origin_face=part['near'] if tip==0 and part['near'].geom_type=='LineString' else face
+                xy=np.asarray(origin_face.coords)[[0,-1]]
                 controls.append(dict(id=(*key(plan),side,tip),nominal=geometry,pin=pin,side=side,tip=tip,
-                                     radius=max(width,face.length*.7)))
+                                     radius=max(width,face.length*.7),endpoint_axes=(tuple(xy[1]-xy[0]),end_axis)))
         if len(controls)==2:
             a,b=(row['nominal'] for row in controls)
             # At a terminal cap neither direction encounters another zone.
@@ -74,7 +89,10 @@ def controls(plan,part,width,contours=None):
                     xy=np.asarray(row['nominal'].coords)
                     depths=abs((xy-front)@tangent)
                     stop=int(np.flatnonzero(depths>=depths.max()-tol*.1)[0])
-                    if stop>0:row['nominal']=shapely.LineString(xy[:stop+1]);row['cap']=True
+                    if stop>0:
+                        row['nominal']=shapely.LineString(xy[:stop+1])
+                        ring=min(contours,key=lambda item:item[0].distance(shapely.Point(xy[stop])))[0]
+                        row['endpoint_axes']=(row['endpoint_axes'][0],_corner_axis(ring,shapely.Point(xy[stop]),tol*16))
         rows.extend(controls)
     return tuple(rows)
 

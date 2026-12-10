@@ -88,6 +88,18 @@ class RegionControlsTests(TestCase):
             self.assertAlmostEqual(sum(line.length for line in groups.values()),SOURCE.length)
             for edge,layer in ((edges[0,0],'B'),(edges[1,1],'A')):
                 self.assertLess(edge['nominal'].difference(groups[layer].buffer(1e-8)).length,1e-8)
+            amount=1.5
+            write_regions(snapshot,result,{'2/0':'固定RDL'},path,compensation={'2/0':amount})
+            compensated=read_outlines(path)
+            adjusted=SOURCE.buffer(amount,join_style='mitre').boundary
+            self.assertTrue(shapely.union_all(list(compensated.values())).equals(adjusted))
+            self.assertAlmostEqual(sum(line.length for line in compensated.values()),adjusted.length)
+            # Both the hinge and the other slanted cut extend through the
+            # offset outline along their true axes, leaving no short stubs.
+            lower=shapely.LineString([(-1.5,-11.5),(126.5,-11.5)])
+            upper=shapely.LineString([(146.5,11.5),(run.coords[-1][0],11.5)])
+            self.assertLess(lower.difference(compensated['B'].buffer(1e-8)).length,1e-8)
+            self.assertLess(upper.difference(compensated['A'].buffer(1e-8)).length,1e-8)
 
     def test_alignment_uses_screen_range_and_releases_outside_capture(self):
         from die_shift_studio.reconstruction_route import RoutePlan
