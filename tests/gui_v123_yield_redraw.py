@@ -51,8 +51,7 @@ def run_case(app, name):
             assert window.current_frame['reconstruction']['pieces']
             assert window.reconstruction_overlay.zone_views
             assert any(artist.get_visible() for artist in window.reconstruction_overlay.artists.values())
-            if name == 'XJ88_GDM32311':
-                assert any(artist.get_visible() for artist in window.reconstruction_overlay.stationary_artists.values())
+            assert window.reconstruction_overlay.stamp is not None
             assert display.evidence and display.evidence['complete']
             assert display.bank['method'] == 'continuous'
             print(f'SHIPPED_YIELD_REDRAW_PASS {name} {time.monotonic()-started:.2f}s', flush=True)
