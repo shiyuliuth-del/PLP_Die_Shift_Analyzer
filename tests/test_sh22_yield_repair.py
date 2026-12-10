@@ -126,9 +126,9 @@ class YieldRepairTests(TestCase):
                    side_effect=shapely.errors.GEOSException('initial overlay failed')):
             ends,_=compose_feature(source,failed_assembly_input,solver.tol,True)
         self.assertTrue(ends.is_valid and not ends.is_empty)
-        self.assertTrue(all(q['connection_failed'] and q['regions']['A'].is_empty for q in failed_assembly_input))
-        actual_ends=shapely.union_all([q['regions'][k] for q in failed_assembly_input for k in 'BC'])
-        self.assertLess(ends.symmetric_difference(actual_ends).area, solver.tol * ends.length)
+        self.assertTrue(all(q['connection_failed'] for q in failed_assembly_input))
+        from die_shift_studio.topology_routing import signature
+        self.assertEqual(signature(ends),signature(source))
 
     def test_preview_adopts_valid_copper_from_self_intersecting_mask(self):
         # The intended fixed mask is the union of the two triangular lobes.

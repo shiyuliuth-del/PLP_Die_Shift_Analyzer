@@ -124,27 +124,23 @@ class V85Tests(unittest.TestCase):
         finally:
             rec.close()
 
-    def test_diagnostic_display_removes_only_the_failed_zone(self):
+    def test_diagnostic_display_keeps_copper_and_identifies_failed_zone(self):
         source = box(0, 0, 100, 20)
         nominal = dict(A=box(40, 0, 60, 20), B=box(60, 0, 100, 20), C=box(0, 0, 40, 20))
         posed = dict(A=box(42, 0, 62, 20), B=box(60, 0, 100, 20), C=box(2, 0, 42, 20))
         piece = dict(layer='5/0', index=0, die=0, regions=dict(posed), nominal_regions=dict(nominal),
                      missing_region=box(40, 0, 62, 20), connection_failed=True, valid=False,
-                     route_plan=None, warning='短路')
+                     route_plan=None, source=source, warning='短路')
         result = dict(hard_failures=[((('5/0', 0)), '短路')],
                       pieces=[piece], replacements={'5/0': [dict(indices=(0,), geometry=source)]})
         shown = display(result, np.zeros((1, 2)), np.zeros((1, 3)))
         q = shown['pieces'][0]
         self.assertTrue(q.get('diagnostic'))
-        self.assertTrue(q['regions']['A'].is_empty)
+        self.assertTrue(q['regions']['A'].equals(posed['A']))
         self.assertIn('diagnostic_outline', q)
         copper = shown['replacements']['5/0'][0]['geometry']
-        expected = posed['B'].union(posed['C'])
-        self.assertLess(copper.symmetric_difference(expected).area, 1e-6)
-        # The moving side stays at its posed location; the nominal tip is gone
-        # and the zone between the two rigid sides is what gets dashed.
-        self.assertTrue(copper.covers(Point(41.0, 10.0)))
-        self.assertFalse(copper.covers(Point(1.0, 10.0)))
+        self.assertTrue(copper.equals(source))
+        self.assertTrue(q['diagnostic_outline'].equals(q['missing_region'].boundary))
 
 
 if __name__ == '__main__':

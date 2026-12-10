@@ -10,6 +10,12 @@ def display(result,centers,states):
     if not result.get('hard_failures'):return result
     from .topology_routing import signature
     failed={tuple(ref) for ref,_ in result['hard_failures']}
+    healthy={}
+    for q in result.get('pieces',()):
+        ref=(q['layer'],q['index'])
+        if ref in failed and not q.get('connection_failed'):
+            healthy.setdefault(ref,[]).append(q['regions']['A'])
+    healthy={ref:shapely.union_all(regions) for ref,regions in healthy.items()}
     sources={};pieces=[]
     for source in result.get('pieces',()):
         ref=(source['layer'],source['index'])
@@ -19,11 +25,13 @@ def display(result,centers,states):
         q=dict(source,diagnostic=True,valid=False)
         witness=q.get('failure_witness')
         if witness is None or witness.is_empty:witness=q.get('missing_region',q['regions']['A'])
+        if ref in healthy:witness=witness.difference(healthy[ref])
+        q['missing_region']=witness
         if not witness.is_empty:
-            q['missing_region']=witness
             outline=witness.boundary
-            if outline is not None:q['diagnostic_outline']=outline
-        sources[ref]=q['source']
+            if outline is not None:
+                q['diagnostic_outline']=outline.difference(healthy[ref]) if ref in healthy else outline
+        if q.get('source') is not None:sources[ref]=q['source']
         pieces.append(q)
     overrides={}
     for layer,rows in result.get('replacements',{}).items():
