@@ -1190,7 +1190,7 @@ class Reconstructor:
                        nominal_regions={k:part[k] for k in 'ABC'},regions=regions,
                        movable=part['C'],moved=regions['C'],fixed=regions['B'],immovable=regions['B'],bridge=regions['A'],
                        cut=near,nominal_extra_cut=part.get('far'),moved_cut=moved_cut,extra_cut=far,span=part['A'],frame_seam=False,
-                       manual_angles=part.get('manual_angles',(False,False)),
+                       manual_angles=part.get('manual_angles',(False,False)),guard_aligned=part.get('guard_aligned',False),
                        whole_landing=bool(plan and a==0),whole_fixed_landing=bool(far is not None and far.geom_type=='Point'),chain_ends=[list(port),entry['anchors'][0].centroid.coords[0] if entry['anchors'] else list(plan.route.coords[-1]) if plan is not None else list(port)],
                        chain_anchor=None,seam=[None if near is None else list(near.centroid.coords[0]),None if moved_cut is None else list(moved_cut.centroid.coords[0])],
                        movable_area_um2=part['C'].area,moved_area_um2=regions['C'].area,fixed_area_um2=regions['B'].area,

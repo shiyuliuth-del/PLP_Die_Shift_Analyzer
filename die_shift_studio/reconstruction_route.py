@@ -673,7 +673,7 @@ class RoutePlan:
         cached=self.cache.get(key)
         if cached is not None:return dict(cached)
         hinge=None
-        if angles!=(0.,0.) and a!=0.:
+        if a!=0. and (angles!=(0.,0.) or (len(self.marks)>2 and abs(float(self.tangent(a)@self.tangent(b)))<1.-1.e-10)):
             crossing,hinge=blade_contact(self.section(a,angles[0]),self.section(b,angles[1]),self.tolerance)
             if crossing:return None
         loop_cut=False
@@ -911,22 +911,23 @@ class RoutePlan:
         if not safe:self.warning='动区长度小于全输入位移的保守过渡余量；需检查当前重构'
         return best[3]
 
-    def edit(self,a,b,which,position,allow_pad=True,corner_snap=None,angles_at=None):
+    def edit(self,a,b,which,position,allow_pad=True,corner_snap=None,angles_at=None,accept=None):
         self.cut_mode='manual'
         target=self.snap(position,which,b if which==0 else a,allow_pad,corner_snap)
         start=a if which==0 else b
         def attempt(value):
             lo,hi=(a,value) if which else (value,b)
-            return self.partition(lo,hi,angles_at(lo,hi) if angles_at is not None else (0.,0.))
+            part=self.partition(lo,hi,angles_at(lo,hi) if angles_at is not None else (0.,0.))
+            return part if part is not None and (accept is None or accept(part)) else None
         part=attempt(target)
         if part is not None:return part,abs(target-position)>max(self.tolerance*8,.01)
-        if angles_at is None:
+        if angles_at is None and accept is None:
             for value in np.linspace(target,start,25)[1:]:
                 part=attempt(self.snap(float(value),which,b if which==0 else a,allow_pad,corner_snap))
                 if part is not None:return part,True
         good=attempt(start)
-        if good is None or angles_at is None:return good,True
-        if good.get('hinge') is not None:
+        if good is None or (angles_at is None and accept is None):return good,True
+        if good.get('hinge') is not None and angles_at is not None:
             lo,hi=(a,target) if which else (target,b)
             angles=angles_at(lo,hi)
             if blade_contact(self.section(lo,angles[0]),self.section(hi,angles[1]),self.tolerance)[0]:
@@ -937,13 +938,13 @@ class RoutePlan:
             candidate=attempt(start+(target-start)*middle)
             if candidate is None:hi=middle
             else:lo=middle;good=candidate
-            if abs(target-start)*(hi-lo)<self.tolerance*.001:break
+            if abs(target-start)*(hi-lo)<self.tolerance*(.1 if accept is not None else .001):break
         return good,True
 
 
-    def edit_pose(self,a,b,which,position,center,state,style,cursor=None,corner_snap=None,angles_at=None):
+    def edit_pose(self,a,b,which,position,center,state,style,cursor=None,corner_snap=None,angles_at=None,accept=None):
         """Independent source handle, with a physical-order stop in line mode."""
-        part,clamped=self.edit(a,b,which,position,self.pad_hit(cursor,which),corner_snap,angles_at)
+        part,clamped=self.edit(a,b,which,position,self.pad_hit(cursor,which),corner_snap,angles_at,accept)
         if part is None or style!='linear' or 'hinge' in part:return part,clamped
         from .connection_curves import linear_gap
         minimum=self.tolerance*16
@@ -956,7 +957,7 @@ class RoutePlan:
         start=a if which==0 else b;target=part['a'] if which==0 else part['b']
         good=old;lo,hi=0.,1.
         for _ in range(16):
-            t=(lo+hi)/2;probe,_=self.edit(a,b,which,start+t*(target-start),allow_pad=False,corner_snap=corner_snap,angles_at=angles_at)
+            t=(lo+hi)/2;probe,_=self.edit(a,b,which,start+t*(target-start),allow_pad=False,corner_snap=corner_snap,angles_at=angles_at,accept=accept)
             if probe is not None and linear_gap(probe,self,center,state)>minimum:lo=t;good=probe
             else:hi=t
         return good,True

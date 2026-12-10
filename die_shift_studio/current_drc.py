@@ -38,7 +38,7 @@ def _nearby_pairs(nets, distance):
                 yield nets[indices[a]],nets[indices[b]]
 
 
-def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,*,electrical=False,pieces=()):
+def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,*,electrical=False,pieces=(),changed_refs=None):
     from .drc_policy import enabled,ALL
     if not electrical and not getattr(settings,'drc_checks',ALL):
         if progress:progress(100,'所有尺寸DRC类别均未启用')
@@ -46,6 +46,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
     from .drc import separation_region
     from .drc_rules import effective_clearances
     m=checker.model;p=checker.p;clearances=effective_clearances(p,settings);dbu=m.data.dbu_um;states=np.asarray(states,float)
+    changed_nets=None if changed_refs is None else {(k.split('/')[0],m.nodes[m.ids[k,i]]['net']) for k,i in changed_refs}
     def dependencies(values):return tuple(sorted(v for v in values if v>=0))
     def wanted(deps):return (scopes is None or deps in scopes) and (owners is None or bool(set(deps).intersection(owners)))
     replacements=replacements or {};overrides={};linked={};groups=defaultdict(list);items=[]
@@ -111,7 +112,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
                  matrix=matrices[owner] if rigid else None,layers=layers,refs=refs,space=max(s for w,s in rules.values()))
         nets.append(net)
         deps=dependencies(who)
-        if not wanted(deps):continue
+        if not wanted(deps) or (changed_nets is not None and key not in changed_nets):continue
         checked=original if rigid else actual
         seen=set()
         def add_rule(kind,g,required,angular=False):
@@ -137,6 +138,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
     pairs=_nearby_pairs(nets,maximum) if spacing or electrical else ()
     for a,b in pairs:
         cancel_check()
+        if changed_nets is not None and a['key'] not in changed_nets and b['key'] not in changed_nets:continue
         deps=dependencies(a['owners']|b['owners'])
         if not wanted(deps):continue
         if not spacing:
@@ -178,6 +180,7 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
         checker._enclosure_buffers={};checker._enclosure_same={}
     catalogue=checker.enclosures
     for (ref,plane,role),receivers in (catalogue.items() if enabled(settings,'enclosure') else ()):
+        if changed_refs is not None and ref not in changed_refs and not changed_refs.intersection(receivers):continue
         cancel_check();node=m.nodes[m.ids[ref]];owner=linked.get(ref,node['owner'])
         deps=dependencies({owner,*[proved.get(target,m.nodes[m.ids[target]]['owner']) for target in receivers]})
         if not wanted(deps):continue
@@ -224,11 +227,12 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
     from .width_keepout import violations as keepout_violations
     for row in [*(edge_violations(m,states,p,settings,replacements,owners) if enabled(settings,'board') else ()),*(keepout_violations(m,states,replacements) if enabled(settings,'keepout') else ())]:
         refs=[(row['layer'],i) for i in row.get('indices',(row.get('index',0),))]
+        if changed_refs is not None and not changed_refs.intersection(refs):continue
         deps=dependencies({linked.get(ref,m.nodes[m.ids[ref]]['owner']) for ref in refs if ref in m.ids})
         if wanted(deps):items.append(dict(row,dependencies=deps,owner=deps[0] if len(deps)==1 else -1))
     # Mechanical clearances use the same signed dimensional tolerance and
     # report local witnesses rather than a whole DIE-sized error rectangle.
-    moved=[m.moved(d,i,states) for i,d in enumerate(getattr(m,'case',{}).get('dies',()))]
+    moved=[] if changed_refs is not None else [m.moved(d,i,states) for i,d in enumerate(getattr(m,'case',{}).get('dies',()))]
     board=getattr(m,'case',{}).get('board');guard=max(dbu*1.e-6,1.e-9)
     for i,die in enumerate(moved):
         if wanted((i,)) and enabled(settings,'die_edge'):

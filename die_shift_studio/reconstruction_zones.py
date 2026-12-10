@@ -401,7 +401,8 @@ def expand(r,entries):
         if (e['layer'],e['index']) in hinged:e['graph_branch']=True
         if (policy:=(e.get('merged_part') or {}).get('via_policy')) is not None:
             e['plan']=apply_via_crossing(e['plan'].with_via_crossing(policy),via_policies)
-    return result
+    from .zone_limits import resolve
+    return resolve(r,result)
 
 
 def serial_render(r,entry,part,center,pose):
