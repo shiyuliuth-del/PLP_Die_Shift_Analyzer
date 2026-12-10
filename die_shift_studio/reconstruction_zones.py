@@ -15,6 +15,7 @@ def expand(r,entries):
     from .between_motion import anchor_of,component_modes,solve_serial_weights
     from .manual_regions import aligned_partition,route_box_spans,usable_partition
     from .reconstruction_edits import apply_angles,apply_via_crossing,via_crossing_map
+    from .resources import cancel_check
     from .manual_spans import add_explicit_paths
     entries=add_explicit_paths(r,entries)
     via_policies=via_crossing_map(r.settings)
@@ -84,14 +85,24 @@ def expand(r,entries):
             mirrored[ref]=peers
     box_parts={}
     crossed_routes={}
+    unrestricted={}
 
     def parts_for(entry,plan,is_free,polygon):
         from .reconstruction_route import parts as _parts
+        from .reconstruction_edits import inferred_via_crossing
         seam=entry.get('ownership_seam')
-        spans=route_box_spans(plan,polygon)
+        probe=unrestricted.get(id(plan))
+        if probe is None:
+            probe=plan.with_via_crossing((True,True))
+            unrestricted[id(plan)]=probe
+        spans=route_box_spans(probe,polygon)
         has_holes=any(g.interiors for g in _parts(plan.source))
         for span in spans or (None,):
-            part=usable_partition(plan,polygon,span) if is_free else aligned_partition(plan,polygon,span)
+            floating=getattr(plan,'floating_span',False)
+            part=usable_partition(probe,polygon,span) if is_free or floating else aligned_partition(probe,polygon,span)
+            if floating and (part is None or part.get('box_invalid') or part.get('box_complex')):
+                aligned=aligned_partition(probe,polygon,span)
+                if aligned is not None:part=dict(aligned,box_refitted=True)
             if is_free and (entry.get('graph_branch') or (seam is not None and not seam.is_empty) or has_holes):
                 if part is None or part.get('box_invalid') or part.get('box_complex'):
                     fitted=aligned_partition(plan,polygon,span)
@@ -99,7 +110,7 @@ def expand(r,entries):
                         # Fit only this visited branch when the free rectangle
                         # cannot form two faces at a fork or an ownership seam.
                         part=dict(fitted,box_refitted=True)
-            if part is not None:yield part
+            if part is not None:yield dict(part,via_policy=inferred_via_crossing(plan,part['a'],part['b']))
 
     def assigned_boxes(entry,plan,ref):
         peers=mirrored.get(ref)
@@ -215,6 +226,7 @@ def expand(r,entries):
         return invalid+usable
 
     for entry in entries:
+        cancel_check()
         original_entry=entry
         plan=entry['plan']
         ref=(entry['layer'],entry['index'])
@@ -306,6 +318,7 @@ def expand(r,entries):
         # Step 2: Apply boxed zones ADDITIVELY (never deleting non-overlapping existing zones;
         # overlapping boxes expand the existing zone's range).
         for box_idx,(is_free,bp,bpart,sequence) in enumerate(applicable_boxes):
+            cancel_check()
             ba,bb=float(bpart['a']),float(bpart['b'])
             overlapping=[idx for idx,row in enumerate(rows)
                          if row.get('serial_part') is not None
@@ -319,7 +332,7 @@ def expand(r,entries):
                              and row['serial_part']['a']<=bb+r.tol and ba<=row['serial_part']['b']+r.tol]
             tag=sha256(repr((plan.identity,round(ba,4),round(bb,4),int(is_free),box_idx)).encode()).hexdigest()[:10]
             cid=plan.identity.split('~')[0]+'~box'+tag
-            child=_clone_child(plan,cid,ba,bb,manual=bool(bpart.get('loop_cut')))
+            child=_clone_child(plan.with_via_crossing(bpart.get('via_policy',(None,None))),cid,ba,bb,manual=bool(bpart.get('loop_cut')))
             if key(child) in deleted_set:
                 for i in overlapping:
                     rows[i]['box_groups']=tuple(sorted({sequence,*rows[i].get('box_groups',())}))
@@ -383,8 +396,11 @@ def expand(r,entries):
         else:
             result.extend(_finish_serial(rows,entry))
     hinged={(e['layer'],e['index']) for e in result if e.get('merged_part') and e['merged_part'].get('hinge') is not None}
-    if hinged:
-        result=[dict(e,graph_branch=True) if (e['layer'],e['index']) in hinged and e['plan'] is not None else e for e in result]
+    for e in result:
+        if e['plan'] is None:continue
+        if (e['layer'],e['index']) in hinged:e['graph_branch']=True
+        if (policy:=(e.get('merged_part') or {}).get('via_policy')) is not None:
+            e['plan']=apply_via_crossing(e['plan'].with_via_crossing(policy),via_policies)
     return result
 
 
@@ -435,7 +451,8 @@ def live_serial(original,settings,old,ref,draft=False):
                 # Plan caches are keyed by immutable (mode, style, part_key, pose);
                 # reusing a shallow copy avoids recomputing unchanged zones on a
                 # multi-zone polygon during interactive editing.
-                plan.cache=dict(plan.cache)
+                from itertools import islice
+                plan.cache={k:plan.cache[k] for k in islice(reversed(plan.cache),256)}
                 plan.pose_memo=OrderedDict();plan.memo_bytes=0
                 entry['plan']=plan
             local_entries.append(entry)

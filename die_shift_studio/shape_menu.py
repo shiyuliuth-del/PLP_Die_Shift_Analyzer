@@ -64,6 +64,11 @@ def show_shape_menu(window,event,point):
     selection=window.selection
     picked=None;between=None;handle=None
     if window.reconstruction_toggle.isChecked():
+        overlay=window.reconstruction_overlay
+        edge=overlay.pick_edge(point,window.cut_drag._tolerance()*.55) if hasattr(overlay,'pick_edge') else None
+        if edge is not None:
+            show_hinge_menu(window,event,edge)
+            return
         between=getattr(selection,'selected_between',None)
         if hasattr(window.reconstruction_overlay,'hit_geometry'):
             handle=window.reconstruction_overlay.pick(*point,window.cut_drag._tolerance(),handles_only=True)
@@ -178,9 +183,12 @@ def show_shape_menu(window,event,point):
             menu.addAction('撤销旋转',lambda:edit_zone('rotate_reset',piece=member,side=side))
             if (plan:=member.get('route_plan')) is not None:
                 cfg=window.view_settings
-                allowed=via_crossing_map(cfg).get((route_key(plan),side),False)
+                allowed=via_crossing_map(cfg).get((route_key(plan),side),plan.crosses_vias(side))
                 menu.addAction('启用过孔位置限制' if allowed else '禁用过孔位置限制',
                                lambda:edit_zone('via_crossing',piece=member,side=side))
+                both=all(plan.crosses_vias(edge) for edge in (0,1))
+                menu.addAction('同时启用两侧过孔位置限制' if both else '同时禁用两侧过孔位置限制',
+                               lambda:edit_zone('via_crossing',piece=member,side=None))
         if picked:
             piece,_,kind=picked
             overlay=getattr(window,'reconstruction_overlay',None)
@@ -245,6 +253,39 @@ def show_shape_menu(window,event,point):
             menu.addAction('忽略选中图形的DRC',lambda:change_figure_drc(set(refs)-waived,True))
         if waived.intersection(refs):
             menu.addAction('取消忽略DRC',lambda:change_figure_drc(waived.intersection(refs),False))
+    _popup(window,event,menu)
+
+
+def show_hinge_menu(window,event,edge):
+    from dataclasses import replace
+    from .between_motion import MODES,die_mode,mode_label
+
+    identity=edge['id']
+    menu=W.QMenu(window.canvas)
+    window.reconstruction_overlay.edge_selection(identity)
+    side='运动侧' if edge['side']==0 else '固定侧'
+    tip='交点侧' if edge['tip']==0 else '对侧'
+    current=edge.get('mode')
+    menu.addAction(f'{side} · {tip} · {mode_label(current) if current is not None else "默认随动"}').setEnabled(False)
+    if not window.remote_locked:
+        source=window.data;cache=window.cache_group
+        def apply(mode):
+            if window.data is not source or window.cache_group is not cache or window.remote_locked:return
+            cfg=window.view_settings
+            rows={row[:-1]:row[-1] for row in cfg.reconstruction_hinge_edge_overrides}
+            if mode is None:rows.pop(identity,None)
+            else:rows[identity]=mode
+            updated=replace(cfg,reconstruction_hinge_edge_overrides=tuple((*k,v) for k,v in sorted(rows.items())))
+            if cfg!=updated:window.apply_reconstruction_edit(updated,'修改单侧边线随动')
+        die_count=len((window.case or {}).get('dies',()))
+        for mode in (MODES[0],*(die_mode(d) for d in range(die_count)),*MODES[1:]):
+            mark='✓ ' if mode==current else ''
+            menu.addAction(mark+mode_label(mode),lambda *_,m=mode:apply(m))
+        menu.addAction('恢复默认边线随动',lambda:apply(None))
+    _popup(window,event,menu)
+
+
+def _popup(window,event,menu):
     ratio=window.canvas.devicePixelRatioF()
     pos=QtCore.QPoint(round(event.x/ratio),round(window.canvas.height()-event.y/ratio))
     global_pos=window.canvas.mapToGlobal(pos)

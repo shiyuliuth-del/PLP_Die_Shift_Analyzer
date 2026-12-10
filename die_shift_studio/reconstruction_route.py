@@ -443,7 +443,7 @@ class RoutePlan:
         plan.cache={};plan.pose_memo=OrderedDict();plan.memo_bytes=0
         return plan
 
-    def cut_limits(self):
+    def restricted_cut_limits(self):
         saved=self.cache.get('terminal_center_limits')
         if saved is None:
             saved=[0.,self.length]
@@ -454,7 +454,11 @@ class RoutePlan:
                     via=min(hits,key=lambda g:g.centroid.distance(endpoint))
                     saved[side]=float(self.route.project(via.centroid))
             self.cache['terminal_center_limits']=saved
-        return tuple(self._terminal_tail(side) if self.crosses_vias(side) else saved[side] for side in (0,1))
+        return tuple(saved)
+
+    def cut_limits(self):
+        return tuple(self._terminal_tail(side) if self.crosses_vias(side) else bound
+                     for side,bound in enumerate(self.restricted_cut_limits()))
 
     def _terminal_tail(self,side):
         key=('terminal_tail',side)
@@ -922,6 +926,11 @@ class RoutePlan:
                 if part is not None:return part,True
         good=attempt(start)
         if good is None or angles_at is None:return good,True
+        if good.get('hinge') is not None:
+            lo,hi=(a,target) if which else (target,b)
+            angles=angles_at(lo,hi)
+            if blade_contact(self.section(lo,angles[0]),self.section(hi,angles[1]),self.tolerance)[0]:
+                return good,True
         lo,hi=0.,1.
         for _ in range(24):
             middle=(lo+hi)/2.

@@ -71,6 +71,11 @@ def _compose_feature(source,ps,tolerance,moving):
     # Never round one side of a seam independently. That creates artificial
     # disconnections when its matching transition retains source coordinates.
     fixed=ps[0]['regions']['B'] if len(ps)==1 and ps[0].get('source_scope_complete',True) else source.difference(occupied)
+    if len(ps)>1:
+        changed={id(q['regions']['B']):q for q in ps if q.get('hinge_moved')}
+        for q in changed.values():
+            before=q['nominal_regions']['B'];after=q['regions']['B']
+            fixed=fixed.difference(before.difference(after)).union(after.difference(before))
     if ambiguous:
         reason='多个DIE动区归属重叠；无法确定分区，保留源图'
         for q in ps:q.update(valid=False,connection_failed=True,warning=reason)
@@ -863,13 +868,17 @@ class Reconstructor:
         a,b=plan.nominal_first,plan.nominal_second;manual=False
         for l,i,owner,refs,identity,left,right in self.settings.reconstruction_intervals:
             if (l,i,owner,normalize_via_refs(refs))==plan.key and identity==plan.identity:
-                from .reconstruction_edits import blade_angles
+                from .reconstruction_edits import blade_angles,inferred_via_crossing
                 plan.cut_mode='manual'
+                policy=inferred_via_crossing(plan,left,right)
+                if policy!=getattr(plan,'via_crossing_overrides',(None,None)):
+                    plan=plan.with_via_crossing(policy)
+                    entry['plan']=plan
                 angles,pinned=blade_angles(self.settings,plan,left,plan.fixed_side(right))
                 part=plan.partition(float(left),float(right),angles,tight=True)
                 if part is not None:
                     a,b=part['a'],part['b'];manual=True
-                    if not self.settings.reconstruction_regions:return dict(part,manual_angles=pinned),True
+                    if not self.settings.reconstruction_regions:return dict(part,manual_angles=pinned,via_policy=policy),True
         if entry.get('seeded') and not self.settings.reconstruction_regions:
             from .reconstruction_edits import apply_angles
             plan.cut_mode='manual'
@@ -1224,14 +1233,17 @@ class Reconstructor:
             owners=sorted({q['die'] for q in ps}|{v['owner'] for v in self.vias_by_target.get((layer,index),()) if v['owner']>=0})
             ref_between_overrides=tuple(o for o in getattr(self.settings,'reconstruction_between_overrides',()) if (o[0],o[1])==(layer,index))
             ref_ep_overrides=tuple(o for o in getattr(self.settings,'reconstruction_endpoint_overrides',()) if (o[0],o[1])==(layer,index))
+            edge_overrides=tuple(o for o in self.settings.reconstruction_hinge_edge_overrides if o[:2]==(layer,index))
+            edge_states=tuple(states[who].tobytes() for o in edge_overrides if (who:=parse_die_mode(o[-1])) is not None and who<len(states))
             compose_key=('composed-continuity-v116',self.rules.identity,layer,index,quick,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,self.settings.reconstruction_allow_moving_pad,
                          getattr(self.settings,'reconstruction_between_motion','max'),ref_between_overrides,ref_ep_overrides,
                          tuple((owner,states[owner].tobytes(),self.model.bound.centers[owner].tobytes()) for owner in owners),
                          tuple((q['route_identity'],q['interval'],q['boundary_angles'],q.get('ignored'),q.get('ignored_following'),q['endpoint_weights'],tuple(s.tobytes() for s in q.get('local_boundary_states',())),q['strict_box'].wkb if q.get('strict_box') is not None else None) for q in ps))
+            compose_key=(*compose_key,edge_overrides,edge_states)
             saved=self.geometry_pool.get(compose_key)
             if saved is None:
                 pose_states=local_states.get((layer,index),states)
-                moving=feature_moves(ps,pose_states,self.settings.reconstruction_style) or any(
+                moving=any(q.get('hinge_moved') for q in ps) or feature_moves(ps,pose_states,self.settings.reconstruction_style) or any(
                     np.any(s) for q in ps for s in q.get('local_boundary_states',()))
                 geometry,occupied=compose_feature(source,ps,self.tol,moving)
                 if moving and (layer,index) not in references and not (ref_between_overrides or ref_ep_overrides) and not any(q.get('hinge') is not None for q in ps):
@@ -1301,8 +1313,10 @@ class Reconstructor:
             if stationary:
                 locked=[b['nominal'] for b in stationary]
                 if 'stationary_regions' in ps[0]:locked.append(ps[0]['stationary_regions'])
-                ps[0]['stationary_regions']=shapely.union_all(locked)
-                for block in stationary:block['geometry']=block['nominal']
+                mask=shapely.union_all([q['hinge_edit_mask'] for q in ps if 'hinge_edit_mask' in q])
+                ps[0]['stationary_regions']=shapely.union_all(locked).difference(mask) if not mask.is_empty else shapely.union_all(locked)
+                for block in stationary:
+                    if mask.is_empty or not mask.intersects(block['nominal']):block['geometry']=block['nominal']
             graph_eps=[b for q in ps for b in q.pop('endpoint_blocks',())]
             if graph_eps:
                 endpoint_blocks.extend(graph_eps)

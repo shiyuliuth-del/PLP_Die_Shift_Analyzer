@@ -31,9 +31,10 @@ def ordered_boxes(settings):
 def route_box_spans(plan,polygon):
     """Separate visits to a box by arclength, even when they share one net."""
     spans=[]
-    for line in shapely.get_parts(plan.route.intersection(polygon)):
+    trace,offset=plan.extended_route()
+    for line in shapely.get_parts(trace.intersection(polygon)):
         if line.geom_type!='LineString' or line.length<=plan.tolerance:continue
-        ends=[plan.route.project(shapely.Point(line.coords[i])) for i in (0,-1)]
+        ends=[trace.project(shapely.Point(line.coords[i]))+offset for i in (0,-1)]
         spans.append(tuple(sorted(ends)))
     merged=[]
     for a,b in sorted(spans):
@@ -48,20 +49,26 @@ def partition(plan,polygon,span=None):
     active=plan.source.intersection(polygon)
     if span is not None and active.geom_type!='Polygon':
         from shapely.ops import substring
-        trace=substring(plan.route,*span)
+        route,offset=plan.extended_route()
+        trace=substring(route,span[0]-offset,span[1]-offset)
         active=shapely.union_all([g for g in parts(active) if g.intersection(trace).length>plan.tolerance])
     if active.is_empty or active.area<=plan.tolerance**2:return None
     if span is None:
-        marks=shapely.line_locate_point(plan.route,shapely.points(shapely.get_coordinates(plan.route.intersection(polygon))))
-        if not len(marks):marks=shapely.line_locate_point(plan.route,shapely.points(shapely.get_coordinates(active)))
+        route,_=plan.extended_route()
+        marks=plan.stations(shapely.get_coordinates(route.intersection(polygon)))
+        if not len(marks):marks=plan.stations(shapely.get_coordinates(active))
         span=float(marks.min()),float(marks.max())
     a,b=span
     moving=[];fixed=[];ambiguous=False;terminals=getattr(plan,'terminal_vias',((plan.land,),tuple(plan.anchors)))
     moving_terminal=shapely.union_all(terminals[0]);anchors=shapely.union_all(terminals[1])
     for g in parts(plan.source.difference(active)):
         m=g.intersection(moving_terminal).area>plan.tolerance**2;f=g.intersection(anchors).area>plan.tolerance**2
-        if m and f:ambiguous=True
-        if m or (not f and plan.route.project(g.representative_point())<(a+b)/2):moving.append(g)
+        if getattr(plan,'floating_span',False):
+            goes_near=plan.stations([g.representative_point().coords[0]])[0]<(a+b)/2
+        else:
+            if m and f:ambiguous=True
+            goes_near=m or (not f and plan.route.project(g.representative_point())<(a+b)/2)
+        if goes_near:moving.append(g)
         else:fixed.append(g)
     c=shapely.union_all(moving);d=shapely.union_all(fixed)
     # Rectangular box edges are the authoritative cut lines. Never line-merge
@@ -88,7 +95,7 @@ def partition(plan,polygon,span=None):
                 if runs and lo<=runs[-1][1]+eps:runs[-1][1]=max(hi,runs[-1][1])
                 else:runs.append([lo,hi])
             edges.extend(shapely.LineString([u+lo*axis,u+hi*axis]) for lo,hi in runs if hi-lo>plan.tolerance)
-        return min(edges,key=lambda g:(g.distance(plan.route.interpolate(s)),-g.length)) if edges else shapely.LineString()
+        return min(edges,key=lambda g:(g.distance(shapely.Point(plan._point_at(s))),-g.length)) if edges else shapely.LineString()
     near=seam(c,a) if not c.is_empty else shapely.LineString()
     far=seam(d,b) if not d.is_empty else shapely.LineString()
     lo,hi=plan.cut_limits()
@@ -100,7 +107,8 @@ def partition(plan,polygon,span=None):
         angle=math.atan2(u[1],u[0])-math.atan2(normal[1],normal[0])
         return (angle+math.pi/2)%math.pi-math.pi/2
     allow_pad_point=getattr(plan,'allows_pad_point',True)
-    whole_moving_pad=not allow_pad_point and not plan.land.is_empty and plan.land.difference(active).area<=plan.tolerance**2
+    whole_moving_pad=(not allow_pad_point and not plan.crosses_vias(0) and not plan.land.is_empty
+                     and plan.land.difference(active).area<=plan.tolerance**2)
     if near.is_empty or whole_moving_pad:
         if not allow_pad_point:
             # The selection covered the moving endpoint. Re-establish the nearest
@@ -242,14 +250,14 @@ def usable_partition(plan, polygon, span=None):
     directions=edges/lengths[:,None]
     direction=directions[int(np.argmax(abs(directions@tangent)))]
     basis = np.column_stack((direction, [-direction[1], direction[0]]))
-    center = np.asarray(plan.route.interpolate(s).coords[0])
+    center = plan._point_at(s)
     local = (xy-center)@basis
     lo, hi = local.min(axis=0), local.max(axis=0)
-    span = np.maximum(hi-lo, plan.tolerance*4)
+    dimensions = np.maximum(hi-lo, plan.tolerance*4)
     # Extend width first, around a local route, without growing along the
     # entire connected plane. Grow length only if the selection cannot split
     # that source with a transverse cut alone.
-    base = max(float(getattr(plan, 'width', 0.)), min(span)*.5, plan.tolerance*8)
+    base = max(float(getattr(plan, 'width', 0.)), min(dimensions)*.5, plan.tolerance*8)
     for across, along in ((.5,0),(1,0),(2,0),(4,0),(2,.5),(4,1),(8,2)):
         pad = np.array([along,across])*base
         a,b = lo-pad,hi+pad
@@ -269,19 +277,25 @@ def usable_partition(plan, polygon, span=None):
 def aligned_partition(plan,polygon,span=None):
     """Use the selected copper to find the interval, leaving blade angles dynamic."""
     if span is None:
-        selected=plan.route.intersection(polygon)
+        route,_=plan.extended_route()
+        selected=route.intersection(polygon)
         if selected.is_empty:selected=plan.source.intersection(polygon)
         xy=shapely.get_coordinates(selected)
         if not len(xy):return None
-        marks=shapely.line_locate_point(plan.route,shapely.points(xy))
+        marks=plan.stations(xy)
         span=float(marks.min()),float(marks.max())
     lo,hi=span
     if hi-lo<plan.tolerance*2:lo-=plan.tolerance*8;hi+=plan.tolerance*8
+    restricted=plan.restricted_cut_limits()
+    if lo<restricted[0]-plan.tolerance or hi>restricted[1]+plan.tolerance:
+        crossed=plan.partition(lo,hi,tight=True)
+        if crossed is not None:return crossed
     from .reconstruction_route import parts
     has_holes=any(g.interiors for g in parts(plan.source))
+    _,limit=plan.cut_limits()
     for expansion in (0.,plan.guard,plan.guard*4):
-        a=plan.snap(max(0.,lo-expansion),0,plan.length,allow_pad=True)
-        b=plan.snap(min(plan.length,hi+expansion),1,a,allow_pad=False)
+        a=plan.snap(lo-expansion,0,limit,allow_pad=True)
+        b=plan.snap(hi+expansion,1,a,allow_pad=False)
         if b>a:
             result=plan.partition(a,b) or (plan.partition(a,b,tight=True) if has_holes else None)
             if result is not None:return result

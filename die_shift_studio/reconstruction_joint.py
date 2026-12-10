@@ -27,6 +27,8 @@ def assigned_owners(settings,die_count):
     assigned=defaultdict(set)
     for l,i,_,_,mode in settings.reconstruction_between_overrides:
         if (owner:=parse_die_mode(mode)) is not None and owner<die_count:assigned[l,i].add(owner)
+    for l,i,*route,mode in settings.reconstruction_hinge_edge_overrides:
+        if (owner:=parse_die_mode(mode)) is not None and owner<die_count:assigned[l,i].add(owner)
     return assigned
 
 

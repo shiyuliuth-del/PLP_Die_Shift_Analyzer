@@ -19,7 +19,7 @@ FIGURE_FIELDS = (
 CUT_FIELDS = ('reconstruction_cuts', 'reconstruction_extra_cuts',
               'reconstruction_second_cuts', 'reconstruction_dropped_cuts')
 ROUTE_FIELDS = ('reconstruction_angles', 'reconstruction_deleted',
-                'reconstruction_intervals', 'reconstruction_via_crossing_overrides')
+                'reconstruction_intervals', 'reconstruction_via_crossing_overrides', 'reconstruction_hinge_edge_overrides')
 IGNORE_FIELDS = ('ignored_width_lines', 'ignored_reconstruction')
 
 
@@ -49,7 +49,7 @@ def _setting_refs(name, row):
         vias = row[2 if name in CUT_FIELDS else 3]
         # Old cuts can contain bare via indices without enough information
         # to validate the original layer on a different source drawing.
-        if not vias or not all(_is_ref(via) for via in vias):
+        if (not vias and name in CUT_FIELDS) or not all(_is_ref(via) for via in vias):
             return None
         return (ref, *(tuple(via) for via in vias))
     return (ref,)
