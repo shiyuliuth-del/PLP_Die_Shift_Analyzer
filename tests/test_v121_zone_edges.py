@@ -57,6 +57,7 @@ class ZoneEdgeTests(TestCase):
 
     def test_box_past_both_vias_auto_unlocks_and_both_limits_can_be_restored(self):
         from die_shift_studio.reconstruction_overlay import FREE_CUT_COLOR
+        from die_shift_studio.reconstruction_zones import live_serial
 
         rectangle = shapely.box(16, -25, 285, 25)
         config = box_settings(rectangle)
@@ -73,6 +74,16 @@ class ZoneEdgeTests(TestCase):
         unrestricted = toggle_via_crossing(restored, limited, None)
         free, = evaluate(self.solver(True, True, unrestricted))['pieces']
         self.assertEqual(tuple(free['route_plan'].crosses_vias(i) for i in (0, 1)), (True, True))
+
+        _, hinged = hinged_settings()
+        r = self.solver(True, True, hinged)
+        frame = evaluate(r, SHIFT)
+        hinge, = frame['pieces']
+        changed = toggle_via_crossing(hinged, hinge, None)
+        old = dict(states=SHIFT, reconstruction=frame)
+        uncapped, = live_serial(r, changed, old, REF, draft=True)['reconstruction']['pieces']
+        self.assertEqual(tuple(uncapped['route_plan'].crosses_vias(i) for i in (0, 1)), (True, True))
+        self.assertEqual(hinge['interval'], uncapped['interval'])
 
     def test_four_edge_policies_drive_preview_copper_and_keep_pin(self):
         identity, config = hinged_settings()

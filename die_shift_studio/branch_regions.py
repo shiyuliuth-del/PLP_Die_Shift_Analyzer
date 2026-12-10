@@ -681,6 +681,7 @@ def consolidate(r,pieces,states,local_states=None,owner_frames=None):
         nominal_key=(ref,rows[0]['die'],source.wkb,tuple(map(geometry_key,rows)))
         cache_key=('branch-assembly-local-intervals-v83',r.rules.identity,r.settings.reconstruction_style,
                    getattr(r.settings,'reconstruction_between_motion','max'),ref_overrides,ref_ep_overrides,ref_edge_overrides,
+                   tuple(getattr(q['route_plan'],'via_crossing_overrides',(None,None)) for q in rows),
                    tuple(r.model.bound.centers[rows[0]['die']]),posed[rows[0]['die']].tobytes(),die_override_states,
                    None if reference is None else reference.base.tobytes(),
                    nominal_key,tuple(q.get('motion_reversed') for q in rows))
