@@ -1,5 +1,7 @@
 # Die Shift Analyze：协作与交付规则
 
+V123 随附工程的预演验收应通过实际窗口打开项目，并确认静止铜绘制、后台良率更新和画布显示。[V123 使用说明](docs/V123_使用说明.md)
+
 V122 动区按完整截面对同一源铜做互斥校验。自动划分与手动编辑使用同一几何规则。实测局部裁剪仍做全金属平面格点隔离检查。发布预演应覆盖所有保留的随附工程。[V122 使用说明](docs/V122_使用说明.md)
 
 V121 手动无孔框以实际铜上的框选界面为先。过孔位置限制按边界独立保存，越过端孔中心时可自动解限。共点四条轮廓线按源路径和对应边注册，参与实际铜和离散姿态计算。[V121 使用说明](docs/V121_使用说明.md)
@@ -105,7 +107,7 @@ V108 的补线分区合并允许修复姿态变换后无效的辅助多边形。
 
 联合发布使用根目录的 DieShiftAnalyze_RUN.bat 和 RealDataAnalyze_RUN.bat。BUILD.bat 一键构建两个 EXE 到同一 dist，并复制两份启动脚本。启动先检查同目录和 dist 中的 EXE，再查找 Python。Release 提供联合源码 ZIP 与 SHA-256，管理员使用根目录的 LicenseManager_BUILD.bat 自行打包 LicenseManager。按用户本轮明确要求，Jobs/GD55中的图纸、工程、三份合成Excel及说明随包公开；此为历史不附GDS规则的特定例外。其他图纸、图片、用户端测试 EXE、密钥、许可证、签发数据库与 Jobs 缓存不得上传。
 
-使用 `tools/package_release.py make-source`。正式联合源码 ZIP 和 GitHub 自动源码归档均包含 `Agent.md`，其余内容按源码包白名单导出。发布前集中验收一轮，候选源码包在 Windows 联合构建一次并验证两个入口，复用已有等效通过记录。发布后回下载 Release 和自动 ZIP、tar，检查文件与标签一致并核对 CRC 和 SHA-256。失败不得覆盖旧交付物，不重写标签来补文档。发布后证据可补在 Release 说明。
+使用 `tools/package_release.py make-source`。Release 标题采用 `RealDataAnalyse V<版本号>`，正文留空。仅上传 `Die_Shift_Analyze_V<版本号>_Source.zip` 和对应的 `.zip.sha256` 附件。正式联合源码 ZIP 和 GitHub 自动源码归档均包含 `Agent.md`，其余内容按源码包白名单导出。发布前集中验收一轮，候选源码包在 Windows 联合构建一次并验证两个入口，复用已有等效通过记录。发布后回下载 Release 和自动 ZIP、tar，检查文件与标签一致并核对 CRC 和 SHA-256。失败不得覆盖旧交付物，不重写标签来补文档。验收证据记录在 PR。
 
 最终交付说明版本、PR/合并SHA、实际验证、源码下载、未解决边界。详细算法和开发计划写入AI_HANDOFF，不能仅留在聊天上下文。
 

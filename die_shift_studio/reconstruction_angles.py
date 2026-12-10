@@ -26,16 +26,23 @@ def _side_segments(sides):
     return segments
 
 
-def side_direction(segments,point,fallback):
-    """Tangent of the actual reconstructed edge, excluding the artificial cut."""
-    best=None
+def _side_directions(segments,points,fallbacks):
+    """Find the reconstructed edge tangents for both sides of both cuts."""
+    directions=fallbacks.copy()
+    best=np.full(len(points),np.inf)
+    rows=np.arange(len(points))
     for a,v,length,length_squared in segments:
-        t=np.clip(np.sum((point-a)*v,axis=1)/length_squared,0,1)
-        distances=np.linalg.norm(a+t[:,None]*v-point,axis=1);i=int(np.argmin(distances))
-        if best is None or distances[i]<best[0]:best=(distances[i],v[i]/length[i])
-    if best is None:return fallback
-    direction=best[1]
-    return direction if direction@fallback>=0 else -direction
+        delta=points[:,None,:]-a
+        t=np.clip(np.sum(delta*v,axis=-1)/length_squared,0,1)
+        distances=np.linalg.norm(a+t[...,None]*v-points[:,None,:],axis=-1)
+        nearest=np.argmin(distances,axis=1)
+        candidate=distances[rows,nearest]
+        better=candidate<best
+        chosen=nearest[better]
+        directions[better]=v[chosen]/length[chosen,None]
+        best[better]=candidate[better]
+    return tuple(direction if direction@fallback>=0 else -direction
+                 for direction,fallback in zip(directions,fallbacks))
 
 
 def measure(part,plan,center,pose,regions):
@@ -64,14 +71,19 @@ def measure(part,plan,center,pose,regions):
     if n0<=1e-12 or n1<=1e-12:raise ValueError('连接截面退化')
     face0=face0/n0;face1=face1/n1
     t_near=plan.tangent(effective['a']);t_far=plan.tangent(effective['b'])
+    points=[];headings=[];usable=[]
+    for j in range(2):
+        vector=far[j]-moved[j];length=np.linalg.norm(vector)
+        usable.append(length>=plan.tolerance)
+        if usable[-1]:
+            points.extend((moved[j],far[j]));headings.extend((vector/length,)*2)
+    tangents=iter(_side_directions(segments,np.asarray(points),np.asarray(headings))) if points else iter(())
     angles=[]
     for j in range(2):
-        direction=far[j]-moved[j];length=np.linalg.norm(direction)
-        if length<plan.tolerance:angles.extend((0.,0.));continue
-        direction/=length
+        if not usable[j]:angles.extend((0.,0.));continue
         a=rotation@_side_tangent(plan,near[j],t_near)
         b=_side_tangent(plan,far[j],t_far)
-        left=side_direction(segments,moved[j],direction);right=side_direction(segments,far[j],direction)
+        left,right=next(tangents),next(tangents)
         angles.extend(math.acos(np.clip(abs(edge@face),0,1)) for edge,face in ((a,face0),(left,face0),(b,face1),(right,face1)))
     # A slanted cut shares its turning burden with BOTH adjacent zones. The
     # smallest of the four corner angles dominates; the average breaks ties.

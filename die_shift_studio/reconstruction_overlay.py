@@ -8,6 +8,7 @@ import shapely
 from .moving_pair import boundary_pose,relative_pose
 from .between_motion import ENDPOINT_LABELS,LABELS,STATIONARY,endpoint_modes,lookup_mode,mode_label,parse_die_mode
 from matplotlib.collections import LineCollection,PatchCollection,PathCollection
+from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 from matplotlib.markers import MarkerStyle
 from matplotlib.patches import Rectangle
@@ -81,6 +82,7 @@ class ReconstructionOverlay:
         self.w=window;self.artists={};self.stationary_artists={};self.cuts=None;self.stamp=self.table_stamp=None
         self.selected=self.selected_kind=None;self.hover=None;self.hover_key=None
         self.end_artists=[];self.region_artists=[];self.arrow_artists=[];self.path_cache={};self.handles={};self.union_cache={};self.labels=[];self.staged_tags=[];self.text_sizes={};self.zone_views={};self.zone_low={};self.zone_clips={}
+        self.rigid_clips={}
         self.pulse_timer=QtCore.QTimer(window);self.pulse_timer.setInterval(33);self.pulse_timer.timeout.connect(self.pulse)
     def active(self):return self.w.reconstruction_toggle.isChecked()
     @staticmethod
@@ -468,7 +470,7 @@ class ReconstructionOverlay:
             if self.hover is not None:self.hover.set_visible(False)
             self.pulse_timer.stop();self.hover_key=None
         w.scene_renderer.feedback_background=None
-        self.stamp=stamp;paths={};colors={};first=[];second=[];dots=[];far_dots=[];warnings=[];region_groups={};red=[];low_red=[];hinges=set()
+        self.stamp=None;paths={};colors={};first=[];second=[];dots=[];far_dots=[];warnings=[];region_groups={};red=[];low_red=[];hinges=set()
         from .reconstruction_edits import via_crossing_map
         from .branch_regions import editable_piece
         policies=via_crossing_map(cfg);first_colors=[];second_colors=[];free_dots=[]
@@ -486,6 +488,7 @@ class ReconstructionOverlay:
         self.between_views={};self.endpoint_views={};self.edge_views={};active_by_ref=defaultdict(list)
         old_unions=self.union_cache;self.union_cache={};old_cache=self.path_cache;self.path_cache={};self.zone_views={};self.zone_low={}
         old_clips=self.zone_clips;self.zone_clips={}
+        old_rigid_clips=self.rigid_clips;self.rigid_clips={}
         def patch(g):
             previous=old_cache.get(id(g));item=previous if previous is not None and previous[0] is g else (g,w.geometry_patch(g))
             self.path_cache[id(g)]=item;return item[1]
@@ -570,14 +573,31 @@ class ReconstructionOverlay:
         self.hit_geometry=shapely.STRtree([g for _,_,g in self.hit_items])
         paint_by_ref=defaultdict(list);staged_between=[]
         previous=(staged_info or {}).get('previous')
+        dbu=(data or {}).get('dbu_um',.001)
+
+        def clip_rigid(geometry, masks, base=None):
+            # Yield evidence can change the colours without moving any copper.
+            # Retain the input objects so their ids stay unique across redraws.
+            inputs=(geometry,base,*masks)
+            key=tuple(map(id,inputs))
+            entry=old_rigid_clips.get(key)
+            if entry is None:
+                region=geometry
+                if base is not None and not base.covers(region):
+                    region=base.intersection(region)
+                if masks:
+                    mask=masks[0] if len(masks)==1 else shapely.union_all(masks)
+                    region=region.difference(mask)
+                entry=(inputs,region)
+            self.rigid_clips[key]=entry
+            return entry[1]
+
         for block in (data or {}).get('between_blocks',()):
             ref=block['ref']
             base=copper.get(ref);g=block['geometry']
             if base is None or g.is_empty or not _in_view(g.bounds,w.view_bounds):continue
-            if not base.covers(g):g=base.intersection(g)
-            active=active_by_ref.get(ref,())
-            if active:g=g.difference(shapely.union_all(active))
-            if g.area<=(data or {}).get('dbu_um',.001)**2:continue
+            g=clip_rigid(g,active_by_ref.get(ref,()),base)
+            if g.area<=dbu**2:continue
             self.between_views[block['id']]=dict(block,geometry=g)
             if block['mode']!='average':
                 paint_by_ref[ref].append(g)
@@ -591,10 +611,8 @@ class ReconstructionOverlay:
             ref=block['ref']
             base=copper.get(ref);g=block['geometry']
             if base is None or g.is_empty or not _in_view(g.bounds,w.view_bounds):continue
-            if not base.covers(g):g=base.intersection(g)
-            active=active_by_ref.get(ref,())
-            if active:g=g.difference(shapely.union_all(active))
-            if g.area<=(data or {}).get('dbu_um',.001)**2:continue
+            g=clip_rigid(g,active_by_ref.get(ref,()),base)
+            if g.area<=dbu**2:continue
             self.endpoint_views[block['id']]=dict(block,geometry=g)
             if block.get('custom') or block['mode']!=block.get('default_mode'):
                 paint_by_ref[ref].append(g)
@@ -609,14 +627,13 @@ class ReconstructionOverlay:
         for (layer,index),g in copper.items():
             if not _in_view(g.bounds,w.view_bounds):continue
             middle=paint_by_ref.get((layer,index))
-            if middle:g=g.difference(shapely.union_all(middle))
+            if middle:g=clip_rigid(g,middle)
             if not g.is_empty:
                 region_groups[layer,index,'B','following' if (layer,index) in following else '']={id(g):g}
         stationary_clips=defaultdict(list)
         for (layer,index,kind,status),values in sorted(region_groups.items(),key=lambda item:RANK.get(item[0][3].removeprefix('low_'),-1)):
             geos=tuple(values.values());cache_key=(layer,index,kind,status,tuple(values));previous=old_unions.get(cache_key)
             g=previous[1] if previous is not None and all(a is b for a,b in zip(previous[0],geos)) else (geos[0] if len(geos)==1 else shapely.union_all(geos))
-            from matplotlib.colors import to_rgba
             if kind=='A':
                 low=status.startswith('low_');base=status.removeprefix('low_')
                 color=LOW_PALETTE[base] if low else PALETTE[base]
@@ -636,7 +653,6 @@ class ReconstructionOverlay:
             artist.set_alpha(None)
             artist.set_zorder(2+(order.index(layer) if layer in order else 0)/max(1,len(order))+.001*('BCA'.index(k)+1))
         self.draw_stationary_pattern(stationary_clips,viewport)
-        from matplotlib.colors import to_rgba
         staged=[];staged_faces=[];staged_edges=[];tag_items=[]
         staged_refs=set((data or {}).get('draft_refs',()))
         staged_actions=(staged_info or {}).get('actions',{})
@@ -713,7 +729,6 @@ class ReconstructionOverlay:
         edge_rows=tuple(self.edge_views.values())
         self.edge_index=shapely.STRtree([edge['geometry'] for edge in edge_rows])
         self.edge_ids=tuple(edge['id'] for edge in edge_rows)
-        from .between_motion import STATIONARY
         segments=[]
         for edge in edge_rows:
             segments.extend((xy, '#596979' if edge['mode']==STATIONARY else '#8f62ae')
@@ -722,6 +737,7 @@ class ReconstructionOverlay:
         self.edge_lines.set_colors([color for _,color in segments])
         self.edge_selection(self.selected_edge if self.selected_edge in self.edge_views else None,redraw=False)
         self.draw_labels()
+        self.stamp=stamp
 
     def pick_edge(self,point,tolerance):
         if not self.active() or not getattr(self,'edge_ids',()):return None
