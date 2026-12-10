@@ -115,7 +115,7 @@ def color_for(q,bank,nominal,*,checked=True):
 
 
 def _compact(q):
-    names=('layer','index','die','net','via_refs','route_identity','regions','nominal_regions','missing_region','moving_terminals','cut','nominal_extra_cut','moved_cut','extra_cut','uncropped_cuts','drc_cut_paths','source','connection_failed','valid','warning','interval','boundary_angles','ignored','ignored_following','orphan','strict_box','box_invalid','relative_pose','branch_rigid','branch_conflict','stationary_regions')
+    names=('layer','index','die','net','via_refs','route_identity','regions','nominal_regions','missing_region','moving_terminals','cut','nominal_extra_cut','moved_cut','extra_cut','uncropped_cuts','drc_cut_paths','source','connection_failed','valid','warning','interval','boundary_angles','ignored','ignored_following','orphan','strict_box','box_invalid','relative_pose','branch_rigid','branch_conflict','stationary_regions','hinge')
     result={k:q[k] for k in names if k in q}
     plan=q.get('route_plan')
     if plan is not None:result.setdefault('drc_cut_paths',(plan.extended_route()[0],))
@@ -176,13 +176,11 @@ def scan(r,grid,progress=lambda *_:None,source_cache=None,*,pipeline=None,classi
     for e in entries:by_ref[e['layer'],e['index']].append(e)
     progress(12,'复用共用路径，建立逐图形极端几何')
     refs=[ref for values in r.rules.nets.values() for ref in values];count=grid.count
+    from .reconstruction_joint import assigned_owners,entry_owners
+    assigned=assigned_owners(r.settings,count)
     def build_uncached(ref):
-        local=by_ref.get(ref,());owners=set()
-        for q in local:
-            affected=q.get('follow_owners',(q['owner'],)) if q.get('following') else (q['owner'],) if q['plan'] is not None or q['orphan'] else ()
-            if q.get('paired_vias'):affected=tuple(owner for _,owner in q['paired_vias'])
-            owners.update(i for i in affected if grid.radices[i]>1)
-        owners=tuple(sorted(owners))
+        local=by_ref.get(ref,())
+        owners=entry_owners(local,grid,assigned.get(ref,()))
         values={};render_cache={}
         if not local:
             g=r.model.nodes[r.model.ids[ref]]['poly'];values[()]=dict(geometry=g,pieces=())

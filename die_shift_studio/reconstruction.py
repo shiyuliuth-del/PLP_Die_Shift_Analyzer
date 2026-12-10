@@ -401,7 +401,7 @@ class Reconstructor:
                 manual_roots[layer,index,owner,refs].add(root)
         added_roots=defaultdict(set)
         for row in self.settings.reconstruction_added:
-            if len(row)>5 and row[5]!='seed':
+            if len(row)>5 and row[5] not in ('seed','floating'):
                 added_roots[row[:2]].add(str(row[5]).split('~')[0])
         known_roots=defaultdict(set)
         for route_key,roots in manual_roots.items():
@@ -1105,6 +1105,8 @@ class Reconstructor:
                 regions=dict(A=part['A'],B=part['B'],C=transform(part['C'],self.model.bound.centers[entry['owner']],pose));error=None
             elif not np.any(pose) and 'serial_left' not in entry:
                 regions={k:part[k] for k in 'ABC'};error=None
+            elif part.get('hinge') is not None:
+                regions={k:part[k] for k in 'ABC'};error=None
             elif entry.get('graph_branch') or getattr(entry['plan'],'plane_domain',False):
                 from .plane_route import live_part
                 part=live_part(self,entry['plan'],part,self.model.bound.centers[entry['owner']],pose);regions={k:part[k] for k in 'ABC'};error=None
@@ -1112,7 +1114,11 @@ class Reconstructor:
                 from .reconstruction_zones import serial_render
                 part,regions,error=serial_render(self,entry,part,self.model.bound.centers[entry['owner']],pose)
             else:part,regions,error,quality=solve(self,entry['plan'],part,self.model.bound.centers[entry['owner']],pose,quick=quick,native_check=False)
-            warning=self._manual_warning(entry,part) if not getattr(entry['plan'],'plane_domain',False) and manual and diagnostics and 'serial_left' not in entry and self.settings.reconstruction_boundary_mode=='perpendicular' else entry['warning']
+            individual_warning=(manual and diagnostics and 'serial_left' not in entry
+                                and self.settings.reconstruction_boundary_mode=='perpendicular'
+                                and part.get('hinge') is None
+                                and not (getattr(entry['plan'],'plane_domain',False) or getattr(entry['plan'],'floating_span',False)))
+            warning=self._manual_warning(entry,part) if individual_warning else entry['warning']
             if part.get('box_refitted'):warning='已在选框命中的路径补齐截面'+('；'+warning if warning else '')
             self.geometry_pool.put(local_key,(part,manual,None if regions is None else dict(regions),error,warning))
             if render_cache is not None:render_cache[token]=(part,manual,None if regions is None else dict(regions),error,warning)
@@ -1161,7 +1167,9 @@ class Reconstructor:
             else:
                 part=dict(A=EMPTY,B=source,C=EMPTY);regions={k:part[k] for k in 'ABC'}
                 near=far=moved_cut=None;a=b=0.;valid=False
-            shift=float(np.linalg.norm(self.model.moved(shapely.Point(entry['mine'][0]['center']),owner,states).coords[0]-entry['mine'][0]['center']))
+            port=(entry['mine'][0]['center'] if entry['mine'] else np.asarray(
+                plan.route.coords[0] if plan is not None else source.representative_point().coords[0]))
+            shift=float(np.linalg.norm(self.model.moved(shapely.Point(port),owner,states).coords[0]-port))
             piece=dict(ownership_seam=entry.get('ownership_seam',EMPTY),strict_box=part.get('strict_box'),box_invalid=part.get('box_invalid',False),loop_cut=part.get('loop_cut',False),graph_branch=entry.get('graph_branch',False) or part.get('box_complex',False) or part.get('loop_cut',False),moving_nominal=entry.get('moving_nominal') if (entry.get('moving_nominal') is not None and not part.get('box_complex')) else (plan.land if plan is not None else EMPTY),fixed_nominal=entry.get('fixed_nominal') if (entry.get('fixed_nominal') is not None and not part.get('box_complex')) else (shapely.union_all(plan.anchors) if plan is not None else EMPTY),ignored=entry.get('ignored',False),ignored_following=entry.get('following',False),follow_owners=entry.get('follow_owners',(owner,)),die=owner,layer=layer,index=index,net=entry['net'],via_refs=entry['refs'],vias=[v[1] for v in entry['refs']],
                        boxed=entry.get('boxed',False),box_groups=entry.get('box_groups',()),
                        fallback_regions=fallback if part.get('near') is not None else None,connection_failed=bool(error) or not valid,
@@ -1173,7 +1181,7 @@ class Reconstructor:
                        movable=part['C'],moved=regions['C'],fixed=regions['B'],immovable=regions['B'],bridge=regions['A'],
                        cut=near,nominal_extra_cut=part.get('far'),moved_cut=moved_cut,extra_cut=far,span=part['A'],frame_seam=False,
                        manual_angles=part.get('manual_angles',(False,False)),
-                       whole_landing=bool(plan and a==0),whole_fixed_landing=bool(far is not None and far.geom_type=='Point'),chain_ends=[entry['mine'][0]['center'].tolist(),entry['anchors'][0].centroid.coords[0] if entry['anchors'] else entry['mine'][0]['center'].tolist()],
+                       whole_landing=bool(plan and a==0),whole_fixed_landing=bool(far is not None and far.geom_type=='Point'),chain_ends=[list(port),entry['anchors'][0].centroid.coords[0] if entry['anchors'] else list(plan.route.coords[-1]) if plan is not None else list(port)],
                        chain_anchor=None,seam=[None if near is None else list(near.centroid.coords[0]),None if moved_cut is None else list(moved_cut.centroid.coords[0])],
                        movable_area_um2=part['C'].area,moved_area_um2=regions['C'].area,fixed_area_um2=regions['B'].area,
                        shift_um=shift,cut_distance_um=a,chain_span_um=b-a,gap_um=None if regions['B'].is_empty or regions['C'].is_empty else float(regions['B'].distance(regions['C'])),
@@ -1181,8 +1189,15 @@ class Reconstructor:
                        clearance_um=None,conflict=False,conflict_net=None,conflict_link=None,manual=manual,manual_lost=False,
                        cut_clamped=False,cut_window=None,orphan=entry['orphan'],follows=entry.get('following',entry['orphan']),warning=warning,valid=valid,priority_failure_mass=self.manual_masses.get((plan.key,plan.identity,a,b),entry.get('priority_failure_mass')) if plan else None)
             if fallback_recipe is not None:piece['_fallback_recipe']=fallback_recipe
+            if plan is not None and part.get('near') is not None:
+                from .reconstruction_route import part_key
+                via_key=('cut-crosses-via',part_key(part))
+                if via_key not in plan.cache:
+                    piece_crossing=any(face.geom_type=='LineString' and plan.intersects_via(face) for face in (part['near'],part['far']))
+                    plan.cache[via_key]=piece_crossing
+                if plan.cache[via_key]:piece['crossed_via']=True
             if piece['graph_branch']:
-                piece['branch_section']=part if part.get('strict_box') is not None else entry.get('merged_part') if piece['boxed'] else None
+                piece['branch_section']=part if part.get('strict_box') is not None or part.get('hinge') is not None else entry.get('merged_part') if piece['boxed'] else None
                 piece['motion_reversed']=entry.get('motion_reversed',False)
             if 'serial_local_states' in entry:
                 piece['local_boundary_states']=(left,right)
@@ -1219,7 +1234,7 @@ class Reconstructor:
                 moving=feature_moves(ps,pose_states,self.settings.reconstruction_style) or any(
                     np.any(s) for q in ps for s in q.get('local_boundary_states',()))
                 geometry,occupied=compose_feature(source,ps,self.tol,moving)
-                if moving and (layer,index) not in references and not (ref_between_overrides or ref_ep_overrides):
+                if moving and (layer,index) not in references and not (ref_between_overrides or ref_ep_overrides) and not any(q.get('hinge') is not None for q in ps):
                     from .loop_recovery import recover
                     recovered=recover(self,(layer,index),source,ps,states,geometry)
                     if recovered is not None:geometry=recovered
@@ -1297,6 +1312,7 @@ class Reconstructor:
                 ep_items=[]
                 for q in ps:
                     if q.get('route_plan') is None or q.get('ignored'):continue
+                    if getattr(q['route_plan'],'floating_span',False):continue
                     if 'serial_left' in q and q.get('endpoint_weights',(1.,0.))[0]<1.-1e-10:continue
                     c_nom=q['nominal_regions']['C']
                     if not mid_union.is_empty:c_nom=c_nom.difference(mid_union)
@@ -1307,6 +1323,7 @@ class Reconstructor:
                     if not mid_union.is_empty:b_nom=b_nom.difference(mid_union)
                     for g in parts(b_nom):
                         if g.area>self.tol**2:
+                            if any(getattr(q.get('route_plan'),'floating_span',False) for q in ps):continue
                             near_q=min((q for q in ps if q.get('route_plan') is not None),key=lambda q:q['nominal_regions']['A'].distance(g),default=ps[0])
                             ep_items.append(('fixed',STATIONARY,near_q['die'],g,None))
                 if ep_items:

@@ -148,6 +148,11 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
         return
     if action=='rotate_reset':
         updated=rotate(cfg,piece,side,None)
+        plan=piece['route_plan']
+        angles=blade_angles(updated,plan,*piece['interval'])[0]
+        if plan.partition(*piece['interval'],angles,tight=True) is None:
+            window.statusBar().showMessage('恢复默认角度会使两侧边界相交，请先拉开动区')
+            return
     elif action=='delete_all':
         refs={tuple(ref) for ref in refs}
         if not refs:return
@@ -214,7 +219,11 @@ def change_zone(window,action,piece=None,ref=None,point=None,side=None,refs=()):
                 part=plan.partition(left,right,tight=True)
                 if part is not None and part['A'].covers(nominal):chosen=(part['a'],part['b']);break
             if chosen is None:
-                window.statusBar().showMessage('该点击位置不能形成保持连接的动区，未在其他位置替代添加');return
+                entry=(*ref,float(nominal.x),float(nominal.y),uuid.uuid4().hex[:12],'floating')
+                window.apply_reconstruction_edit(replace(cfg,reconstruction_added=(*added,entry),
+                    reconstruction_ignored=tuple(sorted(ignored)),reconstruction_forced=tuple(sorted(forced))),
+                    '添加无过孔端动区')
+                return
             left,right=chosen;identity=uuid.uuid4().hex[:12];new_id=base_id+'~'+identity
             saved={tuple(r[:5]):r for r in intervals}
             automatic=([] if use_unused else [q for q in current if q.get('graph_branch') and not q['manual']
@@ -277,7 +286,7 @@ def normalize_edits(values):
                     x,y,identity,*scope=tail;x,y=float(x),float(y)
                     if not all(map(math.isfinite,(x,y))):continue
                     row=(layer,index,x,y,str(identity))
-                    if scope==['seed']:row+=('seed',)
+                    if scope in (['seed'],['floating']):row+=tuple(scope)
                     elif len(scope)==3 or (len(scope)==4 and scope[3]=='local'):
                         base,a,b=scope[:3];a,b=float(a),float(b)
                         if not all(map(math.isfinite,(a,b))) or not 0<=a<b:continue

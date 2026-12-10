@@ -26,13 +26,15 @@ def _rigid_region(pieces, side, tolerance):
 
 def recover(solver, ref, source, pieces, states, failed_copper):
     """Use the editable graph's rigid regions as constraints for the recovery."""
-    if source.geom_type != 'Polygon' or not source.interiors:
+    via_crossing=any(q.get('crossed_via') for q in pieces)
+    if source.geom_type != 'Polygon':
         return None
-    if failed_copper.geom_type == 'Polygon' and len(failed_copper.interiors) == len(source.interiors) and not any(q['connection_failed'] for q in pieces):
+    failed=(failed_copper.geom_type!='Polygon' or len(failed_copper.interiors)!=len(source.interiors)
+            or any(q['connection_failed'] or q['regions']['A'].is_empty for q in pieces))
+    if not via_crossing and (not failed or not source.interiors or
+            not any(q.get('loop_cut') or any(member.get('loop_cut') for member in q.get('graph_members', ())) for q in pieces)):
         return None
-    if not any(q.get('loop_cut') or any(member.get('loop_cut') for member in q.get('graph_members', ())) for q in pieces):
-        return None
-    if any(q.get('strict_box') is not None or q.get('box_invalid') for q in pieces) or solver.settings.links_fixed_vias:
+    if any(q.get('box_invalid') or (q.get('strict_box') is not None and not via_crossing) for q in pieces) or solver.settings.links_fixed_vias:
         return None
     moving = solver.vias_by_target.get(ref, ())
     owners = {v['owner'] for v in moving}
@@ -46,7 +48,7 @@ def recover(solver, ref, source, pieces, states, failed_copper):
     tol = solver.tol
     state, center = states[owner], solver.model.bound.centers[owner]
     cache = solver.branch_nominal
-    key = ('loop-recovery-v116', ref, tuple((q['route_identity'],q['interval'],q['boundary_angles']) for q in pieces))
+    key = ('terminal-recovery-v120', ref, via_crossing, tuple((q['route_identity'],q['interval'],q['boundary_angles']) for q in pieces))
     support = cache.get(key)
     if support is None:
         from .drc_rules import effective_clearances
@@ -56,12 +58,31 @@ def recover(solver, ref, source, pieces, states, failed_copper):
         fixed_ports = [v['poly'] for v in solver.stays
                        if v['net']==net and v['poly'].intersection(source).area>tol*tol]
         mobile_ports = [v['poly'] for v in moving]
-        if not fixed_ports:
+        if not fixed_ports and not via_crossing:
             return None
-        mobile_pad = union_region_masks([g.buffer(rules.moving_annulus_um) for g in mobile_ports],tol)
-        fixed_pad = union_region_masks([g.buffer(rules.annulus_um) for g in fixed_ports],tol)
-        static = union_region_masks([_rigid_region(pieces,'B',tol), source.intersection(fixed_pad)],tol)
+        def land(via,distance):
+            required=via.buffer(distance,quad_segs=16)
+            if not via_crossing:return required
+            from .landing_geometry import embedded_pad
+            return embedded_pad(via,source,required,tol)
+        mobile_pad = union_region_masks([land(g,rules.annulus_um if via_crossing else rules.moving_annulus_um) for g in mobile_ports],tol)
+        fixed_pad = union_region_masks([land(g,rules.annulus_um) for g in fixed_ports],tol)
+        fixed_mask=_rigid_region(pieces,'B',tol)
         mobile = _rigid_region(pieces,'C',tol)
+        if via_crossing:
+            # A blade can bisect a pad without bisecting the electrical
+            # terminal. Let the neighbouring copper absorb the relative
+            # shift, leaving the via and its original/required pad together.
+            from .statistics import mean_and_bounds
+            mean,bounds=mean_and_bounds(solver.p.for_die(owner),len(states))
+            corner=np.asarray(source.bounds).reshape(2,2)
+            reach=np.linalg.norm(np.max(abs(corner-center),axis=0))
+            maximum=float(np.linalg.norm(abs(mean[:2])+bounds[:2])+2*reach*abs(np.sin((abs(mean[2])+bounds[2])/2)))
+            apron=max(tol*8,solver.construction(ref)[0],2.4*maximum)
+            mobile_pad=source.intersection(mobile_pad);fixed_pad=source.intersection(fixed_pad)
+            fixed_mask=fixed_mask.difference(mobile_pad.buffer(apron,quad_segs=8))
+            if not fixed_pad.is_empty:mobile=mobile.difference(fixed_pad.buffer(apron,quad_segs=8))
+        static = union_region_masks([fixed_mask, source.intersection(fixed_pad)],tol)
         if mobile_pad.intersection(static).area>tol*tol:
             return None
         dragging = union_region_masks([mobile, mobile_pad],tol)
@@ -73,6 +94,16 @@ def recover(solver, ref, source, pieces, states, failed_copper):
         support = static, mobile_pad, dragging, outline, mobile_ports, fixed_ports, radius
         cache.put(key,support)
     static, mobile_pad, dragging, outline, mobile_ports, fixed_ports, radius = support
+    if via_crossing and not failed:
+        guard=None
+        def covered(g):
+            nonlocal guard
+            if failed_copper.covers(g):return True
+            if guard is None:guard=failed_copper.buffer(tol)
+            return g.difference(guard).area<=tol*tol
+        if all(covered(g)
+               for g in (transform(mobile_pad,center,state),*fixed_ports)):
+            return None
     style = solver.settings.reconstruction_style
     step = max(tol*16,min(solver.construction(ref)[0]/3,5.))
 
@@ -125,9 +156,12 @@ def recover(solver, ref, source, pieces, states, failed_copper):
                 if missing.area>tol*static.length:
                     continue
                 posed = union_region_masks([posed,static],tol)
-            if posed.is_valid and same_connections(source,posed,(),ports,tol):
-                candidate = posed
-                break
+            if not posed.is_valid or not same_connections(source,posed,(),ports,tol):continue
+            if via_crossing:
+                guarded=posed.buffer(tol)
+                if any(port.difference(guarded).area>tol*tol for port in ports):continue
+            candidate = posed
+            break
         if candidate is None:
             return None
 
@@ -161,6 +195,7 @@ def recover(solver, ref, source, pieces, states, failed_copper):
         ]
     except shapely.errors.GEOSException:
         return None
+    note='跨孔动区保留整孔盘并调整相邻铜' if via_crossing else '环路铜面保持固定端，按名义分区型变'
     for q,active,(near,far,boundary_states),blocks in zip(pieces,zones,controls,block_updates):
         q.pop('branch_conflict',None)
         q.pop('branch_rigid_unresolved',None)
@@ -169,5 +204,5 @@ def recover(solver, ref, source, pieces, states, failed_copper):
                  bridge_area_um2=active.area, fixed_area_um2=static.area, moved_area_um2=moving_copper.area,
                  moved_cut=near,extra_cut=far,boundary_states=boundary_states,boundary_center=center,
                  connection_failed=False,valid=True,stationary_regions=static,branch_rigid=(),
-                 warning='',routing_note='环路铜面保持固定端，按名义分区型变',**blocks)
+                 warning='',routing_note=note,**blocks)
     return candidate

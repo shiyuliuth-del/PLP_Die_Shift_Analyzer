@@ -6,10 +6,15 @@ set "DSA_PYTHON=%DIE_SHIFT_PYTHON%"
 if defined DSA_PYTHON goto selected
 if defined VIRTUAL_ENV if exist "%VIRTUAL_ENV%\Scripts\python.exe" set "DSA_PYTHON=%VIRTUAL_ENV%\Scripts\python.exe"
 if not defined DSA_PYTHON if exist "%~dp0.venv\Scripts\python.exe" set "DSA_PYTHON=%~dp0.venv\Scripts\python.exe"
-if not defined DSA_PYTHON for /f "delims=" %%P in ('python -c "import sys; print(sys.executable)" 2^>nul') do set "DSA_PYTHON=%%P"
-if not defined DSA_PYTHON for /f "delims=" %%P in ('py -c "import sys; print(sys.executable)" 2^>nul') do set "DSA_PYTHON=%%P"
+if not defined DSA_PYTHON (
+    python -c "import sys" >nul 2>&1 && set "DSA_PYTHON=python"
+)
+if not defined DSA_PYTHON (
+    py -c "import sys" >nul 2>&1 && set "DSA_PYTHON=py"
+)
 :selected
-if not exist "%DSA_PYTHON%" goto failed
+if not defined DSA_PYTHON goto failed
+"%DSA_PYTHON%" -c "import sys" >nul 2>&1 || goto failed
 "%DSA_PYTHON%" -m die_shift_studio.license_core || goto invalid_key
 "%DSA_PYTHON%" -m die_shift_studio.dependencies || goto failed
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm "%~dp0Die_Shift_Analyze.spec" || goto failed

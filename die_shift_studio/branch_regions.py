@@ -4,6 +4,7 @@ A path cover proposes cuts; connected components ensure no moving/fixed path
 bypasses adaptation. Floating metal between serial cuts gets a Laplace weight,
 so it is neither duplicated nor arbitrarily pinned to one endpoint.
 """
+import math
 import numpy as np
 import shapely
 import shapely.affinity
@@ -293,13 +294,29 @@ def _nominal_graph(r,source,rows):
         if ep_custom:
             known[i]=1. if ep_mode=='follow' else 0.
     between_meta=component_modes(r.settings,ref,dict(enumerate(rigid[:physical_count])),r.tol)
+    floating=any(getattr(q['route_plan'],'floating_span',False) for q in rows)
+    if floating:
+        for i in unknown:
+            if memberships.get(i,0)==1 and not between_meta[i][1]:between_meta[i]=(STATIONARY,False)
     between_modes={i:between_meta[i][0] for i in unknown}
-    stationary={i for i in unknown if between_modes[i]==STATIONARY and memberships.get(i,0)>1}
+    stationary={i for i in unknown if between_modes[i]==STATIONARY and (floating or memberships.get(i,0)>1)}
     between_modes={i:mode if i in stationary or mode!=STATIONARY else 'max' for i,mode in between_modes.items()}
     die_knots={i:d for i,mode in between_modes.items() if (d:=parse_die_mode(mode)) is not None}
+    hinges={}
+    for part in sections:
+        if part is None or (pin:=part.get('hinge')) is None:continue
+        # Keep real landing copper outside the falloff. Otherwise the nominal
+        # pin could pull a via off its pad while correcting a nearby seam.
+        reach=2.*max(part['near'].length,part['far'].length)
+        gap=min(physical_moving.distance(pin) if not physical_moving.is_empty else math.inf,
+                fixed_vias.distance(pin) if not fixed_vias.is_empty else math.inf)
+        reach=min(reach,.95*gap)
+        hinges[pin]=max(reach,r.tol*8)
+    pins_by_cell=tuple(tuple((pin,reach) for pin,reach in hinges.items() if g.dwithin(pin,r.tol*.05))
+                       for g in rigid)
     return (sections,rigid,known,domains,physical_count,neighbours,edges,memberships,contacts,
             orig_known,ep_candidates,ep_defaults,ep_meta,between_meta,between_modes,stationary,die_knots,
-            source.boundary.buffer(r.tol*4))
+            source.boundary.buffer(r.tol*4),pins_by_cell)
 
 
 def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=None):
@@ -313,7 +330,8 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         graph=_nominal_graph(r,source,rows)
         if nominal_key is not None:r.branch_nominal.put(nominal_key,graph)
     (sections,rigid,known,domains,physical_count,neighbours,edges,memberships,contacts,
-     orig_known,ep_candidates,ep_defaults,ep_meta,between_meta,between_modes,stationary,die_knots,source_exterior)=graph
+     orig_known,ep_candidates,ep_defaults,ep_meta,between_meta,between_modes,stationary,die_knots,source_exterior,pins_by_cell)=graph
+    floating=any(getattr(q['route_plan'],'floating_span',False) for q in rows)
     complex_motion=(stationary and reference is not None and np.any(reference.base)) or bool(die_knots)
     absolute_modes=between_modes
     if rows[0].get('motion_reversed'):
@@ -332,15 +350,41 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
     mobile=[i for i in range(physical_count) if (i in die_knots) or (values[i]>1e-12 or (complex_motion and np.any(motions[i])))]
     static=[i for i in range(physical_count) if i not in mobile]
     c=_fast_union([rigid[i] for i in mobile]);b=_fast_union([rigid[i] for i in static])
-    posed_rigid=[clean_overlay(transform(g,center,motions[i]),r.tol)
-                 if shifted and np.any(motions[i]) else g for i,g in enumerate(rigid[:physical_count])]
+    from .preview import rigid_transform
+    from .selection import inverse_geometry
+    pin_offsets={}
+    for i,pins in enumerate(pins_by_cell):
+        for pin,reach in pins:
+            target=inverse_geometry(pin,reference.center,reference.base) if reference is not None and np.any(reference.base) else pin
+            placed=transform(pin,center,motions[i])
+            delta=np.asarray(target.coords[0])-np.asarray(placed.coords[0])
+            if np.any(delta):pin_offsets.setdefault(i,[]).append((np.asarray(pin.coords[0]),reach,delta))
+    shifted=shifted or bool(pin_offsets)
+    step=max(r.tol*8,min(r._rule_width/3,5.))
+    def correct(xy,out,index,weight=1.):
+        for pin,radius,delta in pin_offsets.get(index,()):
+            q=np.clip(1.-np.linalg.norm(xy-pin,axis=1)/radius,0.,1.)
+            out+=(q*q*(3.-2.*q)*weight)[:,None]*delta
+        return out
+    def moved_cell(g,index,*,mesh=False):
+        if index not in pin_offsets:
+            return transform(g,center,motions[index]) if np.any(motions[index]) else g
+        if mesh:
+            dense_key=(nominal_key,'pin-mesh',index)
+            dense=r.branch_nominal.get(dense_key) if nominal_key is not None else None
+            if dense is None:
+                dense=shapely.segmentize(g,step)
+                if nominal_key is not None:r.branch_nominal.put(dense_key,dense)
+            g=dense
+        return shapely.transform(g,lambda xy:correct(xy,rigid_transform(xy,center,motions[index]),index))
+    posed_rigid=[clean_overlay(moved_cell(g,i,mesh=True),r.tol) if shifted else g for i,g in enumerate(rigid[:physical_count])]
     cposed=_fast_union([posed_rigid[i] for i in mobile]);style=r.settings.reconstruction_style
     def deform(g,ids,domain_index):
         if not shifted:return g
         weight_key=(nominal_key,domain_index,style)
         field=r.branch_nominal.get(weight_key) if nominal_key is not None else None
         if field is None:
-            dense=shapely.segmentize(g,max(r.tol*8,min(r._rule_width/3,5.)))
+            dense=shapely.segmentize(g,step)
             points=shapely.points(shapely.get_coordinates(dense))
             distances=np.asarray([shapely.distance(points,rigid[i]) for i in ids])
             power={'linear':1,'c1':2,'c2':3,'arc':2}[style]
@@ -356,7 +400,13 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             # Interpolated angle and translation match each floating rigid block
             # exactly at its boundary; smoothing order sets the endpoint slope.
             v=xy-center;angles=interpolated[:,2];co=np.cos(angles);si=np.sin(angles)
-            return np.column_stack([co*v[:,0]-si*v[:,1],si*v[:,0]+co*v[:,1]])+center+interpolated[:,:2]
+            out=np.column_stack([co*v[:,0]-si*v[:,1],si*v[:,0]+co*v[:,1]])+center+interpolated[:,:2]
+            for j,i in enumerate(ids):
+                if i not in pin_offsets:continue
+                weight=weights[j].copy()
+                weight[on_seam]=(nearest==j)
+                correct(xy,out,i,weight)
+            return out
         return shapely.transform(dense,coordinates)
     result=[];visible_memberships={};static_domains=[]
     from shapely.ops import substring
@@ -377,10 +427,11 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         if not members:continue
         if not ids and not any(m.get('boxed') for m in members):continue
         q=dict(members[0]);posed=None;flow_steps=0
+        hinge_parts=[part for _,part in contributors if part is not None and part.get('hinge') is not None]
         q.pop('serial_between_block',None)
         q.pop('local_boundary_states',None)
         high=max((values[i] for i in ids),default=0.);low=min((values[i] for i in ids),default=0.)
-        if not complex_motion and high<=1e-10 and not any(m.get('boxed') or m.get('loop_cut') for m in members) and not any(
+        if not complex_motion and high<=1e-10 and not floating and not any(m.get('boxed') or m.get('loop_cut') for m in members) and not any(
                 memberships[i]>1 and i not in known for i in touching):
             # A fixed-only isolated cut is not a transition. Its material
             # still belongs to the feature when another domain is emitted.
@@ -392,6 +443,10 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             # display-only sub-DBU neighbourhood recovers the real line; isolated
             # touch points are NOT whole-pad controls.
             seam=interior_interfaces(source,group,[rigid[i] for i in ids if i<physical_count and abs(values[i]-weight)<1e-10],r.tol,exterior=source_exterior)
+            if hinge_parts:
+                return hinge_parts[0]['far' if side else 'near']
+            if floating and len(contributors)==1 and contributors[0][1] is not None:
+                return contributors[0][1]['far' if side else 'near']
             if any(m.get('strict_box') is not None for m in members):
                 name='near' if side==0 else 'far'
                 chosen=[p[name] for m,p in contributors if m.get('strict_box') is not None and p is not None
@@ -420,7 +475,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         # A common trunk with exactly two material seams is a normal strip,
         # even if several terminal paths share it. Use endpoint-matched curves
         # instead of a distance field which can pinch its two sides inward.
-        if not complex_motion and shifted and style in ('linear','arc') and nearcut.geom_type=='LineString' and farcut.geom_type=='LineString' and high>1-1e-10 and low<1e-10 and not any(m.get('strict_box') is not None for m in members):
+        if not hinge_parts and not complex_motion and shifted and style in ('linear','arc') and nearcut.geom_type=='LineString' and farcut.geom_type=='LineString' and high>1-1e-10 and low<1e-10 and not any(m.get('strict_box') is not None for m in members):
             from .connection_curves import endpoint_active
             plan=q['route_plan'];part=dict(A=group,B=b,C=c,near=full_blade(nearcut,'near'),far=full_blade(farcut,'far'),a=q['interval'][0],b=q['interval'][1],angles=q.get('boundary_angles',(0.,0.)))
             try:
@@ -431,9 +486,9 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             except (ValueError,shapely.errors.GEOSException):pass
         if posed is None:
             first=motions[ids[0]] if ids else np.zeros(3)
-            posed=transform(group,center,first) if all(np.max(abs(motions[i]-first))<=1e-10 for i in ids) else deform(group,ids,domain_index)
+            posed=transform(group,center,first) if all(i not in pin_offsets and np.max(abs(motions[i]-first))<=1e-10 for i in ids) else deform(group,ids,domain_index)
         valid=posed.is_valid and posed.geom_type=='Polygon'
-        if not valid:
+        if not valid and not hinge_parts:
             from .continuous_warp import domain_poses
             alternative,flow_steps=domain_poses(group,[rigid[i] for i in ids],[motions[i] for i in ids],center,r._rule_width,r.tol)
             if alternative is None:
@@ -474,10 +529,18 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                  fallback_regions=dict(A=shapely.Polygon(),B=b,C=cposed),connection_failed=not valid,valid=valid,missing_region=group,
                  warning=warning,box_invalid=invalid_box or missing_face,
                  box_groups=tuple(sorted({g for member in members for g in member.get('box_groups',())})),
+                 crossed_via=any(m.get('crossed_via') for m in members),
                  graph_members=tuple(members),route_identity='graph:'+':'.join(sorted(v['route_identity'] for v in members))+'@'+str(domain_index),
                  source_scope_complete=False,flow_steps=flow_steps,bridge_area_um2=posed.area,movable_area_um2=c.area,moved_area_um2=cposed.area,fixed_area_um2=b.area,
                  whole_landing=nearcut.geom_type in ('Point','MultiPoint'),whole_fixed_landing=farcut.geom_type in ('Point','MultiPoint'),
                  via_refs=tuple(sorted({ref for v in members for ref in v['via_refs']})))
+        if hinge_parts:
+            pin=hinge_parts[0]['hinge']
+            q['hinge']=pin
+            for name,cut in (('moved_cut',nearcut),('extra_cut',farcut)):
+                if cut.geom_type!='LineString' or not touching:continue
+                cell=max(touching,key=lambda i:rigid[i].boundary.intersection(cut.buffer(r.tol*2)).length)
+                q[name]=moved_cell(cut,cell)
         result.append(q)
         if complex_motion:q['local_boundary_states']=(left,right)
     if result:
@@ -491,11 +554,11 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 q.update(fixed=b,immovable=b,fixed_area_um2=b.area)
         between_blocks=[]
         for i,count in sorted(visible_memberships.items()):
-            if count<2 or rigid[i].area<=r.tol**2:continue
+            if (count<2 and not (floating and i not in orig_known)) or rigid[i].area<=r.tol**2:continue
             ax,ay=anchor_of(rigid[i])
             mode,custom=('average',False) if i in known else between_meta[i]
             between_blocks.append(dict(ref=ref,id=(*ref,ax,ay),nominal=rigid[i],geometry=posed_rigid[i],
-                                       mode=mode,custom=custom,weight=values[i],locked=i in known))
+                                       mode=mode,custom=custom,weight=values[i],locked=i in orig_known,floating=floating))
         result[0]['between_blocks']=tuple(between_blocks)
         endpoint_blocks=[]
         for i in sorted(ep_candidates):

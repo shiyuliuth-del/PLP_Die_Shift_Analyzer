@@ -368,11 +368,15 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     manual_before={ref:objects[ref] for ref in manual_masks}
     stationary={ref:union_region_masks([q['stationary_regions'] for q in rows if 'stationary_regions' in q],r.tol)
                 for ref,rows in by_ref.items() if any('stationary_regions' in q for q in rows)}
+    pins={ref:tuple({q['hinge'] for q in rows if q.get('hinge') is not None})
+          for ref,rows in by_ref.items() if any(q.get('hinge') is not None for q in rows)}
     def preserves_box(ref,g):
         return ref not in manual_masks or g.symmetric_difference(manual_before[ref]).difference(manual_masks[ref].buffer(r.tol*2)).area<=r.tol*r.tol
     def preserves_stationary(ref,g):
         fixed=stationary.get(ref)
         return fixed is None or g.covers(fixed) or fixed.difference(g.buffer(r.tol)).area<=r.tol*r.tol
+    def preserves_pins(ref,g):
+        return ref not in pins or all(shapely.dwithin(g.boundary,pin,r.tol) for pin in pins[ref])
     changed=set();repairs={};blocked=list(link_failures);external={};immutable={}
     indexed_refs=tuple(objects);indexed_order={ref:i for i,ref in enumerate(indexed_refs)};copper_index=None
     for ref,values in ports.items():
@@ -417,7 +421,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     def enters_keepout(g):return not r.rules.keepout.is_empty and shapely.relate_pattern(g,r.rules.keepout,'T********')
     def acceptable(ref,candidate):
         branch=branches.get(ref)
-        return (preserves_box(ref,candidate) and preserves_stationary(ref,candidate) and not foreign_hits(ref,candidate) and
+        return (preserves_box(ref,candidate) and preserves_stationary(ref,candidate) and preserves_pins(ref,candidate) and not foreign_hits(ref,candidate) and
                 (branch is None or preserves_branch_contacts(candidate,*branch,r.tol)) and
                 same_connections(original[ref],candidate,[g for _,_,g in terminals[ref]],ports[ref],r.tol))
     def attempt(ref,reason,*,pad_only=False):
@@ -545,6 +549,8 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
         if ref in branch_failed:blocked.append((ref,BRANCH_CONTACT))
         if ref in stationary and not preserves_stationary(ref,objects[ref]):
             blocked.append((ref,'无法保持指定的静止动区间铜段'))
+        if not preserves_pins(ref,objects[ref]):
+            blocked.append((ref,'无法保持单侧型变的固定交点'))
         if not checked[ref][0]:blocked.append((ref,'无法获得包含全部过孔且保持原拓扑的连通铜'))
         if checked[ref][1]:blocked.append((ref,'固定RDL进入禁布区，无法在保持电连接的同时避让'))
         if foreign_hits(ref,objects[ref]):blocked.append((ref,'固定RDL仍接触其他网络的实际过孔或同层金属'))

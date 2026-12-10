@@ -183,10 +183,16 @@ def items(model,states,pieces,settings,dbu,wanted=None,cache=None):
         best=None
         for a,world_a in near[0]:
             for b,world_b in far[0]:
-                key=('bridge',dbu,nominal_area,paths,a,b)
+                hinge=piece.get('hinge')
+                key=('bridge',dbu,nominal_area,paths,a,b,hinge)
                 candidate=cache.get(key,missing)
                 if candidate is missing:
-                    candidate=cache[key]=_nominal_bridge(a,b,nominal_area,paths,dbu)
+                    if hinge is not None and a.dwithin(hinge,tol) and b.dwithin(hinge,tol):
+                        # Intentional shared tip: measure along the open side.
+                        x,y=(max(shapely.get_parts(line.boundary),key=hinge.distance) for line in (a,b))
+                        candidate=x.distance(y),x,y
+                    else:candidate=_nominal_bridge(a,b,nominal_area,paths,dbu)
+                    cache[key]=candidate
                 if candidate is None:continue
                 length,xy_a,xy_b=candidate
                 if length>=bridge-max(dbu*1.e-6,1.e-9) or (best and length>=best[0]):continue
