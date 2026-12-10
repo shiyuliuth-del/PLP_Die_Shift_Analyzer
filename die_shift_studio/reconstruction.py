@@ -36,7 +36,15 @@ def _posed_failure_geometry(ps,source,tolerance):
     """Retain a continuous candidate, or show a clearly invalid nominal fallback."""
     from .reconstruction_route import union_region_masks
     from .topology_routing import signature
-    geoms={id(g):g for q in ps for g in q.get('regions',{}).values() if not g.is_empty}
+    geoms={};repaired={}
+    for q in ps:
+        regions=q.get('regions',{}).copy()
+        for name,g in regions.items():
+            if g.is_empty:continue
+            if id(g) not in repaired:repaired[id(g)]=g if g.is_valid else union_region_masks([g],tolerance)
+            regions[name]=repaired[id(g)]
+            geoms[id(g)]=regions[name]
+        q['regions']=regions
     geometry=union_region_masks(tuple(geoms.values()),tolerance)
     if geometry.is_valid and signature(geometry)==signature(source):return geometry
     # Keep the actual two terminal poses in the diagnostic candidate. A
@@ -161,7 +169,7 @@ def compose_feature(source,ps,tolerance,moving):
         result=_compose_feature(source,ps,tolerance,moving)
         if not result[0].is_empty or source.is_empty:return result
         reason='型变后没有有效铜；保留原铜并标记失败'
-    except shapely.errors.GEOSException as exc:reason='型变布尔运算未通过；保留两端铜：'+str(exc)
+    except shapely.errors.GEOSException as exc:reason='型变布尔运算未通过；保留完整诊断轮廓：'+str(exc)
     for q in ps:q.update(valid=False,connection_failed=True,warning=reason)
     return _posed_failure_geometry(ps,source,tolerance),shapely.Polygon()
 
