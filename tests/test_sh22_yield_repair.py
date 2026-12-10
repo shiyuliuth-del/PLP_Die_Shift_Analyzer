@@ -45,7 +45,7 @@ class YieldRepairTests(TestCase):
                 self.assertIs(rows[0]['moved'], result)
                 self.assertIs(rows[1]['regions']['C'], result)
 
-    def test_failed_assembly_retains_valid_posed_ends_after_mask_error(self):
+    def test_failed_assembly_keeps_a_continuous_outline_after_mask_error(self):
         """A failed boolean operation must not crash its own failure handler."""
         x,y=-240991.14459534493,245024.59263638395
         fixed=shapely.Polygon([(x,y),(x+4,y+4),(x,y+4),(x+4,y)])
@@ -59,11 +59,11 @@ class YieldRepairTests(TestCase):
                    side_effect=shapely.errors.GEOSException('initial overlay failed')):
             copper,_=compose_feature(source,rows,.001,True)
 
-        self.assertTrue(copper.is_valid and copper.equals(expected_fixed.union(moving)))
+        self.assertTrue(copper.is_valid and copper.equals(source))
         for row in rows:
             self.assertTrue(row['connection_failed'])
             self.assertFalse(row['valid'])
-            self.assertTrue(row['regions']['A'].is_empty)
+            self.assertFalse(row['regions']['A'].is_empty)
             self.assertTrue(row['regions']['B'].equals(expected_fixed))
             self.assertTrue(row['regions']['C'].equals(moving))
 
@@ -126,9 +126,9 @@ class YieldRepairTests(TestCase):
                    side_effect=shapely.errors.GEOSException('initial overlay failed')):
             ends,_=compose_feature(source,failed_assembly_input,solver.tol,True)
         self.assertTrue(ends.is_valid and not ends.is_empty)
-        self.assertTrue(all(q['connection_failed'] and q['regions']['A'].is_empty for q in failed_assembly_input))
-        actual_ends=shapely.union_all([q['regions'][k] for q in failed_assembly_input for k in 'BC'])
-        self.assertLess(ends.symmetric_difference(actual_ends).area, solver.tol * ends.length)
+        self.assertTrue(all(q['connection_failed'] for q in failed_assembly_input))
+        from die_shift_studio.topology_routing import signature
+        self.assertEqual(signature(ends),signature(source))
 
     def test_preview_adopts_valid_copper_from_self_intersecting_mask(self):
         # The intended fixed mask is the union of the two triangular lobes.

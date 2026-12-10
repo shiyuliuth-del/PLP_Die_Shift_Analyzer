@@ -158,7 +158,9 @@ class V49ReconstructionTests(unittest.TestCase):
    rows=[dict(die=1,dx_um=0.,dy_um=0.,angle_deg=0.)]
    with patch.object(r,'frame',return_value=failed):
     with self.assertRaises(DiagnosticFailure) as caught:s.run(rows,preview=False)
-    self.assertTrue(caught.exception.frame['diagnostic_only']);self.assertTrue(caught.exception.details['drc_issues']);self.assertTrue(caught.exception.frame['reconstruction']['failed_segments'])
+    self.assertTrue(caught.exception.frame['diagnostic_only']);self.assertTrue(caught.exception.details['drc_issues'])
+    self.assertFalse(caught.exception.frame['reconstruction']['failed_segments'])
+    self.assertTrue(any(q.get('diagnostic_outline') for q in caught.exception.frame['reconstruction']['pieces']))
     with self.assertRaises(ValueError):snapshot(data,e.contact.cache,caught.exception.frame,reconstruction=True)
     frame,out,details=s.run(rows,preview=False,output_policy='omit_failed_regions')
    self.assertTrue(details['partial_output']);self.assertTrue(details['fixed_rdl_drc_checked']);self.assertGreater(details['connection_failure_count'],0)

@@ -23,6 +23,7 @@ def zone_key(q):return q['layer'],int(q['index']),int(q['die']),q.get('route_ide
 
 def active_region(q):
     """The annotation never falls back to the whole parent GDS polygon."""
+    if q.get('diagnostic'):return q.get('missing_region',EMPTY)
     g=q['regions']['A']
     if not g.is_empty:return g
     # Missing connector is a warning band, not the retained rigid copper.

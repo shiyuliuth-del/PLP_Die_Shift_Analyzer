@@ -762,7 +762,17 @@ class ReconstructionOverlay:
         target=shapely.Point(point)
         index,distance=self.edge_index.query_nearest(target,max_distance=tolerance,return_distance=True)
         if not len(index):return None
-        hit=min(zip(distance,index),key=lambda item:(item[0],self.edge_ids[item[1]]))[1]
+        if any(self.edge_views[self.edge_ids[i]].get('shared_run') for i in index):
+            # Reversed copies of the same perimeter can differ by a few ULP.
+            # Include both before choosing the closest starting control.
+            tie=max(1.e-9,abs(float(distance.min()))*1.e-10)
+            index=self.edge_index.query(target,predicate='dwithin',distance=float(distance.min())+tie)
+            distance=shapely.distance(self.edge_index.geometries[index],target)
+        def priority(item):
+            gap,i=item;row=self.edge_views[self.edge_ids[i]]
+            station=row['geometry'].project(target) if row.get('shared_run') else 0.
+            return round(gap,8),station,row['id']
+        hit=min(zip(distance,index),key=priority)[1]
         return self.edge_views[self.edge_ids[hit]]
 
     def edge_selection(self,identity,*,redraw=True):

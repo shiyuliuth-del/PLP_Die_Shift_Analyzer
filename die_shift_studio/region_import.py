@@ -10,7 +10,6 @@ import zlib
 
 import numpy as np
 import shapely
-from shapely.ops import split
 
 from .region_contract import _records
 from .resources import cancel_check
@@ -70,6 +69,50 @@ def prepared_outline_id(groups):
         if match:
             shapes.extend((f'{match[1]}/{match[2]}',match[3],xy) for xy in group.paths)
     return outline_id(shapes)
+
+
+def portable_sections(reconstruction, layers, compensation, dbu):
+    """Preserve seams which cannot be inferred from a one-sided DXF run."""
+    rows=[]
+    for piece in reconstruction.get('pieces',()):
+        layer=piece['layer']
+        if layer not in layers or round(compensation.get(layer,0.)/dbu) or piece.get('box_invalid'):continue
+        near,far=piece['cut'],piece['nominal_extra_cut']
+        area=piece['nominal_regions']['A']
+        if near.geom_type!='LineString' or far.geom_type!='LineString' or area.is_empty:continue
+        point=area.representative_point()
+        rows.append((layer,point.x,point.y,(near.coords[0],near.coords[-1]),(far.coords[0],far.coords[-1])))
+    return rows
+
+
+def saved_sections(record,contours,cache,scale):
+    """Validate optional geometry hints against the actual exported outline."""
+    rows=(record or {}).get('sections')
+    if not isinstance(rows,list) or not rows:return {}
+    identifier=outline_id((layer,kind,np.asarray(line.coords)/scale) for layer,groups in contours.items()
+                          for kind,lines in groups.items() for line in lines)
+    if identifier!=record.get('outline'):return {}
+    from .region_abc import normalize
+    from shapely.ops import nearest_points
+    output=defaultdict(list);trees={};tol=cache.data.dbu_um
+    try:
+        for layer,x,y,near,far in rows:
+            if layer not in contours or layer not in cache.layers or not np.isfinite([x,y]).all():continue
+            if layer not in trees:trees[layer]=shapely.STRtree(cache.layers[layer]['geometry'])
+            tree=trees[layer];matches=tree.query(shapely.Point(x,y),predicate='within')
+            if len(matches)!=1:continue
+            index=int(matches[0]);poly=tree.geometries[index]
+            sections=normalize(('abc',near,far))[1:]
+            boundary=poly.boundary
+            originals=[shapely.Point(p) for line in sections for p in line]
+            if any(boundary.distance(p)>tol*2 for p in originals):continue
+            points=[nearest_points(p,boundary)[1] for p in originals]
+            blades=[shapely.LineString(points[:2]),shapely.LineString(points[2:])]
+            if any(g.length<=tol or g.difference(poly.buffer(tol)).length>tol for g in blades):continue
+            output[layer,index].append((shapely.Point(x,y),*blades))
+    except (TypeError,ValueError,shapely.errors.GEOSException):
+        return {}
+    return output
 
 
 def write_metadata(writer,groups,metadata):
@@ -316,15 +359,18 @@ def extended(line,margin):
 def cuts(groups,material,epsilon):
     # Only odd-degree ends of C need a seam. Segments joined within a CAD
     # block and a closed hole in C do not contribute artificial cut points.
-    count=Counter(tuple(line.coords[index]) for line in groups['C'] for index in (0,-1))
+    from shapely.ops import nearest_points
+    c_runs=shapely.line_merge(shapely.union_all(groups['C'],grid_size=epsilon))
+    count=Counter(tuple(line.coords[index]) for line in shapely.get_parts(c_runs) for index in (0,-1))
     labels={k:shapely.union_all(groups.get(k,())) for k in ('A','B')}
-    ends=[]
+    ends=[];end_index={}
     for xy,n in count.items():
         if not n%2:continue
         point=shapely.Point(xy)
         roles=[k for k,line in labels.items() if line.dwithin(point,epsilon)]
         if len(roles)!=1:raise ValueError('动区轮廓端点没有唯一相接的运动侧或固定侧')
-        ends.append((point,roles[0]))
+        end_index[xy]=len(ends)
+        ends.append((nearest_points(point,material.boundary)[1],roles[0]))
     if not ends or len(ends)%2:raise ValueError('缺少成对的动区分界端点')
     candidates=[]
     envelope=material.buffer(epsilon,quad_segs=2)
@@ -339,34 +385,85 @@ def cuts(groups,material,epsilon):
     for _,i,j,line in sorted(candidates,key=lambda q:q[:3]):
         if i not in used and j not in used and all(not q.intersects(line) for q in seams):
             used.update((i,j));seams.append(line)
-    if len(used)!=len(ends):raise ValueError('动区分界无法配对成不相交的内部直线')
+    if len(used)!=len(ends):
+        # A single coloured run can be the wide edge of a hinged transition.
+        # The hinge itself has no exposed C perimeter and therefore is not a
+        # colour-change endpoint. Recover it on the opposite source outline.
+        runs=[run for run in shapely.get_parts(c_runs) if not run.is_ring]
+        pending=[(run,tuple(end_index.get(tuple(run.coords[i])) for i in (0,-1))) for run in runs]
+        if any(None in idx or (idx[0] in used)!=(idx[1] in used) for _,idx in pending):
+            used.clear();seams.clear()
+        for run,idx in pending:
+            if all(i in used for i in idx):continue
+            pair=_hinge_cuts(run,material,c_runs,seams,epsilon)
+            if pair is None:raise ValueError('动区分界无法配对成内部截面或单侧三角区')
+            seams.extend(pair)
     return seams
 
 
+def _hinge_cuts(run,material,active_outline,previous,epsilon):
+    from shapely.ops import nearest_points
+    a,b=[np.asarray(nearest_points(shapely.Point(run.coords[i]),material.boundary)[1].coords[0]) for i in (0,-1)]
+    length=float(np.linalg.norm(b-a))
+    if length<=epsilon:return None
+    mid=(a+b)*.5;boundary=material.boundary
+    rings=shapely.get_parts(boundary)
+    points=[]
+    for ring in rings:
+        xy=np.asarray(ring.coords);points.extend(xy[:-1])
+        for u,v in zip(xy[:-1],xy[1:]):
+            vector=v-u;den=vector@vector
+            if den:points.append(u+np.clip((mid-u)@vector/den,0.,1.)*vector)
+    points=np.unique(points,axis=0)
+    if not len(points):return None
+    normal=np.array([b[1]-a[1],a[0]-b[0]])/length
+    depth=abs((points-mid)@normal);distance=np.linalg.norm(points-mid,axis=1)
+    eligible=np.flatnonzero((depth>max(length*.12,epsilon*4))&(distance<length*6))
+    # Prefer a local apex on the other wall and verify it against all copper.
+    rank=distance+abs(depth-length*.55)*.7
+    envelope=material.buffer(epsilon*2,quad_segs=2)
+    perimeter=boundary.buffer(epsilon*2,quad_segs=2)
+    active=active_outline.buffer(epsilon*2,quad_segs=2)
+    coords=np.asarray(run.coords).copy()
+    coords[0],coords[-1]=a,b
+    for i in eligible[np.argsort(rank[eligible],kind='stable')]:
+        pin=points[i];point=shapely.Point(pin)
+        if active.covers(point):continue
+        left,right=shapely.LineString([a,pin]),shapely.LineString([b,pin])
+        domain=shapely.Polygon([*coords,pin])
+        if not domain.is_valid or not envelope.covers(domain) or not all(boundary.distance(line.interpolate(.5,normalized=True))>epsilon*2 for line in (left,right)):continue
+        extra=domain.boundary.intersection(perimeter).difference(active)
+        if extra.length>epsilon*16 or any(line.crosses(peer) or line.overlaps(peer) for line in (left,right) for peer in previous):continue
+        return left,right
+    return None
+
+
+def split_cells(poly,seams,margin,epsilon):
+    from .reconstruction_route import split_blades
+    blades=sorted((seam.normalize() for seam in seams),key=lambda seam:tuple(seam.coords))
+    return [p for p in split_blades(poly,[extended(seam,margin) for seam in blades],epsilon)
+            if p.area>epsilon**2*16]
+
+
 def active_domains(source,material,groups,seams,margin,epsilon):
-    def cells(poly):
-        result=[poly]
-        for seam in seams:
-            blade=extended(seam,margin)
-            result=[p for cell in result for p in split(cell,blade).geoms if not p.is_empty]
-        return result
     contour=shapely.union_all(groups['C'])
-    marked=shapely.union_all([cell for cell in cells(material)
+    material_cells=split_cells(material,seams,margin,epsilon)
+    marked=shapely.union_all([cell for cell in material_cells
                               if cell.boundary.buffer(epsilon,quad_segs=2).intersection(contour).length>epsilon*8])
     if marked.is_empty or marked.boundary.buffer(epsilon,quad_segs=2).intersection(contour).length<contour.length-epsilon*8:
         raise ValueError('动区分界与 _C 轮廓不一致')
-    nominal=cells(source)
+    nominal=split_cells(source,seams,margin,epsilon) if source is not material else material_cells
     domains=[p for p in nominal if marked.covers(p.representative_point())]
     if not domains or len(domains)==len(nominal):raise ValueError('无法将 DXF 动区映射回名义铜')
     return domains
 
 
-def read_domains(source,cache,roles,compensation,scale,dbu):
+def read_domains(source,cache,roles,compensation,scale,dbu,*,hints=None):
     from .output_compensation import sized
     from .short_edges import contract
     if not isinstance(source,dict):source=read(source)
     result={}
-    epsilon=max(dbu*.1,1e-7)
+    epsilon=max(dbu*1.05,1e-7)
     for layer,raw in source.items():
         if layer not in cache.layers:
             continue
@@ -394,11 +491,19 @@ def read_domains(source,cache,roles,compensation,scale,dbu):
                 else:raise ValueError(f'{layer} #{i+1} 缺少运动侧与固定侧之间的 _C 动区')
                 continue
             try:
+                saved=(hints or {}).get((layer,i),())
+                if saved:
+                    blades=list({g.normalize() for _,near,far in saved for g in (near,far)})
+                    cells=split_cells(nominal[i],blades,dbu*16,epsilon)
+                    matches=[p for p in cells if any(p.covers(point) for point,_,_ in saved)]
+                    if len(matches)==len(saved) and len(matches)<len(cells):
+                        result[(layer,i)]=('C',matches,blades)
+                        continue
                 seams=cuts(groups,material[i],epsilon)
                 margin=abs(amount)*4+dbu*16
                 domains=active_domains(nominal[i],material[i],groups,seams,margin,epsilon)
             except (ValueError,shapely.errors.GEOSException) as exc:raise ValueError(f'{layer} #{i+1}：{exc}') from exc
-            result[(layer,i)]=('C',domains,[extended(seam,margin) for seam in seams])
+            result[(layer,i)]=('C',domains,[extended(seam,margin) for seam in seams] if amount else seams)
     return result
 
 
@@ -483,3 +588,58 @@ def configure(model,parameters,settings,domains,progress=None):
                 raise ValueError(f'{ref[0]} #{ref[1]+1} 的实际动区与 DXF 分界不符，未应用输入')
         return updated
     finally:r.close()
+
+
+def configure_portable(model,parameters,settings,domains,progress=None,*,contours=None):
+    """Install actual DXF cut faces without depending on an automatic route."""
+    from .reconstruction import Reconstructor
+    from .region_abc import clipped_sections
+    from .between_motion import lookup_mode
+
+    tol=model.data.dbu_um
+    added=[];expected={};rigid={}
+    labels={layer:tuple(shapely.union_all(groups.get(k,())) for k in ('A','B'))
+            for layer,groups in (contours or {}).items()}
+    for ref,(kind,regions,blades) in domains.items():
+        cancel_check()
+        if kind!='C':rigid[ref]=kind;continue
+        source=model.nodes[model.ids[ref]]['poly']
+        a_line,b_line=labels.get(ref[0],(shapely.LineString(),shapely.LineString()))
+        for region in regions:
+            faces=clipped_sections(source,region,blades,tol)
+            if len(faces)!=2:
+                raise ValueError(f'{ref[0]} #{ref[1]+1} 的动区缺少两条唯一的分界线（检测到 {len(faces)} 条）')
+            def score(line):
+                if a_line.is_empty or b_line.is_empty:return 0.
+                points=shapely.points(np.asarray(line.coords))
+                return float(np.clip(shapely.distance(b_line,points)-shapely.distance(a_line,points),-1.,1.).sum())
+            near,far=sorted(faces,key=score,reverse=True)
+            point=region.representative_point()
+            identity='abc-'+sha256(near.normalize().wkb+far.normalize().wkb).hexdigest()[:14]
+            added.append((*ref,point.x,point.y,identity,'abc',tuple(near.coords),tuple(far.coords)))
+        expected[ref]=shapely.union_all(regions)
+    updated=replace(settings,reconstruction_added=tuple(added),reconstruction_forced=tuple(sorted(expected)),
+                    reconstruction_ignored=tuple(sorted(rigid)),
+                    reconstruction_following=tuple(sorted(ref for ref,kind in rigid.items() if kind=='A')))
+    solver=Reconstructor(model,parameters,updated)
+    try:
+        frame=solver.frame(np.zeros((len(model.case['dies']),3)),targets=set(expected),diagnostics=False,_raw=True)
+        actual=defaultdict(list)
+        for q in frame['pieces']:
+            if not q.get('box_invalid'):actual[q['layer'],q['index']].append(q['nominal_regions']['A'])
+        for ref,region in expected.items():
+            if region.symmetric_difference(shapely.union_all(actual[ref])).area>tol*16*region.length:
+                raise ValueError(f'{ref[0]} #{ref[1]+1} 的 ABC 截面无法组成有效的动区')
+        overrides=[]
+        for block in frame.get('between_blocks',()):
+            if block.get('locked') or block['ref'][0] not in labels:continue
+            a_line,b_line=labels[block['ref'][0]]
+            boundary=block['nominal'].boundary.buffer(tol*3,quad_segs=2)
+            a,b=(g.intersection(boundary).length for g in (a_line,b_line))
+            if max(a,b)>tol*8:
+                mode='static' if b>a else 'max'
+                if mode!=lookup_mode(updated,block['ref'],block['nominal'])[0] or mode!=block['mode']:
+                    overrides.append((*block['id'],mode))
+        if progress:progress(98,f'恢复 {len(added)} 个可编辑动区及名义截面')
+        return replace(updated,reconstruction_between_overrides=tuple(overrides))
+    finally:solver.close()

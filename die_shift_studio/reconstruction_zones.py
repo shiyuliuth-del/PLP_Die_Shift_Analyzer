@@ -17,7 +17,9 @@ def expand(r,entries):
     from .reconstruction_edits import apply_angles,apply_via_crossing,via_crossing_map
     from .resources import cancel_check
     from .manual_spans import add_explicit_paths
+    from .region_abc import entries as add_abc_paths
     entries=add_explicit_paths(r,entries)
+    entries=add_abc_paths(r,entries)
     via_policies=via_crossing_map(r.settings)
     if via_policies:
         entries=[dict(entry,plan=apply_via_crossing(entry['plan'],via_policies))
@@ -26,6 +28,7 @@ def expand(r,entries):
     seeded_refs={(row[0],row[1]) for row in r.settings.reconstruction_added if len(row)>5 and row[5:]==('seed',)}
     for row in r.settings.reconstruction_added:
         layer,index,x,y,identity,*scope=row
+        if scope and scope[0]=='abc':continue
         candidates=[e for e in entries if (e['layer'],e['index'])==(layer,index) and e['plan'] is not None]
         if scope==['floating']:candidates=[e for e in candidates if e.get('manual_site_id')==identity]
         elif scope and scope!=['seed']:candidates=[e for e in candidates if e['plan'].identity==scope[0]]

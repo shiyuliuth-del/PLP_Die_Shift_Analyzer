@@ -57,6 +57,25 @@ def _faces(lines):
     return areas, [*cuts.geoms,*dangles.geoms,*bad.geoms]
 
 
+def _infer_via_roles(roles, keys, geometry, circular):
+    """Recognise unnamed via planes only when geometry identifies their side."""
+    dies=shapely.union_all([g for k,rows in geometry.items() if roles[k]=='芯片边框' for g in rows])
+    rdl=[g for k,rows in geometry.items() if roles[k]=='固定RDL' for g in rows]
+    if dies.is_empty or not rdl:return ()
+    tree=shapely.STRtree(rdl)
+    assigned=[]
+    for name,key in keys.items():
+        if roles.get(key)!='不参与' or name not in circular:continue
+        parts=geometry.get(key,())
+        if not parts or circular[name]!=len(parts):continue
+        if not all(any(part.intersection(rdl[i]).area>part.area*.9 for i in tree.query(part)) for part in parts):continue
+        inside=[dies.covers(part.centroid) for part in parts]
+        if all(inside) or not any(inside):
+            role='运动过孔' if all(inside) else '固定过孔'
+            roles[key]=role;assigned.append((key,role))
+    return assigned
+
+
 def load(path, folder, progress=None):
     path = Path(path).resolve()
     try:
@@ -73,11 +92,13 @@ def load(path, folder, progress=None):
     solids = defaultdict(list)
     labels = defaultdict(list)
     warnings = Counter()
+    kinds=defaultdict(Counter)
     supported = {'LINE','LWPOLYLINE','POLYLINE','ARC','CIRCLE','ELLIPSE','SPLINE','SOLID','TRACE','3DFACE'}
     for index,(layer,entity) in enumerate(_entities(doc.modelspace())):
         if index>=500000:
             raise ValueError('DXF 展开超过 500000 个实体，未截断图纸。')
         kind = entity.dxftype()
+        kinds[layer][kind]+=1
         if kind=='TEXT':
             x,y=entity.dxf.insert.x*scale,entity.dxf.insert.y*scale
             if np.isfinite([x,y]).all():
@@ -174,6 +195,7 @@ def load(path, folder, progress=None):
             contours[key]=parts
     if not geometry:
         raise ValueError('DXF 未找到可导入的二维轮廓。')
+    inferred=_infer_via_roles(roles,keys,geometry,{k:c['CIRCLE'] for k,c in kinds.items() if set(c)=={'CIRCLE'}}) if contours else ()
 
     # Convert once to a native, editable source. The original input remains read-only.
     from .gds_merge import winding_outline
@@ -203,7 +225,9 @@ def load(path, folder, progress=None):
     from dataclasses import asdict
     stored_order=(record or {}).get('layer_order',[])
     order=[k for k in stored_order if isinstance(k,str) and k in roles] if isinstance(stored_order,list) else []
-    order=list(dict.fromkeys([*order,*sorted(roles,key=lambda k:tuple(map(int,k.split('/'))),reverse=True)]))
+    def layer_order(k):
+        return {'运动RDL':0,'运动过孔':1,'固定RDL':2,'固定过孔':3}.get(roles[k],4),*map(int,k.split('/'))
+    order=list(dict.fromkeys([*order,*sorted(roles,key=layer_order)]))
     project=dict(schema_version=5,roles=roles,layer_order=order,gds_path=str(target),
                  dxf_source=str(path),dxf_layer_names=display,
                  dxf_outlines=[[key,kind,list(map(list,line.coords))] for key,groups in contours.items()
@@ -213,22 +237,31 @@ def load(path, folder, progress=None):
     data,project=restore_project_geometry(read_gds(target),project)
     # If terminal layers are present, recover editable transitions from the ABC
     # outline. An ABC-only file still opens as a complete nominal drawing.
-    if contours and '运动过孔' in roles.values():
+    if contours and {'芯片边框','封装边框'}.issubset(roles.values()):
         from .contact import ContactModel
         from .fast_preview import GeometryCache
-        from .region_import import configure, read_domains
+        from .recognition import automatic_parameters
+        from .region_import import configure_portable, read_domains, saved_sections
+        from .stack import Connections
         try:
             cache=GeometryCache(data)
-            case=build_case(data,roles,geometry=cache.geometries,layer_order=order)
+            case=build_case(data,roles,connections=Connections(data,roles,order,cache.geometries))
             p=Parameters.from_dict(project['parameters'],require_rdl=False)
             model=ContactModel(data,case,roles,case['connections'],cache,parameters=p)
-            domains=read_domains(contours,cache,roles,{},1.,data.dbu_um)
-            project['settings']=asdict(configure(model,p,ViewSettings.from_dict(project['settings']),domains))
+            hints=saved_sections(record,contours,cache,scale)
+            domains=read_domains(contours,cache,roles,{},1.,data.dbu_um,hints=hints)
+            settings=configure_portable(model,p,ViewSettings.from_dict(project['settings']),domains,progress,contours=contours)
+            project['settings']=asdict(settings)
+            project['ignored_reconstruction']=dict(sha256=data.sha256,top_cell=data.top_name,
+                                                   refs=list(settings.reconstruction_ignored))
             project['overlays']={'reconstruction':True}
+            data.geometry_cache=cache;data.prepared_roles=roles;data.prepared_case=case
+            data.prepared_auto=automatic_parameters(data,roles)
         except ValueError as exc:
-            data.import_warnings.append(f'DXF 已导入原始轮廓。分区暂未绑定到可用端孔：{exc}')
+            data.import_warnings.append(f'DXF 已导入原始轮廓。动静区恢复失败：{exc}')
     elif contours:
-        data.import_warnings.append('DXF 已导入名义铜。缺少运动过孔时，补齐端孔图层用途后才能应用重构预演。')
+        data.import_warnings.append('DXF 已导入名义铜。重构位移需要封装边框和芯片边框。')
+    data.import_warnings.extend(f'DXF 根据圆孔与芯片及固定RDL的关系识别 {key} 为{role}。' for key,role in inferred)
     data.import_warnings.extend(f'DXF 已跳过 {count} 个 {kind} 实体或未闭合轮廓。'
                                 for kind,count in warnings.items() if count)
     return data,project

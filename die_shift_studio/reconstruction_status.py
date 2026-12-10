@@ -20,7 +20,7 @@ class ReconstructionYieldDisplay:
         if not w.reconstruction_toggle.isChecked() or w.data is None or getattr(getattr(w,'native_tools',None),'available',None) is False:self.reset();return
         if getattr(w,'reconstruction_pending',False):
             self.reset(keep_label=True)
-            w.width_yield.label.set_extra('重构良率 · 计算中…','已暂存重构编辑；点击“重构计算”后在后台计算重构良率。')
+            w.width_yield.label.set_extra('重构良率 · 待重构计算','已暂存重构编辑；点击“重构计算”后在后台计算重构良率。')
             return
         try:current=w.params();p=replace(current,target_nsigma=0)
         except ValueError:self.reset();return
@@ -31,7 +31,7 @@ class ReconstructionYieldDisplay:
         if key==self.key:self.render();return
         self.reset(keep_label=True);self.key=key
         self.pending=(key,w.data,p,cfg,w.roles(),w.ordered_layers(),w.geometry_cache,w.cache_group,current.target_nsigma,current.failure_threshold)
-        w.width_yield.label.set_extra('重构良率 · 计算中…','按完整输入偏移分布检查最终固定RDL；结果未完成。')
+        w.width_yield.label.set_extra('重构良率 · 计算中 [0/10]','按完整输入偏移分布检查最终固定RDL；结果未完成。')
         self.timer.start()
     def start(self):
         if self.worker or self.pending is None or self.w._closing:return
@@ -69,7 +69,7 @@ class ReconstructionYieldDisplay:
                 args=(data,case,roles,order,geometry,p,cfg,prepared,level,threshold,
                       threads,processes,memory_limit)
                 return run_background(args,worker.cancelled,worker.publish,
-                                      lambda message:w.log_bus.emit('重构良率：'+message))
+                                      lambda message:w.log_bus.emit('重构良率：'+message),worker.progress.emit)
             return group.values.get_or_compute(key[1],calculate)
         worker=Worker(work,self.w)
         worker.report_progress=False
@@ -109,6 +109,15 @@ class ReconstructionYieldDisplay:
             else:
                 w.cleanup_retired_sessions()
                 if self.pending:self.timer.start()
+        shown=0
+        def show_progress(percent,message):
+            nonlocal shown
+            if self.worker is not worker or worker.cancelled.is_set() or self.key!=key or self.bank is not None or w._closing:return
+            step=max(shown,min(10,max(0,percent//10)))
+            if step==shown:return
+            shown=step
+            w.width_yield.label.set_extra(f'重构良率 · 计算中 [{shown}/10]',message)
+        worker.progress.connect(show_progress)
         worker.partial.connect(lambda _:accept(worker.take_partial()));worker.done.connect(accept);worker.failed.connect(failed);worker.finished.connect(finish)
         priority=QtCore.QThread.Priority.LowPriority if hasattr(QtCore.QThread,'Priority') else QtCore.QThread.LowPriority
         worker.start(priority)

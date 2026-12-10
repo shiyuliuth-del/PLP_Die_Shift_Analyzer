@@ -78,7 +78,10 @@ class RegionControlsTests(TestCase):
         other=next(q for q in result['pieces'] if q is not hinge)
         self.assertLess(other['nominal_regions']['A'].boundary.distance(shapely.Point(run.coords[-1])),r.tol)
         self.assertGreater(run.length,45.)
-        self.assertAlmostEqual(edges[0,0]['nominal'].coords[-1][0],0.)
+        wrapped=edges[0,0]['nominal']
+        self.assertEqual(wrapped.bounds[0],0.)
+        self.assertGreater(wrapped.length,125.)
+        self.assertLess(hinge['cut'].distance(shapely.Point(wrapped.coords[-1])),r.tol)
         with TemporaryDirectory() as folder:
             path=Path(folder)/'独立边线.dxf'
             snapshot=Snapshot({'2/0':(SOURCE.wkb,)},'TOP',None,0)

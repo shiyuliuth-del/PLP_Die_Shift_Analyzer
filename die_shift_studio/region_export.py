@@ -436,8 +436,9 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
         with os.fdopen(fd,'w',encoding='ascii',newline='') as stream:
             w=PairWriter(stream);doc._write_header(w,handles,extent,int(bool(extra) and options.show_fill))
             if edit_metadata is not None:
-                from .region_import import write_metadata
-                write_metadata(w,groups,edit_metadata)
+                from .region_import import portable_sections,write_metadata
+                sections=portable_sections(reconstruction,set(snapshot.layers),compensation or {},dbu)
+                write_metadata(w,groups,dict(edit_metadata,sections=sections))
             doc._write_classes(w)
             doc._write_tables(w,handles,layers,extent,blocks);doc._write_blocks(w,handles,blocks)
             w.extend(((0,'SECTION'),(2,'ENTITIES')))

@@ -302,13 +302,14 @@ def _background_analysis(output, stop, inputs):
                 from time import monotonic
                 last_time = 0.
                 last_stage = ''
-                def log_progress(_percent, message):
+                def log_progress(percent, message):
                     nonlocal last_time, last_stage
                     now = monotonic()
                     stage = message.split(' ', 1)[0]
-                    if stage != last_stage or now-last_time >= 2.:
-                        output.send(('log', message))
-                        last_time, last_stage = now, stage
+                    step=(stage,percent//10)
+                    if step != last_stage or now-last_time >= 2.:
+                        output.send(('progress', (percent,message)))
+                        last_time, last_stage = now, step
                 prepare = stage_progress(log_progress, 1)
                 prepare(0, '准备名义路线' if prepared is None else '复用当前预演路线')
                 if prepared is not None:
@@ -327,7 +328,7 @@ def _background_analysis(output, stop, inputs):
         output.close()
 
 
-def run_background(inputs, cancelled, publish, log):
+def run_background(inputs, cancelled, publish, log, progress=None):
     """Relay results while leaving the main progress bar and Qt event loop free."""
     from time import monotonic
 
@@ -360,6 +361,10 @@ def run_background(inputs, cancelled, publish, log):
                 continue
             if kind == 'log':
                 log(payload)
+            elif kind == 'progress':
+                percent,message=payload
+                log(message)
+                if progress is not None:progress(round(percent),message)
             elif kind == 'partial':
                 publish(payload)
             elif kind == 'done':

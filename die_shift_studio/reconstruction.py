@@ -33,28 +33,38 @@ def cut_identity_matches(row_refs, piece_refs):
 
 
 def _posed_failure_geometry(ps,source,tolerance):
-    """Keep rigid copper in its posed or fixed position when the zone fails.
-
-    Only the transition (A) is omitted and drawn as a dashed warning; the
-    moving terminal side must still follow its DIE and the fixed side stays put
-    instead of freezing the whole source polygon at the nominal position.
-    """
-    from .reconstruction_route import EMPTY, union_region_masks
-    repaired={}
-    def rigid_region(geometry):
-        if geometry is None:return EMPTY
-        identity=id(geometry)
-        if identity not in repaired:
-            valid=geometry.is_valid and geometry.geom_type in ('Polygon','MultiPolygon')
-            repaired[identity]=(geometry,geometry if valid or geometry.is_empty else union_region_masks([geometry],tolerance))
-        return repaired[identity][1]
+    """Retain a continuous candidate, or show a clearly invalid nominal fallback."""
+    from .reconstruction_route import union_region_masks
+    from .topology_routing import signature
+    geoms={};repaired={}
     for q in ps:
-        regions=q.get('regions') or {}
-        fixed=rigid_region(regions.get('B'));moved=rigid_region(regions.get('C'))
-        q.update(regions=dict(A=EMPTY,B=fixed,C=moved),bridge=EMPTY,moved=moved,fixed=fixed,immovable=fixed,
-                 bridge_area_um2=0.,moved_area_um2=moved.area,fixed_area_um2=fixed.area)
-    geoms={id(g):g for q in ps for g in (q['fixed'],q['moved']) if not g.is_empty}
-    return union_region_masks(tuple(geoms.values()),tolerance) if geoms else source
+        regions=q.get('regions',{}).copy()
+        for name,g in regions.items():
+            if g.is_empty:continue
+            if id(g) not in repaired:repaired[id(g)]=g if g.is_valid else union_region_masks([g],tolerance)
+            regions[name]=repaired[id(g)]
+            geoms[id(g)]=regions[name]
+        q['regions']=regions
+    geometry=union_region_masks(tuple(geoms.values()),tolerance)
+    if geometry.is_valid and signature(geometry)==signature(source):return geometry
+    # Keep the actual two terminal poses in the diagnostic candidate. A
+    # failed strip can still be shown as a straight join between its faces.
+    joins=[]
+    for q in ps:
+        a,b=q.get('moved_cut'),q.get('extra_cut')
+        if a is None or b is None or a.geom_type!='LineString' or b.geom_type!='LineString':continue
+        left,right=(np.asarray(g.coords)[[0,-1]] for g in (a,b))
+        candidates=[]
+        for end in (right,right[::-1]):
+            link=shapely.Polygon(np.vstack([left,end[::-1]]))
+            if link.is_valid and link.area>tolerance**2:
+                candidates.append((float(np.sum((left-end)**2)),link))
+        if candidates:joins.append(min(candidates,key=lambda row:row[0])[1])
+    if joins:
+        connected=union_region_masks([geometry,*joins],tolerance)
+        if connected.is_valid and signature(connected)==signature(source):return connected
+    for q in ps:q['nominal_outline_fallback']=True
+    return source
 
 
 def _compose_feature(source,ps,tolerance,moving):
@@ -105,9 +115,7 @@ def _compose_feature(source,ps,tolerance,moving):
                         if row is not None:contact_regions.setdefault(row,[]).append(witness)
                 for row,witnesses in contact_regions.items():
                     q=ps[row];witness=shapely.union_all(witnesses)
-                    q.update(branch_conflict=witness,connection_failed=True,valid=False,warning=BRANCH_CONTACT,
-                             bridge=EMPTY,bridge_area_um2=0.)
-                    q['regions']['A']=EMPTY
+                    q.update(branch_conflict=witness,connection_failed=True,valid=False,warning=BRANCH_CONTACT)
                 if rigid_collision:
                     # Overlapping rigid pieces cannot both be drawn as certified
                     # copper. Keep each side in its real pose for diagnosis and
@@ -148,7 +156,7 @@ def _compose_feature(source,ps,tolerance,moving):
                 fallback=failed_connection(*q['_fallback_recipe'])
             if fallback is not None:
                 regions=dict(fallback);regions['B']=fixed
-                q.update(valid=False,connection_failed=True,warning='组合连接发生冲突，已取消连接段',regions=regions,bridge=regions['A'],moved=regions['C'],fixed=fixed)
+                q.update(valid=False,connection_failed=True,warning='组合连接发生冲突，保留完整诊断轮廓',regions=regions,bridge=regions['A'],moved=regions['C'],fixed=fixed)
             else:
                 q.update(valid=False,connection_failed=True,warning='随动分支连接关系已改变；保留各分支实体并标记')
         geometry=_posed_failure_geometry(ps,source,tolerance)
@@ -161,7 +169,7 @@ def compose_feature(source,ps,tolerance,moving):
         result=_compose_feature(source,ps,tolerance,moving)
         if not result[0].is_empty or source.is_empty:return result
         reason='型变后没有有效铜；保留原铜并标记失败'
-    except shapely.errors.GEOSException as exc:reason='型变布尔运算未通过；保留两端铜：'+str(exc)
+    except shapely.errors.GEOSException as exc:reason='型变布尔运算未通过；保留完整诊断轮廓：'+str(exc)
     for q in ps:q.update(valid=False,connection_failed=True,warning=reason)
     return _posed_failure_geometry(ps,source,tolerance),shapely.Polygon()
 
@@ -337,6 +345,7 @@ class Reconstructor:
             priority_grid,local_poses=self.risk_priority(catalogue)
         from .reconstruction_enclosure import enclosure_certificate
         from .reconstruction_route import trace as _trace_route
+        imported_refs={row[:2] for row in self.settings.reconstruction_added if row[5:6]==('abc',)}
         def _mst_max(geoms):
             if len(geoms)<2:return 0.
             rem=set(range(1,len(geoms)));worst=0.
@@ -369,7 +378,7 @@ class Reconstructor:
             return True
         paired={};paired_clusters={}
         for ref,vias in self.vias_by_target.items():
-            if len(vias)<2 or any(v['owner']<0 for v in vias):continue
+            if ref in imported_refs or len(vias)<2 or any(v['owner']<0 for v in vias):continue
             source=self.model.cache.layers[ref[0]]['geometry'][ref[1]]
             ref_net=int(self.model.nodes[self.model.ids[ref]]['net'])
             if source.geom_type!='Polygon' or any(v['net']==ref_net and source.intersection(v['poly']).area>self.tol**2 for v in self.stays):continue
@@ -407,7 +416,7 @@ class Reconstructor:
                 manual_roots[layer,index,owner,refs].add(root)
         added_roots=defaultdict(set)
         for row in self.settings.reconstruction_added:
-            if len(row)>5 and row[5] not in ('seed','floating'):
+            if len(row)>5 and row[5] not in ('seed','floating','abc'):
                 added_roots[row[:2]].add(str(row[5]).split('~')[0])
         known_roots=defaultdict(set)
         for route_key,roots in manual_roots.items():
@@ -454,12 +463,13 @@ class Reconstructor:
                     if ref in manual:continue
                     self.auto_ignored[ref]=dict(certified=False,scope='DIE内动区判断',following=(mode=='follow'))
                     if mode=='follow':self.auto_following.add(ref)
-        candidates=[item for item in self.vias_by_target.items() if item[0] not in self.die_internal]
+        candidates=[item for item in self.vias_by_target.items() if item[0] not in self.die_internal and item[0] not in imported_refs]
         for ref,safe,cert,mode in parallel_map(classify,candidates):
             self.safe_vias[ref]=safe
             if cert:self.auto_ignored[ref]=cert
             if mode:self.auto_following.add(ref)
         for (layer,index),vias in sorted(self.vias_by_target.items()):
+            if (layer,index) in imported_refs:continue
             if (layer,index) in self.auto_ignored or ((layer,index) in self.settings.reconstruction_ignored and (layer,index) not in self.box_refs):continue
             safe_ids={(v['key'],v['index']) for v in self.safe_vias.get((layer,index),())}
             for owner in sorted({v['owner'] for v in vias if v['owner']>=0}):
@@ -867,6 +877,7 @@ class Reconstructor:
         plan=entry['plan']
         if plan is None:return None,False
         a,b=plan.nominal_first,plan.nominal_second;manual=False
+        imported=entry.get('imported_part')
         for l,i,owner,refs,identity,left,right in self.settings.reconstruction_intervals:
             if (l,i,owner,normalize_via_refs(refs))==plan.key and identity==plan.identity:
                 from .reconstruction_edits import blade_angles,inferred_via_crossing
@@ -875,11 +886,15 @@ class Reconstructor:
                 if policy!=getattr(plan,'via_crossing_overrides',(None,None)):
                     plan=plan.with_via_crossing(policy)
                     entry['plan']=plan
-                angles,pinned=blade_angles(self.settings,plan,left,plan.fixed_side(right))
+                angles,pinned=blade_angles(self.settings,plan,left,plan.fixed_side(right),
+                                           imported['angles'] if imported is not None else (0.,0.))
                 part=plan.partition(float(left),float(right),angles,tight=True)
                 if part is not None:
                     a,b=part['a'],part['b'];manual=True
                     if not self.settings.reconstruction_regions:return dict(part,manual_angles=pinned,via_policy=policy),True
+        if imported is not None:
+            from .reconstruction_edits import apply_angles
+            return apply_angles(self.settings,plan,imported) or imported,True
         if entry.get('seeded') and not self.settings.reconstruction_regions:
             from .reconstruction_edits import apply_angles
             plan.cut_mode='manual'
@@ -1152,7 +1167,7 @@ class Reconstructor:
                     fallback_recipe=(part,plan,self.model.bound.centers[owner],pose)
                 else:
                     fallback=failed_connection(part,plan,self.model.bound.centers[owner],pose)
-                if error:regions=dict(fallback);warning=error+'；已取消连接段';valid=False
+                if error:regions=dict(fallback);warning=error+'；保留完整诊断轮廓';valid=False
                 near=part['near'];moved_cut=transform(near,self.model.bound.centers[owner],left)
                 far=transform(part['far'],self.model.bound.centers[owner],right);a,b=part['a'],part['b']
             elif entry.get('ignored'):
@@ -1200,6 +1215,7 @@ class Reconstructor:
                        cut_clamped=False,cut_window=None,orphan=entry['orphan'],follows=entry.get('following',entry['orphan']),warning=warning,valid=valid,priority_failure_mass=self.manual_masses.get((plan.key,plan.identity,a,b),entry.get('priority_failure_mass')) if plan else None)
             if fallback_recipe is not None:piece['_fallback_recipe']=fallback_recipe
             if entry.get('independent_cut'):piece['independent_cut']=True
+            if entry.get('imported_part') is not None:piece['imported_abc']=True
             if plan is not None and part.get('near') is not None:
                 from .reconstruction_route import part_key
                 via_key=('cut-crosses-via',part_key(part))

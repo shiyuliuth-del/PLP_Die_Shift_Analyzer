@@ -1,0 +1,108 @@
+"""Source-bound editable cuts recovered from a portable ABC drawing."""
+from collections import defaultdict
+import math
+
+import numpy as np
+import shapely
+
+from .reconstruction_route import EMPTY, RoutePlan, blade_contact, trace
+
+
+def normalize(scope):
+    xy=np.asarray(scope[1:],float)
+    if xy.shape!=(2,2,2) or not np.isfinite(xy).all() or np.max(abs(xy))>1e12 or not np.all(np.linalg.norm(xy[:,1]-xy[:,0],axis=1)>0):
+        raise ValueError('ABC 动区需要两条有效直线截面')
+    return ('abc',*(tuple(map(tuple,cut)) for cut in xy))
+
+
+def clipped_sections(source,domain,blades,tol):
+    result=[]
+    strip=domain.boundary.buffer(tol*4,quad_segs=2)
+    for blade in blades:
+        if strip.covers(blade) and blade.length>tol*8:
+            result.append(blade)
+            continue
+        for cut in shapely.get_parts(source.intersection(blade)):
+            if cut.geom_type=='LineString' and cut.length>tol*8 and cut.difference(strip).length<=tol*16:
+                result.append(shapely.LineString([cut.coords[0],cut.coords[-1]]))
+    return result
+
+
+def _route(source,domain,near,far,tol):
+    """Cross both exact faces so future mouse edits have nominal stations."""
+    a,b=(np.asarray(line.centroid.coords[0]) for line in (near,far))
+    vector=b-a;length=np.linalg.norm(vector)
+    if length<=tol*8:return None
+    route=trace(domain.buffer(tol*.05),a,b,min(near.length,far.length),visibility_budget=1024)
+    if route is None:return None
+    allowance=source.buffer(tol*.1)
+    def extend(cut,point):
+        u,v=np.asarray(cut.coords)[[0,-1]]
+        normal=np.array((v[1]-u[1],u[0]-v[0]))/cut.length
+        if domain.covers(shapely.Point(point+normal*tol*2)):normal=-normal
+        span=min(cut.length,length)*2
+        for factor in (1.,.5,.25,.125,.05,.01):
+            end=point+normal*span*factor
+            if allowance.covers(shapely.LineString([point,end])):return end
+        return point
+    start,end=extend(near,a),extend(far,b)
+    first=float(np.linalg.norm(a-start))
+    return shapely.LineString([start,*route.coords,end]),first,first+route.length
+
+
+def entries(r,base):
+    from .region_import import split_cells
+    from .reconstruction_edits import key
+    from .resources import cancel_check
+
+    saved=defaultdict(list)
+    for layer,index,x,y,identity,*scope in r.settings.reconstruction_added:
+        if scope and scope[0]=='abc':saved[layer,index].append((x,y,identity,scope[1],scope[2]))
+    if not saved:return base
+    result=[row for row in base if (row['layer'],row['index']) not in saved]
+    deleted=set(r.settings.reconstruction_deleted);ignored=set(r.settings.reconstruction_ignored)
+    for ref,rows in saved.items():
+        if ref in ignored or ref not in r.model.ids:continue
+        node=r.model.nodes[r.model.ids[ref]];source=node['poly']
+        moving=[v for v in r.vias_by_target.get(ref,()) if v['owner']>=0 and v['poly'].intersects(source)]
+        fixed=[v for v in r.stays if v['net']==node['net'] and v['poly'].intersects(source)]
+        tol=r.tol
+        cuts=[(x,y,identity,shapely.LineString(left),shapely.LineString(right)) for x,y,identity,left,right in rows]
+        blades={line.normalize() for row in cuts for line in row[3:]}
+        cells=split_cells(source,blades,r.model.data.dbu_um*16,max(r.model.data.dbu_um*1.05,1e-7))
+        for x,y,identity,near,far in cuts:
+            cancel_check();site=shapely.Point(x,y)
+            active=next((g for g in cells if g.covers(site)),None)
+            if active is None or len(cells)<2:continue
+            route_info=_route(source,active,near,far,tol)
+            if route_info is None:continue
+            route,a,b=route_info
+            crossing,pin=blade_contact(near,far,tol)
+            if crossing:continue
+            owner=int(min(moving,key=lambda v:v['poly'].distance(near))['owner']) if moving else int(np.argmin(np.linalg.norm(r.model.bound.centers-np.asarray([x,y]),axis=1)))
+            mine=[v for v in moving if v['owner']==owner]
+            refs=tuple(sorted((v['key'],v['index']) for v in mine))
+            anchors=tuple(v['poly'] for v in fixed)+tuple(v['poly'] for v in moving if v['owner']!=owner)
+            land=shapely.union_all([v['poly'] for v in mine]) if mine else EMPTY
+            plan=RoutePlan(*ref,owner,refs,source,route,land,anchors,tol,0.,a,b,cut_mode='manual')
+            plan.identity=identity;plan.floating_span=True
+            plan.terminal_vias=(tuple(v['poly'] for v in mine),anchors);plan.pad_modes=(False,False)
+            plan=plan.with_via_crossing((True,True))
+            if key(plan) in deleted:continue
+            c=[];d=[]
+            for cell in cells:
+                if cell is active:continue
+                start=shapely.Point(route.coords[0]);end=shapely.Point(route.coords[-1])
+                (c if cell.distance(start)<cell.distance(end) else d).append(cell)
+            angles=[]
+            for cut,s in zip((near,far),(a,b)):
+                u,v=np.asarray(cut.coords);t=plan.tangent(s)
+                angles.append((math.atan2(v[1]-u[1],v[0]-u[0])-math.atan2(t[1],t[0]))%math.pi-math.pi/2)
+            part=dict(A=active,B=shapely.union_all(d),C=shapely.union_all(c),near=near,far=far,a=a,b=b,
+                      angles=tuple(angles),manual_angles=(True,True),via_policy=(True,True))
+            if pin is not None:part['hinge']=pin
+            result.append(dict(layer=ref[0],index=ref[1],net=node['net'],owner=owner,refs=refs,source=source,
+                               land=land,anchors=anchors,plan=plan,mine=mine,orphan=False,warning='',
+                               graph_branch=True,independent_cut=True,boxed=True,imported_part=part,
+                               moving_nominal=land,fixed_nominal=shapely.union_all(anchors)))
+    return result

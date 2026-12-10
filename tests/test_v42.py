@@ -176,7 +176,7 @@ class V42Tests(unittest.TestCase):
    self.assertLess(copper.symmetric_difference(q['source']).area,1e-6)
    with patch('die_shift_studio.reconstruction._compose_feature',side_effect=shapely.errors.GEOSException('overlay failure')):
     failed=[dict(q)];copper,_=compose_feature(q['source'],failed,r.tol,True)
-   expected=shapely.union_all([g for g in (failed[0]['regions']['B'],failed[0]['regions']['C']) if not g.is_empty])
+   expected=q['source']
    self.assertLess(copper.symmetric_difference(expected).area,1e-6)
    self.assertTrue(failed[0]['connection_failed'])
   finally:e.close()
