@@ -211,8 +211,8 @@ def show_shape_menu(window,event,point):
                 ref=(picked[0]['layer'],picked[0]['index']) if picked else next((item for item in at_cursor if item in selected),None)
             if ref is not None or selected_roles=={'运动过孔'}:
                 action=menu.addAction('增加动区',lambda:edit_zone('add',ref=ref,point=point))
-                if solver is None or ref not in solver.vias_by_target:
-                    action.setEnabled(False);action.setToolTip('没有可重构的运动过孔与固定RDL连接')
+                if solver is None or ref is None:
+                    action.setEnabled(False);action.setToolTip('光标位置没有可编辑的固定 RDL')
         if solver is not None and window.view_settings.reconstruction_fixed_via_mode=='individual':
             from .ignored_motion import linked_fixed_vias
             eligible=set(linked_fixed_vias(solver,pieces))&set(refs)

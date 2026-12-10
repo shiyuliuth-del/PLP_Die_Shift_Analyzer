@@ -15,6 +15,8 @@ def expand(r,entries):
     from .between_motion import anchor_of,component_modes,solve_serial_weights
     from .manual_regions import aligned_partition,route_box_spans,usable_partition
     from .reconstruction_edits import apply_angles,apply_via_crossing,via_crossing_map
+    from .manual_spans import add_explicit_paths
+    entries=add_explicit_paths(r,entries)
     via_policies=via_crossing_map(r.settings)
     if via_policies:
         entries=[dict(entry,plan=apply_via_crossing(entry['plan'],via_policies))
@@ -24,9 +26,10 @@ def expand(r,entries):
     for row in r.settings.reconstruction_added:
         layer,index,x,y,identity,*scope=row
         candidates=[e for e in entries if (e['layer'],e['index'])==(layer,index) and e['plan'] is not None]
-        if scope and scope!=['seed']:candidates=[e for e in candidates if e['plan'].identity==scope[0]]
+        if scope==['floating']:candidates=[e for e in candidates if e.get('manual_site_id')==identity]
+        elif scope and scope!=['seed']:candidates=[e for e in candidates if e['plan'].identity==scope[0]]
         if candidates:
-            if scope==['seed']:
+            if scope in (['seed'],['floating']):
                 pt=shapely.Point(x,y)
                 matched=[e for e in candidates if e['plan'].route.distance(pt)<=r.tol*4]
                 if not matched:matched=[min(candidates,key=lambda e:e['plan'].route.distance(pt))]
@@ -379,6 +382,9 @@ def expand(r,entries):
             result.append(row)
         else:
             result.extend(_finish_serial(rows,entry))
+    hinged={(e['layer'],e['index']) for e in result if e.get('merged_part') and e['merged_part'].get('hinge') is not None}
+    if hinged:
+        result=[dict(e,graph_branch=True) if (e['layer'],e['index']) in hinged and e['plan'] is not None else e for e in result]
     return result
 
 
@@ -445,7 +451,7 @@ def live_serial(original,settings,old,ref,draft=False):
         if ref in settings.reconstruction_ignored and ref not in rebuilt.box_refs:
             from .ignored_motion import entries as ignored_entries
             rebuilt._base_plans=[];rebuilt._plans=ignored_entries(rebuilt)
-        elif pool['local'] and (not draft or ref not in settings.reconstruction_ignored or ref in rebuilt.box_refs):
+        elif not draft or ref not in settings.reconstruction_ignored or ref in rebuilt.box_refs:
             rebuilt._base_plans=list(pool['local']);rebuilt._plans=expand(rebuilt,pool['local'])
     try:
         with serial_scope():

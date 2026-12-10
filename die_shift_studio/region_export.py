@@ -172,7 +172,9 @@ def layer_contours(task):
         middle=shapely.union_all([block['nominal'] for block in between])
         stationary=shapely.union_all([block['nominal'] for block in between if block['mode']==STATIONARY])
         moving=shapely.union_all([block['nominal'] for block in between
-                                  if block['mode']!=STATIONARY and (parse_die_mode(block['mode']) is not None or block['mode']=='max' or block['moves'])])
+                                  if block['mode']!=STATIONARY and (
+                                      (not block.get('floating') and (parse_die_mode(block['mode']) is not None or block['mode']=='max'))
+                                      or block['moves'])])
         # Internal C is the moving side, written to public DXF layer _A.
         masks['C']=shapely.union_all([masks['C'].difference(middle),moving])
         if not stationary.is_empty:

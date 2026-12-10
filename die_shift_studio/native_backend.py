@@ -95,19 +95,23 @@ class DesktopBackend:
             token=secrets.token_hex(32);config=self.directory/'connection.json'
             config.write_text(json.dumps(dict(port=listener.getsockname()[1],token=token)),encoding='utf-8')
             macro=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent.parent))/'die_shift_studio/klayout_worker.py'
+            # Keep macro and config arguments ASCII even if Windows installs
+            # Python, the bundle or the user's TEMP directory in a Chinese path.
+            shutil.copyfile(macro,self.directory/macro.name)
+            shutil.copyfile(macro.with_name('native_ops.py'),self.directory/'native_ops.py')
             env=os.environ.copy()
             # A frozen Qt/Python installation must not override KLayout's runtime.
             for name in ('PYTHONHOME','PYTHONPATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM_PLUGIN_PATH'):env.pop(name,None)
             if getattr(sys,'frozen',False) and 'LD_LIBRARY_PATH_ORIG' in env:env['LD_LIBRARY_PATH']=env['LD_LIBRARY_PATH_ORIG']
             self.log_file=self.log_path.open('wb')
-            kwargs=dict(stdin=subprocess.DEVNULL,stdout=self.log_file,stderr=subprocess.STDOUT,env=env)
+            kwargs=dict(stdin=subprocess.DEVNULL,stdout=self.log_file,stderr=subprocess.STDOUT,env=env,cwd=self.directory)
             if sys.platform=='win32':kwargs['creationflags']=subprocess.CREATE_NO_WINDOW
             restore_dll=None
             if sys.platform=='win32' and getattr(sys,'frozen',False):
                 import ctypes
                 restore_dll=ctypes.windll.kernel32.SetDllDirectoryW
                 restore_dll(None)
-            try:self.process=subprocess.Popen([executable,'-b','-r',str(macro),'-rd','dsa_connection='+str(config)],**kwargs)
+            try:self.process=subprocess.Popen([executable,'-b','-r',macro.name,'-rd','dsa_connection='+config.name],**kwargs)
             finally:
                 if restore_dll is not None:restore_dll(str(sys._MEIPASS))
             deadline=time.monotonic()+30

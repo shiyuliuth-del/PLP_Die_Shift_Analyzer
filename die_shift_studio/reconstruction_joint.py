@@ -13,13 +13,21 @@ from .resources import cancel_check
 from .extreme_filter import PoseClause,ProblemIndex
 
 
-def entry_owners(entries,grid):
-    owners=set()
+def entry_owners(entries,grid,configured=()):
+    owners=set(configured)
     for q in entries:
         if q.get('paired_vias'):owners.update(owner for _,owner in q['paired_vias'])
         elif q.get('following'):owners.update(q.get('follow_owners',(q['owner'],)))
         elif q['plan'] is not None or q['orphan']:owners.add(q['owner'])
     return tuple(sorted(o for o in owners if o>=0 and grid.radices[o]>1))
+
+
+def assigned_owners(settings,die_count):
+    from .between_motion import parse_die_mode
+    assigned=defaultdict(set)
+    for l,i,_,_,mode in settings.reconstruction_between_overrides:
+        if (owner:=parse_die_mode(mode)) is not None and owner<die_count:assigned[l,i].add(owner)
+    return assigned
 
 
 def prepare(r,grid,progress=lambda *_:None,*,indices=None):
@@ -36,7 +44,8 @@ def prepare(r,grid,progress=lambda *_:None,*,indices=None):
     entries=r._plans_for_all_poses(progress_slice(progress,0,.2));by_ref=defaultdict(list)
     for q in entries:by_ref[q['layer'],q['index']].append(q)
     ordered_refs=[ref for rows in r.rules.nets.values() for ref in rows]
-    owners_by_ref={ref:entry_owners(local,grid) for ref,local in by_ref.items()}
+    assigned=assigned_owners(r.settings,grid.count)
+    owners_by_ref={ref:entry_owners(local,grid,assigned[ref]) for ref,local in by_ref.items()}
     distinct=set(owners_by_ref.values())
     projections={axes:sorted({tuple(d[o] for o in axes) for d in selected}) for axes in distinct} if selected is not None else None
     counts={ref:len(projections[axes]) if projections is not None else math.prod(grid.radices[o] for o in axes)

@@ -431,6 +431,8 @@ class ReconstructionOverlay:
             self.points=Line2D([],[],ls='none',marker='o',markersize=8,color=CUT_COLOR,markeredgecolor='white',markeredgewidth=.8,zorder=12);w.ax.add_line(self.points)
             self.second_points=Line2D([],[],ls='none',marker='o',markersize=8,color=SECOND_CUT_COLOR,markeredgecolor='white',markeredgewidth=.8,zorder=12);w.ax.add_line(self.second_points)
             self.free_points=Line2D([],[],ls='none',marker='o',markersize=8,color=FREE_CUT_COLOR,markeredgecolor='white',markeredgewidth=.8,zorder=12);w.ax.add_line(self.free_points)
+            self.hinge_points=Line2D([],[],ls='none',marker='o',markersize=5,markerfacecolor='white',markeredgecolor='#36536e',markeredgewidth=1.,zorder=12.2);w.ax.add_line(self.hinge_points)
+            self.painted_hinges=None
             self.stamp=None
         if self.active() and getattr(w,'reconstruction_pending',False) and self._stage_frame is not w.current_frame:
             self.stage()
@@ -462,7 +464,7 @@ class ReconstructionOverlay:
             if self.hover is not None:self.hover.set_visible(False)
             self.pulse_timer.stop();self.hover_key=None
         w.scene_renderer.feedback_background=None
-        self.stamp=stamp;paths={};colors={};first=[];second=[];dots=[];far_dots=[];warnings=[];region_groups={};red=[];low_red=[]
+        self.stamp=stamp;paths={};colors={};first=[];second=[];dots=[];far_dots=[];warnings=[];region_groups={};red=[];low_red=[];hinges=set()
         from .reconstruction_edits import via_crossing_map
         from .branch_regions import editable_piece
         policies=via_crossing_map(cfg);first_colors=[];second_colors=[];free_dots=[]
@@ -530,6 +532,8 @@ class ReconstructionOverlay:
                     (low_red if is_low else red).extend(_lines(gactive.boundary if outline is None else outline))
                 if q.get('routing_recovered') and not waived:warnings.append(patch(gactive))
             if q.get('box_invalid'):continue
+            if (pin:=q.get('hinge')) is not None and not any(self.original_handles(q,kind,edit) for kind in ('moved','extra')):
+                hinges.add(tuple(pin.coords[0]))
             for kind,target in (('moved','moved_cut'),('extra','extra_cut')):
                 face=self.handles.get((self._key(q),kind),q.get(target))
                 if face is not None and not allow_pad:
@@ -554,6 +558,9 @@ class ReconstructionOverlay:
                 if face is None:continue
                 self.hit_items.append((handle['piece'],kind,face))
                 add_handle(handle['piece'],kind,face)
+        if edit is not None:
+            hinges.update(tuple(part['hinge'].coords[0]) for item in edit['edited_handles']
+                          if (part:=item.get('part')) is not None and part.get('hinge') is not None)
         self.hit_geometry=shapely.STRtree([g for _,_,g in self.hit_items])
         paint_by_ref=defaultdict(list);staged_between=[]
         previous=(staged_info or {}).get('previous')
@@ -696,7 +703,17 @@ class ReconstructionOverlay:
         self.points.set_data(np.array(dots).T if dots else [[],[]]);self.points.set_visible(bool(dots))
         self.second_points.set_data(np.array(far_dots).T if far_dots else [[],[]]);self.second_points.set_visible(bool(far_dots))
         self.free_points.set_data(np.array(free_dots).T if free_dots else [[],[]]);self.free_points.set_visible(bool(free_dots))
+        self.show_hinges(hinges)
         self.draw_labels()
+
+    def show_hinges(self,points):
+        points=frozenset(points)
+        if points==getattr(self,'painted_hinges',None) and self.hinge_points.get_visible()==bool(points):return
+        self.painted_hinges=points
+        self.hinge_points.set_data(np.asarray(list(points)).T if points else [[],[]])
+        self.hinge_points.set_visible(bool(points))
+        self.w.scene_renderer.feedback_background=None
+        self.w.canvas.draw_idle()
 
     def draw_labels(self):
         w=self.w;selection=getattr(w,'selection',None)
@@ -845,7 +862,7 @@ class ReconstructionOverlay:
         self.w.cut_drag.retained=None
         self.staged_overlay=None;self._stage_frame=None;self.between_views={}
         self.clear_hover();self.stamp=None;self.handles={};self.zone_views={};self.zone_clips={};self.hit_items=[];self.hit_geometry=None
-        for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points','free_points')]]:
+        for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points','free_points','hinge_points')]]:
             if artist is not None:artist.set_visible(False)
         self.w.scene_renderer.external_draw(None)
 
@@ -1001,7 +1018,7 @@ class CutDrag:
             self.w.error('本次拖动未完成，已恢复操作前状态。详情见运行信息。')
 
     def _move_boundaries(self,state,world):
-        from .reconstruction_edits import apply_angles,apply_via_crossing,rotate,via_crossing_map
+        from .reconstruction_edits import apply_angles,apply_via_crossing,blade_angles,rotate,via_crossing_map
         from .reconstruction_snap import node_snap
         from .selection import inverse_geometry
         options=state['settings'];frame=state['frame'];cfg=state['updated']
@@ -1055,8 +1072,13 @@ class CutDrag:
                         target=max(seg_lo,min(seg_hi,target))
                 if item is state['edited_handles'][0] and side and state.get('peer_limit') is not None:
                     target=min(target,state['peer_limit'])
-                part,_=route.edit_pose(*piece['interval'],side,target,*relative_pose(piece,frame),
-                                       options.reconstruction_style,cursor=cursor,corner_snap=0.)
+                previous=control.get('part')
+                interval=(previous['a'],previous['b']) if previous is not None else piece['interval']
+                defaults=(previous or {}).get('angles',piece.get('boundary_angles',(0.,0.)))
+                angle_at=(lambda a,b:blade_angles(cfg,route,a,b,defaults)[0]) if angle is not None or any(defaults) or (control['identity'],1-side) in explicit else None
+                part,_=route.edit_pose(*interval,side,target,*relative_pose(piece,frame),
+                                       options.reconstruction_style,cursor=cursor,corner_snap=0.,
+                                       angles_at=angle_at)
                 part=apply_angles(cfg,route,part)
                 if part is None:return
                 actual_station=part['b'] if side else part['a']
@@ -1083,12 +1105,21 @@ class CutDrag:
                 pad_handle=piece['route_plan'].pad_handle(side)
                 if not pad_handle.is_empty:face=pad_handle
             line=transform(face,*placement)
+            if (pin:=part.get('hinge')) is not None and face.geom_type=='LineString':
+                xy=np.asarray(line.coords).copy()
+                end=int(np.argmin(shapely.distance(shapely.points(face.coords),pin)))
+                xy[end]=pin.coords[0]
+                line=shapely.LineString(xy)
             item['marker']=line;item['part']=part
             segments.extend(_lines(line))
         if not segments:return
         item,part=preview[0]
         state['marker']=item['marker'];state['part']=part
         if first:overlay.draw()
+        visible={tuple(q['hinge'].coords[0]) for q in overlay.pieces() if q.get('hinge') is not None
+                 and not any(overlay.original_handles(q,kind,state) for kind in ('moved','extra'))}
+        visible.update(tuple(part['hinge'].coords[0]) for _,part in preview if part.get('hinge') is not None)
+        overlay.show_hinges(visible)
         overlay.highlight((state['piece'],segments[0],state['kind']),segments[1:])
         overlay.pulse()
         if w.view_settings.reconstruction_live:self._live(part)
@@ -1101,7 +1132,7 @@ class CutDrag:
         if self.latest is not None:self._tick()
         if self.state is None:return
         state=self.state
-        from .reconstruction_edits import rotate,apply_angles,apply_via_crossing,blade_angles,via_crossing_map
+        from .reconstruction_edits import rotate,apply_angles,apply_via_crossing,via_crossing_map
         updated=state['updated'];preview=[];changed=[]
         policies=via_crossing_map(updated)
         intervals={row[:5]:row for row in updated.reconstruction_intervals}
@@ -1115,12 +1146,19 @@ class CutDrag:
                 current=dict(piece,interval=(part['a'],part['b']),boundary_angles=part.get('angles',(0.,0.)))
                 if piece.get('strict_box') is not None:
                     updated=rotate(updated,current,1-side,0.)
-                updated=rotate(updated,current,side,-math.radians(2)*event.step)
+                original=updated
+                delta=-math.radians(2)*event.step
+                updated=rotate(original,current,side,delta)
                 angled=apply_angles(updated,plan,part)
-                target,_=blade_angles(updated,plan,part['a'],part['b'],part.get('angles',(0.,0.)))
-                if angled is None or abs(angled['angles'][side]-target[side])>1e-6:
-                    self.w.statusBar().showMessage('该角度无法分离原始连接端，已保留上一个有效角度')
-                    return
+                if angled is None:
+                    lo,hi=0.,1.
+                    updated,angled=original,part
+                    for _ in range(17):
+                        fraction=(lo+hi)/2.
+                        trial=rotate(original,current,side,delta*fraction)
+                        candidate=apply_angles(trial,plan,part)
+                        if candidate is None:hi=fraction
+                        else:lo=fraction;updated,angled=trial,candidate
                 if primary is None:primary=angled
                 changed.append((control,angled))
                 identity=control['identity']

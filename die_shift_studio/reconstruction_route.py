@@ -34,6 +34,21 @@ def part_key(part):
     return (part['a'],part['b'],*part.get('angles',(0.,0.)),part['strict_box'].wkb if part.get('strict_box') is not None else None)
 
 
+def blade_contact(near,far,tolerance):
+    """A common exterior tip is admissible. An interior crossing is not."""
+    if near is None or far is None or near.geom_type!='LineString' or far.geom_type!='LineString':
+        return False,None
+    eps=max(tolerance*.01,1e-8)
+    if not near.dwithin(far,eps):return False,None
+    cut=near.intersection(far)
+    if not cut.is_empty and (cut.geom_type!='Point' or
+            cut.distance(near.boundary)>eps or cut.distance(far.boundary)>eps):
+        return True,None
+    a,b=shapely.shortest_line(near.boundary,far.boundary).coords
+    if math.dist(a,b)>eps:return not cut.is_empty,None
+    return False,shapely.Point(b)
+
+
 def parts(g):
     if g is None or g.is_empty:return []
     if g.geom_type=='Polygon':return [g]
@@ -614,7 +629,7 @@ class RoutePlan:
         if a==0. or not any(g.interiors for g in parts(self.source)):return None
         near=self.section(a,angles[0]);far=self.section(b,angles[1])
         if near is None or far is None or near.geom_type!='LineString' or far.geom_type!='LineString':return None
-        if near.distance(far)<=self.tolerance:return None
+        if blade_contact(near,far,self.tolerance)[0]:return None
         def _blade(face):
             xy=np.asarray(face.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
             return shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
@@ -653,6 +668,10 @@ class RoutePlan:
         key=('partition',float(a),b,angles,bool(tight))
         cached=self.cache.get(key)
         if cached is not None:return dict(cached)
+        hinge=None
+        if angles!=(0.,0.) and a!=0.:
+            crossing,hinge=blade_contact(self.section(a,angles[0]),self.section(b,angles[1]),self.tolerance)
+            if crossing:return None
         loop_cut=False
         outer=self.prefix(b,angles[1],tight=tight)
         if outer is None:
@@ -694,6 +713,12 @@ class RoutePlan:
             if union.symmetric_difference(self.source).area>area_eps:return None
         a_shape,b_shape,c=(clean_overlay(g,self.tolerance) for g in (a_shape,b_shape,c))
         result={'A':a_shape,'B':b_shape,'C':c,'near':near,'far':far,'a':a,'b':b,'angles':angles}
+        if hinge is not None:
+            eps=max(self.tolerance*.011,1e-8)
+            for name in ('A','B','C','near','far'):
+                result[name]=shapely.snap(result[name],hinge,eps)
+            if not all(g.is_valid for g in (result['A'],result['B'],result['C'])):return None
+            result['hinge']=hinge
         if loop_cut:result['loop_cut']=True
         if len(self.cache)>4096:
             for old_key in list(self.cache)[:1024]:del self.cache[old_key]
@@ -882,26 +907,39 @@ class RoutePlan:
         if not safe:self.warning='动区长度小于全输入位移的保守过渡余量；需检查当前重构'
         return best[3]
 
-    def edit(self,a,b,which,position,allow_pad=True,corner_snap=None):
+    def edit(self,a,b,which,position,allow_pad=True,corner_snap=None,angles_at=None):
         self.cut_mode='manual'
         target=self.snap(position,which,b if which==0 else a,allow_pad,corner_snap)
         start=a if which==0 else b
-        trials=[target,*np.linspace(target,start,25)[1:]]
-        for value in trials:
-            value=self.snap(float(value),which,b if which==0 else a,allow_pad,corner_snap)
-            part=self.partition(value,b) if which==0 else self.partition(a,value)
-            if part is not None:return part,abs(value-position)>max(self.tolerance*8,.01)
-        return self.partition(a,b),True
+        def attempt(value):
+            lo,hi=(a,value) if which else (value,b)
+            return self.partition(lo,hi,angles_at(lo,hi) if angles_at is not None else (0.,0.))
+        part=attempt(target)
+        if part is not None:return part,abs(target-position)>max(self.tolerance*8,.01)
+        if angles_at is None:
+            for value in np.linspace(target,start,25)[1:]:
+                part=attempt(self.snap(float(value),which,b if which==0 else a,allow_pad,corner_snap))
+                if part is not None:return part,True
+        good=attempt(start)
+        if good is None or angles_at is None:return good,True
+        lo,hi=0.,1.
+        for _ in range(24):
+            middle=(lo+hi)/2.
+            candidate=attempt(start+(target-start)*middle)
+            if candidate is None:hi=middle
+            else:lo=middle;good=candidate
+            if abs(target-start)*(hi-lo)<self.tolerance*.001:break
+        return good,True
 
 
-    def edit_pose(self,a,b,which,position,center,state,style,cursor=None,corner_snap=None):
+    def edit_pose(self,a,b,which,position,center,state,style,cursor=None,corner_snap=None,angles_at=None):
         """Independent source handle, with a physical-order stop in line mode."""
-        part,clamped=self.edit(a,b,which,position,self.pad_hit(cursor,which),corner_snap)
-        if part is None or style!='linear':return part,clamped
+        part,clamped=self.edit(a,b,which,position,self.pad_hit(cursor,which),corner_snap,angles_at)
+        if part is None or style!='linear' or 'hinge' in part:return part,clamped
         from .connection_curves import linear_gap
         minimum=self.tolerance*16
         if linear_gap(part,self,center,state)>minimum:return part,clamped
-        old=self.partition(a,b)
+        old=self.partition(a,b,angles_at(a,b) if angles_at is not None else (0.,0.))
         if old is None or linear_gap(old,self,center,state)<=minimum:
             # A new extreme itself can reverse the endpoints. Retain the user's
             # interval and expose a disconnected red result; never invent a line.
@@ -909,7 +947,7 @@ class RoutePlan:
         start=a if which==0 else b;target=part['a'] if which==0 else part['b']
         good=old;lo,hi=0.,1.
         for _ in range(16):
-            t=(lo+hi)/2;probe,_=self.edit(a,b,which,start+t*(target-start),allow_pad=False,corner_snap=corner_snap)
+            t=(lo+hi)/2;probe,_=self.edit(a,b,which,start+t*(target-start),allow_pad=False,corner_snap=corner_snap,angles_at=angles_at)
             if probe is not None and linear_gap(probe,self,center,state)>minimum:lo=t;good=probe
             else:hi=t
         return good,True
