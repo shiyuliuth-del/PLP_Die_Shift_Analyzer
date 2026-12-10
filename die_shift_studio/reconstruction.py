@@ -70,8 +70,9 @@ def _compose_feature(source,ps,tolerance,moving):
         occupied=occupied.union(support)
     # Never round one side of a seam independently. That creates artificial
     # disconnections when its matching transition retains source coordinates.
-    fixed=ps[0]['regions']['B'] if len(ps)==1 and ps[0].get('source_scope_complete',True) else source.difference(occupied)
-    if len(ps)>1:
+    whole_source=len(ps)==1 and ps[0].get('source_scope_complete',True)
+    fixed=ps[0]['regions']['B'] if whole_source else source.difference(occupied)
+    if not whole_source:
         changed={id(q['regions']['B']):q for q in ps if q.get('hinge_moved')}
         for q in changed.values():
             before=q['nominal_regions']['B'];after=q['regions']['B']

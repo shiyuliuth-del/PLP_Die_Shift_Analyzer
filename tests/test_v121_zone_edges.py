@@ -107,7 +107,12 @@ class ZoneEdgeTests(TestCase):
         self.assertGreater(before.symmetric_difference(after).area, 5.)
         self.assertEqual(after.geom_type, 'Polygon')
         self.assertFalse(actual['hard_failures'])
-        self.assertFalse(evaluate(r, -SHIFT)['hard_failures'])
+        inward = evaluate(r, -SHIFT)
+        self.assertFalse(inward['hard_failures'])
+        line = next(e['geometry'] for e in inward['pieces'][0]['hinge_edges'] if e['id'][-2:] == (1, 1))
+        midpoint = line.interpolate(.5, normalized=True)
+        self.assertLess(midpoint.y, 8.)
+        self.assertLess(inward['replacements']['2/0'][0]['geometry'].boundary.distance(midpoint), .002)
 
     def test_qt_click_can_select_each_edge_and_context_targets_only_one(self):
         from die_shift_studio.gui import MainWindow, W
