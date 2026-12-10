@@ -106,6 +106,23 @@ def linear_gap(part,plan,center,state):
     return _seam_gap(moved,far,t0,t1)
 
 
+def placed_linear_gap(part,plan,placements):
+    """Measure the signed seam clearance using both real material motions."""
+    from .preview import rigid_transform
+    faces=[];tangents=[]
+    for name,station,(center,state) in zip(('near','far'),(part['a'],part['b']),placements):
+        face=part[name]
+        if face.geom_type!='LineString':return -float('inf')
+        xy=np.asarray(face.coords)[[0,-1]]
+        direction=plan.tangent(station)
+        edge=xy[1]-xy[0]
+        if direction[0]*edge[1]-direction[1]*edge[0]<0:xy=xy[::-1]
+        faces.append(rigid_transform(xy,center,state))
+        co,si=np.cos(state[2]),np.sin(state[2])
+        tangents.append(np.array([co*direction[0]-si*direction[1],si*direction[0]+co*direction[1]]))
+    return _seam_gap(*faces,*tangents)
+
+
 def _seam_gap(moved,far,t0,t1):
     direction=t0+t1;length=float(np.linalg.norm(direction))
     if length<1e-12:return -float('inf')

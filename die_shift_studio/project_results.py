@@ -61,6 +61,8 @@ def identity(w):
     from dataclasses import asdict
     settings=asdict(w.view_settings)
     settings.pop('ui_scale_percent')
+    settings.pop('autosave_enabled')
+    settings.pop('autosave_interval_minutes')
     return logical_fingerprint((__version__,w.data.geometry_id,w.data.top_name,w.roles(),w.ordered_layers(),w.motions(),asdict(w.params()),settings))
 
 

@@ -243,6 +243,8 @@ class MainWindow(W.QMainWindow):
         self.selection=GeometrySelection(self);self.escape_shortcut=(QtGui.QShortcut if hasattr(QtGui,'QShortcut') else W.QShortcut)(QtGui.QKeySequence('Escape'),self);self.escape_shortcut.activated.connect(self.escape_action);self.scene_renderer=SceneRenderer(self.canvas,self.ax);self.refresh_jobs()
         from .edit_history import EditHistory
         self.edit_history=EditHistory(self);self.pending_deleted_shapes={};self.pending_restored_shapes={}
+        from .project_autosave import ProjectAutosave
+        self.autosave=ProjectAutosave(self)
         self.ignored_drc={}
         self._staged_deletions=None;self.pending_layout_ops=[];self._staged_restored_edits=None
         self._staged_node_edits=None;self.pending_node_shapes={}
@@ -527,6 +529,14 @@ class MainWindow(W.QMainWindow):
         scale.setToolTip('调整控件与字号，版图仍用原坐标单位。')
         self.setting_fields['ui_scale_percent']=scale;general.addRow('界面缩放级别',scale)
         scale.currentIndexChanged.connect(self.settings_changed)
+        autosave=W.QCheckBox('自动保存');interval=W.QSpinBox()
+        interval.setRange(1,120);interval.setSuffix(' 分钟');interval.setKeyboardTracking(False)
+        interval.setAccessibleName('自动保存间隔')
+        autosave.setToolTip('仅自动保存已命名的工程。关键编辑停止后，或达到设定间隔时保存。')
+        controls=W.QHBoxLayout();controls.addWidget(autosave);controls.addWidget(interval)
+        general.addRow(controls)
+        self.setting_fields.update(autosave_enabled=autosave,autosave_interval_minutes=interval)
+        autosave.toggled.connect(self.settings_changed);interval.valueChanged.connect(self.settings_changed)
         summary=label('方案1：动静区之间局部重构RDL。\n方案2：RDL整体随动，固定RDL窗口捕获。\n方案3：预制运动RDL，动静接口适配。');summary.setObjectName('Notice');general.addRow(summary)
         self.shortcut_label=label('快捷键（鼠标位于图中）：F 恢复视图，M 手动偏移，K 两次单击测量（吸附图形；Ctrl八方向、Shift水平垂直；Shift/Ctrl+K清空），Shift＋点选/框选追加，Ctrl＋点选/框选扣除，Q 查看或编辑选中图形节点，ESC 退出/取消选择。\n画布获得焦点后：方向键平移当前视野的20%；测量时中键仍可平移。\n普通模式：滚轮缩放，中键平移，右键单击查看选中图形、拖框缩放。\n手动偏移：右键拖动芯片，滚轮旋转，Ctrl＋滚轮缩放。');general.addRow(self.shortcut_label)
         biases=group('系统偏差与相关性')
@@ -824,6 +834,7 @@ class MainWindow(W.QMainWindow):
         if hasattr(self,'interface_scale'):self.interface_scale.apply(self.view_settings.ui_scale_percent)
         self.enable_settings()
     def enable_settings(self):
+        self.setting_fields['autosave_interval_minutes'].setEnabled(self.view_settings.autosave_enabled)
         self.setting_fields['reconstruction_pad_trigger_um'].setEnabled(self.view_settings.reconstruction_allow_moving_pad)
         for key in ('drc_cut_edge_um','drc_cut_bridge_um'):
             field=self.setting_fields.get(key)
@@ -860,6 +871,13 @@ class MainWindow(W.QMainWindow):
             blocked=field.blockSignals(True);field.setValue(value);field.blockSignals(blocked)
             values[key]=value
         updated=ViewSettings.from_dict(dict(asdict(self.view_settings),**values))
+        if (updated.autosave_enabled,updated.autosave_interval_minutes)!=(self.view_settings.autosave_enabled,self.view_settings.autosave_interval_minutes):
+            self.view_settings=updated
+            self.enable_settings()
+            if hasattr(self,'autosave'):
+                self.autosave.changed(major=True);self.autosave.schedule()
+            return
+        if hasattr(self,'autosave'):self.autosave.changed()
         if updated.ui_scale_percent!=self.view_settings.ui_scale_percent:
             self.view_settings=updated
             self.interface_scale.apply(updated.ui_scale_percent)
@@ -1297,6 +1315,7 @@ class MainWindow(W.QMainWindow):
         else:self.request_preview()
     def invalidate(self,*_):
         if self.loading:return
+        if hasattr(self,'autosave'):self.autosave.changed()
         if self.network_editor.catalogue is not None and not self.network_editor.valid():self.network_editor.populate()
         self.width_yield.refresh()
         self._width_grid_summary=None;self._problem_tag=None
@@ -1412,11 +1431,14 @@ class MainWindow(W.QMainWindow):
             elif settings and settings.get('sha256') and settings['sha256']!=data.sha256:
                 self.error('GDS已改变，请重新设置图层。');settings=None
             settings=getattr(data,'restored_project',settings)
+            self.autosave.reset()
             self.set_data(data,settings,project_path=project_path)
-            self.project_path=Path(project_path).resolve() if settings and project_path and True else None
+            self.project_path=Path(project_path).resolve() if settings and project_path else None
+            if self.project_path is not None:self.autosave.saved(self.project_path)
             self.refresh_jobs()
         self.start_worker(read_and_prepare,accepted)
     def set_data(self,data,project=None,project_path=None,*,request_analysis=True):
+        if project_path is None:self.autosave.reset()
         self.cut_drag.cancel();self.reconstruction_overlay.hide();self.constraint_feedback.cancel()
         self.pending_deleted_shapes={};self.pending_restored_shapes={}
         self._staged_deletions=None;self.pending_layout_ops=[];self._staged_restored_edits=None
@@ -1463,7 +1485,7 @@ class MainWindow(W.QMainWindow):
             self.dxf_outlines=project.get('dxf_outlines',())
             location=self.dxf_source or str(Path(data.path).resolve())
             self.gds_label.setText(location);self.gds_label.setToolTip(location)
-            view=project.get('extreme_view',{'mode':'risk','page':1})
+            view=project.get('extreme_view',{'mode':'risk','page':1,'filter_mode':'drc'})
             self.grid_mode.blockSignals(True);self.grid_mode.setCurrentIndex(self.grid_mode.findData(view['mode']));self.grid_mode.blockSignals(False)
             self.problem_filter.blockSignals(True);self.problem_filter.setCurrentIndex({'all':0,'drc':1,'failed':2}[view['filter_mode']]);self.problem_filter.blockSignals(False)
             self._initial_extreme_page=view['page']-1
@@ -1501,6 +1523,7 @@ class MainWindow(W.QMainWindow):
                     sel.toggled.connect(lambda checked,k=key:self.selectability_changed(k));self.selectable_boxes[key]=sel;self.layer_table.setCellWidget(i,1,sel)
                     export=LayerCheckBox();export.setChecked(saved_exports.get(key,default_export(role)))
                     self.export_boxes[key]=export;self.layer_table.setCellWidget(i,2,export)
+                    export.toggled.connect(lambda _:self.autosave.changed())
                     layer_item=W.QTableWidgetItem(key)
                     layer_item.setToolTip(self.dxf_layer_names.get(key,key))
                     self.layer_table.setItem(i,3,layer_item)
@@ -1512,6 +1535,7 @@ class MainWindow(W.QMainWindow):
                     compensation.setFocusPolicy(getattr(Qt,'FocusPolicy',Qt).ClickFocus)
                     default=0. if project else default_amount(role)
                     compensation.setValue(saved_compensation.get(key,default))
+                    compensation.valueChanged.connect(lambda _:self.autosave.changed())
                     compensation.setToolTip('输出层轮廓补偿 / μm。负值内缩，正值外扩。')
                     self.compensation_boxes[key]=compensation;self.layer_table.setCellWidget(i,5,compensation)
                     for widget in (check,sel,export,box,compensation):self.layer_drag.watch_context(widget)
@@ -1559,12 +1583,14 @@ class MainWindow(W.QMainWindow):
         if request_analysis and self.result is None and (self.width_toggle.isChecked() or self.reconstruction_toggle.isChecked()):self.request_preview()
     def selectability_changed(self,key):
         if self.loading or self.data is None:return
+        self.autosave.changed()
         if not self.selectable_boxes[key].isChecked() and getattr(self,'selection',None):
             kept=[item for item in self.selection.selected if item[0]!=key]
             if len(kept)!=len(self.selection.selected):
                 self.selection.selected=kept;self.selection.draw()
     def role_changed(self,key):
         if self.loading:return
+        self.autosave.changed(major=True)
         from .output_compensation import default_amount
         self.stage_hints.pop(key,None)
         role=self.role_boxes[key].currentText()
@@ -1608,6 +1634,7 @@ class MainWindow(W.QMainWindow):
         self.statusBar().showMessage(f'{Path(self.data.path).name}；{self.data.count:,}个有效图形；修复{repaired}个，忽略{skipped}个异常图形；{profile["cpu"]}逻辑CPU → 最多{profile["workers"]}工作线程')
     def visibility_changed(self,key):
         if self.loading:return
+        self.autosave.changed()
         self.plot_layout(preserve=True)
     def top_changed(self,name):
         if not self.loading and self.data and name!=self.data.top_name:
@@ -3441,12 +3468,14 @@ class MainWindow(W.QMainWindow):
             self.job_combo.setItemData(self.job_combo.count()-1,str(self.project_path),TOOLTIP)
         index=self.job_combo.findData(str(self.project_path)) if self.project_path else 0
         self.job_combo.setCurrentIndex(max(0,index));self.job_combo.blockSignals(False)
+        if hasattr(self,'autosave'):self.autosave.schedule()
     def job_selected(self,index):
         path=self.job_combo.itemData(index)
         if path:self.load_project(path)
         else:self.reset_project()
 
     def reset_project(self):
+        self.autosave.reset()
         self.stop_animation();self.exit_region_mode();self.coverage_timer.stop()
         self._coverage_pending=False;self._evaluation_requested=False
         self.revision+=1;self._project_cache_root=None
@@ -3512,11 +3541,13 @@ class MainWindow(W.QMainWindow):
             app=W.QApplication.instance()
             if app is not None:app.processEvents()
         self.save_button.setEnabled(False)
+        self.autosave.manual_save=True
         try:
             self.write_project(path,progress=report);self.refresh_jobs()
             self.statusBar().showMessage('工程已保存：'+Path(path).stem)
         except Exception as exc:self.error(exc)
         finally:
+            self.autosave.manual_save=False
             self.save_button.setEnabled(True)
             if not self._tasks:self.progress.hide()
     def project_settings(self):
@@ -3823,7 +3854,7 @@ class MainWindow(W.QMainWindow):
             self.log_bus.emit('工程图形、连通和分析缓存已更新。')
         self.start_worker(prepare,accepted)
 
-    def write_project(self,path,progress=None):
+    def write_project(self,path,progress=None,*,autosave=False,settings=None):
         if progress:progress(5,'准备工程目录与源文件')
         path=Path(path).resolve();gds=Path(self.data.path).resolve()
         from .jobs import local_source,provision_project
@@ -3834,7 +3865,8 @@ class MainWindow(W.QMainWindow):
         source=local_source(path,gds)
         if progress:progress(15,'整理工程参数与几何记录')
         from .area_filter import canonical_project
-        project=dict(canonical_project(self.data,self.project_settings()),gds_path=source)
+        settings=self.project_settings() if settings is None else settings
+        project=dict(canonical_project(self.data,settings),gds_path=source)
         project=self._merge_staged_restored_edits(project)
         if self._staged_node_edits is not None:project['node_edits']=list(self._staged_node_edits)
         from .project_reconcile import HASH_VERSION,figure_hashes
@@ -3845,7 +3877,12 @@ class MainWindow(W.QMainWindow):
                 project['overlays']['footprint' if name=='probability' else name]=value
         from .core import clean_json
         from .project_results import save
-        if self.remote_locked:
+        if autosave:
+            from .project_results import identity
+            if self.view_settings.save_project_results:
+                old=json.loads(path.read_bytes()).get('saved_results')
+                if old and old.get('identity')==identity(self):project['saved_results']=old
+        elif self.remote_locked:
             # Measured poses can override the rotation centres without editing
             # engineering parameters. Never save that frame as a matching normal
             # project result. Keep a valid existing engineering sidecar instead.
@@ -3859,6 +3896,7 @@ class MainWindow(W.QMainWindow):
             except (ValueError,TypeError,OSError) as exc:self.log_bus.emit('结果未保存：'+str(exc),'WARNING')
         if progress:progress(88,'写入工程配置文件')
         atomic_save(path,clean_json(project));self.project_path=path
+        self.autosave.saved(path,settings)
         if progress:progress(95,'更新工程缓存路径')
         self._project_cache_root=path.parent/'Cache'/'runtime';self.cache_group.relocate(self._project_cache_root)
         from .session_cache import logical_fingerprint
@@ -3904,6 +3942,7 @@ class MainWindow(W.QMainWindow):
             for w in running:w.cancelled.set()
             event.ignore();return
         self._closing=True;self._queued_node_edit=None
+        self.autosave.reset()
         for timer in (self.cache_status_timer,self.viewport_timer,self.coverage_timer,self.issue_navigation,self.runtime_timer):timer.stop()
         W.QApplication.instance().removeEventFilter(self.wheel_filter)
         paths=self.job_watcher.directories()+self.job_watcher.files()

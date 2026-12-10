@@ -340,7 +340,7 @@ def expand(r,entries):
                 for i in overlapping:
                     rows[i]['box_groups']=tuple(sorted({sequence,*rows[i].get('box_groups',())}))
                 continue
-            saved_part,saved_manual=(r._interval_without_boxes(dict(entry,plan=child))
+            saved_part,saved_manual=(r._interval_without_boxes(dict(entry,plan=child,nominal_cut_angles=bpart['angles']))
                                      if key(child) in stored_intervals else (None,False))
             if saved_manual and saved_part is not None:
                 # The nominal rectangle remains the source for linkage, but

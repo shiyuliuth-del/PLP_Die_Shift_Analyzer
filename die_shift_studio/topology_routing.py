@@ -33,7 +33,7 @@ def covers_ports(g,ports,tol):
     return bool(np.all(shapely.area(shapely.intersection(g,ports[~inside]))>tol*tol))
 
 
-def separate_pair(a,b,source_a,source_b,ports_a,ports_b,tol,space=0.,protected=((),())):
+def separate_pair(a,b,source_a,source_b,ports_a,ports_b,tol,space=0.,protected=((),()),*,linear=False):
     """Share the overlap corridor; clipping only one pad can be impossible."""
     from .native_backend import geometry
     overlap=a.intersection(b)
@@ -49,7 +49,8 @@ def separate_pair(a,b,source_a,source_b,ports_a,ports_b,tol,space=0.,protected=(
     directions.extend((np.array([1.,0.]),np.array([0.,1.])))
     rect=shapely.get_coordinates(shapely.minimum_rotated_rectangle(overlap))
     if len(rect)>2:directions.extend(np.diff(rect,axis=0)[:2])
-    gap=max(tol*8,space);size=a.length+b.length+1;patch=overlap.buffer(gap+tol*8,quad_segs=4);best=None
+    gap=max(tol*8,space);size=a.length+b.length+1
+    patch=overlap.buffer(gap+tol*8,quad_segs=4,join_style='mitre' if linear else 'round');best=None
     expected_a,expected_b=signature(source_a),signature(source_b)
     area_a,area_b=a.area,b.area
     span=np.sqrt(max(overlap.area,tol*tol))
@@ -101,11 +102,12 @@ def weld_interfaces(geometry,expected,tol):
     return None
 
 
-def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,*,require_full=False,reroute=True):
+def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,*,require_full=False,reroute=True,linear=False):
     """Clip foreign copper, then join separated material through real free space."""
     expected=signature(source);gap=max(tol*4,space)
     allowed_board=board.buffer(tol) if board is not None else None
-    forbidden=obstacles.buffer(gap,quad_segs=4) if not obstacles.is_empty else obstacles
+    join_style='mitre' if linear else 'round'
+    forbidden=obstacles.buffer(gap,quad_segs=4,join_style=join_style) if not obstacles.is_empty else obstacles
     if require_full:
         if any(p.intersection(forbidden).area>p.length*tol for p in ports):return None
         if board is not None and pad_loss(board,ports,tol)>0.:return None
@@ -161,7 +163,7 @@ def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,
                 attempts=[(d,False) for d in diameters]+[(d,True) for d in diameters[-2:]]
                 for diameter,visibility in attempts:
                     cancel_check();radius=max(tol*2,diameter/2)
-                    if radius not in cores:cores[radius]=parts(free.buffer(-radius,quad_segs=4))
+                    if radius not in cores:cores[radius]=parts(free.buffer(-radius,quad_segs=4,join_style=join_style))
                     for domain in cores[radius]:
                         a=components[i].intersection(domain);b=components[j].intersection(domain)
                         if not a.is_empty and not b.is_empty:break
@@ -185,7 +187,7 @@ def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,
                             yield triangulated_path(domain,start,end,tol)
                     for line in routes():
                         if line is None:continue
-                        wire=line.buffer(radius,quad_segs=8,join_style=1)
+                        wire=line.buffer(radius,quad_segs=8,join_style=join_style,cap_style='square' if linear else 'round')
                         candidate=shapely.union_all([working,wire],grid_size=tol)
                         if (candidate.is_valid and len(parts(candidate))<len(components)
                             and signature(candidate)[1]==expected[1] and not candidate.intersects(obstacles)
@@ -199,7 +201,7 @@ def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,
     return None
 
 
-def cached_connection(r,source,current,ports,obstacles,board,width,tol,space,require_full=False,reroute=True):
+def cached_connection(r,source,current,ports,obstacles,board,width,tol,space,require_full=False,reroute=True,*,linear=False):
     """Repeat local scenes across package combinations without re-routing.
 
     Actual posed obstacles and every physical terminal are part of the key;
@@ -207,10 +209,10 @@ def cached_connection(r,source,current,ports,obstacles,board,width,tol,space,req
     """
     cancel_check()
     blobs=(source.wkb,current.wkb,tuple(p.wkb for p in ports),obstacles.wkb,None if board is None else board.wkb)
-    key=('electrical-local-repair-v58.2',*blobs,float(width),float(tol),float(space),require_full,reroute)
+    key=('electrical-local-repair-v126',*blobs,float(width),float(tol),float(space),require_full,reroute,linear)
     value=r.geometry_pool.get(key)
     if value is not None:return None if value[0] is None else shapely.from_wkb(value[0])
-    result=connected_candidate(source,current,ports,obstacles,board,width,tol,space,require_full=require_full,reroute=reroute)
+    result=connected_candidate(source,current,ports,obstacles,board,width,tol,space,require_full=require_full,reroute=reroute,linear=linear)
     blob=None if result is None else result.wkb
     size=512+sum(len(b) for b in (blobs[0],blobs[1],*blobs[2],blobs[3],blobs[4] or b'',blob or b''))*2
     r.geometry_pool.put(key,(blob,),size=size)
@@ -422,6 +424,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
         return shapely.union_all([*obstacles_now,r.rules.keepout.intersection(box),
                                   *(g.intersection(box) for g in foreign_hits(ref,box))])
     def enters_keepout(g):return not r.rules.keepout.is_empty and shapely.relate_pattern(g,r.rules.keepout,'T********')
+    linear=r.settings.reconstruction_style=='linear'
     def acceptable(ref,candidate,pad=None):
         branch=branches.get(ref)
         return (preserves_box(ref,candidate,pad) and preserves_stationary(ref,candidate) and preserves_pins(ref,candidate) and not foreign_hits(ref,candidate) and
@@ -440,12 +443,12 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             if key in seen:continue
             seen.add(key)
             for space in clearances(r,construction_space):
-                candidate=cached_connection(r,original[ref],objects[ref],targets,foreign,r.rules.board,construction_width,r.tol,space,True,not pad_only)
+                candidate=cached_connection(r,original[ref],objects[ref],targets,foreign,r.rules.board,construction_width,r.tol,space,True,not pad_only,linear=linear)
                 if candidate is not None and acceptable(ref,candidate):
                     return candidate,reason
         if pad_only:return None
         for space in clearances(r,construction_space):
-            candidate=cached_connection(r,original[ref],objects[ref],ports[ref],foreign,r.rules.board,construction_width,r.tol,space)
+            candidate=cached_connection(r,original[ref],objects[ref],ports[ref],foreign,r.rules.board,construction_width,r.tol,space,linear=linear)
             if candidate is not None and acceptable(ref,candidate):
                 return candidate,reason
         return None
@@ -512,7 +515,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             if left in mutable and right in mutable:
                 for space in clearances(r,r.construction(left)[1]):
                     candidate=separate_pair(objects[left],objects[right],original[left],original[right],ports[left],ports[right],
-                                            r.tol,space,(protected[left],protected[right]))
+                                            r.tol,space,(protected[left],protected[right]),linear=linear)
                     if candidate is not None and all(acceptable(ref,g) for ref,g in zip((left,right),candidate)):
                         offer(dict(zip((left,right),candidate)),'共同通道补偿：保留可行孔盘并调整线路')
                         if candidates[-1][0][0]==0.:break
@@ -530,7 +533,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
         from .drc_policy import enabled
         from .routing_quality import refine,transition_defects
         check_width=enabled(r.settings,'width')
-        angle=r.settings.drc_min_angle_deg if enabled(r.settings,'angle') else 0.
+        angle=r.settings.drc_min_angle_deg if not linear and enabled(r.settings,'angle') else 0.
         for ref in sorted(mutable if check_width or angle else ()):
             cancel_check()
             width=r.rules.dimensions(nets[ref])[0] if check_width else 0.
@@ -544,7 +547,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             else:
                 if not acceptable(ref,current) or enters_keepout(current):continue
             pieces_ref=by_ref[ref]
-            if r.settings.reconstruction_style=='linear' and any(q.get('hinge') is not None for q in pieces_ref):continue
+            if linear and any(q.get('hinge') is not None for q in pieces_ref):continue
             active=union_region_masks([q['regions']['A'] for q in pieces_ref],r.tol)
             if active.is_empty or not any(np.any(q.get('relative_pose',states[q['die']])) for q in pieces_ref):continue
             defects=transition_defects(current,active,width,angle,r.tol)
@@ -553,7 +556,9 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             gap=min(construction_space,current.distance(foreign)) if not foreign.is_empty else construction_space
             prot=protected[ref]
             keep=prot[0] if len(prot)==1 else shapely.union_all(prot)
-            free=active.buffer(construction_width,quad_segs=4).difference(foreign.buffer(max(r.tol*4,gap-r.tol)))
+            join_style='mitre' if linear else 'round'
+            free=active.buffer(construction_width,quad_segs=4,join_style=join_style).difference(
+                foreign.buffer(max(r.tol*4,gap-r.tol),join_style=join_style))
             if r.rules.board is not None:free=free.intersection(r.rules.board)
             loss=protected_loss(ref,current)
             def valid(candidate):
@@ -562,7 +567,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
                         (r.rules.board is None or r.rules.board.buffer(r.tol).covers(candidate)) and
                         candidate.distance(foreign)>=gap-r.tol*2 and
                         protected_loss(ref,candidate)<=loss+r.tol*r.tol)
-            candidate=refine(current,active,keep,free,construction_width,width,angle,r.tol,valid,defects)
+            candidate=refine(current,active,keep,free,construction_width,width,angle,r.tol,valid,defects,linear=linear)
             if candidate is not current:
                 objects[ref]=candidate;changed.add(ref)
                 repairs[ref]='保留孔盘及连接，局部扩宽并修整转角'
@@ -609,6 +614,15 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             if i in ids and q.get('branch_conflict') is None:
                 q.update(connection_failed=True,valid=False,warning=reason,hard_unroutable=True,failure_witness=witness)
 
+    if not statistics_only:
+        from .hinge_edges import actual_runs
+        for ref,zones in by_ref.items():
+            controls={edge['id']:edge for q in zones for edge in q.get('hinge_edges',())}
+            if not controls:continue
+            posed={edge['id']:edge for edge in actual_runs(controls.values(),objects[ref],r.tol)}
+            for q in zones:
+                if q.get('hinge_edges'):
+                    q['hinge_edges']=tuple(posed[edge['id']] for edge in q['hinge_edges'] if edge['id'] in posed)
     for layer,rows in out.items():
         for row in rows:
             if len(row['indices'])==1:row['geometry']=objects[layer,row['indices'][0]]

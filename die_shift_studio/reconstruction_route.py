@@ -942,15 +942,18 @@ class RoutePlan:
         return good,True
 
 
-    def edit_pose(self,a,b,which,position,center,state,style,cursor=None,corner_snap=None,angles_at=None,accept=None):
+    def edit_pose(self,a,b,which,position,center,state,style,cursor=None,corner_snap=None,angles_at=None,accept=None,placements=None):
         """Independent source handle, with a physical-order stop in line mode."""
         part,clamped=self.edit(a,b,which,position,self.pad_hit(cursor,which),corner_snap,angles_at,accept)
         if part is None or style!='linear' or 'hinge' in part:return part,clamped
-        from .connection_curves import linear_gap
+        from .connection_curves import linear_gap,placed_linear_gap
+        def clearance(candidate):
+            if placements is not None:return placed_linear_gap(candidate,self,placements)
+            return linear_gap(candidate,self,center,state)
         minimum=self.tolerance*16
-        if linear_gap(part,self,center,state)>minimum:return part,clamped
+        if clearance(part)>minimum:return part,clamped
         old=self.partition(a,b,angles_at(a,b) if angles_at is not None else (0.,0.))
-        if old is None or linear_gap(old,self,center,state)<=minimum:
+        if old is None or clearance(old)<=minimum:
             # A new extreme itself can reverse the endpoints. Retain the user's
             # interval and expose a disconnected red result; never invent a line.
             return part,True
@@ -958,7 +961,7 @@ class RoutePlan:
         good=old;lo,hi=0.,1.
         for _ in range(16):
             t=(lo+hi)/2;probe,_=self.edit(a,b,which,start+t*(target-start),allow_pad=False,corner_snap=corner_snap,angles_at=angles_at,accept=accept)
-            if probe is not None and linear_gap(probe,self,center,state)>minimum:lo=t;good=probe
+            if probe is not None and clearance(probe)>minimum:lo=t;good=probe
             else:hi=t
         return good,True
 
