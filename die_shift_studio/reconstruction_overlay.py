@@ -975,23 +975,6 @@ class CutDrag:
         side=1 if kind=='extra' else 0;owner=piece['die']
         plan=piece['route_plan']
         self.state['node_snap_cache']={}
-        peer_limit=None
-        if getattr(plan,'ownership_domain',None) is not None:
-            ref=(piece['layer'],piece['index'])
-            rb=plan.route.bounds
-            peers=[]
-            for other in overlay.pieces():
-                if (other['layer'],other['index'])!=ref or other.get('ignored'):continue
-                if not (other['die']!=owner or (other.get('via_refs') and set(other['via_refs']).isdisjoint(piece['via_refs']))):continue
-                for g in (other['nominal_regions']['A'],other['nominal_regions']['C']):
-                    if not g.is_empty:
-                        gb=g.bounds
-                        if gb[0]<=rb[2] and gb[2]>=rb[0] and gb[1]<=rb[3] and gb[3]>=rb[1]:peers.append(g)
-            if peers:
-                from .reconstruction_route import terminal_marks
-                marks=terminal_marks(plan.route,shapely.union_all(peers))
-                if len(marks):peer_limit=max(piece['interval'][0]+plan.tolerance*16,float(marks.min())-max(plan.tolerance*16,1e-3))
-        self.state['peer_limit']=peer_limit
         self.state['press_world']=np.array([event.xdata,event.ydata])
         from .reconstruction_edits import key
         linked,_=overlay.linked_regions(region)
@@ -1024,6 +1007,16 @@ class CutDrag:
                                     identities={control['identity'][-1] for control in controls},original_marker=visible))
         self.state['edited_handles']=handles
         self.state['refs']={handle['ref'] for handle in handles}
+        from .zone_limits import LimitIndex
+        edited={zone_key(row) for row in linked}
+        peers=defaultdict(list)
+        for row in overlay.pieces():
+            ref=(row['layer'],row['index'])
+            if ref not in self.state['refs'] or zone_key(row) in edited or row.get('box_invalid'):continue
+            active=row['nominal_regions']['A']
+            if active.is_empty:continue
+            peers[ref].append(dict(A=active,near=row['cut'],far=row['nominal_extra_cut']))
+        self.state['zone_limits']={ref:LimitIndex(rows,plan.tolerance) for ref,rows in peers.items()}
         if w.view_settings.reconstruction_align_drag:
             self.state['alignment_input']=(overlay.hit_items,{id(q) for q in linked})
         w.canvas.reconstruction_drag_active=True
@@ -1062,7 +1055,6 @@ class CutDrag:
     def _move_boundaries(self,state,world):
         from .reconstruction_edits import apply_angles,apply_via_crossing,blade_angles,rotate,via_crossing_map
         from .reconstruction_snap import AlignmentGuides,node_snap
-        from .selection import inverse_geometry
         options=state['settings'];frame=state['frame'];cfg=state['updated']
         displacement=world-state['press_world']
         pixel_um=abs(self.w.ax.get_xlim()[1]-self.w.ax.get_xlim()[0])/max(1.,self.w.ax.bbox.width)
@@ -1072,33 +1064,38 @@ class CutDrag:
             state['alignment_guides']=AlignmentGuides(*snap_input)
         guides=state.get('alignment_guides');group_shift=np.zeros(2)
         preview=[];updates={};policies=via_crossing_map(cfg);pending_controls=[]
+        explicit={(row[:5],row[5]):row[6] for row in cfg.reconstruction_angles}
+        claims=defaultdict(list)
         for item in state['edited_handles']:
             side=item['side'];primary_part=None
             for control in item['controls']:
                 piece=control['piece'];route=apply_via_crossing(piece['route_plan'],policies)
                 center,pose=boundary_pose(piece,frame,side)
                 origin=control['origin']
-                basis=transform(shapely.Point(origin),center,pose)
-                cursor=np.asarray(inverse_geometry(shapely.Point(np.asarray(basis.coords[0])+displacement+group_shift),center,pose).coords[0])
+                dx,dy=displacement+group_shift;co,si=math.cos(pose[2]),math.sin(pose[2])
+                cursor=origin+np.array([co*dx+si*dy,-si*dx+co*dy])
                 projected=route.drag_projection(cursor,control['projection'],control['cursor'],side)
                 target=projected
                 # Free boxes retain their two nominal blade orientations. The
                 # rectangle is used to associate routes even after a boundary
                 # moves beyond its original range.
-                explicit={(row[:5],row[5]):row[6] for row in cfg.reconstruction_angles}
-                if piece.get('strict_box') is not None:
+                if piece.get('strict_box') is not None or piece.get('guard_aligned'):
                     for endpoint in (0,1):
                         if (control['identity'],endpoint) not in explicit:
                             cfg=rotate(cfg,piece,endpoint,0.)
-                    explicit={(row[:5],row[5]):row[6] for row in cfg.reconstruction_angles}
+                            explicit[control['identity'],endpoint]=cfg.reconstruction_angles[-1][6]
                 angle=explicit.get((control['identity'],side))
                 if angle is not None:
                     from .manual_regions import translated_station
                     target=translated_station(route,origin,cursor-origin,angle,projected)
                 unsnapped=target
+                relative_angle=piece.get('boundary_angles',(0.,0.))[side]
+                if angle is not None:
+                    tangent=route.tangent(target)
+                    relative_angle=(angle-math.atan2(tangent[1],tangent[0]))%math.pi-math.pi/2
                 target=node_snap(route,target,radius,options.reconstruction_node_snap_strength,
                                  state['node_snap_cache'].setdefault(control['identity'],{}),
-                                 angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side])
+                                 relative_angle)
                 previous=control.get('part')
                 interval=(previous['a'],previous['b']) if previous is not None else piece['interval']
                 defaults=(previous or {}).get('angles',piece.get('boundary_angles',(0.,0.)))
@@ -1111,8 +1108,7 @@ class CutDrag:
                     snapped=guides.station(route,target,blade_at,center,pose,pixel_um)
                     if snapped!=target:aligned,target=snapped,snapped
                 if not getattr(cfg,'reconstruction_cross_corner',True):
-                    eff_angle=angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side]
-                    nodes=route.node_stations(eff_angle)
+                    nodes=route.node_stations(relative_angle)
                     if len(nodes):
                         eps=max(route.tolerance*8,1e-3)
                         a0,b0=piece['interval']
@@ -1127,12 +1123,11 @@ class CutDrag:
                             seg_lo=float(below[-1]) if len(below) else 0.
                             seg_hi=float(above[0]) if len(above) else float(route.length)
                         target=max(seg_lo,min(seg_hi,target))
-                if item is state['edited_handles'][0] and side and state.get('peer_limit') is not None:
-                    target=min(target,state['peer_limit'])
+                limits=state['zone_limits'].get(item['ref'])
+                accept=None if limits is None else lambda part:not limits.conflicts(part)
                 part,_=route.edit_pose(*interval,side,target,*relative_pose(piece,frame),
                                        options.reconstruction_style,cursor=cursor,corner_snap=0.,
-                                       angles_at=angle_at)
-                part=apply_angles(cfg,route,part)
+                                       angles_at=angle_at,accept=accept)
                 if part is None:return
                 actual_station=part['b'] if side else part['a']
                 if aligned is not None and abs(actual_station-aligned)<=route.tolerance:
@@ -1140,12 +1135,16 @@ class CutDrag:
                     positions=np.asarray([route._point_at(unsnapped),route._point_at(aligned)])
                     displayed=rigid_transform(positions,center,pose)
                     group_shift=displayed[1]-displayed[0]
-                pending_controls.append((control,actual_station,cursor,part))
+                pending_controls.append((control,projected,cursor,part))
+                claims[item['ref']].append(dict(part,zone_owner=piece['die']))
                 updates[control['identity']]=(*control['identity'],part['a'],part['b'])
                 if primary_part is None:primary_part=part
             preview.append((item,primary_part))
-        for control,actual_station,cursor,part in pending_controls:
-            control.update(projection=actual_station,cursor=cursor,part=part)
+        from .zone_limits import first_conflict
+        if any(first_conflict(parts,self.w.data.dbu_um,aliases=True) is not None
+               for parts in claims.values() if len(parts)>1):return
+        for control,projected,cursor,part in pending_controls:
+            control.update(projection=projected,cursor=cursor,part=part)
         intervals={row[:5]:row for row in cfg.reconstruction_intervals}
         intervals.update(updates)
         state['updated']=replace(cfg,reconstruction_intervals=tuple(intervals.values()))
@@ -1191,7 +1190,7 @@ class CutDrag:
         if self.state is None:return
         state=self.state
         from .reconstruction_edits import rotate,apply_angles,apply_via_crossing,via_crossing_map
-        updated=state['updated'];preview=[];changed=[]
+        updated=state['updated'];preview=[];changed=[];claims=defaultdict(list)
         policies=via_crossing_map(updated)
         intervals={row[:5]:row for row in updated.reconstruction_intervals}
         for item in state['edited_handles']:
@@ -1208,20 +1207,25 @@ class CutDrag:
                 delta=-math.radians(2)*event.step
                 updated=rotate(original,current,side,delta)
                 angled=apply_angles(updated,plan,part)
-                if angled is None:
+                limits=state['zone_limits'].get(item['ref'])
+                if angled is None or (limits is not None and limits.conflicts(angled)):
                     lo,hi=0.,1.
                     updated,angled=original,part
                     for _ in range(17):
                         fraction=(lo+hi)/2.
                         trial=rotate(original,current,side,delta*fraction)
                         candidate=apply_angles(trial,plan,part)
-                        if candidate is None:hi=fraction
+                        if candidate is None or (limits is not None and limits.conflicts(candidate)):hi=fraction
                         else:lo=fraction;updated,angled=trial,candidate
                 if primary is None:primary=angled
                 changed.append((control,angled))
+                claims[item['ref']].append(dict(angled,zone_owner=piece['die']))
                 identity=control['identity']
                 intervals[identity]=(*identity,angled['a'],angled['b'])
             preview.append((item,primary))
+        from .zone_limits import first_conflict
+        if any(first_conflict(parts,self.w.data.dbu_um,aliases=True) is not None
+               for parts in claims.values() if len(parts)>1):return
         for control,part in changed:control['part']=part
         state.update(updated=replace(updated,reconstruction_intervals=tuple(intervals.values())),moved=True,rotated_only=True)
         self._show_dragged_boundaries(preview)

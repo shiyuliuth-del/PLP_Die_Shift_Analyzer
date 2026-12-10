@@ -268,6 +268,7 @@ class Session:
                 continue
             compare_copper=compress_output and self.roles.get(key)=='固定RDL'
             current=frame.get('layers',{}).get(key,{}).get('polygons',values) if frame else values
+            unchanged_layer=current is values
             items=replacements.get(key,())
             hidden={i for q in items for i in q['indices']}
             cached_blobs=nominal_wkbs[key]
@@ -277,13 +278,13 @@ class Session:
             for i,xy in enumerate(current):
                 if i%256==0:cancel_check()
                 if i in hidden or (key,i) in die_member_refs:continue
-                nominal=np.asarray(values[i]);actual=np.asarray(xy)
-                if np.array_equal(nominal,actual):
+                if unchanged_layer or np.array_equal(values[i],xy):
                     blob=cached_blobs[i]
                     if blob is not None:
                         if compare_copper:fixed_sources[key,len(out_blobs)]=(i,)
                         out_blobs.append(blob)
                     continue
+                nominal=np.asarray(values[i]);actual=np.asarray(xy)
                 g=cache_geoms[i]
                 if g.is_empty:continue
                 if compensated is None and g.geom_type=='Polygon' and not g.interiors:
@@ -402,7 +403,16 @@ class Session:
         else:
             result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=preview)
         bound=self._full_bound(p)
-        layers=bound.transform(states)
+        if preview:
+            layers=bound.transform(states)
+        else:
+            omitted_layers=set()
+            if compress_output:
+                _,members,_=self.die_cell_specs()
+                from collections import Counter
+                members_by_layer=Counter(k for k,_ in members)
+                omitted_layers={k for k,n in members_by_layer.items() if n==len(self.data.layers[k])}
+            layers=bound.transform(states,keys=[k for k in bound.keys if k in self.export_layers and k not in omitted_layers])
         frame=dict(states=states,layers=layers,rotation_centers=model.bound.centers.copy(),reconstruction=result,
                    checks={i:dict(failures=[],problem_percent=0) for i in (1,2,3)},contact={'issues':[],'regions':[]},motion_issues=[])
         # These per-pose rules are part of the measured command itself.
@@ -421,8 +431,12 @@ class Session:
         if original_failures and output_policy=='omit_failed_regions':
             from .partial_output import omit
             frame,omissions=omit(model,frame)
+            # The original frame already records every unchanged feature and
+            # DRC on the cut controls. Only trimmed source copper can add a
+            # new post-omission witness; the grid short check still covers all nets.
+            changed=frozenset(frame['reconstruction']['omitted_refs'])
             after=r.display_drc.frame(states,frame['reconstruction']['replacements'],checks,progress_slice(progress,85,.1),electrical=True,
-                                      pieces=frame['reconstruction'].get('pieces',()))
+                                      changed_refs=changed)
             frame['drc'].extend(dict(q,serious=True) if skip_drc and category(q['kind'])=='keepout' else q for q in after)
             for q in omissions:
                 if q.get('quantization'):frame['drc'].append(dict(layer=q['layer'],layers=(q['layer'],),refs=((q['layer'],q['index']),),kind=q['reason'],geometry=shapely.box(*q['bounds_um']),connection_failure=True))

@@ -184,6 +184,7 @@ class V82Tests(unittest.TestCase):
             self.assertIs(g1, g2)
 
     def test_gd55_two_moving_zones_switch_invalidates_and_selects_between_block(self):
+        if not (ROOT / 'Jobs/GD55_1119/GD55_1119.dshift.json').is_file():self.skipTest('GD55_1119 已从随附工程移除；原案例在 V121 标签')
         job = ROOT / 'Jobs' / 'GD55_1119' / 'GD55_1119.dshift.json'
         pr = normalize_project(json.loads(job.read_text(encoding='utf-8')))
         raw = read_gds(job.parent / pr['gds_path'], pr['top_cell'])

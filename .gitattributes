@@ -18,13 +18,9 @@ Jobs -export-ignore
 Jobs/* export-ignore
 Jobs/GD55 -export-ignore
 Jobs/GD55/** -export-ignore
-Jobs/GD55_1119 -export-ignore
-Jobs/GD55_1119/** -export-ignore
 Jobs/SH22 -export-ignore
 Jobs/SH22/** -export-ignore
 Jobs/SH22/**/*.csv -text
-Jobs/SH22_四象限验证 -export-ignore
-Jobs/SH22_四象限验证/** -export-ignore
 Jobs/SH22_四象限验证/**/*.csv -text -diff
 Jobs/SH22_四象限验证/**/TransInfo.txt -text -diff
 Jobs/XD46_SC9211 -export-ignore

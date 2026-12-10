@@ -77,7 +77,7 @@ class BoundGeometry:
     def transform_points(self,points,owners,states):
         from .acceleration import rigid_points
         return rigid_points(np.asarray(points),np.asarray(owners),self.centers,np.asarray(states),getattr(self,'acceleration','auto'))
-    def transform(self,states,workers=None):
+    def transform(self,states,workers=None,*,keys=None):
         states=np.asarray(states,float)
         def one(key):
             q=self.cache.layers[key];own=self.vertex_owners[key]
@@ -87,7 +87,7 @@ class BoundGeometry:
             return key,dict(polygons=arrays,centers=self.transform_points(q['centers'],self.owners[key],states))
         profile=dict(self.cache.profile)
         profile['workers']=workers if workers is not None else self.workers
-        return dict(parallel_map(one,self.keys,profile))
+        return dict(parallel_map(one,self.keys if keys is None else keys,profile))
     def calibrate(self,states):
         """Measure once in the preview worker; parallelism must earn its overhead."""
         moving=[k for k in self.keys if self.vertex_owners[k] is not None]

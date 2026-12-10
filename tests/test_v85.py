@@ -43,16 +43,15 @@ def _load_case(relative):
 
 class V85Tests(unittest.TestCase):
     def test_packaged_app_provisions_only_sh22_example(self):
-        self.assertEqual(EXAMPLE_CASES, ('SH22', 'SH22_四象限验证'))
+        self.assertEqual(EXAMPLE_CASES, ('SH22',))
         self.assertIn('SH22', CASE_INPUTS)
-        self.assertIn('GD55_1119', CASE_INPUTS)
+        self.assertNotIn('GD55_1119', CASE_INPUTS)
+        self.assertNotIn('SH22_四象限验证', CASE_INPUTS)
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as tmp:
             install_case(tmp)
             jobs = Path(tmp) / 'Jobs'
-            self.assertEqual(sorted(p.name for p in jobs.iterdir()), ['SH22', 'SH22_四象限验证'])
-            install_case(tmp, ('GD55_1119',))
-            self.assertTrue((jobs / 'GD55_1119' / 'GD55_1119.dshift.json').is_file())
+            self.assertEqual(sorted(p.name for p in jobs.iterdir()), ['SH22'])
 
     def test_boundary_can_reach_the_physical_via_center(self):
         route = LineString([(0, 0), (200, 0)])
@@ -107,6 +106,7 @@ class V85Tests(unittest.TestCase):
             rec.close()
 
     def test_failed_shape_keeps_posed_rigid_copper_and_only_zone_is_dashed(self):
+        if not (ROOT / 'Jobs/GD55_1119/GD55_1119.dshift.json').is_file():self.skipTest('GD55_1119 已从随附工程移除；原案例在 V121 标签')
         project, data, cache, case, params, model = _load_case('Jobs/GD55_1119/GD55_1119.dshift.json')
         settings = ViewSettings.from_dict(project['settings'])
         rec = Reconstructor(model, params, settings)

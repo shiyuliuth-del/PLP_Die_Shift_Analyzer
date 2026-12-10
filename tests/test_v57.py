@@ -40,6 +40,7 @@ def _load_gd55_1119():
 
 class V57Tests(unittest.TestCase):
     def test_gd55_1119_following_missing_region_no_fake_drc_and_single_zone(self):
+        if not (ROOT / 'Jobs/GD55_1119/GD55_1119.dshift.json').is_file():self.skipTest('GD55_1119 已从随附工程移除；原案例在 V121 标签')
         engine, _, case, params, cfg = _load_gd55_1119()
         try:
             # 1a) (-1858, 237) = 5/0 #18 and (-1149, -229) = 5/0 #68 at DIE2 X- Y- O-
@@ -121,6 +122,7 @@ class V57Tests(unittest.TestCase):
         self.assertIsNone(pose_probability(cat, replace(params, target_nsigma=math.inf), idx_corner))
 
     def test_gui_selectability_staged_multi_op_follow_color_and_low_prob_dimming(self):
+        if not (ROOT / 'Jobs/GD55_1119/GD55_1119.dshift.json').is_file():self.skipTest('GD55_1119 已从随附工程移除；原案例在 V121 标签')
         from die_shift_studio.gui import MainWindow
 
         app = W.QApplication.instance() or W.QApplication([])

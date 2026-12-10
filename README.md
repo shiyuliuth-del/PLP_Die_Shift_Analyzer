@@ -1,4 +1,6 @@
-# Die Shift Analyze V121
+# Die Shift Analyze V122
+
+V122 修复 XD46 截面及多动区限位，优化实测输出并精简随附案例。[V122 使用说明](docs/V122_使用说明.md)
 
 V121 改进无孔动区框选，支持双侧过孔限位和共点四边独立随动。[V121 使用说明](docs/V121_使用说明.md)
 
@@ -138,6 +140,6 @@ V50：芯片对重点组合、分叉边界修正、当前姿态GDS/OAS与旋转E
 
 Windows 解压后，用根目录的 `DieShiftAnalyze_RUN.bat` 和 `RealDataAnalyze_RUN.bat` 启动。两个脚本优先使用同目录或 `dist` 内的 EXE。`BUILD.bat` 使用已有 Python 和 PyInstaller 构建两个单文件 EXE，并把启动脚本一并复制到 `dist`。Linux 使用 `python3 main.py`。依赖不锁定版本，运行不联网补装。缺少Python KLayout模块可调用已安装桌面KLayout，不捆绑整套软件。GPU失败回退CPU。
 
-正式Release为两个软件的联合源码ZIP与SHA-256，不单独发布RealDataAnalyse。随包 `Jobs/GD55` 与 `Jobs/GD55_1119` 提供公开测试案例。新建工程时自动创建主程序的 `Cache/` 和实测客户端的 `RealDataAnalyse/` 目录树。用户把实测输入放入 `RealDataAnalyse/Excel/` 和 `RealDataAnalyse/Template/`，实测结果保存在 `RealDataAnalyse/Output/`。工程JSON引用的.dsresults侧车需随用户项目保留。旧平铺工程可打开并在保存时迁移。
+正式Release为两个软件的联合源码ZIP与SHA-256，不单独发布RealDataAnalyse。随包提供 GD55、SH22、XD46 和 XJ88 验证工程。新建工程时自动创建主程序的 `Cache/` 和实测客户端的 `RealDataAnalyse/` 目录树。用户把实测输入放入 `RealDataAnalyse/Excel/` 和 `RealDataAnalyse/Template/`，实测结果保存在 `RealDataAnalyse/Output/`。工程JSON引用的.dsresults侧车需随用户项目保留。旧平铺工程可打开并在保存时迁移。
 
 PR 自动检查文档入口和文件卫生。按改动范围做专项验证，需要完整源码调查时可运行 `tools/package_release.py verify-source`。Windows 托管验证与工厂设备验收分别记录。详见 [Agent.md](Agent.md)。

@@ -2,7 +2,6 @@
 from dataclasses import replace
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import time
 import unittest
 
@@ -18,7 +17,7 @@ from die_shift_studio.qt_compat import QtCore, QtWidgets as W
 from die_shift_studio.reconstruction_edits import change_zone
 from die_shift_studio.reconstruction_route import RoutePlan
 from die_shift_studio.settings import ViewSettings
-from RealDataAnalyse.projects import GD55_1119_INPUTS, install_case
+
 
 ROOT = Path(__file__).resolve().parents[1]
 GD55_1119_DIR = ROOT / 'Jobs' / 'GD55_1119'
@@ -38,14 +37,6 @@ def _load_gd55_1119():
 
 
 class V56Tests(unittest.TestCase):
-    def test_gd55_1119_case_inputs_and_install(self):
-        for name in GD55_1119_INPUTS:
-            self.assertTrue((GD55_1119_DIR / name).is_file(), name)
-        with TemporaryDirectory() as tmp:
-            install_case(tmp, ('GD55_1119',))
-            for name in GD55_1119_INPUTS:
-                self.assertTrue((Path(tmp) / 'Jobs' / 'GD55_1119' / name).is_file(), name)
-
     def test_fast_section_matches_exact_shapely_intersection(self):
         # Non-convex L-shaped polygon with a hole; verify vectorized section matches shapely exactly.
         outer = shapely.Polygon([(0, 0), (200, 0), (200, 40), (60, 40), (60, 180), (0, 180)])
@@ -72,6 +63,7 @@ class V56Tests(unittest.TestCase):
                 self.assertLess(fast.hausdorff_distance(exact), 1e-6)
 
     def test_gd55_1119_routes_and_two_die_drag_boundaries(self):
+        if not (ROOT / 'Jobs/GD55_1119/GD55_1119.dshift.json').is_file():self.skipTest('GD55_1119 已从随附工程移除；原案例在 V121 标签')
         engine, _, case, _, cfg = _load_gd55_1119()
         try:
             zero = np.zeros((len(case['dies']), 3))
@@ -112,6 +104,7 @@ class V56Tests(unittest.TestCase):
             engine.close()
 
     def test_gd55_1119_gui_drag_delete_box_marker_staged_and_callout_culling(self):
+        if not (ROOT / 'Jobs/GD55_1119/GD55_1119.dshift.json').is_file():self.skipTest('GD55_1119 已从随附工程移除；原案例在 V121 标签')
         from die_shift_studio.gui import MainWindow
 
         app = W.QApplication.instance() or W.QApplication([])

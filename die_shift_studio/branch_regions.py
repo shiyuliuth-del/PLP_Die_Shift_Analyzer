@@ -73,34 +73,6 @@ def transition_domains(source,rows,tol,sections=None):
     components=parts(source.difference(_fast_union(strict))) if strict else parts(source)
     intervals=[];blades={}
     if sections is None:sections=path_sections(rows)
-    # If pose-tilted blades from different branch members cross inside source,
-    # revert the colliding members to perpendicular cuts so seams never crisscross.
-    row_faces=[]
-    for row,part in zip(rows,sections):
-        faces=[]
-        if part is not None:
-            for name in ('near','far'):
-                face=part[name]
-                if face.geom_type=='LineString':faces.append(face)
-        row_faces.append(faces)
-    crossing=set()
-    if len(rows)>1 and any(any(abs(v)>1e-6 for v in row.get('boundary_angles',(0.,0.))) for row in rows):
-        indexed=[(i,face) for i,faces in enumerate(row_faces) for face in faces]
-        tree=shapely.STRtree([face for _,face in indexed])
-        for i,faces in enumerate(row_faces):
-            if not any(abs(v)>1e-6 for v in rows[i].get('boundary_angles',(0.,0.))):continue
-            for face in faces:
-                for j in tree.query(face,predicate='intersects'):
-                    other,blade=indexed[int(j)]
-                    if i!=other and not face.equals(blade):
-                        crossing.update((i,other))
-    if crossing:
-        sections=list(sections)
-        for i in crossing:
-            if not any(rows[i].get('manual_angles',(False,False))):
-                fallback=rows[i]['route_plan'].partition(*rows[i]['interval'],(0.,0.),
-                         tight=True if rows[i].get('loop_cut') else None)
-                if fallback is not None:sections[i]=fallback
     for row,part in zip(rows,sections):
         if row.get('strict_box') is not None:continue
         plan=row['route_plan'];a,b=row['interval'];eps=min(tol*8,(b-a)*.05)

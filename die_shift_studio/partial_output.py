@@ -14,17 +14,23 @@ def omit(model,frame):
     actual=dict(original);removed={};cutouts={}
     from .width_keepout import forbidden
     keepout=forbidden(model)
-    for ref in failed:
+    planes={}
+    for ref in original:
+        planes.setdefault(nets[ref][0],[]).append(ref)
+    indexed={plane:shapely.STRtree([original[ref] for ref in refs])
+             for plane,refs in planes.items() if any(ref in failed for ref in refs)}
+    failed_pieces={}
+    for q in result.get('pieces',()):
+        ref=q['layer'],q['index']
+        if ref in failed and (q.get('connection_failed') or q.get('hard_unroutable')):
+            failed_pieces.setdefault(ref,[]).append(q['regions'].get('A',shapely.Polygon()))
+    for ref in sorted(failed):
         cancel_check()
         if ref not in actual:raise ValueError('失败位置没有明确源图形身份，不能执行局部删除')
-        g=actual[ref];holes=[]
-        for q in result.get('pieces',()):
-            if (q['layer'],q['index'])!=ref:continue
-            # A failing adaptive strip is optional under this explicit policy;
-            # rigid ends and unrelated branches remain. Empty strips stay empty.
-            if q.get('connection_failed') or q.get('hard_unroutable'):holes.append(q['regions'].get('A',shapely.Polygon()))
-        for other,h in original.items():
-            if other!=ref and nets[other][0]==nets[ref][0] and nets[other]!=nets[ref] and g.intersects(h):holes.append(g.intersection(h).buffer(tol*4))
+        g=actual[ref];holes=list(failed_pieces.get(ref,()))
+        plane=nets[ref][0];refs=planes[plane];tree=indexed[plane]
+        overlaps=[original[refs[int(i)]] for i in sorted(tree.query(g,predicate='intersects')) if nets[refs[int(i)]]!=nets[ref]]
+        if overlaps:holes.extend(shapely.buffer(shapely.intersection(g,overlaps),tol*4,quad_segs=16))
         if not keepout.is_empty and shapely.relate_pattern(g,keepout,'T********'):holes.append(g.intersection(keepout).buffer(tol*4))
         cut=shapely.union_all(holes);remaining=g.difference(cut)
         polygons=[p for p in shapely.get_parts(remaining) if p.geom_type=='Polygon']
@@ -38,6 +44,7 @@ def omit(model,frame):
     quantization=[]
     def grid_polygon(g):
         snapped=shapely.transform(g,lambda xy:np.rint(xy/tol)*tol)
+        if snapped.geom_type=='Polygon' and snapped.is_valid:return snapped
         pending=[shapely.make_valid(snapped)];polys=[]
         while pending:
             part=pending.pop()
@@ -45,8 +52,16 @@ def omit(model,frame):
             if part.geom_type=='Polygon':polys.append(part)
             elif part.geom_type.startswith('Multi') or part.geom_type=='GeometryCollection':pending.extend(part.geoms)
         return shapely.union_all(polys)
-    lattice={ref:grid_polygon(g) for ref,g in actual.items()}
-    for ref in failed:
+    if not hasattr(model,'_omission_grid'):model._omission_grid={}
+    original_nodes={(n['key'],n['index']):n['poly'] for n in model.nodes}
+    lattice={}
+    for ref,g in actual.items():
+        cancel_check()
+        if g is original_nodes.get(ref) and ref not in failed:
+            if ref not in model._omission_grid:model._omission_grid[ref]=grid_polygon(g)
+            lattice[ref]=model._omission_grid[ref]
+        else:lattice[ref]=grid_polygon(g)
+    for ref in sorted(failed):
         before=actual[ref];snapped=lattice[ref]
         delta=before.symmetric_difference(snapped)
         if not delta.is_empty and delta.difference(before.boundary.buffer(tol*2)).area>tol*tol*1.e-6:
@@ -60,15 +75,17 @@ def omit(model,frame):
         actual[ref]=snapped
     # Independently recheck all actual same-plane foreign nets, including
     # unmoved/ignored copper and physical via bodies. No short is waived.
-    refs=list(lattice);values=[lattice[r] for r in refs];tree=shapely.STRtree(values)
-    for i,g in enumerate(values):
-        cancel_check()
-        if not g.is_valid:raise ValueError('输出包含无效铜图形')
-        for j in tree.query(g,predicate='intersects'):
-            j=int(j)
-            if j>i and nets[refs[i]][0]==nets[refs[j]][0] and nets[refs[i]]!=nets[refs[j]]:raise ValueError('局部删除后仍有异网接触，未输出')
+    for refs in planes.values():
+        values=np.array([lattice[ref] for ref in refs],dtype=object)
+        if not np.all(shapely.is_valid(values)):raise ValueError('输出包含无效铜图形')
+        owners=np.array([nets[ref][1] for ref in refs])
+        tree=shapely.STRtree(values)
+        for lo in range(0,len(values),256):
+            cancel_check()
+            i,j=tree.query(values[lo:lo+256],predicate='intersects')
+            if np.any(owners[lo+i]!=owners[j]):raise ValueError('局部删除后仍有异网接触，未输出')
     replacements={layer:[dict(row) for row in rows] for layer,rows in result.get('replacements',{}).items()}
-    for ref in failed:
+    for ref in sorted(failed):
         layer,index=ref;rows=replacements.setdefault(layer,[])
         # Source IDs are stable even if a legacy replacement listed many IDs.
         rows[:]=[dict(row,indices=[i for i in row['indices'] if i!=index]) for row in rows if any(i!=index for i in row['indices'])]

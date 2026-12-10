@@ -171,6 +171,7 @@ class V84Tests(unittest.TestCase):
             engine.close()
 
     def test_gd55_1119_manual_box_at_neg999_neg822_allows_selecting_between_interval(self):
+        if not (ROOT / 'Jobs/GD55_1119/GD55_1119.dshift.json').is_file():self.skipTest('GD55_1119 已从随附工程移除；原案例在 V121 标签')
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         app = W.QApplication.instance() or W.QApplication([])
         from die_shift_studio.gui import MainWindow
