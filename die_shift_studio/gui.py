@@ -3916,15 +3916,8 @@ class MainWindow(W.QMainWindow):
 
 
 def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None):
-    import sys
-    if authorization is None and getattr(sys,'frozen',False):
-        from .license_debug import authorization as debug_authorization
-        authorization=debug_authorization()
-    if authorization is None and getattr(sys,'frozen',False):
-        from .license_ui import require_activation
-        app,authorization=require_activation()
-        if authorization is None:return 1
-    else:app=W.QApplication.instance() or W.QApplication([])
+    # NoLock branch: never block startup on license activation in either source or frozen mode.
+    app=W.QApplication.instance() or W.QApplication([])
     app.setApplicationName('Die Shift Analyze')
     startup_status={'failed':False}
     window=MainWindow(measured=measured,authorization=authorization);window.requested_ipc_endpoint=ipc_endpoint;window.show()

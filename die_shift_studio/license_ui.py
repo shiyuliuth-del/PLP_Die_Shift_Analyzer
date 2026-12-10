@@ -133,9 +133,7 @@ class LicenseDialog(W.QDialog):
 
 
 def require_activation(*, application='Die Shift Analyze'):
+    # NoLock branch: never block startup with an activation dialog or MachineID query.
+    from .license_debug import authorization
     app = W.QApplication.instance() or W.QApplication([])
-    dialog = LicenseDialog(application=application)
-    result = run_dialog(dialog)
-    if dialog.query is not None:
-        dialog.query.wait()
-    return (app,dialog.authorization) if result==ACCEPTED else (app,None)
+    return app, authorization()
