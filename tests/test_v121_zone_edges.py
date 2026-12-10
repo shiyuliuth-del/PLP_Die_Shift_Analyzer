@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+import numpy as np
 import shapely
 from shapely.affinity import rotate
 
@@ -117,6 +118,10 @@ class ZoneEdgeTests(TestCase):
         with TemporaryDirectory() as folder:
             window = MainWindow(jobs_dir=Path(folder) / 'Jobs')
             try:
+                option = window.setting_fields['reconstruction_align_drag']
+                self.assertTrue(option.isChecked())
+                option.click()
+                self.assertFalse(window.view_settings.reconstruction_align_drag)
                 _, config = hinged_settings()
                 r = self.solver(True, True, config)
                 result = evaluate(r, SHIFT)
@@ -152,6 +157,31 @@ class ZoneEdgeTests(TestCase):
             finally:
                 window.data = window.case = window.current_frame = None
                 close_window(app, window)
+
+    def test_drag_alignment_snaps_octants_and_endpoints_then_releases(self):
+        from die_shift_studio.reconstruction_route import RoutePlan
+        from die_shift_studio.reconstruction_snap import AlignmentGuides
+
+        track = shapely.box(0, -10, 160, 10)
+        route = RoutePlan('2/0',0,0,(),track,shapely.LineString([(0,0),(160,0)]),
+                          shapely.Polygon(),(),.001,0.)
+        pose = np.zeros(3)
+        center = np.zeros(2)
+        def guides(points, *, exclude=False):
+            peer = {}
+            return AlignmentGuides([(peer, 'extra', shapely.LineString(points))],
+                                   {id(peer)} if exclude else set())
+        vertical = guides([(101.7,18),(101.7,35)])
+        self.assertAlmostEqual(vertical.station(route,100.,lambda _:0.,center,pose,1.),101.7)
+        self.assertEqual(vertical.station(route,97.,lambda _:0.,center,pose,1.),97.)
+        self.assertEqual(vertical.station(route,120.,lambda _:0.,center,pose,1.),120.)
+        diagonal = guides([(91.2,30),(105.2,44)])
+        self.assertAlmostEqual(diagonal.station(route,60.,lambda _:-math.pi/4,center,pose,1.),61.2)
+        extension = guides([(91,22),(101,32)])
+        self.assertAlmostEqual(extension.station(route,80.,lambda _:0.,center,pose,1.),79.)
+        self.assertEqual(extension.station(route,84.,lambda _:0.,center,pose,1.),84.)
+        excluded = guides([(101.7,18),(101.7,35)],exclude=True)
+        self.assertEqual(excluded.station(route,100.,lambda _:0.,center,pose,1.),100.)
 
     def test_many_zones_remain_connected_through_repeated_local_edits(self):
         from die_shift_studio.reconstruction_zones import live_serial

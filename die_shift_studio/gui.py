@@ -744,6 +744,10 @@ class MainWindow(W.QMainWindow):
         strength=spin(None,'reconstruction_node_snap_strength','',0,1,2)
         strength.setToolTip('0 关闭吸附。值越大，多个节点同时在范围内时越优先保留当前节点。');snap_row.addWidget(strength)
         recon.addRow('拖动吸附 / μm',snap_row)
+        align=W.QCheckBox('边界拖动对齐吸附')
+        align.setToolTip('靠近相邻直边时，可与水平、垂直或对角边界共线，也可把端点对到该边界的延长线。')
+        self.setting_fields['reconstruction_align_drag']=align
+        recon.addRow(align);align.toggled.connect(self.settings_changed)
         waiver_row=W.QHBoxLayout()
         auto_waive=W.QCheckBox('自动忽略低概率DRC')
         self.setting_fields['reconstruction_auto_waive_drc']=auto_waive
@@ -908,7 +912,7 @@ class MainWindow(W.QMainWindow):
                 else:self._layout_pending=True
             return
         presentation=('drc_visible','show_contact_markers','reconstruction_live','width_show_probability','width_display','width_label_font_pt','width_label_decimals','width_yield_decimals','show_low_contact','show_low_width',*ranges)
-        interaction=('reconstruction_node_snap_um','reconstruction_node_snap_strength')
+        interaction=('reconstruction_node_snap_um','reconstruction_node_snap_strength','reconstruction_align_drag')
         if all(getattr(updated,k)==getattr(self.view_settings,k) for k in values if k not in interaction):
             self.view_settings=updated
             return

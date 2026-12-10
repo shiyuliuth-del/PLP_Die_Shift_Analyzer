@@ -1024,6 +1024,8 @@ class CutDrag:
                                     identities={control['identity'][-1] for control in controls},original_marker=visible))
         self.state['edited_handles']=handles
         self.state['refs']={handle['ref'] for handle in handles}
+        if w.view_settings.reconstruction_align_drag:
+            self.state['alignment_input']=(overlay.hit_items,{id(q) for q in linked})
         w.canvas.reconstruction_drag_active=True
         from .resources import set_ui_interaction
         set_ui_interaction(True,self)
@@ -1059,13 +1061,16 @@ class CutDrag:
 
     def _move_boundaries(self,state,world):
         from .reconstruction_edits import apply_angles,apply_via_crossing,blade_angles,rotate,via_crossing_map
-        from .reconstruction_snap import node_snap
+        from .reconstruction_snap import AlignmentGuides,node_snap
         from .selection import inverse_geometry
         options=state['settings'];frame=state['frame'];cfg=state['updated']
         displacement=world-state['press_world']
         pixel_um=abs(self.w.ax.get_xlim()[1]-self.w.ax.get_xlim()[0])/max(1.,self.w.ax.bbox.width)
         radius=options.reconstruction_node_snap_um
         if radius==0:radius=5*pixel_um
+        if (snap_input:=state.pop('alignment_input',None)) is not None:
+            state['alignment_guides']=AlignmentGuides(*snap_input)
+        guides=state.get('alignment_guides');group_shift=np.zeros(2)
         preview=[];updates={};policies=via_crossing_map(cfg);pending_controls=[]
         for item in state['edited_handles']:
             side=item['side'];primary_part=None
@@ -1074,7 +1079,7 @@ class CutDrag:
                 center,pose=boundary_pose(piece,frame,side)
                 origin=control['origin']
                 basis=transform(shapely.Point(origin),center,pose)
-                cursor=np.asarray(inverse_geometry(shapely.Point(np.asarray(basis.coords[0])+displacement),center,pose).coords[0])
+                cursor=np.asarray(inverse_geometry(shapely.Point(np.asarray(basis.coords[0])+displacement+group_shift),center,pose).coords[0])
                 projected=route.drag_projection(cursor,control['projection'],control['cursor'],side)
                 target=projected
                 # Free boxes retain their two nominal blade orientations. The
@@ -1090,9 +1095,21 @@ class CutDrag:
                 if angle is not None:
                     from .manual_regions import translated_station
                     target=translated_station(route,origin,cursor-origin,angle,projected)
+                unsnapped=target
                 target=node_snap(route,target,radius,options.reconstruction_node_snap_strength,
                                  state['node_snap_cache'].setdefault(control['identity'],{}),
                                  angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side])
+                previous=control.get('part')
+                interval=(previous['a'],previous['b']) if previous is not None else piece['interval']
+                defaults=(previous or {}).get('angles',piece.get('boundary_angles',(0.,0.)))
+                angle_at=(lambda a,b:blade_angles(cfg,route,a,b,defaults)[0]) if angle is not None or any(defaults) or (control['identity'],1-side) in explicit else None
+                aligned=None
+                if guides is not None and not pending_controls and target==unsnapped:
+                    def blade_at(s):
+                        stations=(interval[0],s) if side else (s,interval[1])
+                        return angle_at(*stations)[side] if angle_at is not None else 0.
+                    snapped=guides.station(route,target,blade_at,center,pose,pixel_um)
+                    if snapped!=target:aligned,target=snapped,snapped
                 if not getattr(cfg,'reconstruction_cross_corner',True):
                     eff_angle=angle if angle is not None else piece.get('boundary_angles',(0.,0.))[side]
                     nodes=route.node_stations(eff_angle)
@@ -1112,16 +1129,17 @@ class CutDrag:
                         target=max(seg_lo,min(seg_hi,target))
                 if item is state['edited_handles'][0] and side and state.get('peer_limit') is not None:
                     target=min(target,state['peer_limit'])
-                previous=control.get('part')
-                interval=(previous['a'],previous['b']) if previous is not None else piece['interval']
-                defaults=(previous or {}).get('angles',piece.get('boundary_angles',(0.,0.)))
-                angle_at=(lambda a,b:blade_angles(cfg,route,a,b,defaults)[0]) if angle is not None or any(defaults) or (control['identity'],1-side) in explicit else None
                 part,_=route.edit_pose(*interval,side,target,*relative_pose(piece,frame),
                                        options.reconstruction_style,cursor=cursor,corner_snap=0.,
                                        angles_at=angle_at)
                 part=apply_angles(cfg,route,part)
                 if part is None:return
                 actual_station=part['b'] if side else part['a']
+                if aligned is not None and abs(actual_station-aligned)<=route.tolerance:
+                    from .preview import rigid_transform
+                    positions=np.asarray([route._point_at(unsnapped),route._point_at(aligned)])
+                    displayed=rigid_transform(positions,center,pose)
+                    group_shift=displayed[1]-displayed[0]
                 pending_controls.append((control,actual_station,cursor,part))
                 updates[control['identity']]=(*control['identity'],part['a'],part['b'])
                 if primary_part is None:primary_part=part
@@ -1207,7 +1225,6 @@ class CutDrag:
         for control,part in changed:control['part']=part
         state.update(updated=replace(updated,reconstruction_intervals=tuple(intervals.values())),moved=True,rotated_only=True)
         self._show_dragged_boundaries(preview)
-        if self.w.view_settings.reconstruction_live:self._live(preview[0][1])
         side=preview[0][0]['side'];part=preview[0][1]
         self.w.statusBar().showMessage(f"边界旋转 {math.degrees(part['angles'][side]):.1f}°；右键可撤销旋转")
 
