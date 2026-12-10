@@ -220,12 +220,14 @@ class GeometrySelection:
         if np.linalg.norm(np.array([event.x,event.y])-pixel)<4:self.click(end,[event.x,event.y],mode)
         else:self.rectangle(start,end,mode)
     def draw(self,redraw=True):
-        w=self.w;replacements=self.replacements();hidden={(k,i) for k,items in replacements.items() for q in items for i in q['indices']}
+        w=self.w
         if self.index_stamp is not None and getattr(self,'_frame',None) is not w.current_frame:
             self.last_pixel=None
         self._frame=w.current_frame
         between=self.selected_between
         refs=set(self.selected);roles=w.roles() if refs else {}
+        replacements=self.replacements() if refs else {}
+        hidden={(k,i) for k,items in replacements.items() for q in items for i in q['indices']}
         polys=[]
         if refs:
             by_layer={}
@@ -277,6 +279,11 @@ class GeometrySelection:
                     policy=between.get('constraint_label','由端点约束') if between.get('locked') else mode_label(between['mode'])+'（右键可切换，再次点击切换整块图形）'
                     w.statusBar().showMessage(f"已选中动区间图形 {ref[0]} #{ref[1]+1} · 当前随动逻辑：{policy}")
             elif self.selected:w.statusBar().showMessage(f'选中 {len(self.selected)} 个图形；'+', '.join(f'{k} #{i+1}' for k,i in self.selected[:6]))
+            elif w.reconstruction_overlay.selected_edge is not None:
+                from .between_motion import mode_label
+                edge=w.reconstruction_overlay.edge_views.get(w.reconstruction_overlay.selected_edge)
+                mode=edge.get('mode') if edge else None
+                w.statusBar().showMessage('已选中单侧边线 · '+(mode_label(mode) if mode is not None else '默认随动'))
             else:w.statusBar().showMessage('已取消图形选择')
             if w.tabs.currentIndex()!=0:return
             artists=[self.artist,self.deformed_artist]
@@ -284,6 +291,9 @@ class GeometrySelection:
                 w.width_overlay.draw();artists.extend(a for a in w.width_overlay.labels if a.get_visible())
             if w.reconstruction_toggle.isChecked():
                 w.reconstruction_overlay.draw_labels();artists.extend(a for a in w.reconstruction_overlay.labels if a.get_visible())
+                artists.append(getattr(w.reconstruction_overlay,'edge_selected',None))
             between_sig=between['id'] if between is not None else None
-            signature=(tuple(self.selected),between_sig,w.width_overlay.stamp if w.width_toggle.isChecked() else None,w.reconstruction_overlay.stamp if w.reconstruction_toggle.isChecked() else None)
+            signature=(tuple(self.selected),between_sig,w.reconstruction_overlay.selected_edge,
+                       w.width_overlay.stamp if w.width_toggle.isChecked() else None,
+                       w.reconstruction_overlay.stamp if w.reconstruction_toggle.isChecked() else None)
             w.scene_renderer.draw_selection(artists,w.legend,signature)

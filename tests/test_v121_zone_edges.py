@@ -148,14 +148,25 @@ class ZoneEdgeTests(TestCase):
                 self.assertEqual(len(overlay.edge_views), 4)
                 for edge in overlay.edge_views.values():
                     point = tuple(edge['geometry'].interpolate(.65, normalized=True).coords[0])
-                    with patch.object(window.selection, 'draw'):
+                    with patch.object(window.scene_renderer, 'draw_selection') as paint:
                         window.selection.click(point, window.ax.transData.transform(point))
                     self.assertEqual(overlay.selected_edge, edge['id'])
+                    self.assertIn(overlay.edge_selected, paint.call_args.args[0])
+                from matplotlib.backend_bases import MouseEvent
+                event = MouseEvent('motion_notify_event',window.canvas,*window.ax.transData.transform(point))
+                with patch.object(window.scene_renderer,'draw_feedback') as feedback:
+                    window.cut_drag.move(event)
+                self.assertEqual(overlay.hover_key,('hinge',edge['id']))
+                self.assertTrue(overlay.pulse_timer.isActive())
+                feedback.assert_called_once()
                 with patch('die_shift_studio.shape_menu._popup') as popup, \
                         patch.object(window, 'apply_reconstruction_edit') as apply, \
                         patch.object(window, 'render_scene'):
                     show_shape_menu(window, None, point)
                     menu = popup.call_args.args[2]
+                    special, = [action.menu() for action in menu.actions() if action.menu() is not None]
+                    self.assertEqual([action.text() for action in special.actions()],
+                                     ['跟随幅度大的一侧','跟随幅度小的一侧','两侧平均'])
                     next(action for action in menu.actions() if action.text() == '静止不动').trigger()
                     changed = apply.call_args.args[0]
                     self.assertEqual(changed.reconstruction_hinge_edge_overrides, ((*edge['id'], 'static'),))

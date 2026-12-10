@@ -60,7 +60,22 @@ def joined_coordinates(lines):
     return out
 
 
-def partition_ring(ring,masks):
+def _edge_intervals(ring, policies, tolerance):
+    """Transfer a complete edge run to this output ring using its end nodes."""
+    assignments=[]
+    length=ring.length
+    for line,kind in policies:
+        xy=np.asarray(line.coords)[[0,-1]]
+        points=shapely.points([xy[0],line.interpolate(.5,normalized=True).coords[0],xy[1]])
+        if not np.all(shapely.dwithin(ring,points,tolerance)):continue
+        first,middle,last=shapely.line_locate_point(ring,points)%length
+        if (middle-first)%length>(last-first)%length:first,last=last,first
+        if first<last:assignments.append((first,last,kind))
+        elif last<first:assignments.extend(((first,length,kind),(0.,last,kind)))
+    return assignments
+
+
+def partition_ring(ring,masks,edge_policies=(),edge_tolerance=0.):
     """Partition original edges parametrically; never subtract rounded lines.
 
     GEOS line difference can lose a long, almost-collinear boundary when the
@@ -68,7 +83,7 @@ def partition_ring(ring,masks):
     points on the very same source edge, so A/B/C joins are identical by design.
     """
     xy=np.asarray(ring.coords)
-    if masks['A'].is_empty and masks['C'].is_empty:
+    if masks['A'].is_empty and masks['C'].is_empty and not edge_policies:
         keep=np.r_[True,np.any(xy[1:]!=xy[:-1],axis=1)]
         pts=xy[keep]
         return [('B',pts)] if len(pts)>=2 else []
@@ -77,6 +92,14 @@ def partition_ring(ring,masks):
     segments=shapely.linestrings(np.stack([starts,ends],axis=1));breaks=[[0.,1.] for _ in segments]
     epsilon=max(1e-10,np.spacing(max(1.,float(np.max(abs(xy)))))*8)
     edge_tree=shapely.STRtree(segments)
+    lengths=np.sqrt(length2);stations=np.r_[0.,np.cumsum(lengths)]
+    assignments=_edge_intervals(ring,edge_policies,max(epsilon,edge_tolerance)) if edge_policies else ()
+    for first,last,_ in assignments:
+        for node in (first,last):
+            i=int(np.searchsorted(stations,node,side='right')-1)
+            if 0<=i<len(segments):
+                amount=(node-stations[i])/lengths[i]
+                if epsilon<node-stations[i]<lengths[i]-epsilon:breaks[i].append(amount)
 
     def add_breaks(i,points):
         values=np.clip((points-starts[i])@vectors[i]/length2[i],0,1)
@@ -84,8 +107,7 @@ def partition_ring(ring,masks):
         values[values<edge_epsilon]=0.;values[values>1-edge_epsilon]=1.
         breaks[i].extend(values.tolist())
 
-    for kind in 'AC':
-        mask=masks[kind]
+    for mask in masks.values():
         if mask.is_empty:continue
         shapely.prepare(mask)
         hit_idx=np.flatnonzero(shapely.intersects(segments,mask))
@@ -105,16 +127,17 @@ def partition_ring(ring,masks):
             edges,starts_at=np.unique(edge_ids[order],return_index=True)
             for edge,first,last in zip(edges,starts_at,np.r_[starts_at[1:],len(order)]):
                 add_breaks(edge,nodes[point_ids[order[first:last]]])
-    records=[];centers=[]
-    for p,q,v,ts in zip(starts,ends,vectors,breaks):
+    records=[];centers=[];center_stations=[]
+    for i,(p,q,v,ts) in enumerate(zip(starts,ends,vectors,breaks)):
         ts=np.unique(ts)
         ts=ts[np.r_[True,np.diff(ts)*np.linalg.norm(v)>epsilon]]
         pts=p+ts[:,None]*v;pts[0]=p
-        if len(pts)==1:pts=np.array([p,q])
+        if len(pts)==1:pts=np.array([p,q]);ts=np.array([0.,1.])
         else:pts[-1]=q
-        for a,b in zip(pts[:-1],pts[1:]):
+        for j,(a,b) in enumerate(zip(pts[:-1],pts[1:])):
             if np.array_equal(a,b):continue
             records.append((a,b));centers.append((a+b)/2)
+            if assignments:center_stations.append(stations[i]+(ts[j]+ts[j+1])*.5*lengths[i])
     points=shapely.points(centers);kinds=np.full(len(records),'B')
     for kind in 'CA':
         if not masks[kind].is_empty:
@@ -123,6 +146,10 @@ def partition_ring(ring,masks):
             near=~covered
             if np.any(near):covered[near]=shapely.dwithin(masks[kind],points[near],epsilon)
             kinds[covered]=kind
+    if assignments:
+        center_stations=np.asarray(center_stations)
+        for first,last,kind in assignments:
+            kinds[(center_stations>=first)&(center_stations<last)]=kind
     groups=[]
     for kind,(a,b) in zip(kinds,records):
         if groups and groups[-1][0]==kind and np.array_equal(groups[-1][1][-1],a):groups[-1][1].append(b)
@@ -167,8 +194,15 @@ def layer_contours(task):
     # slice or leave a foreign-classification fragment on the source ring.
     resolved=[q for q in rows if not q.get('box_invalid')]
     masks={k:shapely.union_all([q['regions'][k] for q in resolved]) for k in 'AC'}
+    from .between_motion import STATIONARY
+    edge_runs={edge['id']:edge for q in resolved for edge in q.get('hinge_edges',()) if edge.get('mode') is not None}
+    # Apply the policy to the full run on the output outline and add nodes at
+    # its two ends. A buffered run would introduce false short layer changes
+    # on an adjacent edge at a terminal corner.
+    edge_policies=tuple((edge['nominal'],'C' if edge['mode']!=STATIONARY and edge.get('moves') else 'B')
+                        for edge in edge_runs.values())
     if between:
-        from .between_motion import STATIONARY, parse_die_mode
+        from .between_motion import parse_die_mode
         middle=shapely.union_all([block['nominal'] for block in between])
         stationary=shapely.union_all([block['nominal'] for block in between if block['mode']==STATIONARY])
         moving=shapely.union_all([block['nominal'] for block in between
@@ -180,7 +214,6 @@ def layer_contours(task):
         if not stationary.is_empty:
             for k in 'AC':masks[k]=masks[k].difference(stationary)
     if endpoint:
-        from .between_motion import STATIONARY
         ep_follow=shapely.union_all([b['nominal'] for b in endpoint if b.get('custom') and b['mode']=='follow'])
         ep_static=shapely.union_all([b['nominal'] for b in endpoint if b.get('custom') and b['mode']==STATIONARY])
         if not ep_follow.is_empty:
@@ -200,7 +233,7 @@ def layer_contours(task):
         local={kind:shapely.union_all(tree.geometries[tree.query(polygon,predicate='intersects')]) for kind,tree in trees.items()}
         assigned=[]
         for ring in (polygon.exterior,*polygon.interiors):
-            assigned.extend((kind,xy * options.scale) for kind,xy in partition_ring(ring,local))
+            assigned.extend((kind,xy * options.scale) for kind,xy in partition_ring(ring,local,edge_policies,abs(amount)*2+dbu*.01))
         by_layer=defaultdict(list)
         degrees=defaultdict(int)
         for kind,xy in joined_coordinates(assigned):

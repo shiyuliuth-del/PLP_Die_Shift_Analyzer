@@ -70,13 +70,13 @@ class AlignmentGuides:
                 self.lines.append(line);self.axes.append((xy[0],unit,normal,length))
         self.tree=shapely.STRtree(self.lines) if self.lines else None
 
-    def station(self, plan, station, angle_at, center, pose, pixel):
+    def station(self, plan, station, angle_at, center, pose, pixel, *, capture_px=3.5, neighbor_px=48):
         """Translate the original cut so a contour end reaches a neighboring guide."""
         if self.tree is None or pixel<=0:return station
         from .manual_regions import translated_station
         from .preview import rigid_transform
 
-        capture=3.5*pixel;neighbor=48*pixel
+        capture=capture_px*pixel;neighbor=neighbor_px*pixel
         origin=np.asarray(plan._point_at(station))
         angle=angle_at(station)
         face=plan.section(station,angle)
@@ -88,8 +88,8 @@ class AlignmentGuides:
         if length<max(plan.tolerance*8,pixel*2):return station
         direction/=length
         probes=[]
-        current=shapely.LineString(world)
-        for i in self.tree.query(current,predicate='dwithin',distance=neighbor):
+        low=world.min(axis=0)-neighbor;high=world.max(axis=0)+neighbor
+        for i in self.tree.query(shapely.box(*low,*high)):
             base,axis,normal,span=self.axes[int(i)]
             coordinates=(world-base)@axis
             offset=(world-base)@normal

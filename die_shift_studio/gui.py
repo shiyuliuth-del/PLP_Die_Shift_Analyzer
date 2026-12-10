@@ -747,7 +747,16 @@ class MainWindow(W.QMainWindow):
         align=W.QCheckBox('边界拖动对齐吸附')
         align.setToolTip('靠近相邻直边时，可与水平、垂直或对角边界共线，也可把端点对到该边界的延长线。')
         self.setting_fields['reconstruction_align_drag']=align
-        recon.addRow(align);align.toggled.connect(self.settings_changed)
+        recon.addRow(align)
+        align_row=W.QHBoxLayout()
+        for title,key,minimum,maximum in (
+                ('触发距离','reconstruction_align_capture_px',1,24),
+                ('搜索距离','reconstruction_align_neighbor_px',24,1200)):
+            align_row.addWidget(W.QLabel(title))
+            field=spin(None,key,'',minimum,maximum);align_row.addWidget(field)
+            field.setAccessibleName(title);field.setSuffix(' px')
+            align.toggled.connect(field.setEnabled);field.setEnabled(align.isChecked())
+        recon.addRow(align_row);align.toggled.connect(self.settings_changed)
         waiver_row=W.QHBoxLayout()
         auto_waive=W.QCheckBox('自动忽略低概率DRC')
         self.setting_fields['reconstruction_auto_waive_drc']=auto_waive
@@ -2372,7 +2381,7 @@ class MainWindow(W.QMainWindow):
             key=(tuple(self.ax.get_xlim()),tuple(self.ax.get_ylim()),tuple(self.ax.bbox.bounds),self._legend_stamp,self.space_stamp,
                  self.legend.get_visible() if self.legend is not None else False,tuple(a.get_visible() for a in self.space_artists))
             self.scene_renderer.draw(key,self.legend)
-            if not self.selection.selected and self.selection.selected_between is None:
+            if not self.selection.selected and self.selection.selected_between is None and self.reconstruction_overlay.selected_edge is None:
                 self.scene_renderer.unselected_key=self.scene_renderer.selection_key(self.legend)
         else:self.canvas.draw_idle()
     def update_die_label_visibility(self,*_):

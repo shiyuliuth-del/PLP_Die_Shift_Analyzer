@@ -133,6 +133,8 @@ def boundary_pose(piece, frame, side):
     center = piece.get('boundary_center', frame['rotation_centers'][piece['die']])
     if 'boundary_states' in piece:
         return center, piece['boundary_states'][side]
+    if 'local_boundary_states' in piece:
+        return center, piece['local_boundary_states'][side]
     return center, frame['states'][piece['die']] * piece.get('endpoint_weights', (1., 0.))[side]
 
 
