@@ -34,6 +34,8 @@ class ViewSettings:
     reconstruction_pad_trigger_um:float=5.
     reconstruction_node_snap_um:float=0.
     reconstruction_align_drag:bool=True
+    reconstruction_align_capture_px:int=8
+    reconstruction_align_neighbor_px:int=192
     drc_waived_refs:tuple=()
     drc_retained_refs:tuple=()
     reconstruction_node_snap_strength:float=0.4
@@ -287,6 +289,8 @@ class ViewSettings:
         limits['max_undo_steps']=(0,1000);integers.add('max_undo_steps')
         limits['space_export_interval_um']=(.001,10000.)
         limits.update(reconstruction_node_snap_um=(-1,1000),reconstruction_node_snap_strength=(0,1))
+        limits.update(reconstruction_align_capture_px=(1,24),reconstruction_align_neighbor_px=(24,1200))
+        integers.update(('reconstruction_align_capture_px','reconstruction_align_neighbor_px'))
         if -1 < q.reconstruction_node_snap_um < 0:raise ValueError('边界节点拖动吸附可填写 −1、0 或正距离')
         limits.update(reconstruction_waiver_mantissa=(1,9),reconstruction_waiver_exponent=(-99,0))
         integers.update(('reconstruction_waiver_mantissa','reconstruction_waiver_exponent'))
@@ -333,7 +337,7 @@ class ViewSettings:
 
     def reconstruction_key(self):
         """Everything the reconstruction result depends on besides the pose."""
-        return (True,'nominal-route-continuity-v121',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,self.reconstruction_hinge_edge_overrides,
+        return (True,'nominal-route-continuity-v124',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,self.reconstruction_hinge_edge_overrides,
                 tuple(self.reconstruction_intervals),
                 self.reconstruction_forced,self.reconstruction_angles,self.reconstruction_deleted,self.reconstruction_added,self.reconstruction_via_crossing_overrides,
                 tuple(self.reconstruction_regions),tuple(self.reconstruction_boxes),tuple(self.reconstruction_angle_boxes),self.reconstruction_box_order,self.reconstruction_box_starts,tuple(self.reconstruction_cuts),

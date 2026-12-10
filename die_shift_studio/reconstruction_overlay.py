@@ -75,6 +75,15 @@ def between_color(rgb,mode):
     return rgb
 
 
+def hinge_style(mode):
+    if mode==STATIONARY:return '#485267',':'
+    if parse_die_mode(mode) is not None:return '#8a58af','-'
+    if mode=='min':return '#2d6b68','-.'
+    if mode=='max':return '#69a4ab','--'
+    if mode=='average':return '#4a789e','--'
+    return '#53778a','-'
+
+
 class ReconstructionOverlay:
     def __init__(self,window):
         self.draft_frame=self.draft_data=self.draft_key=None;self.staged_overlay=None;self._stage_worker=None;self._stage_pending=None;self._stage_ref_keys={}
@@ -285,11 +294,14 @@ class ReconstructionOverlay:
 
     def linked_regions(self,piece):
         """Return the visible regions connected by the same box selection."""
+        if piece.get('independent_cut'):return [piece],set()
         unlinked=set(self.w.view_settings.reconstruction_unlinked_boxes)
         groups=set(piece.get('box_groups',()))-unlinked
         regions=[piece]
         if not groups:return regions,groups
-        pending=[q for q in self.pieces() if q is not piece and q.get('box_groups') and not q.get('box_invalid')]
+        source=piece['layer'],piece['index']
+        pending=[q for q in self.pieces() if (q['layer'],q['index'])!=source and q.get('box_groups')
+                 and not q.get('box_invalid') and not q.get('independent_cut')]
         while pending:
             matched=[q for q in pending if groups.intersection(q['box_groups'])]
             if not matched:break
@@ -439,6 +451,7 @@ class ReconstructionOverlay:
             self.painted_hinges=None
             self.edge_lines=LineCollection([],linewidths=1.7,zorder=11.8);w.ax.add_collection(self.edge_lines)
             self.edge_selected=LineCollection([],colors='#147dad',linewidths=3.2,zorder=12.4);w.ax.add_collection(self.edge_selected)
+            self.edge_artwork=None
             self.stamp=None
         if self.active() and getattr(w,'reconstruction_pending',False) and self._stage_frame is not w.current_frame:
             self.stage()
@@ -540,7 +553,7 @@ class ReconstructionOverlay:
                 if q.get('routing_recovered') and not waived:warnings.append(patch(gactive))
             if q.get('box_invalid'):continue
             for edge in q.get('hinge_edges',()):
-                if not edge['geometry'].is_empty:self.edge_views[edge['id']]=edge
+                if not edge['geometry'].is_empty and _in_view(edge['geometry'].bounds,w.view_bounds):self.edge_views[edge['id']]=edge
             if (pin:=q.get('hinge')) is not None and not any(self.original_handles(q,kind,edit) for kind in ('moved','extra')):
                 hinges.add(tuple(pin.coords[0]))
             for kind,target in (('moved','moved_cut'),('extra','extra_cut')):
@@ -727,14 +740,19 @@ class ReconstructionOverlay:
         self.free_points.set_data(np.array(free_dots).T if free_dots else [[],[]]);self.free_points.set_visible(bool(free_dots))
         self.show_hinges(hinges)
         edge_rows=tuple(self.edge_views.values())
-        self.edge_index=shapely.STRtree([edge['geometry'] for edge in edge_rows])
-        self.edge_ids=tuple(edge['id'] for edge in edge_rows)
-        segments=[]
-        for edge in edge_rows:
-            segments.extend((xy, '#596979' if edge['mode']==STATIONARY else '#8f62ae')
-                            for xy in _lines(edge['geometry']) if edge['mode'] is not None)
-        self.edge_lines.set_segments([xy for xy,_ in segments])
-        self.edge_lines.set_colors([color for _,color in segments])
+        previous=self.edge_artwork
+        same=previous is not None and len(previous)==len(edge_rows) and all(
+            a['id']==b['id'] and a['mode']==b['mode'] and a['geometry'] is b['geometry']
+            for a,b in zip(previous,edge_rows))
+        if not same:
+            self.edge_artwork=edge_rows
+            self.edge_index=shapely.STRtree([edge['geometry'] for edge in edge_rows])
+            self.edge_ids=tuple(edge['id'] for edge in edge_rows)
+            segments=[(xy,*hinge_style(edge['mode'])) for edge in edge_rows if edge['mode'] is not None
+                      for xy in _lines(edge['geometry'])]
+            self.edge_lines.set_segments([xy for xy,_,_ in segments])
+            self.edge_lines.set_colors([color for _,color,_ in segments])
+            self.edge_lines.set_linestyle([style for _,_,style in segments] or '-')
         self.edge_selection(self.selected_edge if self.selected_edge in self.edge_views else None,redraw=False)
         self.draw_labels()
         self.stamp=stamp
@@ -742,10 +760,10 @@ class ReconstructionOverlay:
     def pick_edge(self,point,tolerance):
         if not self.active() or not getattr(self,'edge_ids',()):return None
         target=shapely.Point(point)
-        nearby=self.edge_index.query(target,predicate='dwithin',distance=tolerance)
-        if not len(nearby):return None
-        return min((self.edge_views[self.edge_ids[int(i)]] for i in nearby),
-                   key=lambda item:(item['geometry'].distance(target),item['id']))
+        index,distance=self.edge_index.query_nearest(target,max_distance=tolerance,return_distance=True)
+        if not len(index):return None
+        hit=min(zip(distance,index),key=lambda item:(item[0],self.edge_ids[item[1]]))[1]
+        return self.edge_views[self.edge_ids[hit]]
 
     def edge_selection(self,identity,*,redraw=True):
         if self.selected_edge==identity and redraw:return
@@ -754,7 +772,10 @@ class ReconstructionOverlay:
         if artist is None:return
         edge=self.edge_views.get(identity)
         artist.set_segments(_lines(edge['geometry']) if edge else [])
-        if redraw:self.w.render_scene()
+        artist.set_visible(edge is not None)
+        if edge is not None:
+            color,style=hinge_style(edge['mode']);artist.set_color(color);artist.set_linestyle(style)
+        if redraw:self.w.selection.draw()
 
     def show_hinges(self,points):
         points=frozenset(points)
@@ -891,6 +912,7 @@ class ReconstructionOverlay:
             from .branch_regions import editable_piece
             q=editable_piece(q,np.mean(xy,axis=0),kind)
         self.hover.set_color(self.handle_color(q,kind))
+        self.hover.set_linestyle('-')
         points=[];offset=0
         for segment in xys:
             if np.linalg.norm(segment[-1]-segment[0])<1e-8:points.append(offset)
@@ -899,6 +921,18 @@ class ReconstructionOverlay:
         self.hover_key=new_key
         if not self.pulse_timer.isActive():self.pulse_timer.start()
         return True
+
+    def highlight_edge(self,edge):
+        key=('hinge',edge['id'])
+        if self.hover_key==key and self.hover is not None and self.hover.get_visible():return
+        if self.hover is None or self.hover.axes is not self.w.ax:
+            self.hover=Line2D([],[],lw=2.5,alpha=.7,zorder=13);self.w.ax.add_line(self.hover)
+        segments=_lines(edge['geometry'])
+        self.hover.set_data(np.concatenate([np.vstack((xy,[np.nan,np.nan])) for xy in segments]).T)
+        color,style=hinge_style(edge['mode'])
+        self.hover.set_color(color);self.hover.set_linestyle(style);self.hover.set_marker('')
+        self.hover.set_visible(True);self.hover_key=key
+        self.pulse();self.pulse_timer.start()
     def pulse(self):
         if self.hover is None or not self.hover.get_visible() or not self.active() or self.w._closing:
             self.pulse_timer.stop();return
@@ -922,7 +956,7 @@ class ReconstructionOverlay:
         self.artists.clear();self.stationary_artists.clear();self.path_cache.clear();self.union_cache.clear()
         for items in (self.labels,self.staged_tags,self.end_artists,self.region_artists,self.arrow_artists):items.clear()
         self.cuts=self.second_cuts=self.points=self.second_points=self.free_points=self.warning=self.problems=self.low_problems=self.staged=self.hover=None
-        self.selected_edge=None;self.edge_views={};self.edge_ids=()
+        self.selected_edge=None;self.edge_views={};self.edge_ids=();self.edge_index=None;self.edge_artwork=None
 
 
 class CutDrag:
@@ -943,7 +977,7 @@ class CutDrag:
         if picked is None:return
         overlay=w.reconstruction_overlay
         region,xy,kind=picked
-        edge=overlay.pick_edge((event.xdata,event.ydata),self._tolerance())
+        edge=overlay.pick_edge((event.xdata,event.ydata),self._tolerance()*.42)
         if edge is not None and kind in ('moved','extra'):
             probe=shapely.Point(event.xdata,event.ydata)
             if edge['geometry'].distance(probe)+self._tolerance()*.04<shapely.LineString(xy).distance(probe):
@@ -1042,8 +1076,16 @@ class CutDrag:
         w.statusBar().showMessage('拖动共用动区边界；另一端保持不动，松开后更新所有工况。')
     def move(self,event):
         if self.state is None:
-            if self.w.reconstruction_toggle.isChecked() and event.inaxes is self.w.ax and event.xdata is not None:self.w.reconstruction_overlay.highlight(self.w.reconstruction_overlay.pick(event.xdata,event.ydata,self._tolerance(),handles_only=True))
-            else:self.w.reconstruction_overlay.clear_hover()
+            w=self.w;overlay=w.reconstruction_overlay
+            if w.reconstruction_toggle.isChecked() and event.inaxes is w.ax and event.xdata is not None and not w.navigation.busy():
+                tol=self._tolerance();point=(event.xdata,event.ydata)
+                picked=overlay.pick(*point,tol,handles_only=True)
+                edge=overlay.pick_edge(point,tol*.42)
+                hit=shapely.Point(point) if edge is not None and picked is not None else None
+                if edge is not None and (hit is None or edge['geometry'].distance(hit)+tol*.04<shapely.LineString(picked[1]).distance(hit)):
+                    overlay.highlight_edge(edge)
+                else:overlay.highlight(picked)
+            else:overlay.clear_hover()
             return
         if self.w.navigation.drag is not None:return
         if event.xdata is None or event.ydata is None:return
@@ -1121,7 +1163,9 @@ class CutDrag:
                     def blade_at(s):
                         stations=(interval[0],s) if side else (s,interval[1])
                         return angle_at(*stations)[side] if angle_at is not None else 0.
-                    snapped=guides.station(route,target,blade_at,center,pose,pixel_um)
+                    snapped=guides.station(route,target,blade_at,center,pose,pixel_um,
+                                           capture_px=options.reconstruction_align_capture_px,
+                                           neighbor_px=options.reconstruction_align_neighbor_px)
                     if snapped!=target:aligned,target=snapped,snapped
                 if not getattr(cfg,'reconstruction_cross_corner',True):
                     nodes=route.node_stations(relative_angle)

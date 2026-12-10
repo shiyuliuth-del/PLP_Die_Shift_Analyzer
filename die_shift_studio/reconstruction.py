@@ -1199,6 +1199,7 @@ class Reconstructor:
                        clearance_um=None,conflict=False,conflict_net=None,conflict_link=None,manual=manual,manual_lost=False,
                        cut_clamped=False,cut_window=None,orphan=entry['orphan'],follows=entry.get('following',entry['orphan']),warning=warning,valid=valid,priority_failure_mass=self.manual_masses.get((plan.key,plan.identity,a,b),entry.get('priority_failure_mass')) if plan else None)
             if fallback_recipe is not None:piece['_fallback_recipe']=fallback_recipe
+            if entry.get('independent_cut'):piece['independent_cut']=True
             if plan is not None and part.get('near') is not None:
                 from .reconstruction_route import part_key
                 via_key=('cut-crosses-via',part_key(part))

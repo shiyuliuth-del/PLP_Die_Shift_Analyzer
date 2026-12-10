@@ -65,7 +65,9 @@ def show_shape_menu(window,event,point):
     picked=None;between=None;handle=None
     if window.reconstruction_toggle.isChecked():
         overlay=window.reconstruction_overlay
-        edge=overlay.pick_edge(point,window.cut_drag._tolerance()*.55) if hasattr(overlay,'pick_edge') else None
+        edge=overlay.edge_views.get(overlay.selected_edge) if overlay.selected_edge is not None else None
+        if edge is None and not selection.selected and selection.selected_between is None:
+            edge=overlay.pick_edge(point,window.cut_drag._tolerance()*.42)
         if edge is not None:
             show_hinge_menu(window,event,edge)
             return
@@ -258,7 +260,7 @@ def show_shape_menu(window,event,point):
 
 def show_hinge_menu(window,event,edge):
     from dataclasses import replace
-    from .between_motion import MODES,die_mode,mode_label
+    from .between_motion import SPECIAL_MODES,STATIONARY,die_mode,mode_label
 
     identity=edge['id']
     menu=W.QMenu(window.canvas)
@@ -278,9 +280,13 @@ def show_hinge_menu(window,event,edge):
             updated=replace(cfg,reconstruction_hinge_edge_overrides=tuple((*k,v) for k,v in sorted(rows.items())))
             if cfg!=updated:window.apply_reconstruction_edit(updated,'修改单侧边线随动')
         die_count=len((window.case or {}).get('dies',()))
-        for mode in (MODES[0],*(die_mode(d) for d in range(die_count)),*MODES[1:]):
+        for mode in (STATIONARY,*(die_mode(d) for d in range(die_count))):
             mark='✓ ' if mode==current else ''
             menu.addAction(mark+mode_label(mode),lambda *_,m=mode:apply(m))
+        special=menu.addMenu(('✓ ' if current in SPECIAL_MODES else '')+'特殊随动跟随')
+        for mode in SPECIAL_MODES:
+            mark='✓ ' if mode==current else ''
+            special.addAction(mark+mode_label(mode),lambda *_,m=mode:apply(m))
         menu.addAction('恢复默认边线随动',lambda:apply(None))
     _popup(window,event,menu)
 
