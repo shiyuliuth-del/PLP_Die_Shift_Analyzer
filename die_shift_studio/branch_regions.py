@@ -210,6 +210,7 @@ def _nominal_graph(r,source,rows):
     """Partition the source and find physical interfaces in nominal coordinates."""
     moving=shapely.union_all([q['moving_nominal'] for q in rows]);fixed=shapely.union_all([q['fixed_nominal'] for q in rows])
     sections=path_sections(rows)
+    imported=any(q.get('imported_abc') for q in rows)
     active,rigid_cells=transition_domains(source,rows,r.tol,sections);rigid=[];known={}
     seam=shapely.union_all([q['ownership_seam'] for q in rows if 'ownership_seam' in q])
     # The boundary with independently owned copper stays anchored in source
@@ -227,10 +228,10 @@ def _nominal_graph(r,source,rows):
     kept_rigid=[]
     for g in merged_rigid:
         m=g.intersection(physical_moving).area>r.tol*r.tol;f=g.intersection(physical_fixed).area>r.tol*r.tol
-        if not m and not f and g.area<=sliver_area and 2.*g.area/max(g.length,1e-6)<=sliver_width and active.boundary.intersection(g.boundary.buffer(r.tol*.1)).length>r.tol*4:
+        if not imported and not m and not f and g.area<=sliver_area and 2.*g.area/max(g.length,1e-6)<=sliver_width and active.boundary.intersection(g.boundary.buffer(r.tol*.1)).length>r.tol*4:
             active=shapely.union_all([active,g]);continue
         kept_rigid.append((g,m,f))
-    keep_loop=any(q.get('strict_box') is not None or q.get('loop_cut') for q in rows)
+    keep_loop=imported or any(q.get('strict_box') is not None or q.get('loop_cut') for q in rows)
     for g,m,f in kept_rigid:
         # Enclosure masks may overlap a cut by a sub-DBU sliver. Only actual
         # terminal bodies decide ownership; those masks cannot swallow a fork.
@@ -327,10 +328,17 @@ def _nominal_graph(r,source,rows):
     hinged=[(q,part) for q,part in zip(rows,sections) if part is not None and part.get('hinge') is not None]
     contours=contour_runs(source,sections) if hinged else None
     edge_defs={q['route_identity']:controls(q['route_plan'],part,r._rule_width,contours) for q,part in hinged}
-    edge_owner={}
+    edge_owner={};face_cells={}
     if edge_defs and physical_count:
         contours=[g.boundary for g in rigid[:physical_count]]
         tree=shapely.STRtree(contours)
+        for part in sections:
+            if part is None:continue
+            for face in (part['near'],part['far']):
+                if face.geom_type!='LineString' or face in face_cells:continue
+                band=face.buffer(r.tol*3,cap_style='flat')
+                nearby=tree.query(band,predicate='intersects')
+                if len(nearby):face_cells[face]=int(max(nearby,key=lambda i:contours[i].intersection(band).length))
         for group in edge_defs.values():
             for edge in group:
                 band=edge['nominal'].buffer(r.tol*2)
@@ -339,7 +347,7 @@ def _nominal_graph(r,source,rows):
                     edge_owner[edge['id']]=int(max(nearby,key=lambda i:contours[i].intersection(band).length))
     return (sections,rigid,known,domains,physical_count,neighbours,edges,memberships,contacts,
             orig_known,ep_candidates,ep_defaults,ep_meta,between_meta,between_modes,stationary,die_knots,
-            source.boundary.buffer(r.tol*4),pins_by_cell,edge_defs,edge_owner,_domain_contributors(domains,rows,r.tol))
+            source.boundary.buffer(r.tol*4),pins_by_cell,edge_defs,edge_owner,face_cells,_domain_contributors(domains,rows,r.tol))
 
 
 def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=None,edge_scale=1.):
@@ -354,7 +362,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         if nominal_key is not None:r.branch_nominal.put(nominal_key,graph)
     (sections,rigid,known,domains,physical_count,neighbours,edges,memberships,contacts,
      orig_known,ep_candidates,ep_defaults,ep_meta,between_meta,between_modes,stationary,die_knots,
-     source_exterior,pins_by_cell,edge_defs,edge_owner,contributors_by_domain)=graph
+     source_exterior,pins_by_cell,edge_defs,edge_owner,face_cells,contributors_by_domain)=graph
     floating=any(getattr(q['route_plan'],'floating_span',False) for q in rows)
     complex_motion=(stationary and reference is not None and np.any(reference.base)) or bool(die_knots)
     absolute_modes=between_modes
@@ -413,6 +421,10 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         changed_mask=_fast_union([edge['nominal'].buffer(edge['radius']) for edge,_ in changes])
     else:changed_mask=shapely.Polygon()
     shifted=shifted or bool(changes)
+    shared_counts={}
+    for edge,_ in changes:
+        if edge.get('shared_run'):
+            pair=edge['id'][:-1];shared_counts[pair]=shared_counts.get(pair,0)+1
 
     def local_edges(xy,out):
         if not changes or not len(xy):return out
@@ -423,6 +435,9 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             radius=edge['radius'];pin=edge['pin']
             reach=np.linalg.norm(xy-np.asarray(pin.coords[0]),axis=1)
             amount=np.clip(1.-shapely.distance(points,edge['nominal'])/radius,0.,1.)
+            if shared_counts.get(edge['id'][:-1],0)>1:
+                station=shapely.line_locate_point(edge['nominal'],points,normalized=True)
+                amount*=1.-station
             amount*=available
             target=rigid_transform(xy,center,state)
             wanted=inverse_geometry(pin,reference.center,reference.base) if reference is not None and np.any(reference.base) else pin
@@ -437,6 +452,33 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             q=np.clip(1.-np.linalg.norm(xy-pin,axis=1)/radius,0.,1.)
             out+=(q*q*(3.-2.*q)*weight)[:,None]*delta
         return out
+
+    def cell_coordinates(xy,index,local):
+        out=correct(xy,rigid_transform(xy,center,motions[index]),index)
+        return local_edges(xy,out) if local else out
+
+    straight=[]
+    if face_cells and shifted:
+        hinged={part[name] for part in sections if part is not None and part.get('hinge') is not None
+                for name in ('near','far')} if not changes else face_cells
+        for face,cell in face_cells.items():
+            if face not in hinged:continue
+            xy=np.asarray(face.coords)[[0,-1]]
+            out=cell_coordinates(xy,cell,bool(changes))
+            direction=xy[1]-xy[0];length2=float(direction@direction)
+            if length2>r.tol**2:straight.append((face,cell,xy,out,direction,length2))
+
+    def keep_straight(xy,out,index=None):
+        for _,cell,original,posed,direction,length2 in straight:
+            if index is not None and cell!=index:continue
+            delta=xy-original[0];positions=(delta@direction)/length2
+            candidates=(positions>=-1e-8)&(positions<=1.+1e-8)
+            if not candidates.any():continue
+            hits=np.flatnonzero(candidates)
+            hits=hits[np.linalg.norm(delta[hits]-positions[hits,None]*direction,axis=1)<=r.tol*.02]
+            out[hits]=posed[0]+positions[hits,None]*(posed[1]-posed[0])
+        return out
+
     def moved_cell(g,index,*,mesh=False):
         local=bool(changes) and g.intersects(changed_mask)
         if index not in pin_offsets and not local:
@@ -448,8 +490,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 dense=shapely.segmentize(g,step)
                 if nominal_key is not None:r.branch_nominal.put(dense_key,dense)
             g=dense
-        return shapely.transform(g,lambda xy:local_edges(xy,correct(xy,rigid_transform(xy,center,motions[index]),index)) if local
-                                 else correct(xy,rigid_transform(xy,center,motions[index]),index))
+        return shapely.transform(g,lambda xy:keep_straight(xy,cell_coordinates(xy,index,local),index))
     posed_rigid=[clean_overlay(moved_cell(g,i,mesh=True),r.tol) if shifted else g for i,g in enumerate(rigid[:physical_count])]
     cposed=_fast_union([posed_rigid[i] for i in mobile])
     bposed=_fast_union([posed_rigid[i] for i in static])
@@ -481,7 +522,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 weight=weights[j].copy()
                 weight[on_seam]=(nearest==j)
                 correct(xy,out,i,weight)
-            return local_edges(xy,out)
+            return keep_straight(xy,local_edges(xy,out))
         return shapely.transform(dense,coordinates)
     result=[];visible_memberships={};static_domains=[]
     for domain_index,(group,ids,touching) in enumerate(zip(domains,neighbours,contacts)):
@@ -546,6 +587,18 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                     terminals.append(terminal)
             return shapely.union_all([seam,*terminals])
         nearcut,farcut=face(high,0),face(low,1)
+        posed_faces={blade:shapely.LineString(xy) for blade,_,_,xy,_,_ in straight
+                    if blade in (nearcut,farcut)}
+        if hinge_parts and shifted and style=='linear' and len(posed_faces)==2:
+            pin=hinge_parts[0]['hinge'];tip=np.asarray(pin.coords[0]);far_ends=[];posed_pin=None
+            for blade in (nearcut,farcut):
+                ends=np.asarray(blade.coords)[[0,-1]]
+                endpoint=int(np.argmax(np.linalg.norm(ends-tip,axis=1)))
+                far_ends.append(posed_faces[blade].coords[endpoint])
+                if posed_pin is None:posed_pin=posed_faces[blade].coords[1-endpoint]
+            if group.symmetric_difference(shapely.Polygon([tip,*[max(blade.coords,key=lambda xy:math.dist(xy,tip)) for blade in (nearcut,farcut)]])).area<=r.tol*group.length:
+                triangle=shapely.Polygon([posed_pin,*far_ends])
+                if triangle.is_valid and triangle.area>r.tol**2:posed=triangle
         def full_blade(cut,side):
             # The trimmed selection artwork must never shorten the copper
             # connector. Reuse the original complete material cross-section.
@@ -614,8 +667,8 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         missing_face=farcut.is_empty or nearcut.is_empty
         if missing_face and not any(m.get('boxed') for m in members):continue
         valid=valid and not invalid_box and not missing_face and bool(ids)
-        if not valid:posed=shapely.Polygon()
-        warning=q['warning'] if valid else ('框选动区缺少有效的分支连接截面' if missing_face or invalid_box else '分叉动区型变折叠，已取消连接段')
+        if not valid:posed=clean_overlay(posed,r.tol) if not posed.is_empty else group
+        warning=q['warning'] if valid else ('框选动区缺少有效的分支连接截面' if missing_face or invalid_box else '分叉动区型变折叠，保留轮廓并标记')
         for i in touching:visible_memberships[i]=visible_memberships.get(i,0)+1
         q.update(regions=dict(A=posed,B=bposed,C=cposed),nominal_regions=dict(A=group,B=b,C=c),
                  bridge=posed,movable=c,moved=cposed,fixed=bposed,immovable=bposed,span=group,
@@ -633,12 +686,12 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         if hinge_parts:
             pin=hinge_parts[0]['hinge']
             q['hinge']=pin
-            for name,cut,cell in (('moved_cut',nearcut,near_cell),('extra_cut',farcut,far_cell)):
-                if cell is not None:q[name]=moved_cell(cut,cell,mesh=bool(changes))
             q['hinge_edges']=tuple(dict(edge,mode=edge_policy.get(edge['id']),moves=edge_moves.get(edge['id']),
                                        geometry=moved_cell(edge['nominal'],edge_owner[edge['id']],mesh=bool(changes)))
                                   for member in members for edge in edge_defs.get(member['route_identity'],())
                                   if edge['id'] in edge_owner)
+        for name,cut in (('moved_cut',nearcut),('extra_cut',farcut)):
+            if cut in posed_faces:q[name]=posed_faces[cut]
         if changes:q.update(hinge_moved=True,hinge_edit_mask=changed_mask)
         result.append(q)
         if explicit_faces:q['local_boundary_states']=(left,right)

@@ -297,7 +297,7 @@ def _adopt(rows,geometry,tol,reason,*,statistics_only=False):
             q.setdefault('uncropped_cuts',(q.get('moved_cut'),q.get('extra_cut')))
             for name in ('moved_cut','extra_cut'):
                 cut=q.get(name)
-                if cut is not None and cut.geom_type not in ('Point','MultiPoint'):
+                if q.get('hinge') is None and cut is not None and cut.geom_type not in ('Point','MultiPoint'):
                     q[name]=cut.intersection(outline)
         q.update(regions=dict(A=a,B=fixed,C=moving),bridge=a,fixed=fixed,moved=moving,
                  bridge_area_um2=a.area,fixed_area_um2=fixed.area,moved_area_um2=moving.area,
@@ -370,8 +370,11 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
                 for ref,rows in by_ref.items() if any('stationary_regions' in q for q in rows)}
     pins={ref:tuple({q['hinge'] for q in rows if q.get('hinge') is not None})
           for ref,rows in by_ref.items() if any(q.get('hinge') is not None for q in rows)}
-    def preserves_box(ref,g):
-        return ref not in manual_masks or g.symmetric_difference(manual_before[ref]).difference(manual_masks[ref].buffer(r.tol*2)).area<=r.tol*r.tol
+    def preserves_box(ref,g,pad=None):
+        if ref not in manual_masks:return True
+        changed=g.symmetric_difference(manual_before[ref]).difference(manual_masks[ref].buffer(r.tol*2))
+        if pad is not None and not changed.is_empty:changed=changed.difference(pad)
+        return changed.area<=r.tol*r.tol
     def preserves_stationary(ref,g):
         fixed=stationary.get(ref)
         return fixed is None or g.covers(fixed) or fixed.difference(g.buffer(r.tol)).area<=r.tol*r.tol
@@ -419,9 +422,9 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
         return shapely.union_all([*obstacles_now,r.rules.keepout.intersection(box),
                                   *(g.intersection(box) for g in foreign_hits(ref,box))])
     def enters_keepout(g):return not r.rules.keepout.is_empty and shapely.relate_pattern(g,r.rules.keepout,'T********')
-    def acceptable(ref,candidate):
+    def acceptable(ref,candidate,pad=None):
         branch=branches.get(ref)
-        return (preserves_box(ref,candidate) and preserves_stationary(ref,candidate) and preserves_pins(ref,candidate) and not foreign_hits(ref,candidate) and
+        return (preserves_box(ref,candidate,pad) and preserves_stationary(ref,candidate) and preserves_pins(ref,candidate) and not foreign_hits(ref,candidate) and
                 (branch is None or preserves_branch_contacts(candidate,*branch,r.tol)) and
                 same_connections(original[ref],candidate,[g for _,_,g in terminals[ref]],ports[ref],r.tol))
     def attempt(ref,reason,*,pad_only=False):
@@ -447,10 +450,35 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
                 return candidate,reason
         return None
     from .topology_checks import inspect_many,foreign_pairs,same_connections
+    shifted=bool(np.any(states))
+    # A cut through a pad does not deform the via body or its manufacturing
+    # enclosure. Preserve verified nominal pad copper in the true via pose
+    # before evaluating the whole metal contour against the process rules.
+    for ref in sorted(mutable if shifted else ()):
+        cancel_check()
+        rows=by_ref[ref]
+        if not terminals[ref] or not any(q.get('crossed_via') or q.get('graph_members') or q.get('boxed') for q in rows):continue
+        regions=[q['nominal_regions']['A'] for q in rows if not q.get('box_invalid')]
+        if not regions:continue
+        active=regions[0] if len(regions)==1 else union_region_masks(regions,r.tol)
+        pad_list=[]
+        for i,(_,_,body) in enumerate(terminals[ref]):
+            target=enclosures[ref][i]
+            if (active.covers(body.centroid) and original[ref].covers(lands[ref][i].enclosure)
+                    and not objects[ref].covers(target)):
+                pad_list.append(target)
+        if not pad_list:continue
+        pad=union_region_masks(pad_list,r.tol);addition=pad.difference(objects[ref])
+        if addition.is_empty or enters_keepout(addition) or (r.rules.board is not None and not r.rules.board.covers(addition)):
+            continue
+        if addition.intersects(obstacles(ref)):continue
+        candidate=union_region_masks([objects[ref],pad],r.tol)
+        if acceptable(ref,candidate,pad):
+            objects[ref]=candidate;changed.add(ref);repairs[ref]='保留动区内的完整过孔与包围铜'
+            if ref in manual_masks:manual_masks[ref]=union_region_masks([manual_masks[ref],pad],r.tol)
     checked=inspect_many(r,objects,original,ports,manual_masks,manual_before,terminals)
     # Recover electrical discontinuities first; the actual posed foreign copper
     # is an obstacle even when full native DRC artwork was not requested.
-    shifted=bool(np.any(states))
     for number,ref in enumerate(sorted(mutable)):
         cancel_check()
         if progress:progress(round(40*number/max(1,len(mutable))),f'核验实际连接 {number+1}/{len(mutable)} · {ref[0]} #{ref[1]+1}')
@@ -516,6 +544,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             else:
                 if not acceptable(ref,current) or enters_keepout(current):continue
             pieces_ref=by_ref[ref]
+            if r.settings.reconstruction_style=='linear' and any(q.get('hinge') is not None for q in pieces_ref):continue
             active=union_region_masks([q['regions']['A'] for q in pieces_ref],r.tol)
             if active.is_empty or not any(np.any(q.get('relative_pose',states[q['die']])) for q in pieces_ref):continue
             defects=transition_defects(current,active,width,angle,r.tol)

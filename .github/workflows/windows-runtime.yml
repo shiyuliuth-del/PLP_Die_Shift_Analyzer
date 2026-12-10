@@ -444,7 +444,7 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - name: Verify reconstruction geometry and background yield
         if: inputs.sh22_yield_regression
-        run: python -m unittest -v test_v124_region_controls test_v122_zone_limits test_v121_zone_edges test_v120_manual_zone test_v116_loop_motion test_v115_background_yield.RigidFringeTests test_v114_branch_and_yield.V114BranchAndYieldTests.test_hole_loop_branch_supports_right_click_add_and_box_select
+        run: python -m unittest -v test_v125_abc_restore test_v124_region_controls test_v122_zone_limits test_v121_zone_edges test_v120_manual_zone test_v116_loop_motion test_v115_background_yield.RigidFringeTests test_v114_branch_and_yield.V114BranchAndYieldTests.test_hole_loop_branch_supports_right_click_add_and_box_select
       - name: Open the shipped XJ88 project and redraw after background yield
         if: inputs.sh22_yield_regression
         run: python tests/gui_v123_yield_redraw.py XJ88_GDM32311

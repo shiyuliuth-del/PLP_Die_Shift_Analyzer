@@ -38,16 +38,6 @@ def contour_runs(source,sections):
     return rings
 
 
-def _corner_axis(ring,point,tolerance):
-    station=ring.project(point)
-    before=ring.interpolate((station-tolerance)%ring.length)
-    after=ring.interpolate((station+tolerance)%ring.length)
-    xy=np.asarray(point.coords[0]);a=xy-np.asarray(before.coords[0]);b=np.asarray(after.coords[0])-xy
-    direction=a-b
-    if np.linalg.norm(direction)<=tolerance*.001:direction=np.array([-a[1],a[0]])
-    return tuple(direction)
-
-
 def controls(plan,part,width,contours=None):
     pin=part.get('hinge')
     if pin is None:return ()
@@ -79,20 +69,9 @@ def controls(plan,part,width,contours=None):
                 controls.append(dict(id=(*key(plan),side,tip),nominal=geometry,pin=pin,side=side,tip=tip,
                                      radius=max(width,face.length*.7),endpoint_axes=(tuple(xy[1]-xy[0]),end_axis)))
         if len(controls)==2:
-            a,b=(row['nominal'] for row in controls)
-            # At a terminal cap neither direction encounters another zone.
-            # End each run at the terminal extremum of the actual perimeter.
-            if abs(a.length-b.length)<=tol and a.hausdorff_distance(b)<=tol:
-                front=np.asarray(face.coords)[0]
-                tangent=plan.tangent(part['b'] if side else part['a'])
-                for row in controls:
-                    xy=np.asarray(row['nominal'].coords)
-                    depths=abs((xy-front)@tangent)
-                    stop=int(np.flatnonzero(depths>=depths.max()-tol*.1)[0])
-                    if stop>0:
-                        row['nominal']=shapely.LineString(xy[:stop+1])
-                        ring=min(contours,key=lambda item:item[0].distance(shapely.Point(xy[stop])))[0]
-                        row['endpoint_axes']=(row['endpoint_axes'][0],_corner_axis(ring,shapely.Point(xy[stop]),tol*16))
+            first,second=(row['nominal'] for row in controls)
+            if abs(first.length-second.length)<=tol and first.hausdorff_distance(second)<=tol:
+                for row in controls:row['shared_run']=True
         rows.extend(controls)
     return tuple(rows)
 

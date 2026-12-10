@@ -107,6 +107,7 @@ class FixedRules:
         if not angle.is_empty:out.append(('最小内角不足',angle))
         for ref,owner,required in ((self.vias[key] if vias is None else vias) if enabled(self.cfg,'enclosure') else ()):
             target=self.model.moved(required,owner,states)
+            if g.covers(target):continue
             missing=target.difference(g)
             if missing.area>self.dbu*self.dbu:out.append(('孔盘包围不足',missing))
         if enabled(self.cfg,'board') and self.board is not None and (not self.board.covers(g) or g.distance(self.board.boundary)<self.border-self.dbu*.001):
@@ -135,7 +136,8 @@ class FixedRules:
     def passes(self,key,g,states,vias=None):
         """Boolean version: cheap exact failures precede native edge-pair work."""
         for ref,owner,required in ((self.vias[key] if vias is None else vias) if enabled(self.cfg,'enclosure') else ()):
-            if self.model.moved(required,owner,states).difference(g).area>self.dbu*self.dbu:return False
+            target=self.model.moved(required,owner,states)
+            if not g.covers(target) and target.difference(g).area>self.dbu*self.dbu:return False
         if enabled(self.cfg,'board') and self.board is not None and (not self.board.covers(g) or g.distance(self.board.boundary)<self.border-self.dbu*.001):return False
         if enabled(self.cfg,'keepout') and not self.keepout.is_empty and shapely.relate_pattern(g,self.keepout,'T********'):return False
         if not self.adjust:return True

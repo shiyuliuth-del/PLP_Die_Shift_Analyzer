@@ -1,6 +1,7 @@
 """Open shipped engineering projects and check both yield callbacks on the Qt canvas."""
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
@@ -35,10 +36,12 @@ def run_case(app, name):
             window.show()
             window.load_project(job)
             display = window.reconstruction_yield
+            progress_seen = set()
             deadline = started + 600
             while time.monotonic() < deadline:
                 app.processEvents()
                 log = window.log_bus.text()
+                progress_seen.update(map(int,re.findall(r'计算中 \[(\d+)/10\]',window.width_yield.label.extra_text)))
                 assert not errors, (name, errors)
                 assert '未处理异常' not in log, (name, log[-4000:])
                 if display.bank is not None and display.worker is None and not window.preview_workers:
@@ -54,6 +57,7 @@ def run_case(app, name):
             assert window.reconstruction_overlay.stamp is not None
             assert display.evidence and display.evidence['complete']
             assert display.bank['method'] == 'continuous'
+            assert any(0 < number <= 10 for number in progress_seen), progress_seen
             print(f'SHIPPED_YIELD_REDRAW_PASS {name} {time.monotonic()-started:.2f}s', flush=True)
         finally:
             close_window(app, window)
