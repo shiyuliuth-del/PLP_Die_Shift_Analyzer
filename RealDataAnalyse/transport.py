@@ -16,11 +16,12 @@ from die_shift_studio.jobs import measured_workspace
 
 BACKEND_DIE_SHIFT = 'DieShiftAnalyze'
 BACKEND_DIE_WARP = 'DieWarpStudio'
-BACKENDS = (BACKEND_DIE_SHIFT, BACKEND_DIE_WARP)
+BACKEND_LAYER = 'LayerCompensation'
+BACKENDS = (BACKEND_DIE_SHIFT, BACKEND_DIE_WARP, BACKEND_LAYER)
 
 
 def normalize_backend(backend=None):
-    return BACKEND_DIE_WARP if backend == BACKEND_DIE_WARP else BACKEND_DIE_SHIFT
+    return backend if backend in BACKENDS else BACKEND_DIE_SHIFT
 
 
 def installation():
@@ -35,6 +36,8 @@ def _backend_candidates(backend, frozen):
 
 def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
     backend = normalize_backend(backend)
+    if backend == BACKEND_LAYER:
+        return installation() / 'RealDataAnalyze_RUN.bat'
     frozen = bool(getattr(sys, 'frozen', False))
     names = _backend_candidates(backend, frozen)
     if app_dir:

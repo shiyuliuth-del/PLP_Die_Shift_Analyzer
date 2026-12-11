@@ -24,6 +24,30 @@ from .widgets import table_frame, ConversationColors
 from .plans import Plans, PlanRunner, capture as capture_plan
 from .plan_ui import PlanPanel
 
+
+def layer_result_text(receipt,state,angle_direction='ccw'):
+    """Readable status and detail for the measured rigid-layer result table."""
+    passed=receipt['feasible']
+    published=state in ('committed','committed_with_issues')
+    status=('已输出（达标）' if passed else '已输出 FAIL 标记') if published else ('已计算（达标）' if passed else '已计算（未达标）')
+    ports,edges=receipt.get('bad_ports',0),receipt.get('bad_edges',0)
+    summary=('全部达标' if passed else f'孔口未达标 {ports} 处 · 边距未达标 {edges} 处')
+    if passed:
+        summary+=f' · 最小 overlap {receipt["min_actual_um"]:.3f} μm · 最小边距 {receipt["min_edge_um"]:.3f} μm'
+    details=[summary]
+    if not passed:
+        details.append('当前搜索未找到全部达标方案，不代表数学上证明无解。')
+        details.append('该封装仅输出 FAIL 标记，不输出制造铜皮。' if published else '最终出图时仅保留该封装的 FAIL 标记。')
+    direction=-1 if angle_direction=='ccw' else 1
+    details.append('\n各层补偿（角度与测量输入方向一致）：')
+    for name,p in sorted(receipt.get('poses',{}).items()):
+        details.append(f'{name}：dx={p["dx"]:g} μm，dy={p["dy"]:g} μm，dθ={direction*p["angle"]:g}°'+('（禁用补偿）' if p.get('disabled') else ''))
+    for r in receipt.get('issues',[]):
+        details.append(f'{r["port"]} #{r["via_index"]+1}：实际 overlap {r["actual"]:.3f} μm / min {r["minimum"]:.3f} μm'+('；未完整包围' if not r.get('inside') else ''))
+    for e in receipt.get('edge_issues',[]):
+        details.append(f'{e["body"]}：实际边距 {e["gap"]:.3f} μm'+('；铜皮出框' if not e.get('inside') else ''))
+    return status,summary,'\n'.join(details)
+
 COMMANDS = {
     'ping': {}, 'info': {}, 'app.start': {}, 'project.open': {'path': ''},
     'project.close': {}, 'session.prepare': {},
@@ -173,7 +197,7 @@ class Window(W.QMainWindow):
         backend_row = W.QHBoxLayout()
         self.backend_combo = W.QComboBox()
         self.backend_combo.addItems(list(BACKENDS))
-        saved_backend = normalize_backend(self.settings.value('backend/selected', BACKEND_DIE_SHIFT))
+        saved_backend = normalize_backend(os.environ.get('RDA_BACKEND') or self.settings.value('backend/selected', BACKEND_DIE_SHIFT))
         self.backend_combo.setCurrentText(saved_backend)
         self.backend_dir_label = W.QLabel()
         self.backend_dir_label.setMinimumWidth(180)
@@ -182,6 +206,9 @@ class Window(W.QMainWindow):
         backend_row.addWidget(self.backend_combo)
         backend_row.addWidget(self.backend_dir_label, 1)
         backend_row.addWidget(self.backend_dir_button)
+        self.layer_settings_button = W.QPushButton('分层补偿设置')
+        self.layer_settings_button.clicked.connect(self.edit_layer_settings)
+        backend_row.addWidget(self.layer_settings_button)
         form.addRow('计算后端', backend_row)
         folder_row = W.QHBoxLayout()
         self.folder = W.QLineEdit()
@@ -346,10 +373,10 @@ class Window(W.QMainWindow):
             controls.addWidget(widget)
         task_layout.addLayout(controls)
         self.table = W.QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(['封装ID', 'Cell', '各DIE偏移（μm / °）', '状态', '任务/错误'])
+        self.table.setHorizontalHeaderLabels(['封装ID', 'Cell', '各DIE偏移（μm / °）', '状态', '计算结果/问题摘要'])
         self.table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers if hasattr(W.QAbstractItemView, 'EditTrigger') else W.QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
-        for col, width in enumerate((170, 200, 320, 100)):
+        for col, width in enumerate((130, 180, 300, 150)):
             self.table.setColumnWidth(col, width)
         self.table.setMinimumHeight(150)
         task_layout.addWidget(self.table, 1)
@@ -497,6 +524,7 @@ class Window(W.QMainWindow):
         self.path_buttons = getattr(self, 'path_buttons', []) + [button]
         form.addRow(label, row)
         if key == 'endpoint':
+            self.endpoint_widgets = [edit,button,form.labelForField(row)]
             edit.editingFinished.connect(lambda: self.settings.setValue(key, edit.text()))
         return edit
 
@@ -539,7 +567,7 @@ class Window(W.QMainWindow):
                 field.setEnabled(check.isEnabled() and check.isChecked())
 
     def busy(self, on):
-        for widget in (self.backend_combo, self.backend_dir_button, self.connect_button, self.start_button, self.add_files, self.remove_files,
+        for widget in (self.backend_combo, self.backend_dir_button, self.layer_settings_button, self.connect_button, self.start_button, self.add_files, self.remove_files,
                        self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
@@ -549,6 +577,7 @@ class Window(W.QMainWindow):
         self.dies.setEnabled(not on and not self.measurement)
         self.ignore_measurement_failure.setEnabled(not on and bool(self.measurement))
         self.stop_button.setEnabled(on)
+        if not on:self.update_backend_status()
 
     def execute(self, fn, callback=None, failure=None, operation='操作', count_only=False):
         if self.worker:
@@ -653,6 +682,23 @@ class Window(W.QMainWindow):
 
     def update_backend_status(self):
         backend = self.current_backend()
+        local = backend == 'LayerCompensation'
+        for widget in self.endpoint_widgets:
+            if widget is not None:widget.setVisible(not local)
+        self.start_button.setText('读取分层图纸' if local else '启动预演软件')
+        self.connect_button.setText('检查工程' if local else '连接状态')
+        self.tabs.setTabEnabled(2,not local)
+        for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(not local and self.worker is None)
+        self.layer_settings_button.setVisible(local)
+        self.backend_dir_button.setVisible(not local)
+        for widget in (self.bypass_enabled,self.skip_drc_enabled,self.create_cells,self.compress_output):
+            widget.setEnabled(not local and self.worker is None)
+        if local:
+            self.bypass_enabled.setChecked(False);self.skip_drc_enabled.setChecked(False)
+            self.create_cells.setChecked(True);self.compress_output.setChecked(False)
+            self.backend_dir_label.setText('分层刚体补偿 · 本地计算 · 无需启动重构软件')
+            self.backend_dir_label.setStyleSheet('QLabel { color: #237844; }')
+            return
         saved_dir = self.current_backend_dir(backend)
         try:
             app = resolve_app(backend, saved_dir or None)
@@ -693,6 +739,9 @@ class Window(W.QMainWindow):
         self.log(f'已设置 {backend} 程序目录：{app.parent}（IPC入口已刷新为 {self.endpoint.text()}）')
 
     def connect_server(self):
+        if self.current_backend() == 'LayerCompensation':
+            self.start_server()
+            return
         endpoint = self.endpoint.text()
         backend, app_dir = self.current_backend(), self.current_backend_dir() or None
         self.execute(lambda stop, progress: Transport(endpoint, trace=self.conversation, backend=backend, app_dir=app_dir).request('info', stop=stop),
@@ -724,6 +773,15 @@ class Window(W.QMainWindow):
             self.button_status(self.start_button, False)
             self.button_status(self.connect_button, False)
         self.execute(lambda stop, progress: self.linked_project(endpoint, project, stop, progress, timeout, output), done, failed, '启动 / 联动预演工程')
+
+    def edit_layer_settings(self):
+        if self.worker is not None:return
+        if not self.project.text():
+            self.log('请先选择项目文件夹');return
+        from .rigid_settings import edit_settings
+        if edit_settings(self,self.project.text()):
+            self.info=None
+            self.log('分层补偿设置已保存；修改源图纸或层映射后，请校验 Excel 并创建新任务')
 
     def select_folder(self):
         folder = W.QFileDialog.getExistingDirectory(self, '选择项目文件夹', str(self.backend_jobs_dir()))
@@ -1109,7 +1167,8 @@ class Window(W.QMainWindow):
                 dialog.setWindowTitle('任务完成')
                 dialog.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
                 layout = W.QVBoxLayout(dialog)
-                layout.addWidget(W.QLabel('最终 OAS 已保存'))
+                self.completion_summary = W.QLabel('最终 OAS 已保存')
+                layout.addWidget(self.completion_summary)
                 output_path = W.QLineEdit()
                 output_path.setReadOnly(True)
                 output_path.setMinimumWidth(340)
@@ -1121,6 +1180,10 @@ class Window(W.QMainWindow):
                 self.completion_dialog = dialog
                 self.completion_path = output_path
             self.completion_path.setText(value['output'])
+            if self.current_backend() == 'LayerCompensation':
+                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {value.get("passed_packages",0)} / FAIL {value.get("failed_packages",0)}\n'
+                    'FAIL 封装仅保留标记；补偿明细见输出旁 reports 文件夹。')
+            else:self.completion_summary.setText('最终 OAS 已保存')
             self.completion_dialog.show()
         self.execute(run, done, operation='批量计算与OAS输出', count_only=True)
 
@@ -1235,7 +1298,7 @@ class Window(W.QMainWindow):
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
                 meta = {k: json.loads(v) for k, v in db.execute(
-                    "select key,value from meta where key in ('count','die_names','state','skipped_packages','import_warning_count')")}
+                    "select key,value from meta where key in ('count','die_names','state','skipped_packages','import_warning_count','layer_compensation')")}
                 count = meta.get('count', 0)
                 self.page = min(self.page, max(0, (count - 1) // 200))
                 rows = db.execute('select seq,package,cell,state,coalesce(result,task,\'\'),payload from packages where seq>? order by seq limit 200', (self.page * 200,)).fetchall()
@@ -1251,14 +1314,19 @@ class Window(W.QMainWindow):
                 if i < len(previous) and previous[i] == row:
                     continue
                 seq, package, cell, state, result, payload = row
+                raw_state=state;detail=None;layer_pass=None
                 poses = json.loads(payload).get('dies', [])
                 lines = [self.die_text(pose, names) for pose in poses]
                 preview = '; '.join(lines[:20]) + (f' … 共{len(lines)}颗DIE，双击展开' if len(lines)>20 else '')
-                state={'computed_with_issues':'已计算（含问题）','saved_with_issues':'已封存（含问题）',
+                state={'pending':'待计算','computed':'已计算','computed_with_issues':'已计算（含问题）','saved_with_issues':'已封存（含问题）',
                        'saved':'已封存','committed_with_issues':'已输出（含问题）','committed':'已输出'}.get(state,state)
                 try:
                     receipt=json.loads(result)
-                    if isinstance(receipt,dict) and receipt.get('use_nominal'):
+                    if isinstance(receipt,dict) and 'feasible' in receipt and 'bad_ports' in receipt:
+                        angle_direction=(meta.get('layer_compensation') or {}).get('settings',{}).get('input_angle_direction','ccw')
+                        state,result,detail=layer_result_text(receipt,raw_state,angle_direction)
+                        layer_pass=receipt['feasible']
+                    elif isinstance(receipt,dict) and receipt.get('use_nominal'):
                         result = '原图直出 · 共享名义封装Cell'
                     elif isinstance(receipt,dict) and ('drc_count' in receipt or receipt.get('connection_failure_count')):
                         serious = receipt.get('error2_rectangles', 0)
@@ -1272,6 +1340,10 @@ class Window(W.QMainWindow):
                     item = W.QTableWidgetItem(str(value)[:4000])
                     item.setToolTip(('\n'.join(lines) if j==2 else str(value))[:16000])
                     if j==2:item.setData(role, '\n'.join(lines))
+                    if j==4 and detail:
+                        item.setToolTip(detail[:16000]);item.setData(role,detail)
+                    if j in (3,4) and layer_pass is not None:
+                        item.setForeground(QtGui.QColor('#267347' if layer_pass else '#b1452c'))
                     self.table.setItem(i,j,item)
             self.task_table_source, self.task_table_rows = source, rows
             state = {'imported': '已导入', 'running': '运行中', 'paused': '已暂停', 'blocked': '需处理', 'completed': '已完成'}.get(meta.get('state'), meta.get('state', ''))
@@ -1293,10 +1365,11 @@ class Window(W.QMainWindow):
         return text
 
     def show_dies(self, row, column):
-        if column != 2 or not self.table.item(row,column):return
+        if column not in (2,4) or not self.table.item(row,column):return
         role = getattr(QtCore.Qt,'ItemDataRole',QtCore.Qt).UserRole
         poses = self.table.item(row,column).data(role)
-        dialog = W.QDialog(self); dialog.setWindowTitle('各DIE偏移设置'); dialog.resize(720,450)
+        if not poses:return
+        dialog = W.QDialog(self); dialog.setWindowTitle('各DIE偏移设置' if column==2 else '补偿结果详情'); dialog.resize(780,520)
         layout = W.QVBoxLayout(dialog); text = W.QPlainTextEdit(); text.setReadOnly(True)
         text.setPlainText(poses)
         layout.addWidget(text)

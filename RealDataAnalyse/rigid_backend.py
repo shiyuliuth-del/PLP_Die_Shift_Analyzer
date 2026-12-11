@@ -1,0 +1,420 @@
+"""Measured-panel adapter for the RE_gds_analysis rigid layer solver.
+
+Measurements, package matching and their SQLite audit stay in RealDataAnalyse.
+No reconstruction or automatic pad enlargement is performed here.
+"""
+from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+from contextlib import closing
+from dataclasses import replace, asdict
+import copy
+import csv
+import hashlib
+import json
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+
+import gdstk
+import numpy as np
+
+from .storage import Ledger, Lease, dumps, sha256
+from .re_project_format import is_project as is_re_project,manufacturing_settings
+from .rigid_engine.core import Document, Pose, center, move
+from .rigid_engine.dual import DualConfig, analyze_dual, prepare, solve_dual, origins, body_pose
+
+BACKEND = 'LayerCompensation'
+CONFIG_NAME = 'LayerCompensation.json'
+
+
+def config_path(project):
+    p=Path(project).resolve()
+    if p.is_file() and is_re_project(json.loads(p.read_bytes())):return p
+    return Path(project).resolve().parent / 'RealDataAnalyse' / CONFIG_NAME
+
+
+def load_config(project, override=None):
+    path = config_path(project)
+    if override is None:
+        if not path.is_file():
+            raise ValueError(f'请先配置分层补偿：{path}')
+        data = json.loads(path.read_bytes())
+        settings = manufacturing_settings(data) if is_re_project(data) else data
+    else:
+        settings = copy.deepcopy(override)
+    if settings.get('schema') != 1:
+        raise ValueError('不支持的分层补偿配置版本')
+    source = Path(settings['source'])
+    source = (Path(project).resolve().parent / source).resolve() if not source.is_absolute() else source.resolve()
+    if source.suffix.lower() != '.gds' or not source.is_file():
+        raise ValueError('分层补偿源图纸须为已有 GDS 文件')
+    doc = Document(source, settings.get('top_cell'))
+    key = lambda value: tuple(map(int, value))
+    pkg, die, v0 = [key(settings[name]) for name in ('package_layer', 'die_layer', 'v0_layer')]
+    for layer in (pkg, die, v0):
+        if layer not in doc.layers:
+            raise ValueError(f'图纸缺少指定层 {layer[0]}/{layer[1]}')
+    dies = doc.dies(die)
+    if len(dies) not in (1, 2):
+        raise ValueError('当前补偿后端支持单芯或双芯封装')
+    main = max(range(len(dies)), key=lambda index: dies[index].area)
+    sub = 1-main if len(dies) == 2 else None
+    if 'main_index' in settings:
+        main=settings['main_index'];sub=settings.get('sub_index')
+        if type(main) is not int or not 0<=main<len(dies) or (len(dies)==2 and (type(sub) is not int or not 0<=sub<len(dies) or sub==main)):
+            raise ValueError('项目主、副 DIE 编号与图纸不符')
+    rdls = {name:key(value) for name,value in settings['rdl_layers'].items()}
+    vias = {name:key(value) for name,value in settings['via_layers'].items()}
+    n = len(vias)+1
+    if set(vias) != {f'V{i}:{i+1}' for i in range(1,n)}:
+        raise ValueError('过孔命名须连续，例如 V1:2、V2:3')
+    expected = {f'RDL{i}' for i in range(1,n)}
+    if set(rdls) not in (expected, expected|{'UBM'}):
+        raise ValueError('RDL 层须连续；末端 UBM 可选')
+    if settings.get('input_angle_direction', 'ccw') not in ('ccw', 'cw'):
+        raise ValueError('测量正角方向须为 ccw（逆时针）或 cw（顺时针）')
+    locked = settings.get('disabled_bodies', [])
+    names = (set(rdls)|set(vias))-{'UBM'}
+    if set(locked)-names:
+        raise ValueError('禁用补偿列表含未知运动层')
+    edge = float(settings.get('edge_min_um', 30))
+    minimum = float(settings.get('default_min_um',15))
+    priority = float(settings.get('main_priority',2))
+    minima = {k:float(v) for k,v in settings.get('minima_um',{}).items()}
+    if any(not math.isfinite(v) or v < 0 for v in [edge,minimum,*minima.values()]) or not math.isfinite(priority) or priority<=0:
+        raise ValueError('边距与 overlap 最小值须非负、主 DIE 优先系数须为正数')
+    initial=settings.get('initial_bodies',{})
+    bodies={}
+    for name in sorted(names):
+        values=[float(initial.get(name,{}).get(k,0)) for k in ('dx','dy','angle')]
+        if not all(map(math.isfinite,values)):raise ValueError('项目初始补偿须为有限数值')
+        bodies[name]=Pose(disabled=True) if name in locked else Pose(*values)
+    cfg = DualConfig(pkg,die,main,sub,v0,rdls,vias,Pose(),Pose(),bodies,
+                     main_priority=priority,edge_min=edge)
+    specs = prepare(doc,cfg)
+    allowed = {s['name'] for s in specs}
+    if set(minima)-allowed:
+        raise ValueError('孔口最小值包含未知名称：'+', '.join(sorted(set(minima)-allowed)))
+    cfg.minima = {name:minima.get(name,minimum) for name in allowed}
+    # No two moving bodies can share a physical layer; frame/DIE never overlap mappings.
+    mapped = [pkg,die,v0,*rdls.values(),*vias.values()]
+    if len(set(mapped)) != len(mapped):
+        raise ValueError('封装、DIE、V0、RDL、过孔必须映射到不同的物理层')
+    fail = tuple(settings.get('fail_layer',[900,0]))
+    if fail in doc.layers or len(fail)!=2 or any(type(v) is not int or not 0<=v<=65535 for v in fail):
+        raise ValueError('FAIL 标记层须为未占用的有效 GDS 层')
+    settings['fail_layer'] = list(fail)
+    return settings,doc,cfg
+
+
+def project_info(project):
+    settings,doc,cfg = load_config(project)
+    dies = doc.dies(cfg.die_layer)
+    return dict(backend=BACKEND,ready=True,running=False,batch=None,
+                project=str(Path(project).resolve()),instance_id='local-layer-compensation',
+                die_count=len(dies),board_bounds_um=list(doc.frame(cfg.pkg_layer).bounds),
+                dies=[dict(die=i+1,center_um=list(center(d)),bounds_um=list(d.bounds)) for i,d in enumerate(dies)],
+                source=doc.path,source_sha256=sha256(doc.path),config=str(config_path(project)))
+
+
+class LocalTransport:
+    """Local project inspection; deliberately does not impersonate a remote IPC service."""
+    backend = BACKEND
+    process = None
+    def __init__(self, endpoint, **kwargs):
+        self.endpoint = Path(endpoint)
+        self.project = kwargs.get('project')
+    def request(self, command, args=None, **kwargs):
+        if command in ('project.open','app.start'):
+            self.project = (args or {}).get('path', self.project)
+        if command in ('info','ping','project.open','session.prepare','output.configure') and self.project:
+            return {'result':project_info(self.project)}
+        raise ValueError('分层补偿直接在本程序内运行；请使用创建任务/运行任务按钮')
+    def alive(self): return False
+    def owns_descriptor(self,*args): return False
+
+
+_worker = None
+def _init_worker(project, frozen, marker):
+    global _worker
+    settings,doc,cfg = load_config(project,frozen)
+    raw = gdstk.read_gds(doc.path)
+    top = next(c for c in raw.top_level() if c.name==doc.top_name)
+    polys = top.get_polygons(apply_repetitions=True,include_paths=True,depth=None)
+    scale = raw.unit*1e6
+    for poly in polys:
+        if scale!=1: poly.scale(scale)
+    labels = top.get_labels(apply_repetitions=True,depth=None)
+    for label in labels:
+        label.origin = tuple(np.array(label.origin)*scale)
+    _worker = (settings,doc,cfg,prepare(doc,cfg),polys,labels,Path(marker))
+
+
+def _check_cancel():
+    if _worker[-1].exists():
+        raise InterruptedError('已停止分层补偿计算')
+
+
+def _pose_config(payload):
+    settings,doc,cfg,*_ = _worker
+    dies = payload['dies']
+    if len(dies)!=len(doc.dies(cfg.die_layer)) or {p['die'] for p in dies}!=set(range(1,len(dies)+1)):
+        raise ValueError('任务 DIE 编号与分层图纸不一致，请重新导入测量数据')
+    direction = -1 if settings.get('input_angle_direction','ccw')=='ccw' else 1
+    poses = {}
+    for p in dies:
+        values = [float(p[k]) for k in ('dx_um','dy_um','angle_deg')]
+        if not all(map(math.isfinite,values)):raise ValueError('测量偏移必须是有限数值')
+        expected = center(doc.dies(cfg.die_layer)[p['die']-1])
+        if 'rotation_center_um' in p and math.dist(p['rotation_center_um'],expected)>1e-6:
+            raise ValueError('任务旋转中心与分层图纸不一致，请重新导入测量数据')
+        poses[p['die']-1] = Pose(values[0],values[1],direction*values[2])
+    return replace(cfg,main_pose=poses[cfg.main_index],sub_pose=poses.get(cfg.sub_index,Pose()))
+
+
+def _emit_package(payload,cfg,result,feasible,path):
+    settings,doc,_,specs,polys,labels,_ = _worker
+    lib = gdstk.Library(unit=1e-6,precision=max(1e-12,doc.grid_um*1e-6))
+    cell = lib.new_cell(payload['cell'])
+    origin = doc.frame(cfg.pkg_layer).bounds[:2]
+    expected={}
+    if not feasible:
+        # Reject the complete package: no failing copper is released as manufacturing data.
+        box = doc.frame(cfg.pkg_layer).bounds
+        cell.add(gdstk.rectangle((box[0]-origin[0],box[1]-origin[1]),
+                                (box[2]-origin[0],box[3]-origin[1]),layer=settings['fail_layer'][0],datatype=settings['fail_layer'][1]))
+    else:
+        org = origins(doc,cfg)
+        mapping = {key:name for name,key in [*cfg.rdl_layers.items(),*cfg.via_layers.items()]}
+        dies = doc.dies(cfg.die_layer)
+        def body_for(layer,shape):
+            if layer in mapping:return mapping[layer]
+            if layer not in (cfg.die_layer,cfg.v0_layer):return None
+            owners = [i for i,d in enumerate(dies) if d.buffer(1e-7).covers(shape)]
+            if len(owners)!=1:raise ValueError('输出图元无法唯一归属 DIE')
+            return 'DIE1' if owners[0]==cfg.main_index else 'DIE2'
+        from shapely.geometry import Polygon,Point
+        for poly in polys:
+            q = poly.copy(); layer = (q.layer,q.datatype)
+            body = body_for(layer,Polygon(q.points))
+            if body:
+                p = body_pose(cfg,body); pivot = org[body] if body in ('DIE1','DIE2') else org['board']
+                q.rotate(-math.radians(p.angle),pivot);q.translate(p.dx,p.dy)
+            q.translate(-origin[0],-origin[1]);cell.add(q)
+            expected.setdefault(layer,[]).append(Polygon(q.points))
+        for label in labels:
+            q = label.copy(); body = body_for((q.layer,q.texttype),Point(q.origin))
+            if body:
+                p = body_pose(cfg,body); pivot = org[body] if body in ('DIE1','DIE2') else org['board']
+                from .rigid_engine.core import move_points
+                q.origin = tuple(move_points(np.asarray([q.origin]),p,pivot)[0])
+                q.rotation = (q.rotation or 0)-math.radians(p.angle)
+            q.origin = tuple(np.asarray(q.origin)-origin);cell.add(q)
+    lib.write_oas(path,validation='crc32')
+    if feasible and not _verify_written(path,cfg,result,expected):
+        _emit_package(payload,cfg,result,False,path)
+        return False
+    return feasible
+
+
+def _verify_written(path,cfg,result,expected):
+    """Check enclosures on the re-read OAS, keeping each nominal copper owner.
+
+    OAS may reorder polygons, so restore correspondence by contour equality
+    within the writing grid, rather than relying on its polygon order.
+    """
+    import shapely
+    from shapely.geometry import Polygon
+    from shapely.strtree import STRtree
+    from shapely.ops import unary_union
+    from shapely import affinity
+    from .rigid_engine.core import overlap,clearance_pass
+    _,doc,_,specs,*_=_worker
+    decoded={}
+    for p in gdstk.read_oas(path).top_level()[0].get_polygons(apply_repetitions=True):
+        decoded.setdefault((p.layer,p.datatype),[]).append(Polygon(p.points))
+    matched={};tolerance=max(doc.grid_um*2,1e-7)
+    for layer,geoms in expected.items():
+        if len(geoms)!=len(decoded.get(layer,[])):raise ValueError('输出图元数量不一致')
+        tree=STRtree(decoded[layer]);matched[layer]=[]
+        for shape in geoms:
+            indices=tree.query(shape.buffer(tolerance))
+            distances=[(shape.hausdorff_distance(decoded[layer][int(i)]),int(i)) for i in indices]
+            if not distances or min(distances)[0]>tolerance:raise ValueError('输出图元与计算姿态不一致')
+            matched[layer].append(decoded[layer][min(distances)[1]])
+    owner_indices=getattr(doc,'_export_owners',None)
+    if owner_indices is None:
+        owner_indices={}
+        for spec in specs:
+            for _,_,owner,copper in spec['items']:
+                identity=(spec['metal_key'],owner)
+                if identity not in owner_indices:
+                    ids=[i for i,p in enumerate(doc.layers[spec['metal_key']]) if copper.buffer(1e-7).covers(p)]
+                    if not ids:raise ValueError('输出时丢失名义铜皮归属')
+                    owner_indices[identity]=ids
+        doc._export_owners=owner_indices
+    metals={identity:unary_union([matched[identity[0]][i] for i in ids]) for identity,ids in owner_indices.items()}
+    for row in result.rows:
+        via=matched[row['via_key']][row['via_index']]
+        actual,inside=overlap(via,metals[(row['metal_key'],row['owner'])])
+        row.update(actual=actual,inside=inside,ok=inside and clearance_pass(actual,row['minimum']))
+    org=doc.frame(cfg.pkg_layer).bounds[:2]
+    pkg=affinity.translate(doc.frame(cfg.pkg_layer),xoff=-org[0],yoff=-org[1])
+    for edge in result.edges:
+        gap,inside=overlap(unary_union(matched[edge['layer']]),pkg)
+        edge.update(gap=gap,inside=inside,ok=inside and clearance_pass(gap,cfg.edge_min))
+    return result.feasible
+
+
+def _solve_package(seq,package,payload,path):
+    _check_cancel()
+    settings,doc,base,specs,*_ = _worker
+    cfg = _pose_config(payload)
+    solved = solve_dual(doc,cfg,prepared=specs,cancel_check=_check_cancel)
+    _check_cancel()
+    cfg = replace(cfg,bodies=solved['poses'])
+    # Recheck the exact final rounded poses before allowing any copper in the output.
+    result = analyze_dual(doc,cfg,specs)
+    feasible = _emit_package(payload,cfg,result,result.feasible,path)
+    bad = [r for r in result.rows if not r['ok']]
+    edges = [e for e in result.edges if not e['ok']]
+    record = dict(seq=seq,package=package,cell=payload['cell'],position_um=payload['position_um'],
+                  input_dies=payload['dies'],feasible=feasible,poses={k:asdict(v) for k,v in cfg.bodies.items()},
+                  bad_ports=len(bad),bad_edges=len(edges),
+                  min_actual_um=min(r['actual'] for r in result.rows),
+                  min_edge_um=min(e['gap'] for e in result.edges),
+                  ports={s['name']:dict(actual_min_um=min(r['actual'] for r in result.rows if r['port']==s['name']),minimum_um=s['minimum']) for s in specs},
+                  issues=[{k:r[k] for k in ('port','via_index','minimum','actual','inside','x','y')} for r in bad],
+                  edge_issues=edges,
+                  reason='' if feasible else '未找到全部达标方案；本封装仅输出 FAIL 标记，未输出制造铜皮')
+    return record
+
+
+class RigidRunner:
+    def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
+                 bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,**kwargs):
+        self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
+        self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
+        self.progress=progress; self.workers=min(8,workers or min(4,os.cpu_count() or 1))
+        self.template=template;self.create_cells=create_cells
+        if self.output.suffix.lower()!='.oas':raise ValueError('制造图纸输出须为 .oas')
+        if any(bypass_limits) or any(skip_drc_limits):raise ValueError('分层补偿逐封装完整校核，不支持原图直出或跳过校核阈值')
+
+    def run(self):
+        settings,doc,base = load_config(self.project)
+        self.output.parent.mkdir(parents=True,exist_ok=True)
+        if self.output in (Path(doc.path),Path(self.project),self.database):raise ValueError('输出不能覆盖输入文件')
+        if self.template and Path(self.template).resolve()==self.output:raise ValueError('输出不能覆盖模板')
+        cache=Path(self.project).parent/'RealDataAnalyse'/'Cache'/'LayerCompensation'
+        cache.mkdir(parents=True,exist_ok=True)
+        with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),closing(Ledger(self.database)) as ledger:
+            if ledger.get('die_count')!=len(doc.dies(base.die_layer)):raise ValueError('任务芯片数量与补偿图纸不一致')
+            from .measurements import nominal_geometry
+            if ledger.get('nominal_geometry')!=nominal_geometry(project_info(self.project)):
+                raise ValueError('任务不是按当前完整分层图纸导入，请校验 Excel 并创建新任务')
+            for source in [*ledger.get('sources',[]),*ledger.get('coordinate_sources',[])]:
+                if sha256(source['path'],self.stop)!=source['sha256']:raise ValueError('测量输入发生变化，请重新导入')
+            snapshot = dict(settings=settings,source_sha256=sha256(doc.path,self.stop),
+                            project_sha256=sha256(self.project,self.stop),
+                            engine_sha256={p.name:sha256(p) for p in [Path(__file__),Path(__file__).parent/'rigid_engine'/'core.py',Path(__file__).parent/'rigid_engine'/'dual.py']})
+            run_id=uuid.uuid4().hex
+            ledger.set('layer_compensation',dict(snapshot,run_id=run_id))
+            ledger.set('state','running');ledger.set('display_progress',[0,0])
+            jobs=ledger.db.execute('select seq,package,payload from packages order by seq').fetchall()
+            if not jobs:raise ValueError('任务没有封装记录')
+            self.progress(f'分层刚体补偿 · {len(jobs)} 个封装 · {self.workers} 个计算进程 · 0.05 μm / 0.05° 网格')
+            with tempfile.TemporaryDirectory(prefix='run-',dir=cache) as scratch:
+                stage=Path(scratch);marker=stage/'cancel';results=[];pending={};index=0
+                pool=ProcessPoolExecutor(max_workers=self.workers,mp_context=multiprocessing.get_context('spawn'),
+                                         initializer=_init_worker,initargs=(self.project,settings,str(marker)))
+                try:
+                    while index<len(jobs) or pending:
+                        if self.stop.is_set():marker.touch();raise InterruptedError('已停止；原输出未替换')
+                        while index<len(jobs) and len(pending)<self.workers*2:
+                            seq,package,raw=jobs[index];index+=1
+                            payload=json.loads(raw);path=str(stage/f'{seq}.oas')
+                            future=pool.submit(_solve_package,seq,package,payload,path);pending[future]=(seq,path)
+                        done,_=wait(pending,timeout=.25,return_when=FIRST_COMPLETED)
+                        for future in done:
+                            seq,path=pending.pop(future);record=future.result();results.append(record)
+                            with ledger.db:
+                                ledger.db.execute('update packages set state=?,result=? where seq=?',
+                                                  ('computed' if record['feasible'] else 'computed_with_issues',dumps(record),seq))
+                            failed=sum(not r['feasible'] for r in results)
+                            ledger.set('display_progress',[len(results),failed])
+                            self.progress(dict(current=len(results),total=len(jobs),package_count=True,published=False,
+                                               failed_packages=failed,text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
+                finally:
+                    if pending or self.stop.is_set():marker.touch()
+                    pool.shutdown(wait=True,cancel_futures=True)
+                if self.stop.is_set():raise InterruptedError('已停止；原输出未替换')
+                results.sort(key=lambda r:r['seq'])
+                self.progress('校验并合成大板 OAS 与补偿明细')
+                lib=gdstk.Library(unit=1e-6,precision=max(1e-12,doc.grid_um*1e-6));panel=lib.new_cell('LAYER_COMPENSATED_PANEL')
+                for record in results:
+                    sub=gdstk.read_oas(stage/f'{record["seq"]}.oas')
+                    cell=sub.top_level()[0];lib.add(*sub.cells)
+                    panel.add(gdstk.Reference(cell,origin=record['position_um']))
+                if self.template:
+                    from .projects import template_file
+                    path=template_file(Path(self.project).parent,self.template)
+                    template_lib=(gdstk.read_gds if path.suffix.lower()=='.gds' else gdstk.read_oas)(path)
+                    scale=template_lib.unit*1e6
+                    existing={c.name for c in lib.cells}
+                    # Rename template cells consistently; references keep their object identity.
+                    for i,cell in enumerate(template_lib.cells):
+                        name=f'TEMPLATE_{i:06d}'
+                        if name in existing:raise ValueError('模板 Cell 名称冲突')
+                        cell.name=name
+                    lib.add(*template_lib.cells)
+                    for cell in template_lib.top_level():panel.add(gdstk.Reference(cell,magnification=scale))
+                    snapshot['template_sha256']=sha256(path,self.stop)
+                staged=stage/'panel.oas';lib.write_oas(staged,validation='crc32')
+                verified=gdstk.read_oas(staged)
+                if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
+                    raise ValueError('输出 OAS 顶层验证失败')
+                if len([r for r in verified.top_level()[0].references if r.cell_name.startswith('Package_')])!=len(results):
+                    raise ValueError('输出 OAS 封装数量验证失败')
+                if sha256(doc.path,self.stop)!=snapshot['source_sha256'] or sha256(self.project,self.stop)!=snapshot['project_sha256']:
+                    raise ValueError('计算过程中输入图纸或工程发生变化，未发布结果')
+                # Unique reports are published before the final atomic OAS replacement.
+                report_dir=self.output.parent/(self.output.stem+'_reports_'+run_id[:10]);report_dir.mkdir()
+                direction=-1 if settings.get('input_angle_direction','ccw')=='ccw' else 1
+                with (report_dir/'compensation.csv').open('w',encoding='utf-8-sig',newline='') as stream:
+                    writer=csv.writer(stream);writer.writerow(['package','cell','panel_x_um','panel_y_um','status','body','dx_um','dy_um','rotation_deg_input_convention','disabled','bad_ports','bad_edges','min_actual_um','min_edge_um','reason'])
+                    for r in results:
+                        for name,p in sorted(r['poses'].items()):
+                            writer.writerow([r['package'],r['cell'],*r['position_um'],'PASS' if r['feasible'] else 'FAIL',name,p['dx'],p['dy'],direction*p['angle'],p['disabled'],r['bad_ports'],r['bad_edges'],r['min_actual_um'],r['min_edge_um'],r['reason']])
+                (report_dir/'packages.json').write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
+                failed=sum(not r['feasible'] for r in results)
+                manifest=dict(snapshot,run_id=run_id,database=str(self.database),output=str(self.output),
+                              output_sha256=sha256(staged,self.stop),packages=len(results),passed_packages=len(results)-failed,
+                              failed_packages=failed,skip_packages=ledger.get('skipped_packages',0),
+                              angle_convention=settings.get('input_angle_direction','ccw'),tolerance_um=.01,
+                              search_step_um=.05,search_step_deg=.05,fail_policy='omit_package_copper_and_mark_FAIL',
+                              checks='nominal-owner actual via enclosure and RDL package clearance; not full manufacturing DRC')
+                (report_dir/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+                if self.stop.is_set():raise InterruptedError('已停止；原输出未替换')
+                if self.output.exists():
+                    history=cache/'History';history.mkdir(exist_ok=True)
+                    shutil.copy2(self.output,history/(self.output.stem+'_'+run_id[:10]+'.oas'))
+                # The temp file must share the destination volume for os.replace.
+                fd,name=tempfile.mkstemp(prefix='.layer-',suffix='.oas',dir=self.output.parent);os.close(fd)
+                try:
+                    shutil.copyfile(staged,name);os.replace(name,self.output)
+                finally:
+                    Path(name).unlink(missing_ok=True)
+                with ledger.db:
+                    ledger.db.execute("update packages set state=case when state='computed' then 'committed' else 'committed_with_issues' end")
+                ledger.set('failed_packages',failed);ledger.set('state','completed')
+                ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir)))
+                ledger.set('display_progress',[len(results),failed])
+                self.progress(dict(current=len(results),total=len(results),package_count=True,published=True,failed_packages=failed))
+                self.progress(f'已保存：{self.output}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}')
+                return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
+                            failed_packages=failed,passed_packages=len(results)-failed)

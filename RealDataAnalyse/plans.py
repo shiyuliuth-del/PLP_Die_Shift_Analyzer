@@ -46,6 +46,11 @@ def capture(config, stop):
             _, _, coordinate_paths, _ = quadrants.selected_tables(
                 inside(root, measurement['root']), paths[1:], snapshot['controls']['dies'])
             paths.extend(coordinate_paths)
+        if isinstance(controls, dict) and controls.get('backend') == 'LayerCompensation':
+            from .rigid_backend import config_path,load_config
+            layer_settings,document,_ = load_config(project)
+            paths.extend([config_path(project),Path(document.path)])
+            snapshot['layer_compensation'] = layer_settings
         template = template_file(root,config.get('template'))
         if template:
             snapshot['template'] = str(template)
