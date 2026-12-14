@@ -141,6 +141,7 @@ def normalize_project(project):
     mode=view.get('filter_mode','drc' if filtered else 'all')
     if mode not in ('all','drc','failed'):raise ValueError('极端情况筛选模式无效')
     settings=ViewSettings.from_dict(p.get('settings'))
+    settings=settings.bind_trace_widths(lambda ref:p['parameters']['line_width_um'])
     page_size=settings.table_page_limit-1
     p['extreme_view']=dict(filter_mode=mode,filter_problems=mode!='all',mode=view['mode'],page=1+(view['page']-1)*view['page_size']//page_size,page_size=page_size)
     p['overlays']=project_overlays(p)

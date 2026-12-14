@@ -72,12 +72,22 @@ def _compose_feature(source,ps,tolerance,moving):
     from .reconstruction_route import EMPTY
     # Shared nets: each source fragment has one owner. Overlap between
     # independent nominal supports is ambiguous; do not double-move copper.
+    from .connection_curves import ordered_faces
     occupied=EMPTY;ambiguous=False;by_owner={}
+    if moving:
+        for q in ps:
+            if q.get('hinge') is not None or q.get('box_invalid'):continue
+            repaired=ordered_faces(q.get('moved_cut'),q.get('extra_cut'),tolerance)
+            if repaired is None:continue
+            q['moved_cut'],q['extra_cut'],strip=repaired
+            q['bridge']=q['regions']['A']=strip
+            q['bridge_area_um2']=strip.area
+            q['seam_reordered']=True
     for q in ps:
         support=shapely.union_all([q['nominal_regions']['A'],q['nominal_regions']['C']])
         if any(owner!=q['die'] and other.intersection(support).area>max(tolerance**2,source.area*1e-8) for owner,other in by_owner.items()):ambiguous=True
-        by_owner[q['die']]=by_owner.get(q['die'],EMPTY).union(support)
-        occupied=occupied.union(support)
+        by_owner[q['die']]=by_owner[q['die']].union(support) if q['die'] in by_owner else support
+    occupied=next(iter(by_owner.values())) if len(by_owner)==1 else shapely.union_all(list(by_owner.values()))
     # Never round one side of a seam independently. That creates artificial
     # disconnections when its matching transition retains source coordinates.
     whole_source=len(ps)==1 and ps[0].get('source_scope_complete',True)
@@ -123,7 +133,13 @@ def _compose_feature(source,ps,tolerance,moving):
                     for q in ps:q.update(branch_rigid_unresolved=True)
                     return _posed_failure_geometry(ps,source,tolerance),occupied
         for q in ps:q['fixed']=fixed;q['regions']['B']=fixed;q['fixed_area_um2']=fixed.area
-        geometry=shapely.union_all([fixed,*[q['regions'][k] for q in ps for k in 'AC']],grid_size=tolerance if moving else None)
+        materials=[fixed,*[q['regions'][k] for q in ps for k in 'AC']]
+        try:geometry=shapely.union_all(materials,grid_size=tolerance if moving else None)
+        except shapely.errors.GEOSException:
+            # Snap rounding the long stationary segment together with all
+            # transitions can orphan a sub-grid hole. Union before rounding.
+            from .reconstruction_route import union_region_masks
+            geometry=shapely.set_precision(union_region_masks(materials,tolerance),tolerance)
     # With no material motion and a source-preserving style, partition overlay
     # round-off must neither create holes nor invent a failed connector.
     if not moving:return source,occupied
@@ -255,7 +271,7 @@ class Reconstructor:
             from copy import copy
             self.rules=copy(reference.rules)
             self.rules.cfg=settings;self.rules.contexts={};self.rules.hard_memo={}
-            self.rules.adjust=bool(getattr(settings,'reconstruction_drc_trim',True))
+            self.rules.adjust=bool(getattr(settings,'reconstruction_drc_trim',False))
         self.cache=SessionCache(group=cache_group)
         self.block_cache=EphemeralCache(budget=16*1024**2,max_entries=2048)
         self.branch_nominal=EphemeralCache(budget=24*1024**2,max_entries=1024)
@@ -376,6 +392,10 @@ class Reconstructor:
                     d=polys[nxt].distance(polys[j])
                     if d<dists[j]:dists[j]=d;prev[j]=nxt
             return True
+        trace_widths={(l,i):w for l,i,w in self.settings.reconstruction_trace_widths}
+        def trace_width(ref):
+            if ref in trace_widths:return trace_widths[ref]+max(self.tol*4,1.e-7)
+            return self.construction(ref)[0]
         paired={};paired_clusters={}
         for ref,vias in self.vias_by_target.items():
             if ref in imported_refs or len(vias)<2 or any(v['owner']<0 for v in vias):continue
@@ -395,7 +415,7 @@ class Reconstructor:
             if min_cross>self.tol and _mst_max(p0)<min_cross and _mst_max(p1)<min_cross:
                 va=min(m0,key=lambda v:min(v['poly'].distance(b) for b in p1))
                 vb=min(m1,key=lambda v:va['poly'].distance(v['poly']))
-                width,_=self.construction(ref)
+                width=trace_width(ref)
                 if _side_clustered(source,p0,va['center'],vb['center'],min_cross,width) and _side_clustered(source,p1,va['center'],vb['center'],min_cross,width):
                     paired[ref]=(((va['key'],va['index']),o0),((vb['key'],vb['index']),o1))
                     paired_clusters[ref]={o0:(va,m0,m1),o1:(vb,m1,m0)}
@@ -414,6 +434,11 @@ class Reconstructor:
                 root=str(identity).split('~')[0]
                 manual_routes[layer,index].update(refs)
                 manual_roots[layer,index,owner,refs].add(root)
+        fixed_stations={row[:5]:row[5:] for row in self.settings.reconstruction_intervals}
+        complex_edits=set(self.box_refs)
+        complex_edits.update(row[:2] for rows in (self.settings.reconstruction_angles,self.settings.reconstruction_added,
+                              self.settings.reconstruction_deleted,self.settings.reconstruction_via_crossing_overrides)
+                             for row in rows)
         added_roots=defaultdict(set)
         for row in self.settings.reconstruction_added:
             if len(row)>5 and row[5] not in ('seed','floating','abc'):
@@ -500,7 +525,7 @@ class Reconstructor:
         def build(task):
             cancel_check()
             layer,index,owner,mine,all_vias=task
-            width,_=self.construction((layer,index))
+            width=trace_width((layer,index))
             original_source=self.model.cache.layers[layer]['geometry'][index]
             net=int(self.model.nodes[self.model.ids[layer,index]]['net'])
             from .reconstruction_ownership import divide
@@ -535,7 +560,7 @@ class Reconstructor:
             refs=normalize_via_refs((v['key'],v['index']) for v in mine)
             net=int(self.model.nodes[self.model.ids[layer,index]]['net'])
             from .landing_geometry import embedded_pad
-            width,_=self.construction((layer,index))
+            width=trace_width((layer,index))
             annulus=self.rules.for_ref(layer,index).annulus_um
             landing_cache={}
             def landing(v):
@@ -618,6 +643,20 @@ class Reconstructor:
                     if not allocated and (opposite_owner or not any(v['net']==net and source.intersects(v['poly']) for v in self.stays)):
                         plan.fixed_start=(plan.land_end+plan.fixed_start)*.5
                     if pair_route:plan.preferred_land=land_all
+                    # A source-bound, explicitly placed blade pair is not an
+                    # automatic search candidate. Skip the discarded pose sweep.
+                    stored=fixed_stations.get((*plan.key,plan.identity))
+                    if (stored and (layer,index) not in complex_edits and not allocated and not pair_route
+                            and len(all_vias)==len(fixed)==1 and len(manual_roots.get(plan.key,()))==1):
+                        from .reconstruction_edits import blade_angles, inferred_via_crossing
+                        a,b=stored
+                        if 0<=a<b<=plan.length+self.tol and (a or self.settings.reconstruction_allow_moving_pad):
+                            probe=plan.with_via_crossing(inferred_via_crossing(plan,a,b))
+                            angles,_=blade_angles(self.settings,probe,a,probe.fixed_side(b))
+                            if probe.partition(a,b,angles,tight=True) is not None:
+                                probe.nominal_first=a;probe.nominal_second=b
+                                return dict(local_base,plan=probe,orphan=False,warning='',
+                                            extreme_checks=0,extreme_invalid=0,all_die_space_certified=False,priority_failure_mass=None)
                     partition=plan.choose(travel,cross_corner=getattr(self.settings,'reconstruction_cross_corner',True))
                     if partition is not None:
                         candidates.append((not bool(plan.warning),partition['b']-partition['a'],plan))
@@ -825,7 +864,10 @@ class Reconstructor:
         # Forcing/editing one source must not rebuild every source path. Mine
         # membership includes enclosure filtering; all-via ownership controls
         # allocation. Existing path identities survive later manual edits.
-        keys=[logical_fingerprint((base_key,l,i,owner,[(v['key'],v['index']) for v in mine],
+        binding=defaultdict(list)
+        for row in (*self.settings.reconstruction_intervals,*self.settings.reconstruction_angles):
+            binding[row[:3]].append(row[3:])
+        keys=[logical_fingerprint((base_key,l,i,trace_widths.get((l,i)),binding[l,i,owner],(l,i) in complex_edits,owner,[(v['key'],v['index']) for v in mine],
                                    [(v['key'],v['index'],v['owner']) for v in all_vias],(l,i) in needs_all_paths,
                                    tuple(sorted((key[3],tuple(sorted(roots))) for key,roots in manual_roots.items()
                                                 if key[:3]==(l,i,owner))),tuple(sorted(added_roots[l,i]))))
@@ -1252,7 +1294,7 @@ class Reconstructor:
             ref_between_overrides=tuple(o for o in getattr(self.settings,'reconstruction_between_overrides',()) if (o[0],o[1])==(layer,index))
             ref_ep_overrides=tuple(o for o in getattr(self.settings,'reconstruction_endpoint_overrides',()) if (o[0],o[1])==(layer,index))
             edge_overrides=tuple(o for o in self.settings.reconstruction_hinge_edge_overrides if o[:2]==(layer,index))
-            edge_states=tuple(states[who].tobytes() for o in edge_overrides if (who:=parse_die_mode(o[-1])) is not None and who<len(states))
+            edge_states=tuple(states[who].tobytes() for o in (*edge_overrides,*ref_between_overrides) if (who:=parse_die_mode(o[-1])) is not None and who<len(states))
             compose_key=('composed-continuity-v116',self.rules.identity,layer,index,quick,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,self.settings.reconstruction_allow_moving_pad,
                          getattr(self.settings,'reconstruction_between_motion','max'),ref_between_overrides,ref_ep_overrides,
                          tuple((owner,states[owner].tobytes(),self.model.bound.centers[owner].tobytes()) for owner in owners),
@@ -1268,7 +1310,7 @@ class Reconstructor:
                     from .loop_recovery import recover
                     recovered=recover(self,(layer,index),source,ps,states,geometry)
                     if recovered is not None:geometry=recovered
-                names=('regions','bridge','fixed','moved','immovable','branch_rigid','between_blocks','endpoint_blocks','moved_cut','extra_cut','boundary_states','boundary_center','routing_note','stationary_regions','branch_conflict','branch_rigid_unresolved','connection_failed','valid','warning','seam_repair_area_um2','bridge_area_um2','fixed_area_um2','moved_area_um2')
+                names=('seam_reordered','regions','bridge','fixed','moved','immovable','branch_rigid','between_blocks','endpoint_blocks','moved_cut','extra_cut','boundary_states','boundary_center','routing_note','stationary_regions','branch_conflict','branch_rigid_unresolved','connection_failed','valid','warning','seam_repair_area_um2','bridge_area_um2','fixed_area_um2','moved_area_um2')
                 updates=tuple({k:(dict(q[k]) if k=='regions' else q[k]) for k in names if k in q} for q in ps)
                 self.geometry_pool.put(compose_key,(geometry,occupied,updates))
             else:
@@ -1326,7 +1368,9 @@ class Reconstructor:
                     posed_core=transform(part_core,pc_center,pc_state) if np.any(pc_state) else part_core
                     between_blocks.append(dict(ref=(layer,index),id=(layer,index,ax,ay),nominal=part_core,geometry=posed_core,mode=p_mode,custom=p_custom,moves=p_moves))
             if ref_pose is None:
-                between_blocks.extend(fixed_between_owners(source,ps,between_blocks[between_start:],(layer,index),self.tol))
+                shared=ps[0].get('shared_blocks')
+                if shared is None:shared=fixed_between_owners(source,ps,between_blocks[between_start:],(layer,index),self.tol)
+                between_blocks.extend(dict(block) for block in shared)
             stationary=[b for b in between_blocks[between_start:] if b['mode']==STATIONARY]
             if stationary:
                 locked=[b['nominal'] for b in stationary]

@@ -1184,14 +1184,15 @@ class CutDrag:
                 defaults=(previous or {}).get('angles',piece.get('boundary_angles',(0.,0.)))
                 angle_at=(lambda a,b:blade_angles(cfg,route,a,b,defaults)[0]) if angle is not None or any(defaults) or (control['identity'],1-side) in explicit else None
                 aligned=None
-                if guides is not None and not pending_controls and target==unsnapped:
+                if guides is not None and not pending_controls:
                     def blade_at(s):
                         stations=(interval[0],s) if side else (s,interval[1])
                         return angle_at(*stations)[side] if angle_at is not None else 0.
-                    snapped=guides.station(route,target,blade_at,center,pose,pixel_um,
+                    snapped=guides.station(route,unsnapped,blade_at,center,pose,pixel_um,
                                            capture_px=options.reconstruction_align_capture_px,
                                            neighbor_px=options.reconstruction_align_neighbor_px)
-                    if snapped!=target:aligned,target=snapped,snapped
+                    if snapped!=unsnapped and (target==unsnapped or abs(snapped-unsnapped)<abs(target-unsnapped)):
+                        aligned,target=snapped,snapped
                 if not getattr(cfg,'reconstruction_cross_corner',True):
                     nodes=route.node_stations(relative_angle)
                     if len(nodes):

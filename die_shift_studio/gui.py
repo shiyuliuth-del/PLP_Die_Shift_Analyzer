@@ -778,6 +778,10 @@ class MainWindow(W.QMainWindow):
         exponent.setAccessibleName('概率指数')
         waiver_row.addWidget(mantissa);waiver_row.addWidget(W.QLabel('× 10^'));waiver_row.addWidget(exponent)
         recon.addRow(waiver_row);auto_waive.toggled.connect(self.settings_changed)
+        self.reset_partition_button=W.QPushButton('重置划分')
+        self.reset_partition_button.setToolTip('清除手动划分、导入的动静区和随动覆盖，按当前参数自动重新划分')
+        self.reset_partition_button.clicked.connect(self.reset_partition)
+        recon.addRow(self.reset_partition_button)
         from .drc_policy import build as build_drc_policy
         drawing=build_drc_policy(self,page)
         markers=W.QCheckBox('显示DRC问题');self.setting_fields['show_contact_markers']=markers;drawing.addRow(markers);markers.toggled.connect(self.settings_changed)
@@ -834,6 +838,8 @@ class MainWindow(W.QMainWindow):
         if hasattr(self,'interface_scale'):self.interface_scale.apply(self.view_settings.ui_scale_percent)
         self.enable_settings()
     def enable_settings(self):
+        for field in ('reconstruction_align_capture_px','reconstruction_align_neighbor_px'):
+            self.setting_fields[field].setEnabled(self.setting_fields['reconstruction_align_drag'].isChecked())
         self.setting_fields['autosave_interval_minutes'].setEnabled(self.view_settings.autosave_enabled)
         self.setting_fields['reconstruction_pad_trigger_um'].setEnabled(self.view_settings.reconstruction_allow_moving_pad)
         for key in ('drc_cut_edge_um','drc_cut_bridge_um'):
@@ -939,7 +945,7 @@ class MainWindow(W.QMainWindow):
                 else:self._layout_pending=True
             return
         presentation=('drc_visible','show_contact_markers','reconstruction_live','width_show_probability','width_display','width_label_font_pt','width_label_decimals','width_yield_decimals','show_low_contact','show_low_width',*ranges)
-        interaction=('reconstruction_node_snap_um','reconstruction_node_snap_strength','reconstruction_align_drag')
+        interaction=('reconstruction_node_snap_um','reconstruction_node_snap_strength','reconstruction_align_drag','reconstruction_align_capture_px','reconstruction_align_neighbor_px')
         if all(getattr(updated,k)==getattr(self.view_settings,k) for k in values if k not in interaction):
             self.view_settings=updated
             return
@@ -1300,6 +1306,7 @@ class MainWindow(W.QMainWindow):
         if self.target_sigma.currentText() not in ('0','∞'):self.reference_nsigma=float(self.target_sigma.currentText())
         self.width_yield.refresh()
         self._width_grid_summary=None;self._problem_tag=None
+        self.view_settings=self._preserved_settings()
         self.enable_settings();self.stop_animation();self.revision+=1;self.engine=None;self.connections=None
         self.probability_data=None;self.footprint_data=None;self.space_data=None;self.preview_ticket+=1;self.preview_pending=None
         self.cancel_previews()
@@ -1316,6 +1323,7 @@ class MainWindow(W.QMainWindow):
     def invalidate(self,*_):
         if self.loading:return
         if hasattr(self,'autosave'):self.autosave.changed()
+        self.view_settings=self._preserved_settings()
         if self.network_editor.catalogue is not None and not self.network_editor.valid():self.network_editor.populate()
         self.width_yield.refresh()
         self._width_grid_summary=None;self._problem_tag=None
@@ -1973,7 +1981,8 @@ class MainWindow(W.QMainWindow):
                 extreme=self.active_preview
                 self.apply_layout_edit(project,commit=lambda:None,pose=pose,extreme=extreme,force_reconstruct=True)
                 return
-        self.begin_reconstruction_edit(self.view_settings,'重构计算')
+        if (self._reconstruction_edit or {}).get('operation')!='重置划分':
+            self.begin_reconstruction_edit(self.view_settings,'重构计算')
         from .resources import set_ui_interaction
         set_ui_interaction(False)
         if getattr(self,'cut_drag',None) is not None:
@@ -2053,6 +2062,9 @@ class MainWindow(W.QMainWindow):
     def apply_reconstruction_edit(self,updated,operation):
         auto=self.view_settings.reconstruction_auto
         previous=self.view_settings
+        solver=getattr(self.engine,'reconstructor',None)
+        if solver is not None:
+            updated=updated.bind_trace_widths(lambda ref:solver.rules.for_ref(*ref).line_width_um)
         self.begin_reconstruction_edit(updated,operation)
         try:
             self.edit_history.record()
@@ -2099,6 +2111,28 @@ class MainWindow(W.QMainWindow):
         if self.filter_job:self.filter_job.cancelled.set()
         self.refresh_extreme_colors()
         self.filter_changed(pending_ok=True)
+
+    def _preserved_settings(self):
+        from .reconstruction_edits import preserve_partition
+        solver=getattr(self.engine,'reconstructor',None)
+        frame=(self.current_frame or {}).get('reconstruction')
+        if solver is None or solver.model.data is not self.data:return self.view_settings
+        return preserve_partition(self.view_settings,solver,None if self.reconstruction_pending else frame)
+
+    def reset_partition(self,*_):
+        if self.remote_locked or self.data is None:return
+        if self.native_tools.available is False:
+            self.statusBar().showMessage('重置划分需要先配置 KLayout');return
+        if self.worker is not None or self._reconstruction_edit is not None:
+            self.statusBar().showMessage('等待当前操作完成后再重置划分');return
+        from .reconstruction_edits import reset_partition
+        self.exit_region_mode()
+        if self.cut_drag.state:self.cut_drag.cancel()
+        updated=reset_partition(self.view_settings)
+        self.begin_reconstruction_edit(updated,'重置划分')
+        self.edit_history.record()
+        self.view_settings=updated
+        self.compute_reconstruction()
 
     def clear_manual_regions(self,*_):
         self.exit_region_mode()
@@ -2907,6 +2941,7 @@ class MainWindow(W.QMainWindow):
         except Exception as e:self.error(e);return
         if self.worker is not None:return
         self._evaluation_requested=True
+        self.view_settings=self._preserved_settings()
         if not automatic:self.reset_session_cache();self.drop_result()
         rev=self.revision;data=self.data;cache=self.geometry_cache;motions=self.motions();settings=self.view_settings;values=self.session_values
         group=self.cache_group;prepare_width=self.width_toggle.isChecked();native=self.native_tools.available is not False
@@ -3553,7 +3588,7 @@ class MainWindow(W.QMainWindow):
     def project_settings(self):
         from .reconstruction_edits import retire_pad_intervals
         solver=None if getattr(self.engine,'busy',False) else getattr(self.engine,'reconstructor',None)
-        settings=retire_pad_intervals(self.view_settings,solver)
+        settings=retire_pad_intervals(self._preserved_settings(),solver)
         return dict(schema_version=5,app_version=__version__,rulers=self.rulers.rows,sha256=self.data.sha256,top_cell=self.data.top_name,
                     dxf_source=self.dxf_source,dxf_layer_names=self.dxf_layer_names,dxf_outlines=list(self.dxf_outlines),drawing_import_options=self.drawing_import_options,
                     roles=self.roles(),parameters=asdict(self.params()),settings=asdict(settings),node_edits=list(self.data.node_edits),

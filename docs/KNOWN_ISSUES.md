@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V128 量测配准与动区保留
+
+无 TransRecord.csv 时必须有可靠的 Partition0 理论位置。配准或芯片身份不明确会拒绝导入。附件 FX_XD46 在 Linux 下使用外部 DieWarpStudio V22 验证四个封装，没有整板出图。
+
 ## V127 分支整合
 
 Die Shift Analyze 与 RealDataAnalyse 采用 NoLock 启动方式，源码和打包程序均免授权。分层补偿入口为 RealDataAnalyse 的 LayerCompensation 后端。分支缺失的求解器已按接口补写至 `RealDataAnalyse/rigid_engine`，按名义铜归属校验孔口和边距，出图后再次读取 OAS 验证。原分支所述六层 SH22 和物理配置未随分支提交，随包 SH22 为原有重构工程。验证使用临时构造的完整分层图纸。见 [V127 使用说明](V127_使用说明.md)。

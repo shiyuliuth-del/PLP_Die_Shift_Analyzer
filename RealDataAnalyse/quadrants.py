@@ -39,8 +39,12 @@ def inputs(root):
     """Return coordinate sidecars and exact CSVs keyed by partition and device chip."""
     root = Path(root)
     sidecars = [root / 'TransRecord.csv', root / 'TransInfo.txt']
-    if any(not p.is_file() for p in sidecars):
-        raise ValueError(f'{root} 缺少 TransRecord.csv 或 TransInfo.txt')
+    if not sidecars[1].is_file():
+        raise ValueError(f'{root} 缺少 TransInfo.txt')
+    if not sidecars[0].is_file():
+        if not (root / 'Partition0').is_dir():
+            raise ValueError(f'{root} 缺少 TransRecord.csv 且无 Partition0 理论坐标可配准')
+        sidecars = sidecars[1:]
     tables = {}
     for q in (0, *REGIONS):
         part = root / f'Partition{q}'
@@ -169,16 +173,19 @@ def point_to_board(point, origin, chip_offset, rotation):
     x, y = point
     ox, oy = origin
     cx, cy = chip_offset
-    co, si = rotation
+    co, si = rotation[:2]
     hx, hy = x - ox - cx, -y - oy - cy
     x = co * hx - si * hy + ox
     y = si * hx + co * hy + oy
+    if len(rotation) == 4:
+        x += rotation[2]
+        y -= rotation[3]
     return (x, -y), (x + cx, -(y + cy))
 
 
 def offset_to_board_um(delta, rotation):
     x, y = delta
-    co, si = rotation
+    co, si = rotation[:2]
     return (1000 * (co * x + si * y), 1000 * (-si * x + co * y))
 
 
@@ -256,14 +263,74 @@ def apply_measurement(raw, origin, chip_offset, rotation, listed, skip_failed):
         return result, None, str(exc)
 
 
+def reference_frames(grids, references, offsets, conflicts, tolerance, stop):
+    """Fit one rigid transform per quadrant, using theoretical XY only.
+
+    Partition0 can repeat the same row/column four times. Use unique closest
+    matches, never file order or measured displacements. Fit in board XY after
+    removing each chip offset. point_to_board uses the opposite Y convention.
+    """
+    import numpy as np
+    frames = {}
+    limit = max(.00025, min(float(tolerance) / 1000, .002))
+    for q in REGIONS:
+        pairs = []
+        for (region, chip), grid in grids.items():
+            if region != q:
+                continue
+            cx, cy = offsets[q, chip]
+            for key, (_, raw) in grid.items():
+                if stop.is_set():
+                    raise InterruptedError('已停止分区配准')
+                candidates = references.get(chip, {}).get(key)
+                if not candidates or key in conflicts[q, chip]:
+                    continue
+                try:
+                    x, y = (scalar(raw[i], HEADINGS[i]) for i in (3, 4))
+                except ValueError:
+                    continue
+                ranked = sorted((dist((x, y), xy), xy) for xy in set(candidates))
+                if len(ranked)>1 and ranked[1][0] - ranked[0][0] <= limit:
+                    continue
+                a, b = ranked[0][1]
+                pairs.append((x-cx, y+cy, a-cx, b+cy))
+        if len(pairs) < 3:
+            raise ValueError(f'Partition{q} 缺少可唯一配对的 Partition0 理论坐标')
+        xy = np.asarray(pairs)
+        u, v = xy[:, :2], xy[:, 2:]
+        def fit(a,b):
+            m,n = a.mean(axis=0),b.mean(axis=0)
+            a,b = a-m,b-n
+            dot = np.sum(a*b)
+            cross = np.sum(a[:,0]*b[:,1]-a[:,1]*b[:,0])
+            length = np.hypot(dot,cross)
+            if length < 1.e-8:
+                raise ValueError(f'Partition{q} 配准点退化')
+            co,si = dot/length,cross/length
+            matrix = np.array([[co,si],[-si,co]])
+            return matrix,n-m@matrix
+        # Remove isolated bad references without accepting a different panel.
+        delta = v-u
+        mask = np.linalg.norm(delta-np.median(delta,axis=0),axis=1)
+        keep = mask <= max(5*np.median(mask),limit)
+        for _ in range(2):
+            if keep.sum() < max(3,.98*len(u)):
+                raise ValueError(f'Partition{q} 与 Partition0 的理论坐标不一致')
+            matrix,shift = fit(u[keep],v[keep])
+            keep = np.linalg.norm(u@matrix+shift-v,axis=1) <= limit
+        if keep.sum() < max(3,.98*len(u)):
+            raise ValueError(f'Partition{q} 对照误差过大，无法代替 TransRecord.csv')
+        frames[q] = (matrix[0,0],matrix[1,0],*shift)
+    return frames
+
+
 def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, geometry, tolerance,
            skip_failed, workers, stop, progress, warn):
-    digests = {path: sha256(path, stop) for path in sidecars[:2]}
-    origin, angles = read_trans_record(sidecars[0])
-    size, offsets, listed_sites = read_trans_info(sidecars[1], stop, warn)
+    files = [p for p in sidecars if p not in reference.values()]
+    digests = {path: sha256(path, stop) for path in files}
+    size, offsets, listed_sites = read_trans_info(files[-1], stop, warn)
     if set(offsets) != set(primary):
         raise ValueError('TransInfo.txt 的 ChipPos 芯片清单与分区测量目录不一致')
-    rotations = {q: (cos(radians(angle)), sin(radians(angle))) for q, angle in angles.items()}
     lookup = {path: key for key, path in primary.items()}
     grids = {}
     conflicts = {}
@@ -290,6 +357,14 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
             for diagnostic in diagnostics:
                 warn(diagnostic)
 
+    if len(files)==2:
+        origin, angles = read_trans_record(files[0])
+        rotations = {q: (cos(radians(angle)), sin(radians(angle))) for q, angle in angles.items()}
+    else:
+        origin = (0.,0.)
+        rotations = reference_frames(grids,references,offsets,conflicts,tolerance,stop)
+        warn('未提供 TransRecord.csv，已按 Partition0 理论坐标独立配准四个分区')
+
     def observations():
         for q, r, c in sorted(listed_sites):
             records = []
@@ -306,7 +381,25 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
             yield records
 
     centers = geometry['centers_um']
-    indices = infer_die_indices_from_grid(observations(), centers, 1000, tolerance, stop)
+    mark_origin = None
+    try:
+        indices = infer_die_indices_from_grid(observations(), centers, 1000, tolerance, stop)
+    except ValueError:
+        # ChipPos can denote alignment marks inside a DIE, not DIE centres.
+        # Only accept a unique, consistent mapping across all four quadrants.
+        board=geometry.get('board_bounds_um')
+        bounds=geometry.get('die_bounds_um')
+        if not board or not bounds or not all(bounds):raise
+        mark_origin=((board[2]-board[0])/2,(board[3]-board[1])/2)
+        indices={}
+        for i,name in enumerate(names,1):
+            for q in REGIONS:
+                cx,cy=offsets[q,name]
+                x,y=board[0]+mark_origin[0]+1000*cx,board[1]+mark_origin[1]-1000*cy
+                matched=[j for j,(a,b,c,d) in enumerate(bounds,1) if a<=x<=c and b<=y<=d]
+                if len(matched)!=1 or indices.setdefault(i,matched[0])!=matched[0]:raise
+        if len(set(indices.values()))!=len(names):raise
+        warn('ChipPos 为芯片内标记，四分区均唯一匹配 DIE 边框，按封装中心定位')
     order = [name for _, name in sorted((indices[i], name) for i, name in enumerate(names, 1))]
     die_indices = dict(zip(names, (indices[i] for i in range(1, len(names) + 1))))
     for source in sources:
@@ -370,7 +463,8 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
                         nominal = data['nominal_xy_mm']
                         theoretical += 1
                         package_centers[chip] = data['pkg_center_mm']
-                        placements[chip] = tuple(1000 * value - start for value, start in zip(nominal, local[chip]))
+                        base, local_xy = (data['pkg_center_mm'], mark_origin) if mark_origin else (nominal, local[chip])
+                        placements[chip] = tuple(1000 * value - start for value, start in zip(base, local_xy))
                         if chip in references:
                             ref_expected.setdefault((r, c, chip), []).append(nominal)
                     die = die_indices[chip]
@@ -441,7 +535,7 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
         warn(f'Partition0 理论位置最大对照差 {ref_max:.3f} μm，超过当前容差 {tolerance:g} μm')
     if rejected:
         stats['rejected_csv_rows'] = rejected
-    for path in sidecars[:2]:
+    for path in files:
         if sha256(path, stop) != digests[path]:
             raise ValueError(f'坐标文件在导入期间发生修改：{path}')
     summary = dict(stats, successful_chips=success_counts, theoretical_chips=theoretical,

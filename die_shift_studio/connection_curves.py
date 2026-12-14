@@ -147,7 +147,11 @@ def assemble_strip(strip,landing,fixed_landing,moved,far,tolerance):
 
 def endpoint_active(part,plan,center,state,style):
     active_part,landing,fixed_landing,near,moved,far,t0,t1=connection_data(part,plan,center,state)
-    if style=='linear' and _seam_gap(moved,far,t0,t1)<=plan.tolerance*8:raise ValueError('直线端点贴紧或交错')
+    if _seam_gap(moved,far,t0,t1)<=plan.tolerance*8:
+        repaired=ordered_faces(shapely.LineString(moved),shapely.LineString(far),plan.tolerance)
+        if repaired is not None:return assemble_strip(repaired[2],landing,fixed_landing,moved,far,plan.tolerance)
+        if style=='linear' and np.max((far-moved)@(t0+t1))>=0:
+            raise ValueError('直线端点贴紧或交错')
     sides=[]
     for i in range(2):
         if style=='linear':side=np.array([moved[i],far[i]])
@@ -159,5 +163,28 @@ def endpoint_active(part,plan,center,state,style):
             side=biarc(moved[i],far[i],t0,t1,max(plan.tolerance*.5,1e-6))
         sides.append(side)
     strip=shapely.Polygon(np.vstack([sides[0],sides[1][::-1]]))
+    if not strip.is_valid and style=='linear':
+        strip=shapely.Polygon([moved[0],far[1],far[0],moved[1]])
     if not strip.is_valid:raise ValueError('连接轮廓发生反向交叉')
     return assemble_strip(strip,landing,fixed_landing,moved,far,plan.tolerance)
+
+
+def ordered_faces(first, second, tolerance):
+    """Return the outer pair of sides when the two posed cuts cross internally.
+
+    At a proper crossing the four vertices are convex. Of the two possible
+    uncrossings choose the one keeping the short lateral links (width faces
+    most parallel to their original axes). Never move an endpoint or hinge.
+    """
+    if first is None or second is None or first.geom_type!='LineString' or second.geom_type!='LineString':
+        return None
+    if not first.crosses(second):return None
+    a,b=np.asarray(first.coords)[[0,-1]]
+    c,d=np.asarray(second.coords)[[0,-1]]
+    if (b-a)@(d-c)<0:c,d=d,c
+    strip=shapely.Polygon([a,c,b,d])
+    if not strip.is_valid or strip.area<=tolerance**2:return None
+    # Keep low and high ends in the same lateral order on both new cuts.
+    left,right=(a,d),(c,b)
+    if (a+d-c-b)@(a+b-c-d)<0:left,right=right,left
+    return shapely.LineString(left),shapely.LineString(right),strip

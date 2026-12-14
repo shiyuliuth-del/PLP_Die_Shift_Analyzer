@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V128 量测配准与动区保留
+
+缺少 TransRecord.csv 时，RealDataAnalyse 使用 TransInfo.txt 与 Partition0 理论坐标配准。不要把量测偏移当成配准输入。动区按名义路径保留，工艺变化只更新检查。重构预演最后的“重置划分”恢复自动规划。
+
 ## V127 分支整合
 
 Die Shift Analyze 与 RealDataAnalyse 采用 NoLock 启动方式，源码和打包程序均免授权。分层补偿入口为 RealDataAnalyse 的 LayerCompensation 后端。分支缺失的求解器已按接口补写至 `RealDataAnalyse/rigid_engine`，按名义铜归属校验孔口和边距，出图后再次读取 OAS 验证。原分支所述六层 SH22 和物理配置未随分支提交，随包 SH22 为原有重构工程。验证使用临时构造的完整分层图纸。见 [V127 使用说明](docs/V127_使用说明.md)。

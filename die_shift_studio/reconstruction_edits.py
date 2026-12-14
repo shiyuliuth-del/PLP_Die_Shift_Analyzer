@@ -362,3 +362,31 @@ def commit_merges(settings,frame,ref=None,*,refs=None):
     return replace(settings,reconstruction_intervals=tuple(rows.values()),reconstruction_angles=tuple(angles.values()),
                    reconstruction_via_crossing_overrides=tuple((*ident,side,value) for (ident,side),value in sorted(overrides.items())),
                    reconstruction_deleted=tuple(sorted(deleted)))
+
+
+def preserve_partition(settings, solver, frame):
+    """Freeze nominal route stations, never displaced artwork or a stale draft."""
+    if solver is None:return settings
+    from .edit_history import RECONSTRUCTION_FIELDS
+    same=all(getattr(settings,k)==getattr(solver.settings,k) for k in RECONSTRUCTION_FIELDS
+             if k!='reconstruction_trace_widths')
+    if same and frame:
+        rows={row[:5]:row for row in settings.reconstruction_intervals}
+        for piece in frame.get('pieces',()):
+            for member in piece.get('graph_members') or (piece,):
+                plan=member.get('route_plan')
+                if plan is None or member.get('imported_abc') or member.get('boxed') or member.get('strict_box') is not None:
+                    continue
+                if not member.get('valid') or member.get('ignored') or member.get('box_invalid'):continue
+                ident=key(plan)
+                a,b=member['interval']
+                if b>a and ident not in settings.reconstruction_deleted:
+                    rows.setdefault(ident,(*ident,float(a),float(b)))
+        settings=replace(settings,reconstruction_intervals=tuple(rows.values()))
+    return settings.bind_trace_widths(lambda ref:solver.rules.for_ref(*ref).line_width_um)
+
+
+def reset_partition(settings):
+    from .edit_history import RECONSTRUCTION_FIELDS
+    # Keep process controls, DRC waivers and independent fixed via settings.
+    return replace(settings,**{k:() for k in RECONSTRUCTION_FIELDS if k!='reconstruction_fixed_via_follows'})

@@ -130,7 +130,7 @@ class ViewSettings:
     reconstruction_live:bool=True
     reconstruction_allow_moving_pad:bool=False
     reconstruction_via_crossing_overrides:tuple=()  # layer,index,owner,via refs,route,side,allowed
-    reconstruction_drc_trim:bool=True
+    reconstruction_drc_trim:bool=False
     reconstruction_cross_corner:bool=True
     reconstruction_style:str="linear"
     reconstruction_boundary_mode:str="perpendicular"
@@ -141,6 +141,7 @@ class ViewSettings:
     reconstruction_deleted:tuple=() # stable zone keys
     reconstruction_added:tuple=() # source layer,index,nominal x,y,stable id
     reconstruction_grid_nodes:int=3
+    reconstruction_trace_widths:tuple=()
     reconstruction_intervals:tuple=()  # layer,index,owner,via refs,route fingerprint,s0,s1
     reconstruction_auto_waive_drc:bool=False
     reconstruction_waiver_mantissa:int=1
@@ -214,6 +215,12 @@ class ViewSettings:
             if not isinstance(raw,(tuple,list)) or any(v not in ALL for v in raw):raise ValueError('DRC类别无效')
             values[name]=tuple(k for k in ALL if k in raw)
         values.setdefault('drc_min_angle_deg',values.get('deformation_min_angle_deg',90.))
+        traces={}
+        for layer,index,width in values.get('reconstruction_trace_widths',()):
+            if not isinstance(layer,str) or type(index)!=int or index<0 or not math.isfinite(width) or width<=0:
+                raise ValueError('手动动区寻路宽度无效')
+            traces[layer,index]=float(width)
+        values['reconstruction_trace_widths']=tuple((*k,v) for k,v in sorted(traces.items()))
         intervals=[]
         for row in values.get('reconstruction_intervals',()):
             try:
@@ -338,10 +345,23 @@ class ViewSettings:
         return tuple(getattr(self,k) for k in ('drc_checks','acceleration','probability_method','sample_exponent','random_seed',
             'quadrature_order','probability_cell_um','angle_bins','space_resolution','contact_box_budget','safe_box_precision','safe_box_budget','safe_box_starts','safe_box_passes','yield_method','yield_sample_exponent','yield_box_budget','yield_tolerance'))
 
+    def bind_trace_widths(self,width_for):
+        """Keep the discretization that generated edited route fingerprints."""
+        from dataclasses import replace
+        refs={row[:2] for rows in (self.reconstruction_intervals,self.reconstruction_angles,
+              self.reconstruction_added,self.reconstruction_deleted,self.reconstruction_forced,
+              self.reconstruction_cuts,self.reconstruction_extra_cuts,self.reconstruction_second_cuts,
+              self.reconstruction_box_starts) for row in rows}
+        known={(l,i):w for l,i,w in self.reconstruction_trace_widths}
+        for ref in refs-known.keys():
+            width=width_for(ref)
+            if width>0:known[ref]=float(width)
+        return replace(self,reconstruction_trace_widths=tuple((*k,known[k]) for k in sorted(known.keys()&refs)))
+
     def reconstruction_key(self):
         """Everything the reconstruction result depends on besides the pose."""
-        return (True,'nominal-route-continuity-v126',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,self.reconstruction_hinge_edge_overrides,
-                tuple(self.reconstruction_intervals),
+        return (True,'nominal-route-continuity-v128',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,self.reconstruction_hinge_edge_overrides,
+                tuple(self.reconstruction_intervals),self.reconstruction_trace_widths,
                 self.reconstruction_forced,self.reconstruction_angles,self.reconstruction_deleted,self.reconstruction_added,self.reconstruction_via_crossing_overrides,
                 tuple(self.reconstruction_regions),tuple(self.reconstruction_boxes),tuple(self.reconstruction_angle_boxes),self.reconstruction_box_order,self.reconstruction_box_starts,tuple(self.reconstruction_cuts),
                 tuple(self.reconstruction_extra_cuts),tuple(self.reconstruction_second_cuts),

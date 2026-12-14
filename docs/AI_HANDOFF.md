@@ -1,4 +1,8 @@
 
+## V128 量测配准与动区保留
+
+quadrants.reference_frames 处理四象限理论对照。reconstruction_edits.preserve_partition 和 ViewSettings.reconstruction_trace_widths 保存源路径，branch_regions.shared_blocks 为跨归属铜建立共用变换。connection_curves.ordered_faces 重排相交截面。不要在复杂多段线路上跳过候选生成。
+
 ## V127 分支整合
 
 Die Shift Analyze 与 RealDataAnalyse 采用 NoLock 启动方式，源码和打包程序均免授权。分层补偿入口为 RealDataAnalyse 的 LayerCompensation 后端。分支缺失的求解器已按接口补写至 `RealDataAnalyse/rigid_engine`，按名义铜归属校验孔口和边距，出图后再次读取 OAS 验证。原分支所述六层 SH22 和物理配置未随分支提交，随包 SH22 为原有重构工程。验证使用临时构造的完整分层图纸。见 [V127 使用说明](V127_使用说明.md)。
