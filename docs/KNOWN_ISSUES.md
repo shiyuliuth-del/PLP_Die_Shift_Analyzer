@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示
+
+本轮在 Linux 环境完成专项回归及外部双芯片大板 4 封装抽样端到端验证，完整大板与 Windows 端打包由用户后续实测确认。
+
 ## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
 
 `Transport.recycle()` 依赖 `DieShiftAnalyze` 的 `app.shutdown` IPC；外部 `DieWarpStudio` 后端发生内存不足时仅执行取消与降级参数持久化，不主动关闭外部进程。本次在 Linux 环境完成专项回归，未在本机执行 Windows EXE 打包。

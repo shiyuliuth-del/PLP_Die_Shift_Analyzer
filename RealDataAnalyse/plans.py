@@ -311,17 +311,21 @@ class PlanRunner:
         last_update = [0.]
         last_number = [0.]
         live_failures = 0
+        live_errors = 0
         def report(value, base=25, span=60):
-            nonlocal live_failures
+            nonlocal live_failures, live_errors
             if isinstance(value, dict):
                 text = value.get('text','')
                 if value.get('import_summary'):
                     self.progress(dict(value,text=f'计划第{row["seq"]}行 · {text}'))
                     return
                 fraction = None if value.get('phase') else value.get('current',0)/max(1,value.get('total',1))
-                if self.queue_progress and value.get('package_count') and value['failed_packages'] != live_failures:
-                    live_failures = value['failed_packages']
-                    self.queue_progress(live_failures=live_failures)
+                if self.queue_progress and value.get('package_count'):
+                    nf = value.get('failed_packages', 0)
+                    ne = max(nf, value.get('error_packages', nf))
+                    if (nf, ne) != (live_failures, live_errors):
+                        live_failures, live_errors = nf, ne
+                        self.queue_progress(live_failures=live_failures, live_errors=live_errors)
             else: text, fraction = str(value), None
             if text.startswith(('OAS', '最终提交')): base, span = 85, 14
             number = last_number[0] if fraction is None else max(last_number[0], min(99., base + span*max(0., min(1.,fraction))))
@@ -448,16 +452,18 @@ class PlanRunner:
         totals = dict(completed=0, failed=0, skipped=0)
         chips = Counter()
         completed_failures = 0
+        completed_errors = 0
         with Lease(str(self.plans.path)+'.execution'):
             # This lock proves no previous queue executor remains alive.
             with closing(self.plans.db()) as db, db:
                 db.execute("update plans set status='paused',severity='warning',message='上次执行中断，可继续' where status='running'")
                 last_seq = db.execute('select coalesce(max(seq),0) from plans').fetchone()[0]
                 total = db.execute("select count(*) from plans where status!='completed' and seq<=?",(last_seq,)).fetchone()[0]
-            def report_queue(published=False, *, live_failures=0):
+            def report_queue(published=False, *, live_failures=0, live_errors=0):
                 self.progress(dict(current=totals['completed'], total=total,
                                    package_count=True, published=published,
-                                   failed_packages=completed_failures+live_failures))
+                                   failed_packages=completed_failures+live_failures,
+                                   error_packages=completed_errors+live_errors))
             self.queue_progress = report_queue
             report_queue(published=total==0)
             self.plans.recheck(owned=True)
@@ -492,6 +498,7 @@ class PlanRunner:
                     totals['completed'] += 1
                     chips.update(summary.get('chip_summary', {}))
                     completed_failures += summary.get('failed_packages',0)
+                    completed_errors += max(summary.get('failed_packages',0), summary.get('issue_packages',0))
                     report_queue(totals['completed']==total)
         self.queue_progress = None
         state = 'paused' if self.stop.is_set() else ('completed_with_errors' if totals['failed'] or totals['skipped'] else 'completed')

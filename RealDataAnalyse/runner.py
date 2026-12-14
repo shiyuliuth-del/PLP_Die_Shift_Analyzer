@@ -213,6 +213,7 @@ class Runner:
         self.total = 0
         self.completed_count = 0
         self.failed_count = 0
+        self.error_count = 0
 
     def note(self, message, level='INFO'):
         self.ledger.event(message, level)
@@ -222,15 +223,17 @@ class Runner:
         self.ledger.event(message)
         self.progress(dict(phase=True, text=message))
 
-    def report_packages(self, completed, failed_packages, *, published=False):
+    def report_packages(self, completed, failed_packages, error_packages=None, *, published=False):
         # A replay replaces the failed temporary OAS. Its work catches up to
         # the previous attempt without adding the same packages twice.
         if completed >= self.completed_count:
             self.completed_count = completed
             self.failed_count = failed_packages
+            self.error_count = max(failed_packages, error_packages if error_packages is not None else failed_packages)
         self.progress(dict(text=f'已完成 {self.completed_count} / {self.total}',
                            current=self.completed_count, total=self.total,
-                           package_count=True, published=published, failed_packages=self.failed_count))
+                           package_count=True, published=published,
+                           failed_packages=self.failed_count, error_packages=self.error_count))
 
     def prepare(self):
         self.note('连接预演软件 · 核对工程与任务身份')
@@ -610,9 +613,10 @@ class Runner:
                 totals = {key: prior[key] + counts[key] for key in COUNT_FIELDS}
                 if current >= self.completed_count:
                     failed = totals['failed_packages']
+                    errors = max(failed, totals['issue_packages'])
                     ledger.store_receipts(pending_receipts, dict(totals, display_progress=[current, failed]))
-                    if (current, failed) != (self.completed_count, self.failed_count):
-                        self.report_packages(current, failed)
+                    if (current, failed, errors) != (self.completed_count, self.failed_count, self.error_count):
+                        self.report_packages(current, failed, errors)
                 else:
                     ledger.store_receipts(pending_receipts, totals)
                 pending_receipts.clear()
@@ -994,7 +998,7 @@ class Runner:
         serious = ledger.get('error2_rectangles', 0)
         ordinary = ledger.get('error_rectangles', 0) - serious
         self.note(f'含问题{ledger.get("issue_packages",0)}封装 · ERROR {ordinary} · ERROR2 {serious} · FAIL {ledger.get("failed_packages",0)}封装')
-        self.report_packages(self.total, ledger.get('failed_packages',0), published=True)
+        self.report_packages(self.total, ledger.get('failed_packages',0), ledger.get('issue_packages',0), published=True)
         return True
 
     def completed_result(self):
@@ -1026,7 +1030,8 @@ class Runner:
                     raise ValueError('数据库没有完整导入的封装')
                 self.completed_count = 0
                 self.failed_count = 0
-                self.report_packages(*ledger.get('display_progress',[0,0]))
+                self.error_count = 0
+                self.report_packages(*ledger.get('display_progress',[0,0]), ledger.get('issue_packages',0))
                 self.production = bool(ledger.get('measurement'))
                 if self.managed_output:
                     protected = [Path(self.project), self.database]

@@ -198,6 +198,75 @@ class RealDataStabilityTests(unittest.TestCase):
         abort.trigger('因前序封装失败中止（MemoryError）')
         self.assertEqual(stop_reason(abort), '因前序封装失败中止（MemoryError）')
 
+    def test_progress_reports_error_package_count_including_fail_before_fail(self):
+        class MixedDrcAndFailService(FakeService):
+            def request(self, command, args=None, **kwargs):
+                if command == 'batch.end':
+                    from die_shift_studio.oas_stream import Store
+                    from shapely.geometry import box
+                    store = Store(self.output, .001, error_layer=(65535, 0), failure_layer=(65534, 0))
+                    try:
+                        for cell, row in self.rows.items():
+                            if cell.endswith('001'):
+                                errs = [dict(bounds_um=[i, i, i + 1, i + 1], die_ids=[1]) for i in range(5)]
+                                store.add(cell, {'1/0': [box(0, 0, 1, 1).wkb]}, row['position_um'], (0, 0),
+                                          errors=errs, die_count=2)
+                            elif cell.endswith('002'):
+                                store.add(cell, {'1/0': [box(0, 0, 1, 1).wkb]}, row['position_um'], (0, 0),
+                                          errors=[dict(bounds_um=[5, 5, 6, 6], die_ids=[1])], die_count=2,
+                                          failure_outline=box(0, 0, 10, 10).wkb)
+                            else:
+                                store.add(cell, {'1/0': [box(0, 0, 1, 1).wkb]}, row['position_um'], (0, 0),
+                                          errors=[], die_count=2)
+                        receipt = store.write(self.output / self.filename)
+                    finally:
+                        store.close()
+                    self.batch_id = None
+                    self.tasks['end'] = receipt
+                    return dict(status='accepted', task_id='end')
+                res = super().request(command, args, **kwargs)
+                if command == 'batch.submit':
+                    if args['cell'].endswith('001'):
+                        # 5 DRC rectangles in 1 package -> counts as 1 ERROR package, 0 FAIL
+                        self.tasks[res['task_id']].update(drc_count=5, error_rectangles=5, failed_packages=0)
+                    elif args['cell'].endswith('002'):
+                        # 1 FAIL package -> counts as 1 ERROR package AND 1 FAIL package
+                        self.tasks[res['task_id']].update(
+                            connection_failure_count=1, drc_count=2, partial_output=True,
+                            omitted_region_count=1, error_rectangles=1, failed_packages=1,
+                            failure_layer=dict(name='FAIL', layer=65534, datatype=0),
+                        )
+                return res
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            files = generate_example(root, count=3, die_count=2)
+            db = root / 'run.sqlite'
+            import_files(files, db, 2, 1, threading.Event())
+            service = MixedDrcAndFailService(root)
+            events = []
+            result = Runner(db, root / 'ipc.json', root / 'case.json', root / 'final.oas',
+                            workers=1, transport=service, progress=events.append).run()
+            self.assertEqual(result['issue_packages'], 2)
+            self.assertEqual(result['failed_packages'], 1)
+            pkg_events = [e for e in events if isinstance(e, dict) and e.get('package_count')]
+            final_ev = pkg_events[-1]
+            self.assertTrue(final_ev['published'])
+            self.assertEqual(final_ev['error_packages'], 2)
+            self.assertEqual(final_ev['failed_packages'], 1)
+
+            # Verify ProgressBar label format puts ERROR before FAIL
+            import os
+            os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+            from die_shift_studio.qt_compat import QtWidgets
+            from RealDataAnalyse.gui import ProgressBar
+            app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+            bar = ProgressBar()
+            bar.package_status(3, 3, True, failed_packages=1, error_packages=2)
+            text = bar.label(1.0)
+            self.assertIn('ERROR 2 · FAIL 1', text)
+            self.assertLess(text.index('ERROR 2'), text.index('FAIL 1'))
+
 
 if __name__ == '__main__':
     unittest.main()

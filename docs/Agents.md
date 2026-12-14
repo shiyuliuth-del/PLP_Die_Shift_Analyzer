@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示与大板核查
+
+改动限定在 `RealDataAnalyse/` 与对应测试（版本号同步至 `die_shift_studio/__init__.py`）。在进度条常驻信息 `FAIL` 前新增 `ERROR` 封装数（包含 `FAIL` 封装数），贯通 `gui.py`、`runner.py`、`plans.py`、`rigid_backend.py` 及断点恢复。在临时目录核查用户提供的两组外部新案例，确认芯片位置不匹配报错系真实产品/扫描数据差异，并对匹配大板抽样 4 封装（四象限各 1）通过 `DieWarpStudio` 完成端到端 OAS 回读验证；用户私有数据未进入仓库。
+
 ## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
 
 本次改动严格限定在 `RealDataAnalyse/` 与对应测试（版本号更新同步 `die_shift_studio/__init__.py`）。实现批中单进程后台同步整理 OAS、批后动态并发整理及 `result_geometry` 向量化早退与 `STRtree` 邻域去重；持久化 `MemoryError` 降级参数并通过 `app.shutdown` 安全回收膨胀后端；引入 `_BatchAbort` / `stop_reason` 彻底消除失败后误报“用户停止”。已通过 `tools/check_contribution.py` 及 `test_realdata_stability`、`test_realdata_errors`、`test_realdata_plans`、`test_v113_compression`、`test_oas_template` 专项回归。

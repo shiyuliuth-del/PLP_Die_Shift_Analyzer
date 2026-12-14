@@ -356,7 +356,7 @@ class RigidRunner:
                             failed=sum(not r['feasible'] for r in results)
                             ledger.set('display_progress',[len(results),failed])
                             self.progress(dict(current=len(results),total=len(jobs),package_count=True,published=False,
-                                               failed_packages=failed,text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
+                                               failed_packages=failed,error_packages=failed,text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
                 finally:
                     if pending or self.stop.is_set():marker.touch()
                     pool.shutdown(wait=True,cancel_futures=True)

@@ -1,4 +1,6 @@
-# Die Shift Analyze V130
+# Die Shift Analyze V131
+
+[V131 使用说明](docs/V131_使用说明.md) · RealDataAnalyse 常驻进度栏在 FAIL 前新增 ERROR 封装数（存在 DRC/断连问题的封装数，包含 FAIL），并完成两组新实测大板案例核查。
 
 [V130 使用说明](docs/V130_使用说明.md) · RealDataAnalyse OAS 边界与公共图形整理加速及批中后台单进程同步整理、MemoryError 恢复与后端安全重启、真实中止原因与调度稳定性优化。
 
