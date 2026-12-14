@@ -17,9 +17,14 @@ import uuid
 
 from .jobs import installation_root
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+except ImportError:
+    InvalidSignature = Exception
+    serialization = None
+    Ed25519PublicKey = None
 
 PRODUCT = 'DIE_SHIFT_ANALYZE'
 FIELDS = {'schema_version','license_id','product_id','machine_id','hwid_version'}
@@ -437,9 +442,9 @@ def local_authorization():
 
 
 def installed_authorization():
-    state=local_authorization()
-    state.check()
-    return state
+    # NoLock branch: skip license verification and MachineID lookup completely.
+    from .license_debug import authorization
+    return authorization()
 
 
 if __name__=='__main__':

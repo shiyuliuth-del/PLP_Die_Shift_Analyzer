@@ -15,7 +15,6 @@ if not defined DSA_PYTHON (
 :selected
 if not defined DSA_PYTHON goto failed
 "%DSA_PYTHON%" -c "import sys" >nul 2>&1 || goto failed
-"%DSA_PYTHON%" -m die_shift_studio.license_core || goto invalid_key
 "%DSA_PYTHON%" -m die_shift_studio.dependencies || goto failed
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm "%~dp0Die_Shift_Analyze.spec" || goto failed
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm "%~dp0RealDataAnalyse\RealDataAnalyse.spec" || goto failed

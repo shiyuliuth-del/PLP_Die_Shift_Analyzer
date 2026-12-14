@@ -24,24 +24,8 @@ if __name__=='__main__':
         parser.add_argument('--project');parser.add_argument('--measured-output',action='store_true');parser.add_argument('--ipc-endpoint');parser.add_argument('--smoke-test',help=argparse.SUPPRESS)
         parser.add_argument('--gpu-info',metavar='FILE',help='write offline GPU self-test results to a JSON file')
         args=parser.parse_args()
-        debug=None
-        if any(str(os.environ.get(name,'')).strip().lower() in ('1','true','yes','on')
-               for name in ('DSA_DEBUG','DIESHIFT_SKIP_LICENSE')):
-            from die_shift_studio.license_debug import authorization as debug_authorization
-            debug=debug_authorization()
-        if getattr(sys,'frozen',False):
-            if debug is not None:
-                authorization=debug
-            elif args.smoke_test or args.gpu_info:
-                from die_shift_studio.license_core import LicenseError,installed_authorization
-                try:authorization=installed_authorization()
-                except LicenseError as exc:raise SystemExit(str(exc)) from exc
-            else:
-                from die_shift_studio.license_ui import require_activation
-                app,authorization=require_activation()
-                if authorization is None:raise SystemExit(1)
-        else:
-            authorization=debug
+        # NoLock branch: skip all license and MachineID checks in both source and frozen modes.
+        authorization=None
         if args.gpu_info:
             import json
             from pathlib import Path

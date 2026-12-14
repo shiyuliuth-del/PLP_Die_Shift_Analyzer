@@ -11,12 +11,7 @@ parser=argparse.ArgumentParser(description='Die Shift Analyze：GDS工程评估'
 parser.add_argument('--project',required=True);parser.add_argument('--json')
 from .jobs import project_drawing, resolve_project_path
 args=parser.parse_args()
-from .license_debug import enabled as license_bypass
-from .license_core import LicenseError,installed_authorization
-if not license_bypass():
-    try:installed_authorization()
-    except LicenseError as exc:parser.exit(1,str(exc)+'\n')
-else:print('[debug] 已启用授权绕过（DIESHIFT_SKIP_LICENSE）。',file=sys.stderr)
+# NoLock branch: skip all license and MachineID checks.
 path=resolve_project_path(args.project);project=normalize_project(json.loads(path.read_bytes()))
 source=project_drawing(path,project['gds_path'],project.get('sha256'))
 data=read_gds(source,project.get('top_cell'))
