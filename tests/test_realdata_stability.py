@@ -364,6 +364,87 @@ class RealDataStabilityTests(unittest.TestCase):
             self.assertIn('G_COMMON', names)
             self.assertIn('G_COMMON_S4', names)
 
+    def test_global_run_queue_auto_serializes_and_supports_cancel(self):
+        from RealDataAnalyse.storage import GlobalRunQueue
+
+        with tempfile.TemporaryDirectory() as name:
+            lock_path = Path(name) / 'global-compute'
+            order = []
+            messages = []
+            entered = threading.Event()
+            release = threading.Event()
+
+            def first():
+                with GlobalRunQueue(lock_path):
+                    order.append('first_in')
+                    entered.set()
+                    release.wait(5)
+                    order.append('first_out')
+
+            def second():
+                entered.wait(5)
+                with GlobalRunQueue(lock_path, progress=messages.append):
+                    order.append('second_in')
+                    order.append('second_out')
+
+            t1 = threading.Thread(target=first)
+            t2 = threading.Thread(target=second)
+            t1.start()
+            t2.start()
+            entered.wait(5)
+            time.sleep(0.25)
+            release.set()
+            t1.join(5)
+            t2.join(5)
+            self.assertEqual(order, ['first_in', 'first_out', 'second_in', 'second_out'])
+            self.assertTrue(any(isinstance(m, dict) and '自动排队等待中' in m.get('text', '') for m in messages))
+
+            # Cancellable while queued
+            stop = threading.Event()
+            with GlobalRunQueue(lock_path):
+                stop.set()
+                with self.assertRaises(InterruptedError):
+                    with GlobalRunQueue(lock_path, stop=stop):
+                        pass
+
+    def test_bad_allocation_and_missing_joined_stage_recover_cleanly_on_resume(self):
+        self.assertTrue(Runner._is_memory_error(RuntimeError('bad allocation')))
+        self.assertTrue(Runner._is_memory_error(RemoteError(dict(error=dict(type='RuntimeError', message='std::bad_alloc')))))
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            files = generate_example(root, count=4, die_count=2)
+            db = root / 'run.sqlite'
+            import_files(files, db, 2, 2, threading.Event())
+            service = CompressFakeService(root)
+            out = root / 'final.oas'
+
+            # First run: force 2 segments, then simulate crash after publish record written & Joined.oas lost.
+            runner = Runner(db, root / 'ipc.json', root / 'case.json', out,
+                            workers=2, retries=0, transport=service)
+            runner.shard_limit = 2
+            res1 = runner.run()
+            self.assertEqual(res1['state'], 'completed')
+
+            # Simulate abnormal stop before atomic rename: remove output & Joined.oas, leave publish record + sealed_segments
+            out.unlink()
+            with closing(Ledger(db)) as ledger:
+                pub = ledger.get('publish')
+                Path(pub['stage']).unlink(missing_ok=True)
+                with ledger.db:
+                    ledger.db.execute("update packages set state='saved'")
+                ledger.set('state', 'blocked')
+                ledger.set('recovery_limits', dict(workers=1, shard_limit=2, polish_lanes=1, recycle_backend=False, reason='bad allocation'))
+
+            # Resume with a fresh Runner: must auto-recover from sealed_segments without recomputing or failing!
+            before_begins = service.begin_count
+            runner2 = Runner(db, root / 'ipc.json', root / 'case.json', out,
+                             workers=0, retries=0, transport=service)
+            res2 = runner2.run()
+            self.assertEqual(res2['state'], 'completed')
+            self.assertEqual(service.begin_count, before_begins)
+            self.assertTrue(out.is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

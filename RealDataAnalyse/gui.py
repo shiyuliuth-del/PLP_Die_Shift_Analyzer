@@ -1167,9 +1167,18 @@ class Window(W.QMainWindow):
                 if sha256(source['path'], stop) != source['sha256']:
                     raise ValueError('测量输入已修改，请先校验并创建新任务')
             frozen = meta.get('config') or {}
-            if frozen.get('project') == kwargs['project'] and frozen.get('endpoint'):
-                kwargs['endpoint'] = frozen['endpoint']
-                if 'compress_output' not in frozen and not kwargs['compress_output']:
+            if frozen and frozen.get('project') == kwargs['project']:
+                if frozen.get('endpoint'):
+                    kwargs['endpoint'] = frozen['endpoint']
+                if meta.get('state') != 'completed':
+                    kwargs['create_cells'] = frozen.get('create_cells', True)
+                    kwargs['compress_output'] = frozen.get('compress_output')
+                    if 'result_options' in frozen:
+                        kwargs['result_options'] = frozen['result_options']
+                    kwargs['bypass_limits'] = frozen.get('bypass_limits', (0, 0, 0))
+                    kwargs['skip_drc_limits'] = frozen.get('skip_drc_limits', (0, 0, 0))
+                    kwargs['template'] = frozen.get('template', '')
+                elif 'compress_output' not in frozen and not kwargs['compress_output']:
                     kwargs['compress_output'] = None
             return Runner(**kwargs, stop=stop, progress=progress, trace=self.conversation).run()
         self_die = self.dies.value()

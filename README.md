@@ -1,4 +1,6 @@
-# Die Shift Analyze V132
+# Die Shift Analyze V133
+
+[V133 使用说明](docs/V133_使用说明.md) · RealDataAnalyse 多实例自动排队防争抢、原生 C++ OAS 合并大幅提速、异常中断/内存不足/重开软件无缝续算恢复。
 
 [V132 使用说明](docs/V132_使用说明.md) · RealDataAnalyse 任务表新增「坐标」列与互斥「筛选FAIL / 筛选ERROR」复选框，并行流式 OAS 合并与校验/保存提速。
 

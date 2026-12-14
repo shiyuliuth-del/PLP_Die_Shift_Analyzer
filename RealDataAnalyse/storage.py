@@ -90,6 +90,50 @@ class Lease:
         self.close()
 
 
+def default_queue_lock_path():
+    base = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state'))
+    folder = base / 'RealDataAnalyse' / 'locks'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / 'global-compute'
+
+
+class GlobalRunQueue:
+    """Machine-wide cooperative OS file lock so multiple RealDataAnalyse instances auto-queue."""
+    def __init__(self, path=None, *, stop=None, progress=None, label='其他 RealDataAnalyse 实例正在计算或保存图纸'):
+        self.path = Path(path) if path is not None else default_queue_lock_path()
+        self.stop = stop
+        self.progress = progress
+        self.label = label
+        self._lease = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        notified = False
+        while True:
+            if self.stop is not None and self.stop.is_set():
+                raise InterruptedError('用户停止')
+            try:
+                self._lease = Lease(self.path)
+                if notified and self.progress:
+                    self.progress('排队结束 · 已获取计算资源，开始继续运行')
+                return self
+            except RuntimeError:
+                if not notified:
+                    notified = True
+                    if self.progress:
+                        self.progress(dict(phase=True, text=f'自动排队等待中 · {self.label}，完成后将自动开始'))
+                if self.stop is not None:
+                    if self.stop.wait(.5):
+                        raise InterruptedError('用户停止')
+                else:
+                    time.sleep(.5)
+
+    def __exit__(self, *args):
+        if self._lease is not None:
+            self._lease.close()
+            self._lease = None
+
+
 class Ledger:
     def __init__(self, path):
         self.path = Path(path).resolve()

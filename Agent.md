@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V133 RealDataAnalyse 多实例自动排队、原生高速合图与全场景续算恢复
+
+RealDataAnalyse 新增全机级协作排队锁 `GlobalRunQueue`，同时开启多个窗口运行计算/保存时自动排队依次执行并支持排队期间安全停止，彻底消除资源争抢导致的并发错误与 `bad allocation`。最终 OAS 合并在可用内存充足时优先启用原生 C++ `gdstk` 合图（较纯 Python 流式编码提速 10×–20×），遇 `MemoryError` / `bad allocation` 自动无缝回退流式低内存合并。全面打通异常停止、内存不足及重开软件后的续算路径：识别 `bad allocation` 并持久化降级参数（含 `polish_lanes`）、支持对空闲自启 `DieWarpStudio` / `DieShiftAnalyze` 后端安全回收重启、等待残留任务排空、自动修复缺失合图暂存并在 GUI 自动恢复原冻结配置。
+
 ## V132 RealDataAnalyse 任务表坐标/筛选与终期 OAS 合图保存提速
 
 RealDataAnalyse 任务表在「封装ID」右侧新增「坐标」列，以 `(x,y)` 显示各封装中心坐标；表格下方翻页按钮右侧新增互斥复选框「筛选FAIL」与「筛选ERROR」，按封装维度直接筛选并联动分页。最终 OAS 合并、校验与保存进一步提速：`compose_streamed` 改为多进程并行预编码分段与默认 3 级 zlib 压缩，`Runner` 缓存同次运行已校验摘要并合并旧输出归档复制与哈希，消除多遍重复读盘。
