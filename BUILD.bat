@@ -15,7 +15,6 @@ if not defined DSA_PYTHON (
 :selected
 if not defined DSA_PYTHON goto failed
 "%DSA_PYTHON%" -c "import sys" >nul 2>&1 || goto failed
-"%DSA_PYTHON%" -m die_shift_studio.license_core || goto invalid_key
 "%DSA_PYTHON%" -m die_shift_studio.dependencies || goto failed
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm "%~dp0Die_Shift_Analyze.spec" || goto failed
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm "%~dp0RealDataAnalyse\RealDataAnalyse.spec" || goto failed
@@ -29,12 +28,6 @@ echo Ready: "%~dp0dist\Die_Shift_Analyze.exe"
 echo Ready: "%~dp0dist\RealDataAnalyse.exe"
 if not defined CI pause
 exit /b 0
-:invalid_key
-echo Run LicenseManager_BUILD.bat first and generate a key pair in LicenseManager.
-echo BUILD.bat reads public_key.pem from the source folder or the default LicenseManager key folder.
-echo For a custom key folder, copy its public_key.pem next to BUILD.bat or set DIE_SHIFT_LICENSE_PUBLIC_KEY.
-if not defined CI pause
-exit /b 1
 :failed
 echo Build failed. Use an existing Python environment with the packages in requirements.txt.
 echo Set DIE_SHIFT_PYTHON to its python.exe if needed.

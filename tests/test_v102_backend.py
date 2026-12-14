@@ -19,7 +19,7 @@ from RealDataAnalyse.transport import (
 
 class RealDataBackendTests(unittest.TestCase):
     def test_backend_constants_and_default_endpoints(self):
-        self.assertEqual(BACKENDS, ('DieShiftAnalyze', 'DieWarpStudio'))
+        self.assertEqual(BACKENDS, ('DieShiftAnalyze', 'DieWarpStudio', 'LayerCompensation'))
         self.assertEqual(normalize_backend(None), BACKEND_DIE_SHIFT)
         self.assertEqual(normalize_backend('unknown'), BACKEND_DIE_SHIFT)
         self.assertEqual(normalize_backend('DieWarpStudio'), BACKEND_DIE_WARP)
@@ -233,7 +233,7 @@ class RealDataBackendTests(unittest.TestCase):
         from RealDataAnalyse.transport import Transport
 
         src = inspect.getsource(runner_mod.Runner.batch)
-        self.assertIn('max_window = 16', src)
+        self.assertIn('max_window = 64 if grouped_polling else 16', src)
         self.assertIn('min(max_window', src)
 
         waits = []

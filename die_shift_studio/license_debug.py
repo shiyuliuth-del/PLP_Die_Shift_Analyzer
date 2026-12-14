@@ -21,19 +21,14 @@ def _flag(name):
 
 
 def enabled():
-    if not any(_flag(name) for name in FLAGS):
-        return False
-    if getattr(sys, 'frozen', False) and not _flag(FROZEN_FLAG):
-        return False
+    """NoLock branch: license bypass is always enabled (source and frozen)."""
     return True
 
 
 def authorization():
-    """Return a debug :class:`Authorization`, or ``None`` when not enabled."""
-    if not enabled():
-        return None
+    """Return a no-lock :class:`Authorization` without querying MachineID."""
     state = Authorization(MachineBindings(IPV4_HWID, ('0' * 64,)), None,
-                          Path('debug-license.lic'), key_error='调试模式：已跳过离线授权检查')
+                          Path('nolock-license.lic'), key_error='NoLock 分支：已跳过离线授权检查')
     state.payload = dict(schema_version=1, license_id=DEBUG_LICENSE_ID, product_id=PRODUCT,
                          machine_id='*', hwid_version=IPV4_HWID, debug=True)
     return state

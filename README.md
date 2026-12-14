@@ -1,4 +1,6 @@
-# Die Shift Analyze V126
+# Die Shift Analyze V127
+
+V127 合并 NoLock 和 method2gds。两个程序启动时均免授权。RealDataAnalyse 增加分层刚体补偿后端。[V127 使用说明](docs/V127_使用说明.md)
 
 V126 修复无孔动区的拖动、直线补偿与共点边线高亮，同步支持已命名工程的自动保存。[V126 使用说明](docs/V126_使用说明.md)
 

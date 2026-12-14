@@ -26,12 +26,8 @@ def main():
     operation.add_argument('--run-plans', help='按顺序执行计划任务数据库')
     parser.add_argument('--result', help='无界面运行结果JSON')
     args = parser.parse_args()
-    frozen = bool(getattr(sys, 'frozen', False))
     if args.run or args.import_data or args.run_plans:
-        from die_shift_studio.license_core import LicenseError, installed_authorization
         try:
-            if frozen:
-                installed_authorization()
             config = json.loads(Path(args.run or args.import_data).read_bytes()) if not args.run_plans else None
             if args.run_plans:
                 from RealDataAnalyse.plans import Plans, PlanRunner
@@ -52,9 +48,6 @@ def main():
                 from RealDataAnalyse.runner import Runner
                 result = Runner(**config).run()
             code = 0 if result.get('state', 'completed') == 'completed' else 1
-        except LicenseError as exc:
-            logger.warning('授权验证未通过：%s',exc)
-            result, code = dict(state='error', message=str(exc)), 1
         except Exception as exc:
             import logging
             logging.getLogger('RealDataAnalyse').exception('自动化任务失败')
@@ -62,11 +55,7 @@ def main():
         if args.result:
             Path(args.result).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf8')
         return code
-    if frozen:
-        from die_shift_studio.license_ui import require_activation
-        app, authorization = require_activation(application='RealDataAnalyse')
-        if authorization is None:
-            return 1
+    # NoLock branch: skip all license and MachineID checks in both source and frozen modes.
     from RealDataAnalyse.gui import launch
     return launch()
 
