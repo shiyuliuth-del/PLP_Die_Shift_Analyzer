@@ -116,8 +116,14 @@ def connected_candidate(source,current,ports,obstacles,board,width,tol,space=0.,
         return pad_loss(geometry,ports,tol)==0. if require_full else covers_ports(geometry,ports,tol)
     if (current.is_valid and signature(current)==expected and covers(current)
         and not current.intersects(obstacles) and (allowed_board is None or allowed_board.covers(current))):return current
+    # Precision reduction can leave zero-area strands alongside valid copper.
+    # Keep them out of polygon overlays. Obstacles retain their full buffer.
     full=shapely.union_all([current,*ports],grid_size=tol)
+    if full.geom_type not in ('Polygon','MultiPolygon'):
+        faces=parts(full)
+        full=shapely.union_all(faces,grid_size=tol) if faces else shapely.Polygon()
     if not forbidden.is_empty:full=full.difference(forbidden,grid_size=tol)
+    if full.geom_type=='GeometryCollection':full=shapely.union_all(parts(full))
     if board is not None:full=full.intersection(board,grid_size=tol)
     full=shapely.union_all(parts(shapely.make_valid(full)),grid_size=tol)
     if not covers(full):return None
@@ -315,7 +321,7 @@ def clearances(r,space):
     With the optional DRC trim disabled, copper is only kept apart by the grid
     tolerance instead of being narrowed for the spacing rule.
     """
-    if not getattr(r.settings,'reconstruction_drc_trim',True):return (0.,)
+    if not getattr(r.settings,'reconstruction_drc_trim',False):return (0.,)
     return tuple(dict.fromkeys((space,space*.5,0.)))
 
 
@@ -370,7 +376,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     manual_before={ref:objects[ref] for ref in manual_masks}
     stationary={ref:union_region_masks([q['stationary_regions'] for q in rows if 'stationary_regions' in q],r.tol)
                 for ref,rows in by_ref.items() if any('stationary_regions' in q for q in rows)}
-    pins={ref:tuple({q['hinge'] for q in rows if q.get('hinge') is not None})
+    pins={ref:tuple({q.get('posed_hinge',q['hinge']) for q in rows if q.get('hinge') is not None})
           for ref,rows in by_ref.items() if any(q.get('hinge') is not None for q in rows)}
     def preserves_box(ref,g,pad=None):
         if ref not in manual_masks:return True
@@ -529,7 +535,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
                 objects[ref]=g;changed.add(ref);repairs[ref]=reason
             progressed=True
         if not progressed:break
-    if shifted and getattr(r.settings,'reconstruction_drc_trim',True):
+    if shifted and getattr(r.settings,'reconstruction_drc_trim',False):
         from .drc_policy import enabled
         from .routing_quality import refine,transition_defects
         check_width=enabled(r.settings,'width')

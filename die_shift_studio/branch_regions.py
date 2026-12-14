@@ -365,6 +365,14 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
      source_exterior,pins_by_cell,edge_defs,edge_owner,face_cells,contributors_by_domain)=graph
     floating=any(getattr(q['route_plan'],'floating_span',False) for q in rows)
     complex_motion=(stationary and reference is not None and np.any(reference.base)) or bool(die_knots)
+    # A partition between DIE owners is a numerical seam, not a third
+    # terminal. Both halves must use the same world-space rigid transform.
+    seam_anchors={}
+    for cell,origin,state in rows[0].get('_shared_poses',()):
+        for i in range(physical_count):
+            if not orig_known.get(i) and cell.covers(rigid[i].representative_point()):
+                seam_anchors[i]=equivalent_pose(center,origin,state)
+    complex_motion=complex_motion or bool(seam_anchors)
     absolute_modes=between_modes
     if rows[0].get('motion_reversed'):
         between_modes={i:{'max':'min','min':'max'}.get(mode,mode) for i,mode in between_modes.items()}
@@ -376,6 +384,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         point=source.representative_point().coords[0]
         knot_poses={i:equivalent_pose(center,r.model.bound.centers[d],all_states[d])
                     for i,d in die_knots.items() if 0<=d<len(all_states)}
+        anchors.update(seam_anchors)
         absolute=graph_poses(physical_count,anchors,edges,absolute_modes,center,point,knot_poses=knot_poses)
         motions={i:reference.local_pose(state) for i,state in absolute.items()} if reference is not None else absolute
         shifted=shifted or any(np.any(s) for s in motions.values())
@@ -745,7 +754,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
     return result
 
 
-def consolidate(r,pieces,states,local_states=None,owner_frames=None):
+def consolidate(r,pieces,states,local_states=None,owner_frames=None,*,shared=None):
     groups={};other=[]
     for q in pieces:
         if q.get('graph_branch') and q.get('route_plan') is not None:groups.setdefault((q['layer'],q['index'],q['die'],q['route_plan'].source.wkb),[]).append(q)
@@ -775,6 +784,9 @@ def consolidate(r,pieces,states,local_states=None,owner_frames=None):
                    tuple(r.model.bound.centers[rows[0]['die']]),posed[rows[0]['die']].tobytes(),die_override_states,
                    None if reference is None else reference.base.tobytes(),
                    nominal_key,tuple(q.get('motion_reversed') for q in rows))
+        if shared:
+            rows=[dict(q,_shared_poses=shared) for q in rows]
+            cache_key=(*cache_key,tuple((cell,tuple(center),tuple(state)) for cell,center,state in shared))
         cached=r.geometry_pool.get(cache_key)
         if cached is not None:
             other.extend(dict(q,regions=dict(q['regions'])) for q in cached);continue
@@ -796,7 +808,72 @@ def consolidate(r,pieces,states,local_states=None,owner_frames=None):
                     missing_region=row['nominal_regions']['A'],source_scope_complete=False,branch_rigid_unresolved=True,
                     regions=dict(A=empty,B=fixed,C=moved),bridge=empty,moved=moved,fixed=fixed,
                     bridge_area_um2=0.,moved_area_um2=moved.area,fixed_area_um2=fixed.area))
+    if shared is None:
+        shared_blocks(r,groups,other,states,local_states,owner_frames)
     return other
+
+
+def shared_blocks(r,groups,assembled,states,local_states,owner_frames):
+    """Resolve a shared middle once, then apply it in both local graphs."""
+    from .between_motion import component_modes,pair_middle_pose,parse_die_mode,STATIONARY
+    from .reconstruction import transform
+    multi={}
+    for (layer,index,owner,_),rows in groups.items():
+        ref=(layer,index)
+        if (ref,owner) not in (owner_frames or {}):
+            multi.setdefault(ref,{}).setdefault(owner,[]).extend(rows)
+    for q in assembled:
+        ref=(q['layer'],q['index'])
+        if ref in multi and not q.get('graph_members') and q.get('route_plan') is not None:
+            multi[ref].setdefault(q['die'],[]).append(q)
+    for ref,by_owner in multi.items():
+        if len(by_owner)<2:continue
+        rows=[q for q in assembled if (q['layer'],q['index'])==ref]
+        if not rows or any(q.get('route_plan') is None for q in rows):continue
+        key=('shared-v128',ref,tuple((q['die'],q['nominal_regions']['A']) for q in rows))
+        cells=r.branch_nominal.get(key)
+        if cells is None:
+            existing=[b for q in rows for b in q.get('between_blocks',()) if not b.get('locked')]
+            blocks=fixed_between_owners(rows[0]['source'],rows,existing,ref,r.tol)
+            cells=tuple(b['nominal'] for b in blocks if not any(
+                b['nominal'].intersection(v['poly']).area>r.tol**2 for v in r.stays if v['net']==rows[0]['net']))
+            r.branch_nominal.put(key,cells)
+        if not cells:continue
+        modes=component_modes(r.settings,ref,dict(enumerate(cells)),r.tol)
+        centers=r.model.bound.centers
+        changes=[];published=[]
+        for i,cell in enumerate(cells):
+            mode,custom=modes[i]
+            # Preserve existing unedited projects' stationary seam.
+            if not custom:mode=STATIONARY
+            owners=sorted({q['die'] for q in rows if q['nominal_regions']['A'].dwithin(cell,2*r.tol)})
+            if len(owners)<2:continue
+            a,b=owners[:2]
+            origin,state=pair_middle_pose(cell,centers[a],states[a],centers[b],states[b],mode,centers=centers,states=states)
+            if np.any(state):changes.append((cell,origin,state))
+            from .between_motion import anchor_of
+            die=parse_die_mode(mode)
+            moves=die in r.active_dies if die is not None else mode!=STATIONARY and bool(set(owners)&r.active_dies)
+            published.append(dict(ref=ref,id=(*ref,*anchor_of(cell)),nominal=cell,geometry=transform(cell,origin,state),
+                                  mode=mode,custom=custom,moves=moves,locked=False))
+        if changes:
+            work=[]
+            for batch in by_owner.values():
+                for q in batch:
+                    if not q.get('graph_branch'):
+                        q=dict(q,graph_branch=True,branch_section=dict(q['nominal_regions'],
+                               near=q['cut'],far=q['nominal_extra_cut'],a=q['interval'][0],b=q['interval'][1]))
+                    work.append(q)
+            updated=consolidate(r,work,states,
+                                local_states,owner_frames,shared=tuple(changes))
+            if not updated:continue
+            assembled[:]=[q for q in assembled if (q['layer'],q['index'])!=ref]+updated
+            rows=updated
+        for q in rows:
+            if q.get('between_blocks'):
+                q['between_blocks']=tuple(b for b in q['between_blocks'] if not b.get('locked') or
+                        not any(cell.covers(b['nominal'].representative_point()) for cell in cells))
+        rows[0]['shared_blocks']=published
 
 
 def editable_piece(piece,point,kind=None):

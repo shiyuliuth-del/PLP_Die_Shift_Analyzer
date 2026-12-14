@@ -191,7 +191,7 @@ def repose(pieces, geometry, pose, tolerance=.001):
                 q[name] = transform(q[name], pose.center, pose.base)
         if q.get('hinge_edges'):
             q['hinge_edges']=tuple(dict(edge,geometry=transform(edge['geometry'],pose.center,pose.base)) for edge in q['hinge_edges'])
-        if q.get('seam') and q['moved_cut'] is not None:
+        if q.get('seam') and q['moved_cut'] is not None and not q['moved_cut'].is_empty:
             q['seam'] = [q['seam'][0], list(q['moved_cut'].centroid.coords[0])]
         if q.get('fallback_regions'):
             q['fallback_regions'] = {key: copper_in_world(g) for key, g in q['fallback_regions'].items()}

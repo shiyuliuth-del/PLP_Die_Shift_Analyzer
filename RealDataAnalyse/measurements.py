@@ -48,7 +48,8 @@ def nominal_geometry(info):
     dies = info.get('dies') or []
     if not info.get('ready') or not board or not dies:
         raise ValueError('生产导入需要已冻结工程的封装边框和芯片中心')
-    return dict(board_origin_um=board[:2], centers_um=[die['center_um'] for die in dies])
+    return dict(board_origin_um=board[:2], centers_um=[die['center_um'] for die in dies],
+                board_bounds_um=board, die_bounds_um=[die.get('bounds_um') for die in dies])
 
 
 class MeasurementFormatError(ValueError):

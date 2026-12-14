@@ -10,7 +10,7 @@ HASH_VERSION = 2
 # Coordinate-based boxes/regions are stored and redetected against the current
 # drawing. These other rows attach to an indexed figure or a specific route.
 FIGURE_FIELDS = (
-    'drc_waived_refs', 'drc_retained_refs',
+    'reconstruction_trace_widths','drc_waived_refs', 'drc_retained_refs',
     'reconstruction_box_starts', 'reconstruction_box_excluded',
     'reconstruction_fixed_via_follows', 'reconstruction_between_overrides',
     'reconstruction_endpoint_overrides', 'reconstruction_ignored',

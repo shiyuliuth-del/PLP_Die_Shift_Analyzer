@@ -44,10 +44,10 @@ class V90Tests(unittest.TestCase):
 
     def test_reconstruction_drc_trim_is_saved_and_hashed(self):
         default = ViewSettings.from_dict({})
-        self.assertTrue(default.reconstruction_drc_trim)
-        off = ViewSettings.from_dict({'reconstruction_drc_trim': False})
-        self.assertFalse(off.reconstruction_drc_trim)
-        self.assertNotEqual(default.reconstruction_key(), off.reconstruction_key())
+        self.assertFalse(default.reconstruction_drc_trim)
+        enabled = ViewSettings.from_dict({'reconstruction_drc_trim': True})
+        self.assertTrue(enabled.reconstruction_drc_trim)
+        self.assertNotEqual(default.reconstruction_key(), enabled.reconstruction_key())
         with self.assertRaises(ValueError):
             ViewSettings.from_dict({'reconstruction_drc_trim': 'no'})
 
@@ -129,7 +129,7 @@ class V90Tests(unittest.TestCase):
                 self.assertIn('drc_cut_edge_um', window.setting_fields)
                 self.assertIn('drc_cut_bridge_um', window.setting_fields)
                 self.assertNotIn('drc_specific_rules', window.setting_fields)
-                self.assertTrue(window.setting_fields['reconstruction_drc_trim'].isChecked())
+                self.assertFalse(window.setting_fields['reconstruction_drc_trim'].isChecked())
                 self.assertEqual(window.setting_fields['drc_cut_edge_um'].value(), 20.)
                 self.assertEqual(window.setting_fields['drc_cut_bridge_um'].value(), 40.)
             finally:

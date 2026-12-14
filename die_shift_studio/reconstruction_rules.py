@@ -34,7 +34,7 @@ class FixedRules:
         self.parameters=p
         # 关闭“补线区按尺寸DRC修整”时，线宽/线距/内角不再参与补线形状的取舍；
         # 短路、包围量、封装边缘和禁布区仍是硬约束，DRC 报告照常执行。
-        self.adjust=bool(getattr(cfg,'reconstruction_drc_trim',True))
+        self.adjust=bool(getattr(cfg,'reconstruction_drc_trim',False))
         self.dbu=max(model.data.dbu_um,1e-6);self.nets={};self.refnet={};self.vias=defaultdict(list)
         for node in model.nodes:
             layer=node['key']

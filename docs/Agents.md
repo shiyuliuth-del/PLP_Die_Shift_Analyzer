@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V128 量测配准与动区保留
+
+实测 FX_XD46 四象限各一个封装，OAS 回读四引用，八颗芯片无 DRC 或断连。A12 全程 232 个连续样本，零位仍有两类切口问题。SH22 验证手动路径和共用铜段。用户附件只在临时目录使用。
+
 ## V127 分支整合
 
 Die Shift Analyze 与 RealDataAnalyse 采用 NoLock 启动方式，源码和打包程序均免授权。分层补偿入口为 RealDataAnalyse 的 LayerCompensation 后端。分支缺失的求解器已按接口补写至 `RealDataAnalyse/rigid_engine`，按名义铜归属校验孔口和边距，出图后再次读取 OAS 验证。原分支所述六层 SH22 和物理配置未随分支提交，随包 SH22 为原有重构工程。验证使用临时构造的完整分层图纸。见 [V127 使用说明](V127_使用说明.md)。

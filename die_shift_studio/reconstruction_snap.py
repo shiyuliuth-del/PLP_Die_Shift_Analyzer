@@ -63,12 +63,12 @@ class AlignmentGuides:
                 xy=np.asarray(line.coords);v=xy[-1]-xy[0];length=float(np.linalg.norm(v))
                 if length<1.e-8:continue
                 unit=v/length;normal=np.array([-unit[1],unit[0]])
-                angle=np.arctan2(unit[1],unit[0])
-                error=angle-round(angle/(np.pi/4))*(np.pi/4)
-                if abs(error)>np.deg2rad(5) or np.max(abs((xy-xy[0])@normal))>max(1.e-7,length*.002):
+                if np.max(abs((xy-xy[0])@normal))>max(1.e-7,length*.002):
                     continue
                 self.lines.append(line);self.axes.append((xy[0],unit,normal,length))
         self.tree=shapely.STRtree(self.lines) if self.lines else None
+        if self.axes:
+            self.origins,self.units,self.normals,self.lengths=map(np.asarray,zip(*self.axes))
 
     def station(self, plan, station, angle_at, center, pose, pixel, *, capture_px=3.5, neighbor_px=48):
         """Translate the original cut so a contour end reaches a neighboring guide."""
@@ -85,23 +85,27 @@ class AlignmentGuides:
         world=rigid_transform(ends,center,pose)
         direction=world[1]-world[0]
         length=float(np.linalg.norm(direction))
-        if length<max(plan.tolerance*8,pixel*2):return station
+        if length<max(plan.tolerance*8,pixel*.2):return station
         direction/=length
         probes=[]
         low=world.min(axis=0)-neighbor;high=world.max(axis=0)+neighbor
-        for i in self.tree.query(shapely.box(*low,*high)):
-            base,axis,normal,span=self.axes[int(i)]
-            coordinates=(world-base)@axis
-            offset=(world-base)@normal
-            collinear=abs(direction@normal)<1.e-5
-            if collinear and max(abs(offset))<=capture:
-                gap=max(0.,min(coordinates)-span,-max(coordinates))
-                if gap<=neighbor:probes.append((abs(offset[0])+.035*gap,True,0,base,axis,normal))
-            elif not collinear:
-                for end,(u,v) in enumerate(zip(coordinates,offset)):
-                    gap=max(-u,u-span)
-                    if 0.<=gap<=neighbor and abs(v)<=capture:
-                        probes.append((abs(v)+.035*gap,False,end,base,axis,normal))
+        ids=self.tree.query(shapely.box(*low,*high))
+        if not len(ids):return station
+        # Screen-space broad phase: project both endpoints for all nearby
+        # guides together, reserving GEOS intersections for the best matches.
+        delta=world[None,:,:]-self.origins[ids,None,:]
+        along=np.einsum('ijk,ik->ij',delta,self.units[ids])
+        offsets=np.abs(np.einsum('ijk,ik->ij',delta,self.normals[ids]))
+        parallel=np.abs(self.normals[ids]@direction)*length<=max(plan.tolerance*2,pixel*.08)
+        spans=self.lengths[ids]
+        gaps=np.maximum(0.,np.maximum(-along,along-spans[:,None]))
+        gaps[parallel,0]=np.maximum(0.,np.maximum(along[parallel].min(axis=1)-spans[parallel],
+                                                   -along[parallel].max(axis=1)))
+        offsets[parallel,0]=offsets[parallel].max(axis=1)
+        offsets[parallel,1]=np.inf
+        for i,end in zip(*np.nonzero((gaps<=neighbor)&(offsets<=capture))):
+            base,axis,normal,_=self.axes[ids[i]]
+            probes.append((offsets[i,end]+.01*gaps[i,end],parallel[i],end,base,axis,normal))
         if not probes:return station
         cos,sin=np.cos(pose[2]),np.sin(pose[2])
         inverse=np.array([[cos,-sin],[sin,cos]])
@@ -122,7 +126,7 @@ class AlignmentGuides:
                 closest=int(np.argmin(distances))
                 if distances[closest]>capture*1.5:continue
                 correction=xy[closest]-ends[end]
-            if np.linalg.norm(correction)<=1.e-9:continue
+            if np.linalg.norm(correction)<=1.e-9:return station
             target=translated_station(plan,origin,correction,absolute,station)
             if abs(target-station)>capture*2 or target==station:continue
             adjusted=plan.section(target,angle_at(target))

@@ -125,6 +125,8 @@ class ZoneEdgeTests(TestCase):
             try:
                 option = window.setting_fields['reconstruction_align_drag']
                 self.assertTrue(option.isChecked())
+                for key in ("reconstruction_align_capture_px","reconstruction_align_neighbor_px"):
+                    self.assertTrue(window.setting_fields[key].isEnabled())
                 option.click()
                 self.assertFalse(window.view_settings.reconstruction_align_drag)
                 _, config = hinged_settings()
