@@ -1,4 +1,6 @@
-# Die Shift Analyze V128
+# Die Shift Analyze V129
+
+[V129 使用说明](docs/V129_使用说明.md) · 切口共点量测和局部交叉恢复、分区日志、重构预演提速。
 
 [使用说明](docs/V128_使用说明.md) · 支持无 TransRecord.csv 的四象限大板配准，保留重构划分，新增“重置划分”。
 

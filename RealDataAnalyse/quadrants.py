@@ -416,6 +416,7 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
     success_counts = dict.fromkeys(names, 0)
     seq = 0
     height, width = size
+    counts = {q: Counter() for q in REGIONS}
     center_difference = 0.
     theoretical = 0
     ref_expected = {}
@@ -493,6 +494,20 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
                     reason = '缺少可用姿态：' + '、'.join(chip for chip in names if chip not in poses)
                 elif any(dist(a, b) > tolerance for a in placements.values() for b in placements.values()):
                     reason = '芯片反推的封装放置位置不一致'
+                tally = counts[q]
+                if listed:
+                    tally['packages'] += 1
+                    if reason or len(success) != len(names) or set(listed) != set(names):
+                        tally['issues'] += 1
+                        tally['partial' if success and len(success)<len(names) else
+                              'failed' if not success else 'invalid'] += 1
+                    else:
+                        tally['normal'] += 1
+                    tally['skipped' if reason else 'accepted'] += 1
+                    if not reason and any(a['measurement_failure_ignored'] for a in audits.values()):
+                        tally['substituted'] += 1
+                else:
+                    tally['empty' if (q,r,c) in listed_sites else 'missing'] += 1
                 glob_r = r + (height if q in (3, 4) else 0)
                 glob_c = c + (width if q in (1, 4) else 0)
                 db.execute('insert into board_sites values(?,?,?,?,?,?,?,?,?,?)',
@@ -538,7 +553,9 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
     for path in files:
         if sha256(path, stop) != digests[path]:
             raise ValueError(f'坐标文件在导入期间发生修改：{path}')
-    summary = dict(stats, successful_chips=success_counts, theoretical_chips=theoretical,
+    fields=('packages','normal','issues','partial','failed','invalid','skipped','accepted','substituted','empty','missing')
+    breakdown=[dict(quadrant=q,**{k:c[k] for k in fields}) for q,c in counts.items()]
+    summary = dict(stats, quadrants=breakdown, successful_chips=success_counts, theoretical_chips=theoretical,
                    reference_points=ref_count, reference_max_um=ref_max, pkg_center_max_axis_delta_um=center_difference)
     metadata = [dict(path=str(path), sha256=digest) for path, digest in digests.items()]
     return sources, order, seq, stats['grid_sites'] - seq, summary, metadata

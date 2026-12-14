@@ -18,7 +18,21 @@ def branch_cells(rows):
     return cells
 
 
-def branch_contacts(cells,tol):
+def _incident_fold(joins, left, right, contact, tol):
+    """Allow a local fold only for the two original neighbours of one strip."""
+    i,a,_=left
+    j,b,_=right
+    for index,near,far,patch in joins:
+        if (i is not None and i!=index) or (j is not None and j!=index):continue
+        if not patch.covers(contact):continue
+        for first,last in ((near,far),(far,near)):
+            if i is None and a.boundary.intersection(first.buffer(tol*2)).length<=tol*8:continue
+            if j is None and b.boundary.intersection(last.buffer(tol*2)).length<=tol*8:continue
+            return True
+    return False
+
+
+def branch_contacts(cells,tol,joins=()):
     """Detect new joins between physical pieces of a single nominal conductor."""
     if len(cells)<2:return []
     posed=[shapely.set_precision(b,tol) for _,_,b in cells]
@@ -34,6 +48,7 @@ def branch_contacts(cells,tol):
             # seam is permitted, but an overlap away from it is a fold.
             seam=a.boundary.intersection(b.boundary.buffer(tol*4)).length
             if contact.area<=a.intersection(b).area+tol*8*max(seam,tol):continue
+        if joins and _incident_fold(joins,cells[i],cells[j],contact,tol):continue
         found.append((owner_a,owner_b,contact))
     return found
 

@@ -43,7 +43,7 @@ def build(w,layout):
     for key,title,tip in (('drc_cut_edge_um','切口直边最小长度',
                            '按原图铜轮廓检查切口两端的连续直边长度，标记定位到当前预览。设为 0 关闭该项。'),
                           ('drc_cut_bridge_um','补线区切口最小长度',
-                           '按原图检查同一段补线铜的两个有效切口，标记定位到当前补线区。设为 0 关闭该项。')):
+                           '按原图量测两个切口间的补线长度。共点动区只量开口侧外轮廓，设为 0 关闭。')):
         spin=W.QDoubleSpinBox();spin.setDecimals(3);spin.setRange(0.,10000.)
         spin.setSingleStep(.5);spin.setSuffix(' μm');spin.setKeyboardTracking(False)
         spin.setToolTip(tip)

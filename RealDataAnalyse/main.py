@@ -42,7 +42,7 @@ def main():
                 logger = configure_logging(log_root)
                 import threading
                 from RealDataAnalyse.excel import import_files
-                result = import_files(**config, stop=threading.Event(), progress=lambda update: logger.info('%s', update))
+                result = import_files(**config, stop=threading.Event(), progress=lambda update: logger.info('%s', update['text'] if isinstance(update,dict) and update.get('import_summary') else update))
             else:
                 configure_logging(measured_workspace(config['project']))
                 from RealDataAnalyse.runner import Runner

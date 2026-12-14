@@ -99,6 +99,25 @@ def _read_file(path, profile, scratch, stop, progress):
         db.close()
 
 
+def import_summary(board, accepted, skipped, substituted):
+    """Measurement status and eligibility are separate, counted per package."""
+    groups = board['quadrants'] if board else []
+    lines = [f'量测导入统计 · 共 {len(groups)} 个象限' if groups else '量测导入统计 · 未分象限']
+    def detail(name, row):
+        return (f"{name}  封装 {row['packages']}，正常 {row['normal']}，有问题 {row['issues']}"
+                f"（部分测量失败 {row['partial']}，全部测量失败 {row['failed']}，其他异常 {row['invalid']}）"
+                f"，入队 {row['accepted']}，其中采用失败行 {row['substituted']}，跳过 {row['skipped']}"
+                f"，空位 {row['empty']}，缺记录 {row['missing']}")
+    for row in groups:
+        lines.append(detail(f"象限 {row['quadrant']}", row))
+    if groups:
+        lines.append(detail('合计', {k:sum(r[k] for r in groups) for k in groups[0]}))
+    else:
+        lines.append(f'封装 {accepted+skipped}，正常 {accepted-substituted}，有问题 {skipped+substituted}，'
+                     f'入队 {accepted}，其中采用失败行 {substituted}，跳过 {skipped}')
+    return '\n'.join(lines)
+
+
 def import_files(paths, database, die_count, workers, stop, progress=lambda _: None, profile=None, profiles=None,
                  measurement=None, project=None, endpoint=None, geometry=None, ignore_measurement_failure=None,
                  *, skip_failed_measurements=None, backend='DieShiftAnalyze', app_dir=None):
@@ -189,6 +208,7 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                 ledger.db.execute('insert into events(created,level,message) values(?,?,?)',
                                   (time.time(), 'WARNING', message))
 
+            counts = {'substituted':0}
             if four_quadrants:
                 sources, order, seq, skipped, board, metadata = quadrants.ingest(
                     ledger.db, paths, names, primary, sidecars, reference, profiles, profile, geometry,
@@ -236,10 +256,12 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                     old_order = measurement.get('die_order')
                     if old_order and old_order != order:
                         warn(f'机台理论中心与旧工程芯片顺序不同。按图纸DIE位置匹配为 {"、".join(order)}')
-                    seq, skipped = package_rows(ledger.db, geometry, scale, tolerance, stop, progress, order, warn)
+                    seq, skipped = package_rows(ledger.db, geometry, scale, tolerance, stop, progress, order, warn, counts)
             if geometry:
+                skipped_packages = sum(row['skipped'] for row in board['quadrants']) if four_quadrants else skipped
                 if not seq:
-                    raise ValueError(f'没有可运行的完整实测封装（跳过 {skipped} 封装）')
+                    progress(dict(text=import_summary(board if four_quadrants else None,0,skipped_packages,0),import_summary=True))
+                    raise ValueError(f'没有可运行的完整实测封装（跳过 {skipped_packages} 封装）')
                 if not four_quadrants:
                     ledger.db.execute('drop table production')
                 ledger.db.commit()
@@ -250,12 +272,14 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                 ledger.set('die_names', order)
                 ledger.set('skipped_packages', skipped)
                 ledger.set('import_warning_count', warning_count)
-                if skipped:
-                    ledger.event(f'已跳过 {skipped} 个无法形成完整实测记录的封装', 'WARNING')
+                if skipped_packages:
+                    ledger.event(f'已跳过 {skipped_packages} 个无法形成完整实测记录的封装', 'WARNING')
                 if warning_count:
                     ledger.event(f'导入记录有 {warning_count} 条警告，完整明细见任务数据库 events 表', 'WARNING')
             else:
                 seq = join_legacy(ledger.db, sources, die_count, stop, progress)
+            summary = import_summary(board if four_quadrants else None,seq,skipped if geometry else 0,counts['substituted'])
+            ledger.event(summary)
             ledger.set('sources', sorted(sources, key=lambda x: (x['die'], x['path'])))
             ledger.set('profile', profile)
             ledger.set('profiles', profiles)
@@ -270,7 +294,8 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         if stop.is_set():
             raise InterruptedError('已停止导入；未发布任务数据库')
         __import__('os').link(stage, database)
-    details = f' · 跳过 {skipped} 封装 · {warning_count} 条警告' if geometry and (skipped or warning_count) else ''
+    details = f' · 跳过 {skipped_packages} 封装 · {warning_count} 条警告' if geometry and (skipped_packages or warning_count) else ''
+    progress(dict(text=summary,import_summary=True,current=seq,total=seq))
     progress(dict(text=f'导入完成 · {len(paths)}文件 · {seq}封装 · {die_count} DIE{details}', current=seq, total=seq))
     result = dict(packages=seq, dies=die_count, database=str(database))
     if geometry:

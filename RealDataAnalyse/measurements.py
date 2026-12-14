@@ -333,7 +333,7 @@ def select_site(records, names, tolerance, warn):
     return selected
 
 
-def package_rows(db, geometry, scale, tolerance, stop, progress, names, warn):
+def package_rows(db, geometry, scale, tolerance, stop, progress, names, warn, counts=None):
     """Create complete packages and isolate individual unusable observations."""
     local = [[value - origin for value, origin in zip(center, geometry['board_origin_um'])]
              for center in geometry['centers_um']]
@@ -390,6 +390,8 @@ def package_rows(db, geometry, scale, tolerance, stop, progress, names, warn):
                     skipped += 1
                     site_warning('已跳过封装：实测偏移超出范围')
                     continue
+                if counts is not None and any(rec[9] for rec in matching):
+                    counts['substituted'] += 1
                 index += 1
                 cell = f'Package_{index:09d}'
                 db.executemany('insert into measurements values(?,?,?,?,?,?,?)', audits)
