@@ -94,6 +94,7 @@ class ProgressBar(W.QProgressBar):
         self.elapsed = 0
         self.failed = False
         self.count_only = False
+        self.error_packages = 0
         self.failed_packages = 0
         self.clock_timer = QtCore.QTimer(self)
         self.clock_timer.setTimerType(getattr(QtCore.Qt, 'TimerType', QtCore.Qt).PreciseTimer)
@@ -125,13 +126,14 @@ class ProgressBar(W.QProgressBar):
         times = f'开始 {started} · 总耗时 {duration} · '
         if include_end and self.end_time is not None:
             times += f'结束 {time.strftime("%H:%M:%S", time.localtime(self.end_time))} · '
-        return f'{percent}{times}FAIL {self.failed_packages} · {self.detail}'
+        return f'{percent}{times}ERROR {self.error_packages} · FAIL {self.failed_packages} · {self.detail}'
 
     def begin(self):
         self.started = time.monotonic()
         self.start_time = time.time()
         self.end_time = None
         self.count_only = False
+        self.error_packages = 0
         self.failed_packages = 0
         self.clock_timer.start()
 
@@ -153,10 +155,11 @@ class ProgressBar(W.QProgressBar):
         self.setToolTip(self.label(self.value() / max(1, self.maximum()), include_end=True))
         self.update()
 
-    def package_status(self, completed, total, published, failed_packages=0):
+    def package_status(self, completed, total, published, failed_packages=0, error_packages=None):
         self.count_only = True
         self.package_label = f'已完成 {completed} / {total}'
         self.failed_packages = failed_packages
+        self.error_packages = max(failed_packages, error_packages if error_packages is not None else failed_packages)
         fill = round(10000 * completed / max(1,total))
         self.status(self.package_label, 10000 if published else min(fill, 9900), 10000)
 
@@ -545,7 +548,7 @@ class Window(W.QMainWindow):
                 return
             if message.get('package_count'):
                 self.progress.package_status(message['current'], message['total'], message['published'],
-                                             message.get('failed_packages',0))
+                                             message.get('failed_packages',0), message.get('error_packages'))
                 return
             if message.get('phase') and self.progress.count_only:
                 self.progress.status(f'{self.progress.package_label} · {message["text"]}')
@@ -830,6 +833,7 @@ class Window(W.QMainWindow):
                     meta = read_task_metadata(config['database'])
                     frozen = meta.get('config') or {}
                     config['failed_packages'] = meta.get('display_progress',[0,meta.get('failed_packages',0)])[1]
+                    config['error_packages'] = max(config['failed_packages'], meta.get('issue_packages',0))
                     if meta.get('measurement') and meta.get('state') != 'completed':
                         config['resume_skip_failed'] = skips_failed_measurements(meta)
                     if meta.get('state') != 'completed' and frozen.get('project') == config['project']:
@@ -862,6 +866,7 @@ class Window(W.QMainWindow):
             if config.get('resume_endpoint'):
                 self.endpoint.setText(config['resume_endpoint'])
             self.progress.failed_packages = config.get('failed_packages',0)
+            self.progress.error_packages = max(self.progress.failed_packages, config.get('error_packages',0))
             self.shared_profile = copy.deepcopy(config['profile'])
             self.file_profiles = {entry['path']: copy.deepcopy(entry['profile']) for entry in config['files'] if 'profile' in entry}
             self.mapping_file = None
@@ -1140,8 +1145,9 @@ class Window(W.QMainWindow):
         def run(stop, progress):
             meta = read_task_metadata(kwargs['database'])
             completed, failed = meta.get('display_progress',[0,0])
+            errors = max(failed, meta.get('issue_packages',0))
             progress(dict(current=completed, total=meta.get('count',0), package_count=True, published=False,
-                          failed_packages=failed))
+                          failed_packages=failed, error_packages=errors))
             if (selected != sorted(p['path'] for p in meta.get('sources', [])) or profile != meta.get('profile')
                     or profiles != meta.get('profiles', {}) or self_die != meta.get('die_count')
                     or measurement != meta.get('measurement')

@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示与大板核查
+
+RealDataAnalyse 运行过程常驻进度栏在 `FAIL` 数量前新增 `ERROR` 数量，显示格式为 `ERROR <含问题封装数> · FAIL <断连封装数>`；`ERROR` 统计的是存在 DRC 或连接失败的封装数量（非 DRC 矩形总数）且包含 `FAIL` 封装数，单任务与计划任务队列均实时同步并支持断点恢复。已核查外部新案例：四象限芯片相对位置匹配门禁准确拦截图纸与机台扫描数据不匹配的大板，无误判。
+
 ## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
 
 RealDataAnalyse 在多段批量计算期间自动单开一个独立进程后台同步整理已封存 OAS 段，批后按 CPU 与可用内存合理扩展并发（单路或降级回退进程内执行），并优化 `result_geometry` 正交早退与公共 Cell 邻域去重。遭遇 `MemoryError` / `BrokenProcessPool` 时立即取消本批次、将降级并发/分段上限持久化至账本并安全重启 `DieShiftAnalyze` 后端释放碎片内存，重启任务可无缝续算。批次内前序封装失败连带中止在途封装时统一记录真实前序失败原因，仅用户主动触发停止才标为“用户停止”和 `paused`。

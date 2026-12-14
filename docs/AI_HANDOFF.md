@@ -1,4 +1,8 @@
 
+## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示
+
+`RealDataAnalyse/gui.py` 的 `ProgressBar` 新增 `error_packages`，常驻标签格式更新为 `ERROR {error_packages} · FAIL {failed_packages}`；`runner.py`、`plans.py` 与 `rigid_backend.py` 通过 `error_packages` 字段上报含问题封装数（`max(failed_packages, issue_packages)`），账本 `display_progress` 仍保持 `[completed, failed]` 兼容旧结构，`ERROR` 恢复读取既有 `issue_packages`。
+
 ## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
 
 `RealDataAnalyse/runner.py` 新增 `_BatchAbort` 与 `_BackgroundPolisher`，在多段计算间重叠执行单进程后台 OAS 整理，批后由 `_polish_worker_count` 动态计算多进程并发（单路退回进程内）。遭遇 `MemoryError` / `BrokenProcessPool` 时持久化 `recovery_limits` 并通过 `Transport.recycle()` (`app.shutdown`) 安全重启 `DieShiftAnalyze` 释放碎片 RSS。`RealDataAnalyse/transport.py` 通过 `stop_reason()` 区分用户停止与批次异常中止，并将 `BatchPoller` 改为 `20ms–80ms` 自适应轮询。`RealDataAnalyse/result_geometry.py` 向量化 `ring()` 锁定早退并对公共 Cell 邻域按封装签名去重。

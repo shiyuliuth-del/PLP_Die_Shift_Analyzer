@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示
+
+RealDataAnalyse 运行常驻进度栏须在 `FAIL` 前显示 `ERROR` 封装数；`ERROR` 计存在 DRC/断连问题的封装数（非 DRC 条目数），且必须包含 `FAIL` 封装数（`ERROR >= FAIL`）。
+
 ## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
 
 仅用户主动触发停止才允许记录“用户停止”与 `paused` 状态；批次内因前序封装失败中止的在途封装必须记录真实前序失败摘要并标记 `blocked`。`MemoryError` / `BrokenProcessPool` 降级后的并发与分段上限须持久化至任务账本供重启继续使用，并在安全持有批次锁且无他方占用时优雅回收后端进程。批中后台 OAS 整理异常不得中断主计算。
