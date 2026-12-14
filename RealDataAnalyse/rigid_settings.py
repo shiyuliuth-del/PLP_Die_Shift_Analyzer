@@ -2,7 +2,7 @@
 import json
 import os
 from pathlib import Path
-from die_shift_studio.qt_compat import QtCore,QtWidgets as W
+from die_shift_studio.qt_compat import QtWidgets as W, run_dialog, ACCEPTED
 from .rigid_backend import config_path,load_config
 from .re_project_format import is_project as is_re_project,manufacturing_settings,update_manufacturing
 
@@ -55,9 +55,10 @@ def edit_settings(parent,project):
     minima.setPlaceholderText('主DIE_V0:1_up = 15\n副DIE_V0:1_up = 15\nV1:2_down = 15\nV1:2_up = 15')
     minima.setPlainText('\n'.join(f'{k} = {v}' for k,v in settings.get('minima_um',{}).items()));layout.addWidget(minima)
     notice=W.QLabel('按当前实测姿态搜索；步长 0.05 μm / 0.05°，合格容差 0.01 μm。\n未找到达标方案的封装不输出制造铜皮，输出 FAIL 标记及原因。');notice.setWordWrap(True);layout.addWidget(notice)
-    buttons=W.QDialogButtonBox(W.QDialogButtonBox.Save|W.QDialogButtonBox.Cancel);layout.addWidget(buttons)
-    buttons.button(W.QDialogButtonBox.Save).setText('保存')
-    buttons.button(W.QDialogButtonBox.Cancel).setText('取消')
+    actions=getattr(W.QDialogButtonBox,'StandardButton',W.QDialogButtonBox)
+    buttons=W.QDialogButtonBox(actions.Save|actions.Cancel);layout.addWidget(buttons)
+    buttons.button(actions.Save).setText('保存')
+    buttons.button(actions.Cancel).setText('取消')
     def parse_layer(text):
         values=[int(v) for v in text.strip().split('/')]
         if len(values)!=2 or any(not 0<=v<=65535 for v in values):raise ValueError('层号须为 layer/datatype，例如 1/0')
@@ -93,6 +94,8 @@ def edit_settings(parent,project):
                     if not target.exists():shutil.copy2(source_path,target)
                     source_path=target
                 result['source']=source_path.relative_to(path.parent).as_posix()
+                if json.loads(path.read_bytes())!=project_data:
+                    raise ValueError('工程已被其他窗口修改，请重新打开工程后再保存')
                 saved=update_manufacturing(project_data,result);saved['sha256']=sha256(source_path)
                 atomic_save(path,saved)
             else:
@@ -100,4 +103,4 @@ def edit_settings(parent,project):
             dialog.accept()
         except (OSError,ValueError,KeyError,AttributeError) as exc:W.QMessageBox.warning(dialog,'设置未保存',str(exc))
     buttons.accepted.connect(save);buttons.rejected.connect(dialog.reject)
-    return dialog.exec_()==W.QDialog.Accepted
+    return run_dialog(dialog)==ACCEPTED

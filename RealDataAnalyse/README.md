@@ -101,11 +101,11 @@ V58 随包 `Jobs/SH22` 采用实际生产目录结构，提供 400 个虚拟量�
 
 ## 分层刚体补偿接入（LayerCompensation，2026-12-11）
 
-双击根目录 `RealDataAnalyze_RUN.bat`，默认进入 `LayerCompensation` 计算后端，使用本目录 `.venv`。不需要启动重构软件，也不使用 `DieShiftAnalyze_RUN.bat`。原来的两个计算后端仍可在界面下拉框选择。
+双击根目录 `RealDataAnalyze_RUN.bat`，从后端下拉框选择 `LayerCompensation`。不需要启动重构软件，也不使用 `DieShiftAnalyze_RUN.bat`。原来的两个计算后端仍可在界面下拉框选择。
 
 选择项目文件夹 `Jobs/SH22`，点击「分层补偿设置」可查看或修改完整图纸、物理层号、各层禁用补偿、默认/特定孔口最小 overlap、RDL 最小边距，以及测量角度的正方向。按界面的「校验Excel并创建任务」和运行任务按钮，生成大板 OAS。修改源图纸或层映射后应重新创建任务。
 
-SH22 的分层出图源为 `Jobs/SH22/SH22-layer-source.gds`，复制自 `RE_gds_analysis/samples/SH22-SH366012G.gds`。原 `sh22.gds` 与 `.dshift.json` 保留。完整图纸映射：1/0=RDL1，2/0=UBM，3/0=V0:1，4/0=V1:2，5/0=封装边框，6/0=DIE边框。UBM 固定，RDL1、V1:2 分层共享补偿，每个物理层只能有一组补偿量。配置文件为项目 `RealDataAnalyse/LayerCompensation.json`。支持单/双 DIE、连续的 N≥2 层栈，双 DIE 按面积识别主芯片。
+分层补偿需要用户提供完整分层 GDS。分支未附 `SH22-layer-source.gds` 及对应配置，随附 SH22 工程用于常规预演。以下是外部分层图的映射示例。原 `sh22.gds` 与 `.dshift.json` 保留。完整图纸映射：1/0=RDL1，2/0=UBM，3/0=V0:1，4/0=V1:2，5/0=封装边框，6/0=DIE边框。UBM 固定，RDL1、V1:2 分层共享补偿，每个物理层只能有一组补偿量。配置文件为项目 `RealDataAnalyse/LayerCompensation.json`。支持单/双 DIE、连续的 N≥2 层栈，双 DIE 按面积识别主芯片。
 
 ### 测量数据和坐标
 
@@ -119,7 +119,7 @@ CSV 表头为 `行,列,是否成功,理论坐标X,理论坐标Y,实际坐标X,�
 
 沿用原 `excel.import_files` 的导入、配对和源文件摘要校验。`Tasks/*.sqlite` 的 `measurements` 保存来源文件、行号和单芯实测姿态；`packages.payload` 保存封装全局位置与全部 DIE 姿态；`packages.result` 保存每层补偿、实际 overlap、边距和失败位置；`meta` 保存源图纸/引擎摘要、单位约定、进度及输出路径；`events` 保存导入与运行日志。
 
-计算复用 `RE_gds_analysis` 的当前姿态网格搜索：不枚举8/64个端点。步长0.05 μm / 0.05°，每一项补偿的范围取两颗DIE该分量绝对值的最大值；禁用层锁为零，UBM固定。名义过孔与铜皮的归属固定；V0:1_down随DIE共同运动，不校核。搜索期间用批量几何运算加速，最终仍经原逐孔精确计算及写出后 OAS 几何复核。合格判据为实际 overlap ≥ min−0.01 μm 且完整包围；RDL边距采用同一0.01 μm容差且不得出框。默认 min=15 μm，边距=30 μm。
+计算使用当前姿态的分层多尺度坐标搜索：不枚举8/64个端点。步长0.05 μm / 0.05°，每一项补偿的范围取两颗DIE该分量绝对值的最大值；禁用层锁为零，UBM固定。名义过孔与铜皮的归属固定；V0:1_down随DIE共同运动，不校核。按封装并行计算，最终仍经原逐孔精确计算及写出后 OAS 几何复核。合格判据为实际 overlap ≥ min−0.01 μm 且完整包围；RDL边距采用同一0.01 μm容差且不得出框。默认 min=15 μm，边距=30 μm。
 
 搜索未找到全部达标方案不等于数学上不存在方案。该封装在制造 OAS 中仅输出900/0层 FAIL 矩形，不输出该封装任何制造铜皮；候选补偿及失败原因仍完整记录。不会自动扩大铜皮，也不会调用重构算法。当前检查覆盖既有铜皮对名义过孔的包围量及 RDL 对封装的边距，不包含完整线宽/线距/跨层短路制造 DRC。
 

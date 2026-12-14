@@ -295,6 +295,14 @@ def _solve_package(seq,package,payload,path):
     return record
 
 
+def engine_hashes():
+    import sys
+    if getattr(sys,'frozen',False):
+        return {'RealDataAnalyse.exe':sha256(sys.executable)}
+    root=Path(__file__).parent
+    return {p.name:sha256(p) for p in (Path(__file__),root/'rigid_engine'/'core.py',root/'rigid_engine'/'dual.py')}
+
+
 class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,**kwargs):
@@ -321,7 +329,7 @@ class RigidRunner:
                 if sha256(source['path'],self.stop)!=source['sha256']:raise ValueError('测量输入发生变化，请重新导入')
             snapshot = dict(settings=settings,source_sha256=sha256(doc.path,self.stop),
                             project_sha256=sha256(self.project,self.stop),
-                            engine_sha256={p.name:sha256(p) for p in [Path(__file__),Path(__file__).parent/'rigid_engine'/'core.py',Path(__file__).parent/'rigid_engine'/'dual.py']})
+                            engine_sha256=engine_hashes())
             run_id=uuid.uuid4().hex
             ledger.set('layer_compensation',dict(snapshot,run_id=run_id))
             ledger.set('state','running');ledger.set('display_progress',[0,0])

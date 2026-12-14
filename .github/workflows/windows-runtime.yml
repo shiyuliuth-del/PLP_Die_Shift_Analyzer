@@ -475,12 +475,8 @@ jobs:
           Expand-Archive -LiteralPath $file -DestinationPath $extract
           $source = (Get-ChildItem -LiteralPath $extract -Directory).FullName
           $env:DIE_SHIFT_PYTHON = (Get-Command python).Source
-          python tools/qa_license.py
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path qa-hardware-valid)) {
-            if (Test-Path qa-hardware-status.txt) { Get-Content -LiteralPath qa-hardware-status.txt }
-            throw 'Unable to create an isolated Windows test authorization'
-          }
-          Copy-Item public_key.pem "$source\public_key.pem"
+          python -m unittest -v RealDataAnalyse.test_layer_compensation
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location $source
           try {
             cmd /d /c BUILD.bat

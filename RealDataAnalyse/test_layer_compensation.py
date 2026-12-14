@@ -26,7 +26,37 @@ PROJECT=ROOT/'Jobs'/'SH22'/'SH22.dshift.json'
 
 class IntegrationTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):cls.settings,cls.doc,cls.cfg=backend.load_config(PROJECT)
+    def setUpClass(cls):
+        global PROJECT
+        if not backend.config_path(PROJECT).exists():
+            # The external six-layer sample is optional. Build a separate
+            # two-DIE test drawing with 20 V0 and 34 two-sided V1 ports.
+            temp=tempfile.TemporaryDirectory()
+            cls.addClassCleanup(temp.cleanup)
+            original=PROJECT
+            cls.addClassCleanup(lambda:globals().update(PROJECT=original))
+            PROJECT=Path(temp.name)/'fixture.dshift.json'
+            PROJECT.write_text('{}')
+            source=PROJECT.parent/'stack.gds'
+            lib=gdstk.Library()
+            cell=lib.new_cell('STACK')
+            cell.add(gdstk.rectangle((0,0),(1400,1000),layer=5),
+                     gdstk.rectangle((100,100),(650,850),layer=6),
+                     gdstk.rectangle((750,100),(1250,800),layer=6))
+            for i in range(20):
+                x=200+100*(i%5)+600*(i//10);y=200+100*((i//5)%2)
+                cell.add(gdstk.ellipse((x,y),8,layer=3),gdstk.rectangle((x-30,y-30),(x+30,y+30),layer=1))
+            for i in range(34):
+                x=100+70*(i%17);y=550+100*(i//17)
+                cell.add(gdstk.ellipse((x,y),8,layer=4))
+                for layer in (1,2):
+                    cell.add(gdstk.rectangle((x-30,y-30),(x+30,y+30),layer=layer))
+            lib.write_gds(source)
+            config=backend.config_path(PROJECT)
+            config.parent.mkdir()
+            config.write_text(json.dumps(dict(schema=1,source=source.name,package_layer=[5,0],die_layer=[6,0],
+                                              v0_layer=[3,0],rdl_layers={'RDL1':[1,0],'UBM':[2,0]},via_layers={'V1:2':[4,0]})))
+        cls.settings,cls.doc,cls.cfg=backend.load_config(PROJECT)
 
     def test_complete_stack_and_nominal_enclosure(self):
         specs=prepare(self.doc,self.cfg)
@@ -98,6 +128,25 @@ class IntegrationTests(unittest.TestCase):
             self.assertIsNone(cfg.sub_index)
             self.assertEqual(len(prepare(doc,cfg)),5)
             self.assertTrue(analyze_dual(doc,cfg).feasible)
+
+    def test_completed_panel_and_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task=Path(tmp)/'panel.sqlite'
+            out=Path(tmp)/'panel.oas'
+            with closing_ledger(task) as ledger:
+                ledger.set('die_count',2)
+                ledger.set('nominal_geometry',nominal_geometry(backend.project_info(PROJECT)))
+                for seq,offset in enumerate((0,1),1):
+                    payload=dict(cell=f'Package_{seq:09d}',position_um=[seq*2000,0],
+                                 dies=[dict(die=i,dx_um=offset,dy_um=0,angle_deg=0) for i in (1,2)])
+                    ledger.db.execute('insert into packages(seq,package,cell,payload) values(?,?,?,?)',
+                                      (seq,str(seq),payload['cell'],json.dumps(payload)))
+                ledger.db.commit()
+            runner=Runner(str(task),'unused',str(PROJECT),str(out),2,backend='LayerCompensation')
+            result=runner.run()
+            self.assertEqual(result['passed_packages'],2)
+            self.assertEqual(len(gdstk.read_oas(out).top_level()[0].references),2)
+            self.assertTrue((Path(result['reports'])/'manifest.json').is_file())
 
     def test_runner_dispatch_and_cancel_preserves_previous_output(self):
         with tempfile.TemporaryDirectory() as tmp:
