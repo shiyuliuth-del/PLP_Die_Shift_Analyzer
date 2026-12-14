@@ -315,6 +315,9 @@ class PlanRunner:
             nonlocal live_failures
             if isinstance(value, dict):
                 text = value.get('text','')
+                if value.get('import_summary'):
+                    self.progress(dict(value,text=f'计划第{row["seq"]}行 · {text}'))
+                    return
                 fraction = None if value.get('phase') else value.get('current',0)/max(1,value.get('total',1))
                 if self.queue_progress and value.get('package_count') and value['failed_packages'] != live_failures:
                     live_failures = value['failed_packages']

@@ -539,6 +539,10 @@ class Window(W.QMainWindow):
 
     def log(self, message):
         if isinstance(message, dict):
+            if message.get('import_summary'):
+                self.log_view.appendPlainText(time.strftime('%H:%M:%S ') + message['text'])
+                self.logger.info('%s', message['text'])
+                return
             if message.get('package_count'):
                 self.progress.package_status(message['current'], message['total'], message['published'],
                                              message.get('failed_packages',0))
@@ -1298,7 +1302,7 @@ class Window(W.QMainWindow):
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
                 meta = {k: json.loads(v) for k, v in db.execute(
-                    "select key,value from meta where key in ('count','die_names','state','skipped_packages','import_warning_count','layer_compensation')")}
+                    "select key,value from meta where key in ('count','die_names','state','skipped_packages','import_warning_count','layer_compensation','board_summary')")}
                 count = meta.get('count', 0)
                 self.page = min(self.page, max(0, (count - 1) // 200))
                 rows = db.execute('select seq,package,cell,state,coalesce(result,task,\'\'),payload from packages where seq>? order by seq limit 200', (self.page * 200,)).fetchall()
@@ -1347,7 +1351,8 @@ class Window(W.QMainWindow):
                     self.table.setItem(i,j,item)
             self.task_table_source, self.task_table_rows = source, rows
             state = {'imported': '已导入', 'running': '运行中', 'paused': '已暂停', 'blocked': '需处理', 'completed': '已完成'}.get(meta.get('state'), meta.get('state', ''))
-            skipped = meta.get('skipped_packages', 0)
+            groups = (meta.get('board_summary') or {}).get('quadrants', ())
+            skipped = sum(g['skipped'] for g in groups) if groups else meta.get('skipped_packages', 0)
             warnings = meta.get('import_warning_count', 0)
             self.page_label.setText(f'{state} · 第{self.page + 1}/{max(1, (count + 199) // 200)}页 · 共{count}封装'
                                     + (f' · 跳过{skipped}封装' if skipped else '')

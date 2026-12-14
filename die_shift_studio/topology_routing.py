@@ -325,6 +325,27 @@ def clearances(r,space):
     return tuple(dict.fromkeys((space,space*.5,0.)))
 
 
+def _placed_batch(model, items, states, private_geometry):
+    """One coordinate transform per owner and chunk, with private GEOS results."""
+    from .preview import rigid_transform
+    if not items:return []
+    by_owner={}
+    for index,(geometry,owner) in enumerate(items):
+        by_owner.setdefault(owner,[]).append(index)
+    result=[None]*len(items)
+    for owner,indices in by_owner.items():
+        for start in range(0,len(indices),512):
+            cancel_check()
+            batch=indices[start:start+512]
+            geoms=[items[i][0] for i in batch]
+            if owner<0:
+                if not private_geometry:geoms=shapely.from_wkb(shapely.to_wkb(geoms))
+            else:
+                geoms=shapely.transform(geoms,lambda xy:rigid_transform(xy,model.bound.centers[owner],states[owner]))
+            for i,g in zip(batch,geoms):result[i]=g
+    return result
+
+
 def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     """Deterministic whole-pose collision resolution; immutable source identities."""
     out={k:[dict(v) for v in values] for k,values in replacements.items()}
@@ -362,16 +383,19 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     branches={ref:(objects[ref],branch_cells(rows)) for ref,rows in by_ref.items()
               if ref in mutable and any(q.get('branch_rigid') for q in rows)}
     enclosures={};protected={}
+    items=[];destinations=[]
     for ref in objects:
         is_mutable=ref in mutable
         ports[ref]=[]
         if is_mutable:enclosures[ref]=[];protected[ref]=[]
         for (via,owner,_),landing in zip(terminals[ref],lands[ref]):
             owner=linked.get(via,owner)
-            ports[ref].append(private(r.model.moved(landing.via,owner,states)))
+            items.append((landing.via,owner));destinations.append(ports[ref])
             if is_mutable:
-                enclosures[ref].append(private(r.model.moved(landing.enclosure,owner,states)))
-                protected[ref].append(private(r.model.moved(landing.protected,owner,states)))
+                items.extend(((landing.enclosure,owner),(landing.protected,owner)))
+                destinations.extend((enclosures[ref],protected[ref]))
+    for bucket,placed in zip(destinations,_placed_batch(r.model,items,states,private_geometry)):
+        bucket.append(placed)
     manual_masks={ref:union_region_masks([q['regions']['A'] for q in rows],r.tol) for ref,rows in by_ref.items() if any(q.get('strict_box') is not None for q in rows)}
     manual_before={ref:objects[ref] for ref in manual_masks}
     stationary={ref:union_region_masks([q['stationary_regions'] for q in rows if 'stationary_regions' in q],r.tol)
@@ -392,9 +416,10 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     indexed_refs=tuple(objects);indexed_order={ref:i for i,ref in enumerate(indexed_refs)};copper_index=None
     for ref,values in ports.items():
         external.setdefault(nets[ref][0],[]).extend((nets[ref],g) for g in values)
-    for node in r.model.nodes:
-        if r.model.roles[node['key']]=='固定RDL':continue
-        key=(node['key'].split('/')[0],node['net']);g=private(r.model.moved(node['poly'],actual_owner(node),states))
+    nodes=[node for node in r.model.nodes if r.model.roles[node['key']]!='固定RDL']
+    items=[(node['poly'],actual_owner(node)) for node in nodes]
+    for node,g in zip(nodes,_placed_batch(r.model,items,states,private_geometry)):
+        key=(node['key'].split('/')[0],node['net'])
         external.setdefault(key[0],[]).append((key,g));immutable.setdefault(key[0],[]).append((node,g))
     external={plane:(values,shapely.STRtree([g for net,g in values])) for plane,values in external.items()}
     def foreign_hits(ref,g):
@@ -606,6 +631,16 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
             for j in tree.query(g,predicate='intersects'):
                 if j>i and nodes[i]['net']!=nodes[int(j)]['net']:
                     blocked.extend((((n['key'],n['index']),'同层异网金属实体接触，无法通过固定RDL改线消除') for n in (nodes[i],nodes[int(j)])))
+    # Only retire the preliminary fold diagnostic after the entire physical
+    # conductor passed terminal, topology, foreign-copper and keepout checks.
+    rejected={ref for ref,_ in blocked}
+    for ref,rows in by_ref.items():
+        if ref in rejected:continue
+        for q in rows:
+            if (q.get('seam_reordered') and q.get('connection_failed') and
+                    not q.get('nominal_outline_fallback') and not q.get('branch_conflict') and
+                    objects[ref].buffer(r.tol*2).covers(q['bridge'])):
+                q.update(connection_failed=False,valid=True,warning='',routing_recovered=True)
     from .local_failures import locate
     for ref,reason in blocked:
         rows=by_ref.get(ref,())

@@ -96,6 +96,32 @@ def _trail(source,path,a,b,tolerance):
                 yield length,x,y
 
 
+def _open_side(a,b,area,hinge,dbu):
+    """Measure only the opposite run of a shared-tip strip, never its apex."""
+    if area is None or area.is_empty:return None
+    eps=max(dbu*2.,1.e-8)
+    if not a.dwithin(b,eps):return None
+    # A merged branch may lose its hinge annotation. Require one matched
+    # pair of endpoints on the same copper ring, not an interior crossing.
+    ends_a=[shapely.Point(a.coords[k]) for k in (0,-1)]
+    ends_b=[shapely.Point(b.coords[k]) for k in (0,-1)]
+    matches=[(i,j) for i,p in enumerate(ends_a) for j,q in enumerate(ends_b)
+             if p.dwithin(q,eps) and (hinge is None or p.dwithin(hinge,4*eps))]
+    if len(matches)!=1:return None
+    i,j=matches[0]
+    tip,x,y=ends_a[i],ends_a[1-i],ends_b[1-j]
+    for polygon in shapely.get_parts(area):
+        if polygon.geom_type!='Polygon':continue
+        ring=polygon.exterior
+        if not all(ring.dwithin(p,eps) for p in (tip,x,y)):continue
+        if not ring.buffer(eps).covers(shapely.MultiLineString([a,b])):continue
+        lo,hi=sorted((ring.project(x),ring.project(y)))
+        s=ring.project(tip)
+        length=ring.length-(hi-lo) if lo<s<hi else hi-lo
+        if length>eps:return length,x,y
+    return None
+
+
 def _nominal_bridge(a,b,area,paths,dbu):
     """Verify that both cuts bound the same piece of nominal transition copper."""
     if area is None or area.is_empty:
@@ -183,15 +209,14 @@ def items(model,states,pieces,settings,dbu,wanted=None,cache=None):
         best=None
         for a,world_a in near[0]:
             for b,world_b in far[0]:
+                # Euclidean distance bounds every in-copper path from below.
+                if not a.dwithin(b,bridge):continue
                 hinge=piece.get('hinge')
                 key=('bridge',dbu,nominal_area,paths,a,b,hinge)
                 candidate=cache.get(key,missing)
                 if candidate is missing:
-                    if hinge is not None and a.dwithin(hinge,tol) and b.dwithin(hinge,tol):
-                        # Intentional shared tip: measure along the open side.
-                        x,y=(max(shapely.get_parts(line.boundary),key=hinge.distance) for line in (a,b))
-                        candidate=x.distance(y),x,y
-                    else:candidate=_nominal_bridge(a,b,nominal_area,paths,dbu)
+                    candidate=_open_side(a,b,nominal_area,hinge,dbu)
+                    if candidate is None:candidate=_nominal_bridge(a,b,nominal_area,paths,dbu)
                     cache[key]=candidate
                 if candidate is None:continue
                 length,xy_a,xy_b=candidate

@@ -67,7 +67,7 @@ def _posed_failure_geometry(ps,source,tolerance):
     return source
 
 
-def _compose_feature(source,ps,tolerance,moving):
+def _compose_feature(source,ps,tolerance,moving,nominal_cache=None):
     """One assembly contract for full frames and live edits; modifies local pieces."""
     from .reconstruction_route import EMPTY
     # Shared nets: each source fragment has one owner. Overlap between
@@ -83,15 +83,23 @@ def _compose_feature(source,ps,tolerance,moving):
             q['bridge']=q['regions']['A']=strip
             q['bridge_area_um2']=strip.area
             q['seam_reordered']=True
-    for q in ps:
-        support=shapely.union_all([q['nominal_regions']['A'],q['nominal_regions']['C']])
-        if any(owner!=q['die'] and other.intersection(support).area>max(tolerance**2,source.area*1e-8) for owner,other in by_owner.items()):ambiguous=True
-        by_owner[q['die']]=by_owner[q['die']].union(support) if q['die'] in by_owner else support
-    occupied=next(iter(by_owner.values())) if len(by_owner)==1 else shapely.union_all(list(by_owner.values()))
-    # Never round one side of a seam independently. That creates artificial
-    # disconnections when its matching transition retains source coordinates.
     whole_source=len(ps)==1 and ps[0].get('source_scope_complete',True)
-    fixed=ps[0]['regions']['B'] if whole_source else source.difference(occupied)
+    # Reuse only source-space masks, never the posed B or the final union.
+    key=None
+    if nominal_cache is not None:
+        key=('supports',source,whole_source,tuple((q['die'],q['nominal_regions']['A'],
+                                                  q['nominal_regions']['C']) for q in ps))
+    masks=nominal_cache.get(key) if key is not None else None
+    if masks is None:
+        for q in ps:
+            support=shapely.union_all([q['nominal_regions']['A'],q['nominal_regions']['C']])
+            if any(owner!=q['die'] and other.intersection(support).area>max(tolerance**2,source.area*1e-8) for owner,other in by_owner.items()):ambiguous=True
+            by_owner[q['die']]=by_owner[q['die']].union(support) if q['die'] in by_owner else support
+        occupied=next(iter(by_owner.values())) if len(by_owner)==1 else shapely.union_all(list(by_owner.values()))
+        masks=(ambiguous,occupied,None if whole_source else source.difference(occupied))
+        if key is not None:nominal_cache.put(key,masks)
+    ambiguous,occupied,fixed=masks
+    if whole_source:fixed=ps[0]['regions']['B']
     if not whole_source:
         changed={id(q['regions']['B']):q for q in ps if q.get('hinge_moved')}
         for q in changed.values():
@@ -113,7 +121,10 @@ def _compose_feature(source,ps,tolerance,moving):
                     q['regions'][tag]=q[geometry_key]=material
                     q[area_key]=material.area
             from .topology_checks import BRANCH_CONTACT,branch_cells,branch_contacts
-            contacts=branch_contacts(branch_cells(ps),tolerance)
+            joins=[(i,q['cut'],q['nominal_extra_cut'],q['bridge'].buffer(tolerance*2))
+                   for i,q in enumerate(ps) if q.get('seam_reordered') and q.get('cut') is not None
+                   and q.get('nominal_extra_cut') is not None]
+            contacts=branch_contacts(branch_cells(ps),tolerance,joins)
             if contacts:
                 contact_regions={}
                 rigid_collision=False
@@ -179,10 +190,10 @@ def _compose_feature(source,ps,tolerance,moving):
     return geometry,occupied
 
 
-def compose_feature(source,ps,tolerance,moving):
+def compose_feature(source,ps,tolerance,moving,nominal_cache=None):
     """A failed numerical overlay cannot erase copper or publish a success."""
     try:
-        result=_compose_feature(source,ps,tolerance,moving)
+        result=_compose_feature(source,ps,tolerance,moving,nominal_cache)
         if not result[0].is_empty or source.is_empty:return result
         reason='型变后没有有效铜；保留原铜并标记失败'
     except shapely.errors.GEOSException as exc:reason='型变布尔运算未通过；保留完整诊断轮廓：'+str(exc)
@@ -1191,7 +1202,9 @@ class Reconstructor:
             if render_cache is not None:render_cache[token]=(part,manual,None if regions is None else dict(regions),error,warning)
             return part,manual,regions,error,warning
         from .resources import parallel_map
-        rendered=parallel_map(render,entries) if len(entries)>16 else list(map(render,entries))
+        # Sampling already parallelizes across poses. Small per-pose thread
+        # pools compete for the interpreter and slow down interactive redraw.
+        rendered=parallel_map(render,entries) if len(entries)>64 and not statistics_only else list(map(render,entries))
         for number,(entry,prepared) in enumerate(zip(entries,rendered)):
 
             layer,index,owner=entry['layer'],entry['index'],entry['owner'];source=entry['source'];plan=entry['plan']
@@ -1305,7 +1318,7 @@ class Reconstructor:
                 pose_states=local_states.get((layer,index),states)
                 moving=any(q.get('hinge_moved') for q in ps) or feature_moves(ps,pose_states,self.settings.reconstruction_style) or any(
                     np.any(s) for q in ps for s in q.get('local_boundary_states',()))
-                geometry,occupied=compose_feature(source,ps,self.tol,moving)
+                geometry,occupied=compose_feature(source,ps,self.tol,moving,self.branch_nominal)
                 if moving and (layer,index) not in references and not (ref_between_overrides or ref_ep_overrides) and not any(q.get('hinge') is not None for q in ps):
                     from .loop_recovery import recover
                     recovered=recover(self,(layer,index),source,ps,states,geometry)

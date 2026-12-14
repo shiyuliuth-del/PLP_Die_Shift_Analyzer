@@ -150,8 +150,12 @@ def endpoint_active(part,plan,center,state,style):
     if _seam_gap(moved,far,t0,t1)<=plan.tolerance*8:
         repaired=ordered_faces(shapely.LineString(moved),shapely.LineString(far),plan.tolerance)
         if repaired is not None:return assemble_strip(repaired[2],landing,fixed_landing,moved,far,plan.tolerance)
-        if style=='linear' and np.max((far-moved)@(t0+t1))>=0:
-            raise ValueError('直线端点贴紧或交错')
+        # A positive sub-8-DBU gap still forms a legal strip. If both
+        # sections land on the same grid edge, the two rigid halves join
+        # directly. Whole-copper topology and contacts are checked below.
+        if (style=='linear' and landing.is_empty and fixed_landing.is_empty
+                and shapely.LineString(moved).hausdorff_distance(shapely.LineString(far))<plan.tolerance*.01):
+            return shapely.Polygon()
     sides=[]
     for i in range(2):
         if style=='linear':side=np.array([moved[i],far[i]])

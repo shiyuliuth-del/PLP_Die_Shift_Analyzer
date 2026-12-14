@@ -1062,10 +1062,22 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
                 return len(rect)<4 or min(np.linalg.norm(np.diff(rect,axis=0),axis=1))<=plan.tolerance*2
             if all(thin(g) for g in scraps) and sum(g.area for g in scraps)<=plan.tolerance*active.length*2:
                 active=main
-    if active.is_empty:return None,'动区退化为空图形'
     if not active.is_valid:return None,'动区发生折叠：'+shapely.is_valid_reason(active)
     raw={'A':active,'B':part['B'],'C':translated}
     seam=None
+    local_join=None
+    if style=='linear' and part['near'].geom_type=='LineString' and part['far'].geom_type=='LineString':
+        from .connection_curves import connection_data
+        _,_,_,_,first,last,t0,t1=connection_data(part,plan,center,state)
+        if np.min((last-first)@(t0+t1))<=plan.tolerance*2:
+            # Folded seams can overlap on only one side. Never grant this
+            # exception to another turn or a remote branch of the source.
+            reach=max(np.linalg.norm(first-last,axis=1))
+            width=min(np.linalg.norm(x[0]-x[1]) for x in (first,last))
+            if reach<=width:
+                margin=min(width*.05,reach*.1)
+                local_join=shapely.MultiPoint(np.vstack((first,last))).convex_hull.buffer(plan.tolerance*2+margin)
+    if active.is_empty and local_join is None:return None,'动区退化为空图形'
     allowance=max(plan.tolerance**2,plan.source.area*1e-10)
     for x,y in (('A','B'),('A','C'),('B','C')):
         gx,gy=raw[x],raw[y]
@@ -1085,6 +1097,9 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
                     seams.extend([shapely.transform(effective['near'],lambda xy:rigid_transform(xy,center,state)),effective['far']])
                 except ValueError:pass
             seam=shapely.union_all(seams).buffer(plan.tolerance*2)
+        if local_join is not None and local_join.covers(overlap):
+            if x=='A' or all(g.dwithin(near,plan.tolerance*2) and g.dwithin(part['far'],plan.tolerance*2)
+                             for g in shapely.get_parts(overlap)):continue
         outside=overlap.difference(seam)
         if outside.area>allowance or outside.length>plan.tolerance*4:return None,'动区与相邻区域在截面外相接或反向交叠'
     # Snap the JOINT copper once, rather than independently rounding two copies
@@ -1132,7 +1147,13 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
         active_final=_polygonal(full.difference(fixed))
     else:
         active_final=_polygonal(full.difference(shapely.union_all([fixed,rigid])))
-    if active_final.is_empty:return None,'动区退化为空图形'
+    if active_final.is_empty and local_join is None:return None,'动区退化为空图形'
+    if local_join is not None and not active.is_empty:
+        # Keep a disjoint A/B/C partition when the moving face has passed
+        # the stationary one. Only reassign material within the posed strip.
+        active_final=_polygonal(full.intersection(shapely.set_precision(active,plan.tolerance)))
+        fixed=_polygonal(fixed.difference(active_final))
+        rigid=_polygonal(rigid.difference(active_final))
     result={'A':active_final,'B':fixed,'C':rigid}
     size=int(sum(shapely.get_num_coordinates(g) for g in result.values()))*24+512
     if size<=plan.memo_budget:

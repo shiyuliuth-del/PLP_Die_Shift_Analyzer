@@ -1,4 +1,8 @@
 
+## V129 切口与量测统计
+
+drc_cuts._open_side 识别共点，reconstruction_route 校验局部折叠，topology_checks 检查非相邻铜，topology_routing 按 DIE 批量变换。分区统计由 quadrants.ingest 汇总，通过 excel.import_summary 同时传递到计划及手工日志。
+
 ## V128 量测配准与动区保留
 
 quadrants.reference_frames 处理四象限理论对照。reconstruction_edits.preserve_partition 和 ViewSettings.reconstruction_trace_widths 保存源路径，branch_regions.shared_blocks 为跨归属铜建立共用变换。connection_curves.ordered_faces 重排相交截面。不要在复杂多段线路上跳过候选生成。
