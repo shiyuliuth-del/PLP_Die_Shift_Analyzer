@@ -1,4 +1,6 @@
-# Die Shift Analyze V129
+# Die Shift Analyze V130
+
+[V130 使用说明](docs/V130_使用说明.md) · RealDataAnalyse OAS 边界与公共图形整理加速及批中后台单进程同步整理、MemoryError 恢复与后端安全重启、真实中止原因与调度稳定性优化。
 
 [V129 使用说明](docs/V129_使用说明.md) · 切口共点量测和局部交叉恢复、分区日志、重构预演提速。
 

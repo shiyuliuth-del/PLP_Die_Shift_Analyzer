@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
+
+`Transport.recycle()` 依赖 `DieShiftAnalyze` 的 `app.shutdown` IPC；外部 `DieWarpStudio` 后端发生内存不足时仅执行取消与降级参数持久化，不主动关闭外部进程。本次在 Linux 环境完成专项回归，未在本机执行 Windows EXE 打包。
+
 ## V129 切口与量测统计
 
 切口规则使用名义几何。电连接成功仍可能因切口 DRC 影响所有姿态的联合良率。日志中的测量异常不等于重构失败。
