@@ -9,6 +9,11 @@ from .reconstruction_route import EMPTY, RoutePlan
 from .resources import cancel_check
 
 
+def _saved_routes(settings,ref):
+    fields=('reconstruction_intervals','reconstruction_angles','reconstruction_deleted','reconstruction_via_crossing_overrides')
+    return tuple(sorted({row[4].split('~')[0] for name in fields for row in getattr(settings,name) if row[:2]==ref}))
+
+
 def _candidate_axes(source, point, tolerance):
     coords=shapely.get_coordinates(source.minimum_rotated_rectangle)
     axes=list(np.diff(coords,axis=0)[:2])
@@ -39,7 +44,8 @@ def _make_plan(r, ref, source, site, moving, fixed, owner, box=None):
     refs=tuple(sorted((v['key'],v['index']) for v in moving if v['owner']==owner))
     moving_shapes=tuple(v['poly'] for v in moving if v['owner']==owner)
     fixed_shapes=tuple(v['poly'] for v in fixed)+tuple(v['poly'] for v in moving if v['owner']!=owner)
-    candidates=[]
+    candidates=[];guide_candidates=[]
+    edited=_saved_routes(r.settings,ref)
     axes=_candidate_axes(source,site,r.tol)
     if box is not None:
         corners=np.asarray(box.minimum_rotated_rectangle.exterior.coords)
@@ -83,8 +89,44 @@ def _make_plan(r, ref, source, site, moving, fixed, owner, box=None):
                 valid=trial is not None and not (trial.get('box_invalid') or trial.get('box_complex'))
                 rank=(valid,-trial['A'].symmetric_difference(from_box).area if valid else -float('inf'),
                       min(place,route.length-place),route.length)
+                if valid and all(trial[name].geom_type=='LineString' for name in ('near','far')):
+                    faces=[trial[name] for name in ('near','far')]
+                    a,b=trial['a'],trial['b']
+                    margin_limit=max(r.tol*8,min(g.length for g in faces)*.05)
+                    if (min(a,route.length-b)>margin_limit
+                            and all(face.dwithin(shapely.Point(plan._point_at(s)),r.tol*4)
+                                    for s,face in zip((a,b),faces))):
+                        guide_candidates.append((*rank,plan))
+                    else:
+                        guide_candidates.append((*rank,(plan,trial)))
             candidates.append((*rank,plan))
-    return max(candidates,key=lambda row:row[:-1])[-1] if candidates else None
+    if not candidates:return None
+    legacy=max(candidates,key=lambda row:row[:-1])[-1]
+    if not guide_candidates or legacy.identity in edited:return legacy
+    from .region_abc import boundary_route
+    repaired=[]
+    for *rank,candidate in sorted(guide_candidates,key=lambda row:row[:-1],reverse=True):
+        if isinstance(candidate,RoutePlan):
+            repaired.append((*rank,candidate))
+            continue
+        plan,trial=candidate
+        info=boundary_route(source,trial['A'],trial['near'],trial['far'],r.tol,full=True)
+        if info is None:continue
+        route,a,b=info
+        if min(a,route.length-b)<=r.tol*8:continue
+        start=shapely.Point(route.coords[0]);end=shapely.Point(route.coords[-1])
+        near=tuple(g for g in moving_shapes if g.distance(start)<g.distance(end) and g.intersects(route))
+        far=tuple(g for g in fixed_shapes if g.distance(end)<g.distance(start) and g.intersects(route))
+        expanded=RoutePlan(*ref,owner,refs,source,route,shapely.union_all(near),far,r.tol,0.,a,b,cut_mode='manual')
+        expanded.terminal_vias=(moving_shapes,fixed_shapes)
+        expanded.pad_modes=(False,False)
+        expanded.floating_span=True
+        adjusted=usable_partition(expanded.with_via_crossing((True,True)),box)
+        if adjusted is None or adjusted.get('box_invalid') or adjusted.get('box_complex'):continue
+        if adjusted['A'].symmetric_difference(trial['A']).area>r.tol*max(1.,trial['A'].length):continue
+        repaired.append((*rank,expanded))
+        if len(repaired)>=4:break
+    return max(repaired,key=lambda row:row[:-1])[-1] if repaired else legacy
 
 
 def add_explicit_paths(r, entries):
@@ -129,9 +171,10 @@ def add_explicit_paths(r, entries):
                     owner=min(local,key=lambda v:v['poly'].distance(site))['owner']
                 else:
                     owner=int(np.argmin(np.linalg.norm(r.model.bound.centers-np.asarray(site.coords[0]),axis=1)))
-                token=('manual-floating-v121',r.model.data.geometry_id,ref,source.wkb,tuple(site.coords[0]),owner,
+                token=('manual-floating-v126',r.model.data.geometry_id,ref,source.wkb,tuple(site.coords[0]),owner,
                        None if box is None else box.wkb,
-                       tuple((v['key'],v['index'],v['owner']) for v in (*local,*local_fixed)))
+                       tuple((v['key'],v['index'],v['owner']) for v in (*local,*local_fixed)),
+                       _saved_routes(r.settings,ref))
                 cached=r.geometry_pool.get(token)
                 if cached is None:
                     plan=_make_plan(r,ref,source,site,local,local_fixed,owner,box)

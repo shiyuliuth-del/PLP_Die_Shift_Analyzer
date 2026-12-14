@@ -88,3 +88,39 @@ def target_pose(control,center,default,opposite,centers,states,reference):
         pivot,state=pair_middle_pose(control['nominal'],center,a,center,b,mode)
         absolute=equivalent_pose(center,pivot,state)
     return reference.local_pose(absolute) if reference is not None else absolute
+
+
+def actual_runs(controls, copper, tol):
+    """Use the finished copper perimeter for hit testing and highlighting."""
+    from .reconstruction_route import parts
+
+    rings=[shapely.LineString(r.coords) for p in parts(copper) for r in (p.exterior,*p.interiors)]
+    if not rings:return ()
+    tree=shapely.STRtree(rings)
+    result=[]
+    for edge in controls:
+        expected=edge['geometry']
+        if expected.geom_type!='LineString' or expected.length<=tol:continue
+        points=shapely.line_interpolate_point(expected,np.linspace(0.,1.,9),normalized=True)
+        radius=max(tol*8,edge['radius'])
+        nearby=tree.query(expected,predicate='dwithin',distance=radius)
+        candidates=[]
+        for i in nearby:
+            ring=rings[int(i)]
+            distances=shapely.distance(ring,points)
+            if max(distances[0],distances[-1])>radius:continue
+            if np.all(distances<=tol*.1) and expected.difference(ring.buffer(tol*.2)).length<=tol:
+                candidates=[(0.,expected)]
+                break
+            stations=shapely.line_locate_point(ring,points)
+            start,end=stations[0]%ring.length,stations[-1]%ring.length
+            for direction in (-1,1):
+                extent=(direction*(end-start))%ring.length
+                if not tol<extent<=expected.length*2+radius:continue
+                line=_run(ring,start,direction,extent)
+                error=float(np.sum(shapely.distance(line,points)))+abs(extent-expected.length)*.15
+                candidates.append((error,line))
+        if candidates:
+            line=min(candidates,key=lambda item:item[0])[1]
+            result.append(dict(edge,geometry=line))
+    return tuple(result)

@@ -500,7 +500,9 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         weight_key=(nominal_key,domain_index,style)
         field=r.branch_nominal.get(weight_key) if nominal_key is not None else None
         if field is None:
-            dense=shapely.segmentize(g,step)
+            # In straight mode map the real vertices. Adding samples along a
+            # straight edge and moving them independently creates a curve.
+            dense=g if style=='linear' else shapely.segmentize(g,step)
             points=shapely.points(shapely.get_coordinates(dense))
             distances=np.asarray([shapely.distance(points,rigid[i]) for i in ids])
             power={'linear':1,'c1':2,'c2':3,'arc':2}[style]
@@ -635,7 +637,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             same=all(i not in pin_offsets and np.max(abs(motions[i]-first))<=1e-10 for i in ids)
             posed=transform(group,center,first) if same and not (changes and group.intersects(changed_mask)) else deform(group,ids,domain_index)
         valid=posed.is_valid and posed.geom_type=='Polygon'
-        if not valid and not hinge_parts:
+        if not valid and not hinge_parts and style!='linear':
             from .continuous_warp import domain_poses
             alternative,flow_steps=domain_poses(group,[rigid[i] for i in ids],[motions[i] for i in ids],center,r._rule_width,r.tol)
             if alternative is None:
@@ -686,6 +688,12 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         if hinge_parts:
             pin=hinge_parts[0]['hinge']
             q['hinge']=pin
+            q['posed_hinge']=pin
+            if posed_faces:
+                nominal_face=next(iter(posed_faces))
+                tips=np.asarray(nominal_face.coords)[[0,-1]]
+                tip=int(np.argmin(shapely.distance(shapely.points(tips),pin)))
+                q['posed_hinge']=shapely.Point(posed_faces[nominal_face].coords[tip])
             q['hinge_edges']=tuple(dict(edge,mode=edge_policy.get(edge['id']),moves=edge_moves.get(edge['id']),
                                        geometry=moved_cell(edge['nominal'],edge_owner[edge['id']],mesh=bool(changes)))
                                   for member in members for edge in edge_defs.get(member['route_identity'],())
@@ -837,5 +845,5 @@ def editable_piece(piece,point,kind=None):
             return dict(row,interval=(a,plan.length) if side else (0.,b),
                         **{name:nearest,**({} if side else {'cut':origin})})
         member=at_terminal(member);companions=[at_terminal(row) for row in companions]
-    pose={name:piece[name] for name in ('endpoint_weights','boundary_states','boundary_center','relative_pose') if name in piece}
+    pose={name:piece[name] for name in ('endpoint_weights','boundary_states','boundary_center','local_boundary_states','relative_pose') if name in piece}
     return dict(member,**pose,graph_edit=True,drag_members=tuple(dict(row,**pose) for row in companions))

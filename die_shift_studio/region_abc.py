@@ -28,7 +28,7 @@ def clipped_sections(source,domain,blades,tol):
     return result
 
 
-def _route(source,domain,near,far,tol):
+def boundary_route(source,domain,near,far,tol,*,full=False):
     """Cross both exact faces so future mouse edits have nominal stations."""
     a,b=(np.asarray(line.centroid.coords[0]) for line in (near,far))
     vector=b-a;length=np.linalg.norm(vector)
@@ -40,7 +40,22 @@ def _route(source,domain,near,far,tol):
         u,v=np.asarray(cut.coords)[[0,-1]]
         normal=np.array((v[1]-u[1],u[0]-v[0]))/cut.length
         if domain.covers(shapely.Point(point+normal*tol*2)):normal=-normal
-        span=min(cut.length,length)*2
+        span=float(np.hypot(*(np.subtract(source.bounds[2:],source.bounds[:2])))) if full else min(cut.length,length)*2
+        if full:
+            start=shapely.Point(point)
+            raw=np.diff(np.asarray(source.minimum_rotated_rectangle.exterior.coords),axis=0)[:2]
+            paths=[]
+            for direction in (normal,vector/length,*(u/np.linalg.norm(u) for u in raw)):
+                dot=direction@normal
+                if abs(dot)<.08:continue
+                direction=direction if dot>0 else -direction
+                ray=shapely.LineString([point,point+direction*span])
+                length_here=max((g.length for g in shapely.get_parts(allowance.intersection(ray))
+                                 if g.geom_type=='LineString' and g.dwithin(start,tol*.25)),default=0.)
+                if length_here>tol*16:paths.append((length_here,direction))
+            if paths:
+                length_here,direction=max(paths,key=lambda row:row[0])
+                return point+direction*(length_here-tol*8)
         for factor in (1.,.5,.25,.125,.05,.01):
             end=point+normal*span*factor
             if allowance.covers(shapely.LineString([point,end])):return end
@@ -74,7 +89,7 @@ def entries(r,base):
             cancel_check();site=shapely.Point(x,y)
             active=next((g for g in cells if g.covers(site)),None)
             if active is None or len(cells)<2:continue
-            route_info=_route(source,active,near,far,tol)
+            route_info=boundary_route(source,active,near,far,tol)
             if route_info is None:continue
             route,a,b=route_info
             crossing,pin=blade_contact(near,far,tol)

@@ -23,6 +23,8 @@ def normalize_display(values):
 class ViewSettings:
     max_undo_steps:int=10
     ui_scale_percent:int=100
+    autosave_enabled:bool=False
+    autosave_interval_minutes:int=5
     reconstruction_two_moving_zones:int=1
     space_export_interval_um:float=100.
     from .drc_policy import ALL
@@ -287,6 +289,7 @@ class ViewSettings:
         integers.update(('max_threads','max_memory_mb','table_page_limit','ui_scale_percent','reconstruction_two_moving_zones'))
         limits.update(table_page_limit=(2,2000),max_threads=(0,1024),max_memory_mb=(0,16777216),reconstruction_two_moving_zones=(0,3))
         limits['max_undo_steps']=(0,1000);integers.add('max_undo_steps')
+        limits['autosave_interval_minutes']=(1,120);integers.add('autosave_interval_minutes')
         limits['space_export_interval_um']=(.001,10000.)
         limits.update(reconstruction_node_snap_um=(-1,1000),reconstruction_node_snap_strength=(0,1))
         limits.update(reconstruction_align_capture_px=(1,24),reconstruction_align_neighbor_px=(24,1200))
@@ -307,7 +310,7 @@ class ViewSettings:
             v=getattr(q,key)
             if not isinstance(v,(int,float)) or not math.isfinite(v) or not lo<=v<=hi or (key in integers and int(v)!=v):
                 raise ValueError(f'设置 {key} 超出范围 {lo}—{hi}')
-        for key in ('reconstruction_auto','save_project_results','show_contact_markers','reconstruction_live','reconstruction_align_drag','reconstruction_allow_moving_pad','reconstruction_drc_trim','reconstruction_cross_corner','width_show_probability','show_annulus_range','show_spacing_range','show_low_contact','show_low_width','animation_enabled','animation_return_zero','probability_show_ranges','contact_marker_absolute','unadapted_marker_absolute'):
+        for key in ('autosave_enabled','reconstruction_auto','save_project_results','show_contact_markers','reconstruction_live','reconstruction_align_drag','reconstruction_allow_moving_pad','reconstruction_drc_trim','reconstruction_cross_corner','width_show_probability','show_annulus_range','show_spacing_range','show_low_contact','show_low_width','animation_enabled','animation_return_zero','probability_show_ranges','contact_marker_absolute','unadapted_marker_absolute'):
             if not isinstance(getattr(q,key),bool):raise ValueError(key+'必须为布尔值')
         import re
         color=lambda v:isinstance(v,str) and re.fullmatch(r'#[0-9a-fA-F]{6}',v)
@@ -337,7 +340,7 @@ class ViewSettings:
 
     def reconstruction_key(self):
         """Everything the reconstruction result depends on besides the pose."""
-        return (True,'nominal-route-continuity-v125',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,self.reconstruction_hinge_edge_overrides,
+        return (True,'nominal-route-continuity-v126',self.reconstruction_die_mode,self.reconstruction_fixed_via_mode,self.reconstruction_fixed_via_follows,self.reconstruction_between_motion,self.reconstruction_between_overrides,self.reconstruction_box_excluded,self.drc_checks,self.evaluation_scope,self.reconstruction_style,self.reconstruction_boundary_mode,self.reconstruction_allow_moving_pad,self.reconstruction_drc_trim,self.reconstruction_cross_corner,self.reconstruction_pad_trigger_um,self.reconstruction_ignored,self.reconstruction_following,self.drc_tolerance_um,self.drc_min_angle_deg,self.drc_cut_edge_um,self.drc_cut_bridge_um,self.reconstruction_hinge_edge_overrides,
                 tuple(self.reconstruction_intervals),
                 self.reconstruction_forced,self.reconstruction_angles,self.reconstruction_deleted,self.reconstruction_added,self.reconstruction_via_crossing_overrides,
                 tuple(self.reconstruction_regions),tuple(self.reconstruction_boxes),tuple(self.reconstruction_angle_boxes),self.reconstruction_box_order,self.reconstruction_box_starts,tuple(self.reconstruction_cuts),

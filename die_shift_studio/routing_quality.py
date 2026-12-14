@@ -36,7 +36,7 @@ def transition_defects(geometry,zones,width_rule,min_angle,tol):
     return narrow,acute
 
 
-def refine(copper, zones, protected, free, width, width_rule, min_angle, tol, valid, defects):
+def refine(copper, zones, protected, free, width, width_rule, min_angle, tol, valid, defects, *, linear=False):
     """Widen and round only near actual transition defects after connection."""
     from .reconstruction_route import parts
 
@@ -52,13 +52,13 @@ def refine(copper, zones, protected, free, width, width_rule, min_angle, tol, va
     for radius in (width*.17, width*.35):
         cancel_check()
         if not narrow.is_empty:
-            grown = narrow.buffer(radius, quad_segs=4).intersection(free)
+            grown = narrow.buffer(radius, quad_segs=4, join_style='mitre' if linear else 'round').intersection(free)
             candidate = copper_union(copper, grown)
             if valid(candidate):
                 candidate_score = score(*transition_defects(candidate,zones,width_rule,min_angle,tol))
                 if candidate_score < best_score:
                     best, best_score = candidate, candidate_score
-        if not acute.is_empty:
+        if not linear and not acute.is_empty:
             window = acute.buffer(width, quad_segs=4).intersection(zones).difference(protected)
             if window.is_empty:
                 continue

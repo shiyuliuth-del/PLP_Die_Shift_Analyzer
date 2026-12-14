@@ -887,7 +887,7 @@ class Reconstructor:
                     plan=plan.with_via_crossing(policy)
                     entry['plan']=plan
                 angles,pinned=blade_angles(self.settings,plan,left,plan.fixed_side(right),
-                                           imported['angles'] if imported is not None else (0.,0.))
+                                           imported['angles'] if imported is not None else entry.get('nominal_cut_angles',(0.,0.)))
                 part=plan.partition(float(left),float(right),angles,tight=True)
                 if part is not None:
                     a,b=part['a'],part['b'];manual=True

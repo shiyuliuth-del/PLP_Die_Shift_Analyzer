@@ -90,6 +90,7 @@ class ReconstructionOverlay:
         self._stage_frame=None;self.between_views={};self.endpoint_views={};self.edge_views={};self.selected_edge=None
         self.w=window;self.artists={};self.stationary_artists={};self.cuts=None;self.stamp=self.table_stamp=None
         self.selected=self.selected_kind=None;self.hover=None;self.hover_key=None
+        self.hover_edge_geometry=None
         self.end_artists=[];self.region_artists=[];self.arrow_artists=[];self.path_cache={};self.handles={};self.union_cache={};self.labels=[];self.staged_tags=[];self.text_sizes={};self.zone_views={};self.zone_low={};self.zone_clips={}
         self.rigid_clips={}
         self.pulse_timer=QtCore.QTimer(window);self.pulse_timer.setInterval(33);self.pulse_timer.timeout.connect(self.pulse)
@@ -479,7 +480,7 @@ class ReconstructionOverlay:
         cfg=w.view_settings
         stamp=(id(data),id(bank),vis,w.view_bounds,order,nominal,threshold,edit_stamp,repr(w.layer_styles),id(staged_info),allow_pad,tuple(sorted(deleted)) if deleted else (),tuple(sorted(restored)) if restored else (),id(nodes),waiver_stamp,viewport,cfg.reconstruction_via_crossing_overrides)
         if stamp==self.stamp:self.draw_labels();return
-        if self.stamp is not None and self.stamp[0]!=id(data) and edit is None:
+        if getattr(self,'painted_reconstruction',None)!=id(data) and edit is None:
             if self.hover is not None:self.hover.set_visible(False)
             self.pulse_timer.stop();self.hover_key=None
         w.scene_renderer.feedback_background=None
@@ -554,7 +555,7 @@ class ReconstructionOverlay:
             if q.get('box_invalid'):continue
             for edge in q.get('hinge_edges',()):
                 if not edge['geometry'].is_empty and _in_view(edge['geometry'].bounds,w.view_bounds):self.edge_views[edge['id']]=edge
-            if (pin:=q.get('hinge')) is not None and not any(self.original_handles(q,kind,edit) for kind in ('moved','extra')):
+            if (pin:=q.get('posed_hinge',q.get('hinge'))) is not None and not any(self.original_handles(q,kind,edit) for kind in ('moved','extra')):
                 hinges.add(tuple(pin.coords[0]))
             for kind,target in (('moved','moved_cut'),('extra','extra_cut')):
                 face=self.handles.get((self._key(q),kind),q.get(target))
@@ -596,11 +597,22 @@ class ReconstructionOverlay:
             entry=old_rigid_clips.get(key)
             if entry is None:
                 region=geometry
-                if base is not None and not base.covers(region):
-                    region=base.intersection(region)
-                if masks:
-                    mask=masks[0] if len(masks)==1 else shapely.union_all(masks)
-                    region=region.difference(mask)
+                try:
+                    if base is not None and not base.covers(region):
+                        region=base.intersection(region)
+                    if masks:
+                        mask=masks[0] if len(masks)==1 else shapely.union_all(masks)
+                        region=region.difference(mask)
+                except shapely.errors.GEOSException:
+                    # Sub-grid coincident seams can fail exact intersection.
+                    # Use the layout grid for this display mask, preserving
+                    # physical copper and the shared hit-geometry coordinates.
+                    from .reconstruction_route import union_region_masks
+                    region=union_region_masks([geometry],dbu)
+                    if base is not None:
+                        region=shapely.intersection(union_region_masks([base],dbu),region,grid_size=dbu)
+                    if masks:
+                        region=shapely.difference(region,union_region_masks(masks,dbu),grid_size=dbu)
                 entry=(inputs,region)
             self.rigid_clips[key]=entry
             return entry[1]
@@ -755,6 +767,7 @@ class ReconstructionOverlay:
             self.edge_lines.set_linestyle([style for _,_,style in segments] or '-')
         self.edge_selection(self.selected_edge if self.selected_edge in self.edge_views else None,redraw=False)
         self.draw_labels()
+        self.painted_reconstruction=id(data)
         self.stamp=stamp
 
     def pick_edge(self,point,tolerance):
@@ -934,14 +947,15 @@ class ReconstructionOverlay:
 
     def highlight_edge(self,edge):
         key=('hinge',edge['id'])
-        if self.hover_key==key and self.hover is not None and self.hover.get_visible():return
+        if (self.hover_key==key and self.hover_edge_geometry is edge['geometry']
+                and self.hover is not None and self.hover.get_visible()):return
         if self.hover is None or self.hover.axes is not self.w.ax:
             self.hover=Line2D([],[],lw=2.5,alpha=.7,zorder=13);self.w.ax.add_line(self.hover)
         segments=_lines(edge['geometry'])
         self.hover.set_data(np.concatenate([np.vstack((xy,[np.nan,np.nan])) for xy in segments]).T)
         color,style=hinge_style(edge['mode'])
         self.hover.set_color(color);self.hover.set_linestyle(style);self.hover.set_marker('')
-        self.hover.set_visible(True);self.hover_key=key
+        self.hover.set_visible(True);self.hover_key=key;self.hover_edge_geometry=edge['geometry']
         self.pulse();self.pulse_timer.start()
     def pulse(self):
         if self.hover is None or not self.hover.get_visible() or not self.active() or self.w._closing:
@@ -994,6 +1008,7 @@ class CutDrag:
                 return
         from .branch_regions import editable_piece
         piece=editable_piece(region,(event.xdata,event.ydata),kind)
+        if kind in ('moved','extra') and piece.get('route_plan') is None:return
         if piece.get('route_plan') is not None:
             plan=piece['route_plan']
             if not w.view_settings.reconstruction_allow_moving_pad and plan.allows_pad_point:return
@@ -1147,7 +1162,7 @@ class CutDrag:
                 # Free boxes retain their two nominal blade orientations. The
                 # rectangle is used to associate routes even after a boundary
                 # moves beyond its original range.
-                if piece.get('strict_box') is not None or piece.get('guard_aligned'):
+                if (piece.get('strict_box') is not None or piece.get('guard_aligned')) and not getattr(route,'floating_span',False):
                     for endpoint in (0,1):
                         if (control['identity'],endpoint) not in explicit:
                             cfg=rotate(cfg,piece,endpoint,0.)
@@ -1195,9 +1210,10 @@ class CutDrag:
                         target=max(seg_lo,min(seg_hi,target))
                 limits=state['zone_limits'].get(item['ref'])
                 accept=None if limits is None else lambda part:not limits.conflicts(part)
+                placements=tuple(boundary_pose(piece,frame,k) for k in (0,1)) if getattr(route,'floating_span',False) else None
                 part,_=route.edit_pose(*interval,side,target,*relative_pose(piece,frame),
                                        options.reconstruction_style,cursor=cursor,corner_snap=0.,
-                                       angles_at=angle_at,accept=accept)
+                                       angles_at=angle_at,accept=accept,placements=placements)
                 if part is None:return
                 actual_station=part['b'] if side else part['a']
                 if aligned is not None and abs(actual_station-aligned)<=route.tolerance:
@@ -1243,7 +1259,7 @@ class CutDrag:
         item,part=preview[0]
         state['marker']=item['marker'];state['part']=part
         if first:overlay.draw()
-        visible={tuple(q['hinge'].coords[0]) for q in overlay.pieces() if q.get('hinge') is not None
+        visible={tuple(q.get('posed_hinge',q['hinge']).coords[0]) for q in overlay.pieces() if q.get('hinge') is not None
                  and not any(overlay.original_handles(q,kind,state) for kind in ('moved','extra'))}
         visible.update(tuple(part['hinge'].coords[0]) for _,part in preview if part.get('hinge') is not None)
         overlay.show_hinges(visible)

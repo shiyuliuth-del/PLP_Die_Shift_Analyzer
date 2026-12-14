@@ -61,6 +61,8 @@ class EditHistory:
                     extreme=w.active_preview)
 
     def record(self,state=None):
+        autosave=getattr(self.w,'autosave',None)
+        if autosave is not None:autosave.changed(major=True)
         undo,redo=self.stacks
         limit=self.w.view_settings.max_undo_steps
         if not limit:return
@@ -112,6 +114,7 @@ class EditHistory:
         waiver_changed=before['drc']!=state['drc'] or any(before['edits'][name]!=state['edits'][name] for name in DRC_FIELDS)
         def committed():
             source.pop();target.append(before);self.trim()
+            if hasattr(w,'autosave'):w.autosave.changed(major=True)
         if (state['nodes'],state['deletions'])!=(before['nodes'],before['deletions']):
             if hasattr(w,'_can_defer_deletion_edit') and w._can_defer_deletion_edit():
                 before_map={tuple(q[:2]):q[2] for q in before['deletions']}

@@ -186,7 +186,7 @@ def repose(pieces, geometry, pose, tolerance=.001):
         q['regions'] = {key: copper_in_world(g) for key, g in q['regions'].items()}
         q['bridge'], q['fixed'], q['moved'] = (q['regions'][key] for key in 'ABC')
         q['immovable'] = q['fixed']
-        for name in ('moved_cut', 'extra_cut', 'missing_region', 'moving_handle_endpoint'):
+        for name in ('moved_cut', 'extra_cut', 'posed_hinge', 'missing_region', 'moving_handle_endpoint'):
             if q.get(name) is not None:
                 q[name] = transform(q[name], pose.center, pose.base)
         if q.get('hinge_edges'):
