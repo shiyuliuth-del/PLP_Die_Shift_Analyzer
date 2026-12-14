@@ -375,11 +375,11 @@ class Window(W.QMainWindow):
         for widget in (self.import_button, self.create_plan_button, self.run_button, self.stop_button):
             controls.addWidget(widget)
         task_layout.addLayout(controls)
-        self.table = W.QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(['封装ID', 'Cell', '各DIE偏移（μm / °）', '状态', '计算结果/问题摘要'])
+        self.table = W.QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(['封装ID', '坐标', 'Cell', '各DIE偏移（μm / °）', '状态', '计算结果/问题摘要'])
         self.table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers if hasattr(W.QAbstractItemView, 'EditTrigger') else W.QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
-        for col, width in enumerate((130, 180, 300, 150)):
+        for col, width in enumerate((120, 150, 160, 280, 140)):
             self.table.setColumnWidth(col, width)
         self.table.setMinimumHeight(150)
         task_layout.addWidget(self.table, 1)
@@ -389,6 +389,10 @@ class Window(W.QMainWindow):
         nxt = W.QPushButton('下一页')
         paging.addWidget(prev)
         paging.addWidget(nxt)
+        self.filter_fail = W.QCheckBox('筛选FAIL')
+        self.filter_error = W.QCheckBox('筛选ERROR')
+        paging.addWidget(self.filter_fail)
+        paging.addWidget(self.filter_error)
         self.page_label = W.QLabel()
         paging.addWidget(self.page_label)
         paging.addStretch()
@@ -467,6 +471,8 @@ class Window(W.QMainWindow):
         self.command.currentTextChanged.connect(self.command_changed)
         prev.clicked.connect(lambda: self.change_page(-1))
         nxt.clicked.connect(lambda: self.change_page(1))
+        self.filter_fail.toggled.connect(lambda checked: self.toggle_table_filter('fail', checked))
+        self.filter_error.toggled.connect(lambda checked: self.toggle_table_filter('error', checked))
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.refresh_visible_tasks)
@@ -1291,6 +1297,39 @@ class Window(W.QMainWindow):
         self.page = max(0, self.page + step)
         self.refresh()
 
+    def toggle_table_filter(self, kind, checked):
+        if checked:
+            other = self.filter_error if kind == 'fail' else self.filter_fail
+            if other.isChecked():
+                other.blockSignals(True)
+                other.setChecked(False)
+                other.blockSignals(False)
+        self.page = 0
+        self.refresh()
+
+    def _table_filter_mode(self):
+        if self.filter_fail.isChecked():
+            return 'fail'
+        if self.filter_error.isChecked():
+            return 'error'
+        return ''
+
+    @staticmethod
+    def _package_center_offset(meta):
+        bounds = (meta.get('nominal_geometry') or {}).get('board_bounds_um') or (meta.get('server_info') or {}).get('board_bounds_um')
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+            return (float(bounds[2]) - float(bounds[0])) / 2.0, (float(bounds[3]) - float(bounds[1])) / 2.0
+        return 0.0, 0.0
+
+    @staticmethod
+    def _format_coord(payload_data, offset):
+        pos = payload_data.get('position_um')
+        if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+            return ''
+        cx = round(float(pos[0]) + offset[0], 3)
+        cy = round(float(pos[1]) + offset[1], 3)
+        return f'({cx:g},{cy:g})'
+
     def refresh_visible_tasks(self):
         if self.task_tab.isVisible():
             self.refresh()
@@ -1305,15 +1344,51 @@ class Window(W.QMainWindow):
             return
         # Read-only connection: viewing an arbitrary file cannot create schema.
         import sqlite3
+        filter_mode = self._table_filter_mode()
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
                 meta = {k: json.loads(v) for k, v in db.execute(
-                    "select key,value from meta where key in ('count','die_names','state','skipped_packages','import_warning_count','layer_compensation','board_summary')")}
-                count = meta.get('count', 0)
-                self.page = min(self.page, max(0, (count - 1) // 200))
-                rows = db.execute('select seq,package,cell,state,coalesce(result,task,\'\'),payload from packages where seq>? order by seq limit 200', (self.page * 200,)).fetchall()
+                    "select key,value from meta where key in ('count','die_names','state','skipped_packages',"
+                    "'import_warning_count','layer_compensation','board_summary','nominal_geometry','server_info')")}
+                total_count = meta.get('count', 0)
+                if filter_mode == 'fail':
+                    where = (
+                        "json_valid(result) and ("
+                        "coalesce(json_extract(result,'$.failed_packages'),0)>0 "
+                        "or coalesce(json_extract(result,'$.connection_failure_count'),0)>0 "
+                        "or json_extract(result,'$.feasible')=0)"
+                    )
+                    count = db.execute(f'select count(*) from packages where {where}').fetchone()[0]
+                    self.page = min(self.page, max(0, (count - 1) // 200))
+                    rows = db.execute(
+                        f"select seq,package,cell,state,coalesce(result,task,''),payload from packages "
+                        f"where {where} order by seq limit 200 offset ?",
+                        (self.page * 200,)).fetchall()
+                elif filter_mode == 'error':
+                    where = (
+                        "state in ('computed_with_issues','saved_with_issues','committed_with_issues') "
+                        "or (json_valid(result) and ("
+                        "coalesce(json_extract(result,'$.drc_count'),0)>0 "
+                        "or coalesce(json_extract(result,'$.connection_failure_count'),0)>0 "
+                        "or coalesce(json_extract(result,'$.failed_packages'),0)>0 "
+                        "or json_extract(result,'$.feasible')=0))"
+                    )
+                    count = db.execute(f'select count(*) from packages where {where}').fetchone()[0]
+                    self.page = min(self.page, max(0, (count - 1) // 200))
+                    rows = db.execute(
+                        f"select seq,package,cell,state,coalesce(result,task,''),payload from packages "
+                        f"where {where} order by seq limit 200 offset ?",
+                        (self.page * 200,)).fetchall()
+                else:
+                    count = total_count
+                    self.page = min(self.page, max(0, (count - 1) // 200))
+                    rows = db.execute(
+                        "select seq,package,cell,state,coalesce(result,task,''),payload from packages "
+                        "where seq>? order by seq limit 200",
+                        (self.page * 200,)).fetchall()
             names = tuple(meta.get('die_names', ()))
-            source = path, self.page, names
+            center_offset = self._package_center_offset(meta)
+            source = path, self.page, names, filter_mode, center_offset
             previous = self.task_table_rows if source == self.task_table_source else ()
             if self.table.rowCount() != len(rows):
                 self.table.setRowCount(len(rows))
@@ -1325,7 +1400,9 @@ class Window(W.QMainWindow):
                     continue
                 seq, package, cell, state, result, payload = row
                 raw_state=state;detail=None;layer_pass=None
-                poses = json.loads(payload).get('dies', [])
+                payload_data = json.loads(payload)
+                coord = self._format_coord(payload_data, center_offset)
+                poses = payload_data.get('dies', [])
                 lines = [self.die_text(pose, names) for pose in poses]
                 preview = '; '.join(lines[:20]) + (f' … 共{len(lines)}颗DIE，双击展开' if len(lines)>20 else '')
                 state={'pending':'待计算','computed':'已计算','computed_with_issues':'已计算（含问题）','saved_with_issues':'已封存（含问题）',
@@ -1346,13 +1423,13 @@ class Window(W.QMainWindow):
                                   f'ERROR矩形 {ordinary}个 · ERROR2矩形 {serious}个 · FAIL封装 {receipt.get("failed_packages",0)}个'
                                   + ('。问题位置已移除，正常部分已保留。' if receipt.get('partial_output') else ''))
                 except (ValueError,TypeError):pass
-                for j, value in enumerate((package, cell, preview, state, result)):
+                for j, value in enumerate((package, coord, cell, preview, state, result)):
                     item = W.QTableWidgetItem(str(value)[:4000])
-                    item.setToolTip(('\n'.join(lines) if j==2 else str(value))[:16000])
-                    if j==2:item.setData(role, '\n'.join(lines))
-                    if j==4 and detail:
+                    item.setToolTip(('\n'.join(lines) if j==3 else str(value))[:16000])
+                    if j==3:item.setData(role, '\n'.join(lines))
+                    if j==5 and detail:
                         item.setToolTip(detail[:16000]);item.setData(role,detail)
-                    if j in (3,4) and layer_pass is not None:
+                    if j in (4,5) and layer_pass is not None:
                         item.setForeground(QtGui.QColor('#267347' if layer_pass else '#b1452c'))
                     self.table.setItem(i,j,item)
             self.task_table_source, self.task_table_rows = source, rows
@@ -1360,7 +1437,9 @@ class Window(W.QMainWindow):
             groups = (meta.get('board_summary') or {}).get('quadrants', ())
             skipped = sum(g['skipped'] for g in groups) if groups else meta.get('skipped_packages', 0)
             warnings = meta.get('import_warning_count', 0)
-            self.page_label.setText(f'{state} · 第{self.page + 1}/{max(1, (count + 199) // 200)}页 · 共{count}封装'
+            filter_tag = {'fail': f'筛选FAIL {count}/{total_count}', 'error': f'筛选ERROR {count}/{total_count}'}.get(filter_mode)
+            count_text = filter_tag if filter_tag else f'共{total_count}封装'
+            self.page_label.setText(f'{state} · 第{self.page + 1}/{max(1, (count + 199) // 200)}页 · {count_text}'
                                     + (f' · 跳过{skipped}封装' if skipped else '')
                                     + (f' · {warnings}条导入警告' if warnings else ''))
         except (OSError, ValueError, TypeError, sqlite3.Error):
@@ -1376,11 +1455,11 @@ class Window(W.QMainWindow):
         return text
 
     def show_dies(self, row, column):
-        if column not in (2,4) or not self.table.item(row,column):return
+        if column not in (3,5) or not self.table.item(row,column):return
         role = getattr(QtCore.Qt,'ItemDataRole',QtCore.Qt).UserRole
         poses = self.table.item(row,column).data(role)
         if not poses:return
-        dialog = W.QDialog(self); dialog.setWindowTitle('各DIE偏移设置' if column==2 else '补偿结果详情'); dialog.resize(780,520)
+        dialog = W.QDialog(self); dialog.setWindowTitle('各DIE偏移设置' if column==3 else '补偿结果详情'); dialog.resize(780,520)
         layout = W.QVBoxLayout(dialog); text = W.QPlainTextEdit(); text.setReadOnly(True)
         text.setPlainText(poses)
         layout.addWidget(text)

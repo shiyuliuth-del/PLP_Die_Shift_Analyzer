@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V132 RealDataAnalyse 任务表坐标/筛选与终期 OAS 合图保存提速
+
+改动限定在 `RealDataAnalyse/` 与对应测试（版本号同步至 `die_shift_studio/__init__.py`）。在任务表「封装ID」右侧新增封装中心「坐标」列 `(x,y)`，翻页按钮右侧新增互斥「筛选FAIL / 筛选ERROR」复选框；将 `compose_streamed` 升级为有界多进程并行编码并消除 `publish` 阶段对段文件、合图与旧输出的重复哈希读盘。已通过 `tools/check_contribution.py` 及 `test_realdata_stability`、`test_realdata_errors`、`test_oas_template` 20 项专项回归。
+
 ## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示与大板核查
 
 改动限定在 `RealDataAnalyse/` 与对应测试（版本号同步至 `die_shift_studio/__init__.py`）。在进度条常驻信息 `FAIL` 前新增 `ERROR` 封装数（包含 `FAIL` 封装数），贯通 `gui.py`、`runner.py`、`plans.py`、`rigid_backend.py` 及断点恢复。在临时目录核查用户提供的两组外部新案例，确认芯片位置不匹配报错系真实产品/扫描数据差异，并对匹配大板抽样 4 封装（四象限各 1）通过 `DieWarpStudio` 完成端到端 OAS 回读验证；用户私有数据未进入仓库。

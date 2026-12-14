@@ -18,9 +18,23 @@ def dumps(value):
 def sha256(path, stop=None):
     h = hashlib.sha256()
     with Path(path).open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+        if stop is None and hasattr(hashlib, 'file_digest'):
+            return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b''):
             if stop is not None and stop.is_set():
                 raise InterruptedError('已停止文件校验')
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_and_sha256(source, destination, stop=None):
+    """Copy a file in 8 MB chunks while computing its SHA-256 in one streaming pass."""
+    h = hashlib.sha256()
+    with Path(source).open('rb') as src, Path(destination).open('wb') as dst:
+        for chunk in iter(lambda: src.read(8 * 1024 * 1024), b''):
+            if stop is not None and stop.is_set():
+                raise InterruptedError('已停止归档旧结果')
+            dst.write(chunk)
             h.update(chunk)
     return h.hexdigest()
 

@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V132 RealDataAnalyse 任务表坐标/筛选与终期 OAS 合图保存提速
+
+RealDataAnalyse 任务表在「封装ID」右侧新增「坐标」列，以 `(x,y)` 显示各封装中心坐标；表格下方翻页按钮右侧新增互斥复选框「筛选FAIL」与「筛选ERROR」，按封装维度直接筛选并联动分页。最终 OAS 合并、校验与保存进一步提速：`compose_streamed` 改为多进程并行预编码分段与默认 3 级 zlib 压缩，`Runner` 缓存同次运行已校验摘要并合并旧输出归档复制与哈希，消除多遍重复读盘。
+
 ## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示与大板核查
 
 RealDataAnalyse 运行过程常驻进度栏在 `FAIL` 数量前新增 `ERROR` 数量，显示格式为 `ERROR <含问题封装数> · FAIL <断连封装数>`；`ERROR` 统计的是存在 DRC 或连接失败的封装数量（非 DRC 矩形总数）且包含 `FAIL` 封装数，单任务与计划任务队列均实时同步并支持断点恢复。已核查外部新案例：四象限芯片相对位置匹配门禁准确拦截图纸与机台扫描数据不匹配的大板，无误判。
