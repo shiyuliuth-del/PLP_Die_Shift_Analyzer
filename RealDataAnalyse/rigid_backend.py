@@ -23,7 +23,7 @@ import uuid
 import gdstk
 import numpy as np
 
-from .storage import Ledger, Lease, dumps, sha256
+from .storage import GlobalRunQueue, Ledger, Lease, dumps, sha256
 from .re_project_format import is_project as is_re_project,manufacturing_settings
 from .rigid_engine.core import Document, Pose, center, move
 from .rigid_engine.dual import DualConfig, analyze_dual, prepare, solve_dual, origins, body_pose
@@ -320,7 +320,7 @@ class RigidRunner:
         if self.template and Path(self.template).resolve()==self.output:raise ValueError('输出不能覆盖模板')
         cache=Path(self.project).parent/'RealDataAnalyse'/'Cache'/'LayerCompensation'
         cache.mkdir(parents=True,exist_ok=True)
-        with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),closing(Ledger(self.database)) as ledger:
+        with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),GlobalRunQueue(stop=self.stop,progress=self.progress),closing(Ledger(self.database)) as ledger:
             if ledger.get('die_count')!=len(doc.dies(base.die_layer)):raise ValueError('任务芯片数量与补偿图纸不一致')
             from .measurements import nominal_geometry
             if ledger.get('nominal_geometry')!=nominal_geometry(project_info(self.project)):

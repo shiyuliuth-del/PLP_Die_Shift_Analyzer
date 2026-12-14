@@ -1,4 +1,8 @@
 
+## V133 RealDataAnalyse 多实例自动排队、原生高速合图与全场景续算恢复
+
+`RealDataAnalyse/storage.py` 新增 `GlobalRunQueue` 协作文件锁，在 `Runner.run()`、`RigidRunner.run()` 及同入口 `backend_lock` 处自动排队。`RealDataAnalyse/runner.py` 新增 `_is_memory_error` 识别 `bad allocation` 并持久化 `polish_lanes`，`Transport.recycle()` 支持对空闲自启 `DieWarpStudio` 子进程安全 `terminate()`；`publish_segments()` 在内存预算内优先使用原生 C++ `sealed_oas.compose()`（4096 封装实测 0.31s），遇内存异常自动回退 `compose_streamed()`；`gui.py` 在 `do_run` 自动补齐恢复未完成任务的全部冻结配置项。
+
 ## V132 RealDataAnalyse 任务表坐标/筛选与终期 OAS 合图保存提速
 
 `RealDataAnalyse/gui.py` 任务表扩展至 6 列（`封装ID / 坐标 / Cell / 各DIE偏移 / 状态 / 计算结果`），新增互斥 `filter_fail` / `filter_error` 复选框按 SQLite `json_extract` 条件分页过滤。`RealDataAnalyse/sealed_oas.py` 的 `compose_streamed` 新增 `_encode_segment_worker` 有界多进程预编码（遇 `G_*` 冲突自动回退单段重编），`RealDataAnalyse/storage.py` 新增 8 MB `sha256` 与 `copy_and_sha256`，`RealDataAnalyse/runner.py` 以 `(path, size, mtime_ns)` 缓存同次运行已验摘要避免重复读盘。

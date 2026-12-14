@@ -275,14 +275,23 @@ class Transport:
             self.trace.record('lifecycle', self.endpoint, dict(action='launch', pid=self.process.pid, project=str(project), program=str(app), backend=self.backend))
         return self.process.pid
 
-    def recycle(self, stop=None, timeout=20):
-        """Gracefully shut down a healthy backend instance so the next prepare() launches a clean process."""
-        if self.backend != BACKEND_DIE_SHIFT:
-            return False
+    def recycle(self, stop=None, timeout=20, *, allow_terminate_idle_child=False):
+        """Gracefully shut down a backend instance so the next prepare() launches a clean process."""
+        requested = False
         try:
             self.request('app.shutdown', stop=stop, retries=0)
+            requested = True
         except (OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError):
-            return False
+            requested = False
+        if not requested and allow_terminate_idle_child and self.process is not None and self.process.poll() is None:
+            if self.owns_descriptor() or not self.endpoint.exists():
+                try:
+                    self.process.terminate()
+                    requested = True
+                except OSError:
+                    requested = False
+        if not requested:
+            return not self.alive()
         until = time.monotonic() + timeout
         while time.monotonic() < until:
             if not self.alive():

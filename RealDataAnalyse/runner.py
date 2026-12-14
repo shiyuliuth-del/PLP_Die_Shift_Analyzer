@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from .storage import Ledger, Lease, completion_text, copy_and_sha256, dumps, sha256
+from .storage import GlobalRunQueue, Ledger, Lease, completion_text, copy_and_sha256, dumps, sha256
 from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, stop_reason
 
 
@@ -320,7 +320,14 @@ class Runner:
             self.note('接管本任务未封存的批次，安全取消后补算缺失封装', 'WARNING')
             self.cancel_owned()
         elif info.get('running'):
-            raise ValueError('服务有其他活动任务，请完成或手动取消后继续')
+            # After an abnormal stop, a previous cancellation may still be draining for a few seconds.
+            until = time.monotonic() + 10
+            while info.get('running') and not info.get('batch') and time.monotonic() < until:
+                if self.stop.wait(.25):
+                    raise InterruptedError('用户停止')
+                info = t.request('info', stop=self.stop, retries=0)['result']
+            if info.get('running'):
+                raise ValueError('服务有其他活动任务，请完成或手动取消后继续')
         return info
 
     def cancel_owned(self):
@@ -356,10 +363,26 @@ class Runner:
         text = str(exc).splitlines()[0].strip() if str(exc) else ''
         return f'{type(exc).__name__}: {text}' if text else type(exc).__name__
 
+    @staticmethod
+    def _is_memory_error(exc):
+        if isinstance(exc, (ConnectionError, EOFError, MemoryError)):
+            return True
+        if isinstance(exc, RemoteError):
+            if exc.kind in ('MemoryError', 'BrokenProcessPool'):
+                return True
+            msg = str((exc.response.get('error') or {}).get('message') or '').lower()
+            if 'bad alloc' in msg or 'bad_alloc' in msg or 'memoryerror' in msg or 'out of memory' in msg:
+                return True
+        if isinstance(exc, RuntimeError):
+            msg = str(exc).lower()
+            if 'bad alloc' in msg or 'bad_alloc' in msg or 'out of memory' in msg:
+                return True
+        return False
+
     def _recycle_backend_if_safe(self, reason):
-        """Gracefully recycle DieShiftAnalyze after a MemoryError to release fragmented/retained RSS."""
+        """Gracefully recycle an idle backend process after a MemoryError/bad_alloc to release retained RSS."""
         t = self.transport
-        if not isinstance(t, Transport) or self._is_diewarp:
+        if not isinstance(t, Transport):
             return False
         if not t.alive():
             self._configured_server = None
@@ -383,7 +406,7 @@ class Runner:
                 elif info.get('running'):
                     return False
                 self.note(f'正在安全重启预演后端以释放内存（{reason}）', 'WARNING')
-                recycled = t.recycle(stop=self.stop, timeout=20)
+                recycled = t.recycle(stop=self.stop, timeout=20, allow_terminate_idle_child=True)
                 if recycled:
                     self._configured_server = None
                     self.note('已安全重启预演后端进程，准备使用清洁内存继续计算', 'WARNING')
@@ -937,19 +960,33 @@ class Runner:
         digest = segments[0]['sha256']
         template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
         if len(segments) > 1 or template_text:
-            from .sealed_oas import compose
+            from die_shift_studio.resources import resource_profile
+            from .sealed_oas import compose, compose_streamed
             self.phase(f'OAS 合并 {len(segments)} 段已封存图纸')
             stage = stage.with_name('Joined.oas')
             for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
                 if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
                     raise ValueError('封存图纸的诊断图层或模板不一致')
-            if self.total > 256:
-                from .sealed_oas import compose_streamed
-                options = self.result_options or {}
-                compose_streamed(segments, stage, self.stop, options.get('level', 6) if options.get('compact') else 3,
-                                 template_text=template_text)
+            options = self.result_options or {}
+            compact = bool(options.get('compact'))
+            level = options.get('level', 6) if compact else 3
+            seg_bytes = sum(Path(segment['stage']).stat().st_size for segment in segments)
+            avail_bytes = resource_profile()['available_memory_mb'] * 1024**2
+            # Native C++ gdstk compose is 10x-20x faster than Python streaming.
+            # Use it whenever expanded geometry fits comfortably in RAM, with
+            # automatic streaming fallback on MemoryError / C++ bad allocation.
+            use_fast_compose = (self.total <= 256) or (seg_bytes * 48 <= avail_bytes * .45)
+            if use_fast_compose:
+                try:
+                    compose(segments, stage, self.stop, level=level, compact=compact, template_text=template_text)
+                except (MemoryError, RuntimeError) as exc:
+                    if isinstance(exc, RuntimeError) and not self._is_memory_error(exc):
+                        raise
+                    gc.collect()
+                    self.note(f'内存受限，自动切换流式低内存模式合并图纸：{exc}', 'WARNING')
+                    compose_streamed(segments, stage, self.stop, level, template_text=template_text)
             else:
-                compose(segments, stage, self.stop, template_text=template_text)
+                compose_streamed(segments, stage, self.stop, level, template_text=template_text)
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('整合图纸的CRC校验失败')
@@ -1060,7 +1097,9 @@ class Runner:
         task_locks = task_root / 'Cache' / 'Locks'
         task_locks.mkdir(parents=True, exist_ok=True)
         task_lock = task_locks / ('task-' + hashlib.sha256(os.path.normcase(str(self.database)).encode()).hexdigest())
-        with Lease(task_lock), Lease(lock):
+        queue_guard = (GlobalRunQueue(stop=self.stop, progress=self.progress)
+                       if isinstance(self.transport, Transport) else nullcontext())
+        with Lease(task_lock), Lease(lock), queue_guard:
             self.ledger = Ledger(self.database)
             ledger = self.ledger
             try:
@@ -1116,14 +1155,32 @@ class Runner:
                     # Config is the initialization commit marker; cancellation
                     # during the previous-file hash must leave this retryable.
                     ledger.set('config', config)
-                if self.publish():
-                    return self.completed_result()
+                if ledger.get('publish'):
+                    try:
+                        if self.publish():
+                            return self.completed_result()
+                    except ValueError as exc:
+                        # If the temporary Joined.oas was lost after a crash but all
+                        # sealed segments remain intact on disk, recover by re-merging.
+                        if '已完成批次文件缺失' in str(exc):
+                            try:
+                                if self.sealed_segments() == self.total:
+                                    self.note('上次合图暂存已缺失，已确认封存段完整，自动重新合并并发布', 'WARNING')
+                                    ledger.set('publish', None)
+                                else:
+                                    raise
+                            except Exception:
+                                raise exc from None
+                        else:
+                            raise
                 recovery = ledger.get('recovery_limits')
                 if isinstance(recovery, dict):
                     if recovery.get('workers'):
                         self.workers = min(self.workers, recovery['workers']) if self.workers else recovery['workers']
                     if recovery.get('shard_limit'):
                         self.shard_limit = min(getattr(self, 'shard_limit', 256), recovery['shard_limit'])
+                    if recovery.get('polish_lanes'):
+                        self._polish_lanes = min(getattr(self, '_polish_lanes', 8), int(recovery['polish_lanes']))
                     self.note(
                         f'沿用上次内存保护降级配置继续：并发上限 {self.workers or "自动"}，每段上限 {getattr(self, "shard_limit", 256)}',
                         'WARNING')
@@ -1142,7 +1199,8 @@ class Runner:
                             if isinstance(self.transport, Transport):
                                 endpoint = self.transport.endpoint
                                 endpoint.parent.mkdir(parents=True, exist_ok=True)
-                                backend_lock = Lease(str(endpoint) + '.batch-run')
+                                backend_lock = GlobalRunQueue(str(endpoint) + '.batch-run', stop=self.stop,
+                                                              progress=self.progress, label='同一后端入口已有其他任务运行')
                             with backend_lock:
                                 self.prepare()
                                 self.batch(attempt)
@@ -1164,19 +1222,20 @@ class Runner:
                         return self.completed_result()
                     except InterruptedError:
                         raise
-                    except (MemoryError, OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError) as exc:
+                    except (MemoryError, OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError, RuntimeError) as exc:
+                        is_memory = self._is_memory_error(exc)
+                        if isinstance(exc, RuntimeError) and not isinstance(exc, RemoteError) and not is_memory:
+                            raise
                         self.note(f'第{attempt}批次未提交：{exc}', 'WARNING')
                         if ledger.get('publish'):
                             raise  # never overwrite a pending publication record
                         # Deterministic input/geometry failures need correction.
-                        if isinstance(exc, RemoteError) and exc.kind not in ('Busy', 'MemoryError', 'BrokenProcessPool', 'TimeoutError'):
+                        if isinstance(exc, RemoteError) and not is_memory and exc.kind not in ('Busy', 'TimeoutError'):
                             raise
                         try:
                             self.cancel_owned()
                         except Exception:
                             pass
-                        is_memory = (isinstance(exc, (ConnectionError, EOFError, MemoryError))
-                                     or (isinstance(exc, RemoteError) and exc.kind in ('MemoryError', 'BrokenProcessPool')))
                         if is_memory:
                             lanes = getattr(self, 'actual_lanes', self.workers or 4)
                             self.workers = max(1, lanes // 2)
@@ -1184,6 +1243,7 @@ class Runner:
                             ledger.set('recovery_limits', dict(
                                 workers=self.workers,
                                 shard_limit=self.shard_limit,
+                                polish_lanes=getattr(self, '_polish_lanes', None),
                                 recycle_backend=True,
                                 reason=self._error_brief(exc),
                             ))
