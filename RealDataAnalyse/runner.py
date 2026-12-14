@@ -29,6 +29,16 @@ COUNT_FIELDS = ('issue_packages', 'error_rectangles', 'error2_rectangles',
 
 
 class Runner:
+    def __new__(cls,*args,**kwargs):
+        if cls is Runner and kwargs.get('backend') == 'LayerCompensation':
+            from .rigid_backend import RigidRunner
+            from inspect import signature
+            bound = signature(cls.__init__).bind(None,*args,**kwargs)
+            bound.apply_defaults()
+            values = dict(bound.arguments);values.pop('self')
+            return RigidRunner(**values)
+        return super().__new__(cls)
+
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0,
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,

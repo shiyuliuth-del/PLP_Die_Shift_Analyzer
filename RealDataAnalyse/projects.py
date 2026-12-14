@@ -11,6 +11,7 @@ from .excel import DEFAULT_PROFILE
 from .measurements import HEADINGS, folders, measurement_root, table_file
 from .storage import sha256
 from . import quadrants
+from .re_project_format import is_project as is_layer_project
 
 SETTINGS = 'RealDataAnalyse.project.json'
 GD55_INPUTS = ('GD55_1105.gds', 'GD55.dshift.json',
@@ -99,7 +100,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
                 saved_data = json.loads(saved_project.read_bytes())
             except (OSError, ValueError):
                 saved_data = None
-            if is_dieshift_project(saved_project, saved_data) or is_diewarp_project(saved_project, saved_data):
+            if is_dieshift_project(saved_project, saved_data) or is_diewarp_project(saved_project, saved_data) or (backend=='LayerCompensation' and is_layer_project(saved_data)):
                 project = saved_project
     if project is None:
         warp_candidates = []
@@ -112,6 +113,8 @@ def load_folder(folder, backend='DieShiftAnalyze'):
             if is_diewarp_project(path, data):
                 warp_candidates.append(path)
             elif is_dieshift_project(path, data):
+                shift_candidates.append(path)
+            elif backend=='LayerCompensation' and is_layer_project(data):
                 shift_candidates.append(path)
         if backend == BACKEND_DIE_WARP:
             candidates = warp_candidates or shift_candidates
