@@ -1,4 +1,6 @@
-# Die Shift Analyze V131
+# Die Shift Analyze V132
+
+[V132 使用说明](docs/V132_使用说明.md) · RealDataAnalyse 任务表新增「坐标」列与互斥「筛选FAIL / 筛选ERROR」复选框，并行流式 OAS 合并与校验/保存提速。
 
 [V131 使用说明](docs/V131_使用说明.md) · RealDataAnalyse 常驻进度栏在 FAIL 前新增 ERROR 封装数（存在 DRC/断连问题的封装数，包含 FAIL），并完成两组新实测大板案例核查。
 

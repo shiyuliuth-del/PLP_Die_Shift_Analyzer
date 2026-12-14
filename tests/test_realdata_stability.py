@@ -267,6 +267,103 @@ class RealDataStabilityTests(unittest.TestCase):
             self.assertIn('ERROR 2 · FAIL 1', text)
             self.assertLess(text.index('ERROR 2'), text.index('FAIL 1'))
 
+    def test_task_table_coord_column_and_exclusive_fail_error_filters(self):
+        import os
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from die_shift_studio.qt_compat import QtWidgets
+        from RealDataAnalyse.gui import Window
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            db = root / 'run.sqlite'
+            with closing(Ledger(db)) as ledger:
+                ledger.set('count', 3)
+                ledger.set('state', 'completed')
+                ledger.set('nominal_geometry', dict(board_origin_um=[100.0, 200.0], board_bounds_um=[100.0, 200.0, 1100.0, 2200.0], centers_um=[[600.0, 1200.0]]))
+                rows = [
+                    (1, 'PKG_OK', 'Package_000000001',
+                     json.dumps(dict(cell='Package_000000001', position_um=[1000.0, 2000.0], dies=[dict(die=1, dx_um=0, dy_um=0, angle_deg=0)])),
+                     'committed', 't1',
+                     json.dumps(dict(cell='Package_000000001', drc_count=0, connection_failure_count=0, error_rectangles=0, failed_packages=0))),
+                    (2, 'PKG_DRC', 'Package_000000002',
+                     json.dumps(dict(cell='Package_000000002', position_um=[3000.0, 4000.0], dies=[dict(die=1, dx_um=1, dy_um=0, angle_deg=0)])),
+                     'committed_with_issues', 't2',
+                     json.dumps(dict(cell='Package_000000002', drc_count=4, connection_failure_count=0, error_rectangles=4, failed_packages=0))),
+                    (3, 'PKG_FAIL', 'Package_000000003',
+                     json.dumps(dict(cell='Package_000000003', position_um=[5000.0, 6000.0], dies=[dict(die=1, dx_um=2, dy_um=0, angle_deg=0)])),
+                     'committed_with_issues', 't3',
+                     json.dumps(dict(cell='Package_000000003', drc_count=2, connection_failure_count=1, error_rectangles=1, failed_packages=1))),
+                ]
+                with ledger.db:
+                    ledger.db.executemany(
+                        'insert into packages(seq,package,cell,payload,state,task,result) values(?,?,?,?,?,?,?)', rows
+                    )
+
+            app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+            win = Window()
+            try:
+                win.database.setText(str(db))
+                win.refresh()
+                headers = [win.table.horizontalHeaderItem(c).text() for c in range(win.table.columnCount())]
+                self.assertEqual(headers[:3], ['封装ID', '坐标', 'Cell'])
+                self.assertEqual(win.table.rowCount(), 3)
+                # Center = position_um + (500, 1000)
+                self.assertEqual(win.table.item(0, 1).text(), '(1500,3000)')
+                self.assertEqual(win.table.item(1, 1).text(), '(3500,5000)')
+                self.assertEqual(win.table.item(2, 1).text(), '(5500,7000)')
+
+                # Check 筛选ERROR -> shows PKG_DRC and PKG_FAIL (2 rows)
+                win.filter_error.setChecked(True)
+                self.assertTrue(win.filter_error.isChecked())
+                self.assertFalse(win.filter_fail.isChecked())
+                self.assertEqual([win.table.item(r, 0).text() for r in range(win.table.rowCount())], ['PKG_DRC', 'PKG_FAIL'])
+
+                # Check 筛选FAIL -> mutually unchecks 筛选ERROR, shows only PKG_FAIL (1 row)
+                win.filter_fail.setChecked(True)
+                self.assertTrue(win.filter_fail.isChecked())
+                self.assertFalse(win.filter_error.isChecked())
+                self.assertEqual([win.table.item(r, 0).text() for r in range(win.table.rowCount())], ['PKG_FAIL'])
+
+                # Uncheck 筛选FAIL -> restores all 3 rows
+                win.filter_fail.setChecked(False)
+                self.assertEqual(win.table.rowCount(), 3)
+            finally:
+                win.close()
+
+    def test_parallel_compose_streamed_merges_and_validates_multi_segments(self):
+        import gdstk
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
+        from RealDataAnalyse.sealed_oas import compose_streamed
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            segments = []
+            for idx in range(5):
+                lib = gdstk.Library(unit=1e-6, precision=1e-9)
+                top = lib.new_cell('TopCell')
+                common = lib.new_cell('G_COMMON')
+                # Segment 3 has a distinct G_COMMON to exercise rename fallback too.
+                w = 10.0 if idx != 3 else 12.0
+                common.add(gdstk.rectangle((0, 0), (w, 5.0), layer=1, datatype=0))
+                pkg = lib.new_cell(f'Package_{idx + 1:09d}')
+                pkg.add(gdstk.rectangle((0, 0), (2.0, 2.0), layer=2, datatype=0))
+                pkg.add(gdstk.Reference(common, origin=(0, 0)))
+                top.add(gdstk.Reference(pkg, origin=(idx * 100.0, 0.0)))
+                stage = root / f'seg_{idx}.oas'
+                lib.write_oas(stage, compression_level=3, validation='crc32')
+                segments.append(dict(stage=str(stage)))
+
+            dest = root / 'Joined.oas'
+            compose_streamed(segments, dest, threading.Event(), level=3)
+            digest = verify_crc_and_sha256(dest)
+            self.assertIsNotNone(digest)
+            merged = gdstk.read_oas(dest)
+            top = next(c for c in merged.cells if c.name == 'TopCell')
+            self.assertEqual(len(top.references), 5)
+            names = {c.name for c in merged.cells}
+            self.assertIn('G_COMMON', names)
+            self.assertIn('G_COMMON_S4', names)
+
 
 if __name__ == '__main__':
     unittest.main()

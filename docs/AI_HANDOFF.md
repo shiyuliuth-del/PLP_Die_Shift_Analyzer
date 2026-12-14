@@ -1,4 +1,8 @@
 
+## V132 RealDataAnalyse 任务表坐标/筛选与终期 OAS 合图保存提速
+
+`RealDataAnalyse/gui.py` 任务表扩展至 6 列（`封装ID / 坐标 / Cell / 各DIE偏移 / 状态 / 计算结果`），新增互斥 `filter_fail` / `filter_error` 复选框按 SQLite `json_extract` 条件分页过滤。`RealDataAnalyse/sealed_oas.py` 的 `compose_streamed` 新增 `_encode_segment_worker` 有界多进程预编码（遇 `G_*` 冲突自动回退单段重编），`RealDataAnalyse/storage.py` 新增 8 MB `sha256` 与 `copy_and_sha256`，`RealDataAnalyse/runner.py` 以 `(path, size, mtime_ns)` 缓存同次运行已验摘要避免重复读盘。
+
 ## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示
 
 `RealDataAnalyse/gui.py` 的 `ProgressBar` 新增 `error_packages`，常驻标签格式更新为 `ERROR {error_packages} · FAIL {failed_packages}`；`runner.py`、`plans.py` 与 `rigid_backend.py` 通过 `error_packages` 字段上报含问题封装数（`max(failed_packages, issue_packages)`），账本 `display_progress` 仍保持 `[completed, failed]` 兼容旧结构，`ERROR` 恢复读取既有 `issue_packages`。

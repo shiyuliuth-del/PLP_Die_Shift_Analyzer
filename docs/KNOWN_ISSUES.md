@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V132 RealDataAnalyse 任务表坐标/筛选与终期 OAS 合图保存提速
+
+任务表筛选在超大账本（数万行）下走 SQLite `json_extract` 扫描；若后续需要毫秒级筛选数万行，可在任务数据库新增持久化 `has_error` / `has_fail` 索引列。本轮在 Linux 环境完成专项回归与源码打包发布，Windows 端构建待用户侧实测。
+
 ## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示
 
 本轮在 Linux 环境完成专项回归及外部双芯片大板 4 封装抽样端到端验证，完整大板与 Windows 端打包由用户后续实测确认。

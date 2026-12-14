@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from .storage import Ledger, Lease, completion_text, dumps, sha256
+from .storage import Ledger, Lease, completion_text, copy_and_sha256, dumps, sha256
 from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, stop_reason
 
 
@@ -112,6 +112,7 @@ class _BackgroundPolisher:
             raise ValueError('后台整理后 OAS 校验失败')
         if index < len(segments):
             segments[index]['optimized_sha256'] = digest
+            self.runner._remember_digest(target, digest)
             self.runner.ledger.set('sealed_segments', segments)
             self.runner.note(f'后台图纸整理完成：第 {index + 1} 段已校验')
 
@@ -214,6 +215,29 @@ class Runner:
         self.completed_count = 0
         self.failed_count = 0
         self.error_count = 0
+        self._verified_digests = {}
+
+    def _remember_digest(self, path, digest):
+        try:
+            st = Path(path).stat()
+            self._verified_digests[(str(Path(path).resolve()), st.st_size, st.st_mtime_ns)] = digest
+        except OSError:
+            pass
+
+    def _cached_sha256(self, path):
+        p = Path(path).resolve()
+        try:
+            st = p.stat()
+            key = (str(p), st.st_size, st.st_mtime_ns)
+            cached = self._verified_digests.get(key)
+            if cached is not None:
+                return cached
+        except OSError:
+            key = None
+        digest = sha256(p, self.stop)
+        if key is not None:
+            self._verified_digests[key] = digest
+        return digest
 
     def note(self, message, level='INFO'):
         self.ledger.event(message, level)
@@ -716,6 +740,7 @@ class Runner:
         digest = verify_crc_and_sha256(stage)
         if digest is None:
             raise ValueError('实际OAS的CRC校验失败')
+        self._remember_digest(stage, digest)
         part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
         if self.result_options:
             project = json.loads(Path(self.project).read_bytes())
@@ -767,7 +792,7 @@ class Runner:
         segments = ledger.get('sealed_segments', [])
         for segment in segments:
             path = Path(segment['stage'])
-            if path.resolve().parent != directory.resolve() or not path.is_file() or sha256(path, self.stop) != segment['sha256']:
+            if path.resolve().parent != directory.resolve() or not path.is_file() or self._cached_sha256(path) != segment['sha256']:
                 raise ValueError('封存图纸缺失或校验不符，保留旧输出')
         saved = ledger.db.execute("select count(*) from packages where state in ('saved','saved_with_issues')").fetchone()[0]
         if saved != sum(segment['receipt']['cells'] for segment in segments):
@@ -816,6 +841,7 @@ class Runner:
             digest = verify_crc_and_sha256(target, stop=self.stop)
             if digest is None:
                 raise ValueError('整理后 OAS 校验失败')
+            self._remember_digest(target, digest)
             segments[index]['optimized_sha256'] = digest
             self.ledger.set('sealed_segments', segments)
             accepted(index, target, digest)
@@ -827,7 +853,7 @@ class Runner:
             args = self._polish_args(segment)
             target = args[1]
             digest = segment.get('optimized_sha256')
-            if digest and target.is_file() and sha256(target, self.stop) == digest:
+            if digest and target.is_file() and self._cached_sha256(target) == digest:
                 accepted(index, target, digest)
             else:
                 jobs.append((index, args))
@@ -920,13 +946,14 @@ class Runner:
             if self.total > 256:
                 from .sealed_oas import compose_streamed
                 options = self.result_options or {}
-                compose_streamed(segments, stage, self.stop, options.get('level',6) if options.get('compact') else 6,
+                compose_streamed(segments, stage, self.stop, options.get('level', 6) if options.get('compact') else 3,
                                  template_text=template_text)
             else:
                 compose(segments, stage, self.stop, template_text=template_text)
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('整合图纸的CRC校验失败')
+            self._remember_digest(stage, digest)
             for field in ('cells', 'nominal_packages', 'failed_packages', 'error_packages',
                           'error_rectangles', 'error2_rectangles', 'discarded_subgrid_fragments'):
                 receipt[field] = sum(segment['receipt'].get(field, 0) for segment in segments)
@@ -949,11 +976,17 @@ class Runner:
         self.phase('最终提交 · 校验新旧文件与原子替换')
         stage = Path(record['stage'])
         digest = record['sha256']
-        if self.output.is_file() and sha256(self.output, self.stop) == digest:
+        if self.output.is_file() and self._cached_sha256(self.output) == digest:
             pass  # previous rename succeeded before the journal commit
-        elif stage.is_file() and sha256(stage, self.stop) == digest:
+        elif stage.is_file() and self._cached_sha256(stage) == digest:
             previous = ledger.get('previous_output')
-            current = sha256(self.output, self.stop) if self.output.is_file() else None
+            out_stat = None
+            if self.output.is_file():
+                st = self.output.stat()
+                out_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                current = sha256(self.output, self.stop)
+            else:
+                current = None
             if current != previous or self.output.is_symlink():
                 raise ValueError('目标文件被其他程序修改，保留新旧输出等待人工处理')
             if self.stop.is_set():
@@ -963,15 +996,21 @@ class Runner:
                 archive.parent.mkdir(parents=True, exist_ok=True)
                 if not archive.exists():
                     temporary = archive.with_suffix('.copying')
-                    shutil.copyfile(self.output, temporary)
-                    if sha256(temporary, self.stop) != previous:
+                    copied_digest = copy_and_sha256(self.output, temporary, self.stop)
+                    if copied_digest != previous:
                         raise ValueError('旧结果在归档期间发生变化，未覆盖目标')
                     os.replace(temporary, archive)
-                if sha256(archive, self.stop) != previous:
+                    self._remember_digest(archive, copied_digest)
+                elif self._cached_sha256(archive) != previous:
                     raise ValueError('旧结果归档校验不符，未覆盖目标')
                 record['archived_outputs'] = {str(self.output): dict(path=str(archive), sha256=previous)}
                 ledger.set('publish', record)
-            if (sha256(self.output, self.stop) if self.output.is_file() else None) != previous:
+            if self.output.is_file():
+                st_now = self.output.stat()
+                now_stat = (st_now.st_dev, st_now.st_ino, st_now.st_size, st_now.st_mtime_ns)
+                if now_stat != out_stat and sha256(self.output, self.stop) != previous:
+                    raise ValueError('目标在提交期间被修改，未覆盖目标')
+            elif previous is not None:
                 raise ValueError('目标在提交期间被修改，未覆盖目标')
             os.replace(stage, self.output)
         else:

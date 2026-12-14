@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V132 RealDataAnalyse 任务表坐标/筛选与终期 OAS 合图保存提速
+
+任务表在「封装ID」右侧展示封装中心「坐标」`(x,y)`，翻页按钮右侧提供互斥「筛选FAIL」与「筛选ERROR」复选框按封装级筛选。终期 OAS 流式合图与发布在保证 CRC32、SHA-256 及旧输出原子保护不降级的前提下，并行编码各段并避免同次运行重复哈希。
+
 ## V131 RealDataAnalyse 常驻栏 ERROR 封装数显示
 
 RealDataAnalyse 运行常驻进度栏须在 `FAIL` 前显示 `ERROR` 封装数；`ERROR` 计存在 DRC/断连问题的封装数（非 DRC 条目数），且必须包含 `FAIL` 封装数（`ERROR >= FAIL`）。
