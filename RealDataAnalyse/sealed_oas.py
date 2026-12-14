@@ -1,4 +1,5 @@
 """Compose the verified OAS segments of a paused batch."""
+import gc
 import hashlib
 import os
 from pathlib import Path
@@ -194,6 +195,9 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                         emit(b'\x0e'+string(cell.name))
                         for data in blocks(cell,names):
                             emit(data)
+                del layout, names
+                if (idx + 1) % 4 == 0:
+                    gc.collect()
             emit(b'\x0e'+string('TopCell'))
             top_body.seek(0)
             while data := top_body.read(1024**2):

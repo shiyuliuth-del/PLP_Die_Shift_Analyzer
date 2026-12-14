@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
+
+本次改动严格限定在 `RealDataAnalyse/` 与对应测试（版本号更新同步 `die_shift_studio/__init__.py`）。实现批中单进程后台同步整理 OAS、批后动态并发整理及 `result_geometry` 向量化早退与 `STRtree` 邻域去重；持久化 `MemoryError` 降级参数并通过 `app.shutdown` 安全回收膨胀后端；引入 `_BatchAbort` / `stop_reason` 彻底消除失败后误报“用户停止”。已通过 `tools/check_contribution.py` 及 `test_realdata_stability`、`test_realdata_errors`、`test_realdata_plans`、`test_v113_compression`、`test_oas_template` 专项回归。
+
 ## V129 切口与量测统计
 
 A12 零位两处切口异常均不属于共点类型。相同名义划分及 12 个姿态对照重构良率事件。FX_XD46 源码读取 22808 个封装，其中 4 个有异常。未把用户工程和数据加入仓库。

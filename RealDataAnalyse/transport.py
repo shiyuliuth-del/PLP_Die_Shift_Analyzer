@@ -95,6 +95,14 @@ class BackendMismatch(RuntimeError):
     pass
 
 
+def stop_reason(stop, default='用户停止'):
+    """Return the explicit abort reason attached to a stop signal, or default for user stop."""
+    reason = getattr(stop, 'reason', None)
+    if callable(reason):
+        reason = reason()
+    return str(reason) if reason else default
+
+
 class Transport:
     def __init__(self, endpoint, timeout=15, capacity=128, trace=None, expected_instance=None,
                  backend=BACKEND_DIE_SHIFT, app_dir=None):
@@ -158,7 +166,7 @@ class Transport:
         key = request_id or uuid.uuid4().hex
         for attempt in range(retries + 1):
             if stop is not None and stop.is_set():
-                raise InterruptedError('用户停止')
+                raise InterruptedError(stop_reason(stop))
             try:
                 response = self.rpc(command, args, key)
             except (OSError, EOFError, TimeoutError, json.JSONDecodeError):
@@ -176,7 +184,7 @@ class Transport:
             delay = min(2., .2 * 2**attempt)
             if stop is not None:
                 if stop.wait(delay):
-                    raise InterruptedError('用户停止')
+                    raise InterruptedError(stop_reason(stop))
             else:
                 time.sleep(delay)
         raise AssertionError('unreachable')
@@ -267,6 +275,29 @@ class Transport:
             self.trace.record('lifecycle', self.endpoint, dict(action='launch', pid=self.process.pid, project=str(project), program=str(app), backend=self.backend))
         return self.process.pid
 
+    def recycle(self, stop=None, timeout=20):
+        """Gracefully shut down a healthy backend instance so the next prepare() launches a clean process."""
+        if self.backend != BACKEND_DIE_SHIFT:
+            return False
+        try:
+            self.request('app.shutdown', stop=stop, retries=0)
+        except (OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError):
+            return False
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            if not self.alive():
+                self.process = None
+                self.starting = None
+                self.descriptor = None
+                self._cached_descriptor = None
+                self.expected_instance = None
+                return True
+            if stop is not None and stop.wait(.2):
+                raise InterruptedError(stop_reason(stop))
+            elif stop is None:
+                time.sleep(.2)
+        return False
+
     def wait_ready(self, stop, timeout=0, progress=None):
         until = time.monotonic() + timeout if timeout else float('inf')
         last = None
@@ -309,7 +340,7 @@ class Transport:
             if task['status'] in ('error', 'cancelled'):
                 raise RemoteError(task)
             if stop.wait(delay):
-                raise InterruptedError('用户停止')
+                raise InterruptedError(stop_reason(stop))
             delay = min(max_delay, delay * 1.6)
         raise TimeoutError(f'任务 {task_id} 超时；软件可能仍在安全点前运行')
 
@@ -358,18 +389,21 @@ class BatchPoller:
         # One observer connection leaves the other named pipe slots available
         # for submissions and cancellation. Wait when no submitted tasks exist.
         try:
+            delay = .02
             while True:
                 with self.condition:
                     self.condition.wait_for(lambda: self.pending or self.closed)
                     if self.closed:
                         return
-                if self.stop.wait(.05):
-                    raise InterruptedError('用户停止')
+                if self.stop.wait(delay):
+                    raise InterruptedError(stop_reason(self.stop))
                 with self.condition:
                     keys = [key for key, receipt in self.pending.items() if not receipt.done()]
                 if not keys:
+                    delay = .02
                     continue
                 states = self.transport.request('task.get_many', {'task_ids': keys}, stop=self.stop)['result']
+                completed_any = False
                 with self.condition:
                     for key in keys:
                         receipt = self.pending.get(key)
@@ -380,6 +414,8 @@ class BatchPoller:
                             raise ValueError(f'任务不存在或历史已过期：{key}')
                         if state['status'] in ('completed', 'error', 'cancelled'):
                             receipt.set_result(state)
+                            completed_any = True
+                delay = .02 if completed_any else min(.08, delay * 1.5)
         except Exception as exc:
             with self.condition:
                 self.error = exc

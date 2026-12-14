@@ -1,4 +1,5 @@
 """Optimize emitted polygons on the writer's integer grid."""
+import gc
 import math
 
 import gdstk
@@ -25,29 +26,41 @@ def ring(points, grid, options):
     xy = xy[np.any(xy != np.roll(xy, 1, axis=0), axis=1)]
     if len(xy) < 4:
         return xy*grid if len(xy)==3 and shapely.Polygon(xy).area>0 else points
-    original = shapely.Polygon(xy)
-    if not original.is_valid or original.area == 0:
-        return points  # Hole bridges and point contacts are structural vertices.
-    winding = original.exterior.is_ccw
-    limit = options['angle']
-    extrema = {tuple(xy[i]) for axis in xy.T for i in (axis.argmin(), axis.argmax())}
     def turns(vertices):
         a = vertices - np.roll(vertices, 1, axis=0)
         b = np.roll(vertices, -1, axis=0) - vertices
         return np.degrees(np.arctan2(abs(a[:,0]*b[:,1]-a[:,1]*b[:,0]), (a*b).sum(axis=1)))
-    locked = extrema | {tuple(p) for p, t in zip(xy, turns(xy)) if t >= 15.}
-    locked_vertices = np.array([tuple(p) in locked for p in xy])
+    limit = options['angle']
+    locked_vertices = turns(xy) >= 15.
+    locked_vertices[xy[:, 0].argmin()] = True
+    locked_vertices[xy[:, 0].argmax()] = True
+    locked_vertices[xy[:, 1].argmin()] = True
+    locked_vertices[xy[:, 1].argmax()] = True
+    # When every vertex is already locked (e.g., orthogonal/45-deg polygons),
+    # neither vertex removal nor edge relaxation can modify any coordinate.
+    if locked_vertices.all():
+        return points
+    original = shapely.Polygon(xy)
+    if not original.is_valid or original.area == 0:
+        return points  # Hole bridges and point contacts are structural vertices.
+    winding = original.exterior.is_ccw
     # Remove independent vertices in each sweep. Re-evaluate the resulting
     # angles until no further removal satisfies the threshold.
     for close_only in (True, False):
         while len(xy) > 3:
+            if locked_vertices.all():
+                break
             candidates = (np.linalg.norm(xy-np.roll(xy,1,axis=0),axis=1) <= 1 if close_only
                           else turns(xy) <= limit)
+            eligible = np.flatnonzero(candidates & ~locked_vertices)
+            if not len(eligible):
+                break
             remove = np.zeros(len(xy), dtype=bool)
-            for i in np.flatnonzero(candidates & ~locked_vertices):
-                if not remove[i-1] and not remove[(i+1) % len(xy)]:
+            n = len(xy)
+            for i in eligible:
+                if not remove[i-1] and not remove[(i+1) % n]:
                     remove[i] = True
-            if not remove.any() or len(xy)-remove.sum() < 3:
+            if not remove.any() or n - remove.sum() < 3:
                 break
             trial = xy[~remove]
             shape = shapely.Polygon(trial)
@@ -64,7 +77,7 @@ def ring(points, grid, options):
                 xy = trial
                 continue
             break
-    if options['edge'] and options['area'] and len(xy) > 3:
+    if options['edge'] and options['area'] and len(xy) > 3 and not locked_vertices.all():
         baseline = shapely.Polygon(xy)
         lengths = lambda v: np.linalg.norm(v-np.roll(v,1,axis=0), axis=1)
         for _ in range(12):
@@ -73,7 +86,7 @@ def ring(points, grid, options):
             right = np.roll(left,-1)
             longer = np.where((left>right)[:,None], prev-xy, nxt-xy)
             step = .5*abs(left-right)/np.maximum(left,right)
-            step[[tuple(p) in locked for p in xy]] = 0
+            step[locked_vertices] = 0
             accepted = False
             for factor in (1., .5, .25, .125):
                 trial = np.rint(xy + longer*(factor*step[:,None]))
@@ -127,10 +140,13 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             if (options['angle'] == 0 and not options['edge']) or (touches and touches(delta)):
                 continue
             if tree is None:
-                contours = [shapely.Polygon(shape.points) for shape in shapes]
+                boundaries = [shapely.LinearRing(shape.points) if len(shape.points) >= 3 else shapely.Polygon(shape.points).boundary
+                              for shape in shapes]
                 for ref in cell.references:
-                    contours.extend(shapely.Polygon(shape.points) for shape in ref.get_polygons())
-                tree = shapely.STRtree(shapely.boundary(contours))
+                    boundaries.extend(
+                        shapely.LinearRing(shape.points) if len(shape.points) >= 3 else shapely.Polygon(shape.points).boundary
+                        for shape in ref.get_polygons())
+                tree = shapely.STRtree(boundaries)
             if np.any(tree.query(delta, predicate='intersects') != i):
                 continue
         new = gdstk.Polygon(points,layer=p.layer,datatype=p.datatype)
@@ -334,7 +350,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                  if (item := receipt.get(key))}
     from functools import lru_cache
 
-    @lru_cache(maxsize=1024)
+    @lru_cache(maxsize=8192)
     def simplify_ring(points):
         return contour_change(np.frombuffer(points).reshape(-1, 2), grid, options)
 
@@ -342,6 +358,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     from hashlib import sha256
 
     package_cache = OrderedDict()
+    package_signatures = {}
     for cell in packages:
         if stop.is_set():
             raise InterruptedError('已停止图纸精简')
@@ -358,9 +375,10 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         signature.update(repr([(r.cell_name,r.origin,r.rotation,r.magnification,r.x_reflection)
                                for r in refs]).encode())
         key = signature.digest()
+        package_signatures[cell] = key
         if key not in package_cache:
             package_cache[key] = simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
-            if len(package_cache) > 8:
+            if len(package_cache) > 16:
                 package_cache.popitem(last=False)
             continue
         package_cache.move_to_end(key)
@@ -375,10 +393,20 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             cell.add(*shapes)
     # A shared edge must be safe in every placement. Transform each
     # changed area into package coordinates and protect adjoining geometry.
+    # Deduplicate identical package+placement contexts (e.g., nominal copies)
+    # so STRtree is built and queried once per distinct neighborhood.
     from shapely import affinity
     placements = {}
+    seen_contexts = {}
     for package in packages:
+        pkg_sig = package_signatures.get(package)
         for ref in package.references:
+            if pkg_sig is not None and not ref.repetition.size:
+                ctx_key = (ref.cell_name, pkg_sig, tuple(ref.origin), ref.rotation, ref.magnification, ref.x_reflection)
+                bucket = seen_contexts.setdefault(ref.cell_name, set())
+                if ctx_key in bucket:
+                    continue
+                bucket.add(ctx_key)
             placements.setdefault(ref.cell_name, []).append((package, ref))
     for cell in layout.cells:
         if cell.name == 'G_TEMPLATE' or not cell.name.startswith('G_'):
@@ -394,13 +422,16 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                     for neighbor in package.references:
                         if neighbor is not ref:
                             shapes.extend(neighbor.get_polygons())
-                    indices[ref] = shapely.STRtree([shapely.Polygon(p.points).boundary for p in shapes])
+                    indices[ref] = shapely.STRtree([
+                        shapely.LinearRing(p.points) if len(p.points) >= 3 else shapely.Polygon(p.points).boundary
+                        for p in shapes])
                 posed = affinity.rotate(delta,ref.rotation,origin=(0,0),use_radians=True) if ref.rotation else delta
                 posed = affinity.translate(posed,*ref.origin)
                 if len(indices[ref].query(posed,predicate='intersects')):
                     return True
             return False
-        simplify(cell,grid,options if contexts else settings(0,False,0),protected,stop,touches)
+        simplify(cell,grid,options if contexts else settings(0,False,0),protected,stop,touches,
+                 ring_cache=simplify_ring if contexts else None)
     def flatten(trial):
         top = trial['TopCell']
         packages = [c for c in trial.cells if c.name.startswith('Package_')]
@@ -462,6 +493,10 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         raise InterruptedError('已停止图纸整理')
     with Path(target).open('rb+') as stream:
         os.fsync(stream.fileno())
+    simplify_ring.cache_clear()
+    package_cache.clear()
+    del layout, packages
+    gc.collect()
 
 
 def initialize_rewrite(stop):

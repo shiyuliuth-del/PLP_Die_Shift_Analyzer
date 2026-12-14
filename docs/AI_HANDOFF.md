@@ -1,4 +1,8 @@
 
+## V130 RealDataAnalyse 整理加速、内存恢复与真实中止原因
+
+`RealDataAnalyse/runner.py` 新增 `_BatchAbort` 与 `_BackgroundPolisher`，在多段计算间重叠执行单进程后台 OAS 整理，批后由 `_polish_worker_count` 动态计算多进程并发（单路退回进程内）。遭遇 `MemoryError` / `BrokenProcessPool` 时持久化 `recovery_limits` 并通过 `Transport.recycle()` (`app.shutdown`) 安全重启 `DieShiftAnalyze` 释放碎片 RSS。`RealDataAnalyse/transport.py` 通过 `stop_reason()` 区分用户停止与批次异常中止，并将 `BatchPoller` 改为 `20ms–80ms` 自适应轮询。`RealDataAnalyse/result_geometry.py` 向量化 `ring()` 锁定早退并对公共 Cell 邻域按封装签名去重。
+
 ## V129 切口与量测统计
 
 drc_cuts._open_side 识别共点，reconstruction_route 校验局部折叠，topology_checks 检查非相邻铜，topology_routing 按 DIE 批量变换。分区统计由 quadrants.ingest 汇总，通过 excel.import_summary 同时传递到计划及手工日志。
