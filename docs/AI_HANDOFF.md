@@ -1,4 +1,8 @@
 
+## V135 共点边线和内置 KLayout
+
+hinge_edges.run_constraints 建立边线顶点映射，triangle_patch 连接开口侧。branch_regions.assemble 在合铜前验证折叠。native_ui.NativeTools 控制本机偏好，native_backend.backend 在扫描安装路径前处理强制模块模式。
+
 ## V134 RealDataAnalyse 合入 v1214、总耗时持久化、阶段性写图与「图纸优化」
 
 新增 `RealDataAnalyse/boundary_optimizer.py` 移植 `poly_boundary_optimizer` 纯 NumPy 边界优化核心，由 `result_geometry.py` 在 `optimize_drawing=True` 时调用；默认 `share_fixed_rdl=False`，未开启优化/紧凑编码且非 Warp 时跳过重写。`sealed_oas.py` 新增 `IncrementalOasWriter` 后台进程在多段计算间阶段性写出 `Joined.oas`，`publish()` 成功后自动清理 `Cache/Batches/<run_id>`。`runner.py`/`rigid_backend.py`/`gui.py` 持久化并恢复 `elapsed_seconds`。同步合入 `origin/v1214` 的 `LayerCompensation` IPC 及 `preserve_layers` 支持。

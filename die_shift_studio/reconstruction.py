@@ -104,7 +104,14 @@ def _compose_feature(source,ps,tolerance,moving,nominal_cache=None):
         changed={id(q['regions']['B']):q for q in ps if q.get('hinge_moved')}
         for q in changed.values():
             before=q['nominal_regions']['B'];after=q['regions']['B']
-            fixed=fixed.difference(before.difference(after)).union(after.difference(before))
+            # Replacing only the two differences can leave a dangling line
+            # along the old tip when the tip and the cut share a grid point.
+            if fixed.equals(before):
+                fixed=after
+            else:
+                from .reconstruction_route import union_region_masks
+                rest=shapely.difference(fixed,before,grid_size=tolerance)
+                fixed=union_region_masks((rest,after),tolerance)
     if ambiguous:
         reason='多个DIE动区归属重叠；无法确定分区，保留源图'
         for q in ps:q.update(valid=False,connection_failed=True,warning=reason)

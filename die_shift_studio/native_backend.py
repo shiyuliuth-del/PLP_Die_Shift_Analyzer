@@ -198,6 +198,13 @@ def preference_path():
     return local_directory('DieShiftAnalyze')/'klayout.json'
 
 
+def module_only():
+    try:
+        return json.loads(preference_path().read_text(encoding='utf8')).get('module_only') is True
+    except (OSError,ValueError,AttributeError,TypeError):
+        return False
+
+
 def configured_path():
     try:
         value=json.loads(preference_path().read_text(encoding='utf8'))
@@ -206,9 +213,21 @@ def configured_path():
         return ''
 
 
+def select_module(enabled):
+    """Select the engine before any desktop discovery, also in spawned workers."""
+    from .jobs import atomic_save
+    with _lock:
+        target=preference_path()
+        target.parent.mkdir(parents=True,exist_ok=True)
+        atomic_save(target,dict(path=configured_path(),module_only=bool(enabled)))
+        close()
+        return backend().info
+
+
 def apply_path(path):
     """Test the chosen executable before changing machine-wide settings."""
     from .jobs import atomic_save
+    if module_only():return backend().info
     path=path.strip().strip('"')
     choices=executable_candidates(path) if path else []
     if path and not choices:raise ValueError('此位置找不到 KLayout 可执行文件')
@@ -236,6 +255,11 @@ def backend():
     global _backend
     with _lock:
         if _backend is not None:return _backend
+        if module_only():
+            try:_backend=ModuleBackend()
+            except (ImportError,OSError,RuntimeError) as exc:
+                raise RuntimeError(f'内置 KLayout Python 包不可用：{exc}') from exc
+            return _backend
         failures=[]
         manual=executable_candidates(configured_path())
         for path in manual:

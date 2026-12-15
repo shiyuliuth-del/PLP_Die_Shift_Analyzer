@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V135 共点边线和内置 KLayout
+
+基于 V134 发布提交 6776c6f。A12 三姿态无硬断连。合成双 DIE 四边六策略，四连接样式、两组位移共 10368 项几何组合，修复后复验受影响组。测试入口为 test_v135，完整组合可设置 DSA_FULL_HINGE_MATRIX=1。
+
 ## V134 RealDataAnalyse 合入 v1214、总耗时持久化、阶段性写图与「图纸优化」
 
 基于 `main`（V133）合并 `origin/v1214` 有效功能（保留全部 V130–V133 优化），新增 `RealDataAnalyse/boundary_optimizer.py`（移植 `poly_boundary_optimizer` 算法）、`IncrementalOasWriter` 阶段性写图进程与完结缓存清理、`elapsed_seconds` 断点持久化累计计时，并将 UI 几何选项精简为「图纸优化」+「紧凑编码」。已通过 `tools/check_contribution.py` 及 30 项专项单元测试回归。
