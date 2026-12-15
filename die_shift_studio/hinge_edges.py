@@ -690,10 +690,29 @@ def place_runs(xy,out,groups,tol):
     return out
 
 
-def triangle_patch(pin, ends, style, controls, runs, tol):
+def triangle_patch(pin, ends, style, controls, runs, tol, cut_nodes=()):
     """Only the open side may curve. Both radial cuts share exactly one pin."""
+    p0=np.asarray(pin,float)
     a,b=np.asarray(ends,float)
-    straight=shapely.Polygon([pin,a,b])
+    def _collinear_nodes(start, end):
+        if not cut_nodes:return []
+        v=end-start;l2=float(v@v)
+        if l2<=tol*tol:return []
+        l=l2**0.5;hits=[]
+        for pt in cut_nodes:
+            q=np.asarray(pt,float)
+            t=float((q-start)@v)/l2
+            if t*l<=tol*.5 or (1.-t)*l<=tol*.5:continue
+            if float(np.linalg.norm(q-(start+t*v)))<=tol*.1:
+                hits.append((t,q))
+        hits.sort(key=lambda item:item[0])
+        return [q for _,q in hits]
+    pa_nodes=_collinear_nodes(p0,a)
+    bp_nodes=_collinear_nodes(b,p0)
+    def _assemble(open_pts):
+        ring=[p0,*pa_nodes,*open_pts,*bp_nodes]
+        return shapely.Polygon(ring)
+    straight=_assemble([a,b])
     if style=='linear' or not straight.is_valid or straight.area<=tol**2:return straight
     from .connection_curves import biarc
     chord=b-a
@@ -729,7 +748,7 @@ def triangle_patch(pin, ends, style, controls, runs, tol):
     chord_points=np.linspace(a,b,len(points))
     for ratio in (1.,.75,.5,.25):
         contour=points if ratio==1. else chord_points+ratio*(points-chord_points)
-        candidate=shapely.Polygon(np.vstack((pin,contour)))
+        candidate=_assemble(contour)
         if not candidate.is_valid or candidate.area<=tol**2:continue
         grid=shapely.set_precision(candidate,tol)
         if grid.geom_type=='Polygon' and not grid.is_empty and not grid.interiors and all(

@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V139 极端补线区普适修复、计算缓存与 DXF/OAS/GDS/工程保存深度提速
+
+基于 `origin/main`（V138 `9af9f39`）开展 DieShiftAnalyze 专项迭代（未改动 `RealDataAnalyse/`，保留外部刚推送的 `origin/v1215` 交由并列窗口处理）。使用新上传 `A12.zip`（仅于临时目录，未入库）复现并普适修复三类极端补线区异常（单区压缩压穿误判、斜向接缝半 DBU 独立量化裂缝、显式共点外扩及亚 2-DBU 交点误报），复测 316 组极端姿态（20/25/35 μm 及单芯片/随机连续）硬失败 0/316。同时优化 `session_cache`、`branch_regions`、`project_results`、`layout_export`、`oas_stream`、`short_edges`、`dxf_export`/`dxf_document`/`region_export`/`dxf_circles`/`dxf_straighten`，实测 A12 10 帧提速 3.54×、各导出与保存链路提速 2.51×–3.69×。通过 `tools/check_contribution.py` 及 `tests/test_v139.py` 等 100 项专项回归。
+
 ## V138 RealDataAnalyse 合入 v1215、斜线两点优化、默认选项、Excel 重读与双启动加速
 
 基于 `origin/main`（V137 `ad08961`）合入 `origin/v1215` 的 `LayerRunner` 与 GUI/Runner 联动功能（保留 V130–V137 全部特性并清理 `v1215` 分支）；升级 `boundary_optimizer.py` 实现斜线/阶梯/直曲混合链两点精简与孔桥保护；GUI 默认勾选「图纸优化」和「紧凑编码」并在「Excel文件」复选框右侧新增「重新读取」按钮；`transport.py` 支持 `.exe` 与 `main.py` 双启动；加速 `sealed_oas.py` 编码查表与 `IncrementalOasWriter` 内存复用。通过 `tools/check_contribution.py` 及 58 项专项回归测试。

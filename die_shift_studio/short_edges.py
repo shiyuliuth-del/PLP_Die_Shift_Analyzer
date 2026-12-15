@@ -4,8 +4,9 @@ import numpy as np
 import shapely
 
 
-def _ring(coords, threshold, reverse=False):
-    xy = np.asarray(coords, dtype=float)[:-1]
+def _ring(ring_or_coords, threshold, reverse=False):
+    xy = (shapely.get_coordinates(ring_or_coords) if isinstance(ring_or_coords, shapely.Geometry)
+          else np.asarray(ring_or_coords, dtype=float))[:-1]
     if reverse:
         xy = xy[::-1]
     count = len(xy)
@@ -34,22 +35,31 @@ def _ring(coords, threshold, reverse=False):
     return xy[alive]
 
 
+def _polygon_has_short(poly, limit):
+    for ring in (poly.exterior, *poly.interiors):
+        d = np.diff(shapely.get_coordinates(ring), axis=0)
+        if np.any(d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] < limit):
+            return True
+    return False
+
+
 def contract(geometry, threshold):
     if threshold <= 0 or geometry.is_empty:
         return geometry
-    if geometry.geom_type == 'MultiPolygon':
+    gtype = geometry.geom_type
+    if gtype == 'MultiPolygon':
         parts = [contract(g, threshold) for g in geometry.geoms]
         result = shapely.MultiPolygon([g for g in parts if not g.is_empty])
         if not result.is_valid:
             raise ValueError('删除短边会使多个铜区接触或交叠')
         return result
-    if geometry.geom_type != 'Polygon':
+    if gtype != 'Polygon':
         raise ValueError('最短边长过滤需要有效的多边形')
-    rings = (geometry.exterior, *geometry.interiors)
-    if not has_short(geometry, threshold):
+    if not _polygon_has_short(geometry, threshold * threshold):
         return geometry
+    rings = (geometry.exterior, *geometry.interiors)
     for reverse in (False, True):
-        shell, *holes = [_ring(r.coords, threshold, reverse) for r in rings]
+        shell, *holes = [_ring(r, threshold, reverse) for r in rings]
         if len(shell) < 3:
             return shapely.Polygon()
         result = shapely.Polygon(shell, [r for r in holes if len(r) >= 3])
@@ -61,9 +71,10 @@ def contract(geometry, threshold):
 def has_short(geometry, threshold):
     if threshold <= 0 or geometry.is_empty:
         return False
+    limit = threshold * threshold
+    if geometry.geom_type == 'Polygon':
+        return _polygon_has_short(geometry, limit)
     for g in shapely.get_parts(geometry):
-        for ring in (g.exterior, *g.interiors):
-            d = np.diff(np.asarray(ring.coords), axis=0)
-            if np.any(np.einsum('ij,ij->i', d, d) < threshold**2):
-                return True
+        if _polygon_has_short(g, limit):
+            return True
     return False

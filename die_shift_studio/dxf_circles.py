@@ -18,9 +18,17 @@ def circle(vertices):
     mean = r0.mean()
     if mean <= 0. or np.ptp(r0) > .1 * mean:
         return None
-    # Solve the centred circle equation. Dense sampling on one side no
-    # longer biases the centre toward that side.
-    offset = np.linalg.lstsq(2. * local, squared - squared.mean(), rcond=None)[0]
+    # Solve the centred 2x2 circle normal equations directly (exact closed form).
+    rhs_v = squared - squared.mean()
+    x0 = local[:, 0]; y0 = local[:, 1]
+    a00 = float(x0 @ x0); a01 = float(x0 @ y0); a11 = float(y0 @ y0)
+    b0 = float(x0 @ rhs_v); b1 = float(y0 @ rhs_v)
+    det = 4. * (a00 * a11 - a01 * a01)
+    if abs(det) > 1e-18 * max(1., (a00 + a11) ** 2):
+        inv = 2. / det
+        offset = np.array([(a11 * b0 - a01 * b1) * inv, (-a01 * b0 + a00 * b1) * inv])
+    else:
+        offset = np.linalg.lstsq(2. * local, rhs_v, rcond=None)[0]
     local -= offset
     radial = np.hypot(local[:, 0], local[:, 1])
     radius = float(radial.mean())

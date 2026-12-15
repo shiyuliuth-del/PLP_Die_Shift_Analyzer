@@ -79,19 +79,46 @@ def snapshot(data,cache,frame=None,*,deformation=False,reconstruction=False,prog
 
 
 class PairWriter:
-    def __init__(self,stream):self.stream=stream
+    def __init__(self,stream):
+        self.stream=stream;self._buf=[]
     def add(self,code,value):
         if isinstance(value,(float,np.floating)):
             if not math.isfinite(value):raise ValueError('DXF坐标含非有限数')
-            value=format(float(value),'.17g')
-        self.stream.write(f'{code}\r\n{value}\r\n')
+            value=f'{float(value):.17g}'
+        self._buf.append(f'{code}\r\n{value}\r\n')
+        if len(self._buf)>=2048 or (code==0 and value=='EOF'):self.flush()
     def extend(self,pairs):
-        for code,value in pairs:self.add(code,value)
+        buf=self._buf
+        for code,value in pairs:
+            if isinstance(value,(float,np.floating)):
+                if not math.isfinite(value):raise ValueError('DXF坐标含非有限数')
+                value=f'{float(value):.17g}'
+            buf.append(f'{code}\r\n{value}\r\n')
+        if len(buf)>=2048:self.flush()
+    def write_vertices(self,vertices):
+        xy=np.asarray(vertices,dtype=float)
+        if not np.isfinite(xy).all():raise ValueError('DXF坐标含非有限数')
+        self._buf.extend(f'10\r\n{x:.17g}\r\n20\r\n{y:.17g}\r\n' for x,y in xy.tolist())
+        if len(self._buf)>=2048:self.flush()
+    def write_hatch_edges(self,vertices):
+        xy=np.asarray(vertices,dtype=float)
+        if not np.isfinite(xy).all():raise ValueError('DXF坐标含非有限数')
+        pts=xy.tolist();n=len(pts)
+        if not n:return
+        self._buf.extend(
+            f'72\r\n1\r\n10\r\n{pts[i][0]:.17g}\r\n20\r\n{pts[i][1]:.17g}\r\n11\r\n{pts[(i+1)%n][0]:.17g}\r\n21\r\n{pts[(i+1)%n][1]:.17g}\r\n'
+            for i in range(n)
+        )
+        if len(self._buf)>=2048:self.flush()
+    def flush(self):
+        if self._buf:
+            self.stream.write(''.join(self._buf))
+            self._buf.clear()
 
 
 def _vertices(ring):
-    xy=np.asarray(ring.coords,dtype=float)
-    if len(xy)>1 and np.array_equal(xy[0],xy[-1]):xy=xy[:-1]
+    xy=shapely.get_coordinates(ring)
+    if len(xy)>1 and xy[0,0]==xy[-1,0] and xy[0,1]==xy[-1,1]:xy=xy[:-1]
     if len(xy)<3 or not np.isfinite(xy).all():raise ValueError('DXF轮廓节点无效')
     return xy
 
@@ -156,21 +183,36 @@ def _handles(layers,count,blocks=()):
     return h,entities
 
 
-def _verify(path,expected,extents):
-    """Streaming record/node audit before replacing an existing user file."""
-    count=0;nodes=0;first=[];last=None
-    with open(path,'rb') as f:
-        while True:
-            a=f.readline()
-            if not a:break
-            b=f.readline()
-            if not b or not a.endswith(b'\r\n') or not b.endswith(b'\r\n'):raise ValueError('DXF记录或换行不完整')
-            code=int(a);value=b[:-2].decode('ascii');last=(code,value)
-            if code==0 and value in ('LWPOLYLINE','HATCH','TEXT','CIRCLE'):count+=1
-            if code==10:nodes+=1
-            if len(first)<8:first.append((code,value))
-    if last!=(0,'EOF') or count!=expected or not nodes or (9,'$ACADVER') not in first:raise ValueError('DXF输出回读校验失败')
-    return count
+def _verify(path,expected,extents,*,return_sha256=False):
+    """Streaming record/node audit and optional SHA-256 in a single disk pass."""
+    data=Path(path).read_bytes()
+    digest=hashlib.sha256(data).hexdigest() if return_sha256 else None
+    lines=data.split(b'\r\n')
+    if not lines or lines[-1]!=b'' or (len(lines)-1)%2!=0:
+        raise ValueError('DXF记录或换行不完整')
+    lines.pop()
+    # Ensure pure ASCII and no stray bare LF/CR inside records
+    if b'\n' in data.replace(b'\r\n',b''):
+        raise ValueError('DXF记录或换行不完整')
+    try:
+        data.decode('ascii')
+    except UnicodeDecodeError as exc:
+        raise ValueError('DXF记录或换行不完整') from exc
+    codes=lines[0::2];values=lines[1::2]
+    count=0;nodes=0;first=[]
+    entity_types={b'LWPOLYLINE',b'HATCH',b'TEXT',b'CIRCLE'}
+    for idx,(a,b) in enumerate(zip(codes,values)):
+        if idx<8:
+            first.append((int(a),b.decode('ascii')))
+        s=a.strip()
+        if s==b'0' and b in entity_types:
+            count+=1
+        elif s==b'10':
+            nodes+=1
+    last=(int(codes[-1]),values[-1].decode('ascii')) if codes else None
+    if last!=(0,'EOF') or count!=expected or not nodes or (9,'$ACADVER') not in first:
+        raise ValueError('DXF输出回读校验失败')
+    return (count,digest) if return_sha256 else count
 
 
 def write(snapshot,path,progress=lambda *_:None,*,settings=None):
@@ -208,10 +250,9 @@ def write(snapshot,path,progress=lambda *_:None,*,settings=None):
                 if progress and i%64==0:progress(15+round(70*i/len(polygons)),'写出DXF轮廓')
             for label,handle in zip(labels,entity_handles[len(polygons):]):
                 write_text(writer,label,handle,handles['block_record_model'])
-            writer.add(0,'ENDSEC');doc._write_objects(writer,handles);f.flush();os.fsync(f.fileno())
+            writer.add(0,'ENDSEC');doc._write_objects(writer,handles);writer.flush();f.flush();os.fsync(f.fileno())
         if progress:progress(90,'核对DXF实体与完整性')
-        _verify(temp,len(polygons)+len(labels),extent)
-        digest=hashlib.sha256(Path(temp).read_bytes()).hexdigest()
+        _,digest=_verify(temp,len(polygons)+len(labels),extent,return_sha256=True)
         if progress:progress(99,'保存已校验的DXF')
         os.replace(temp,path)
     finally:

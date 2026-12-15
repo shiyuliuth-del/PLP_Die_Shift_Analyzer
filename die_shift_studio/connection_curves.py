@@ -192,3 +192,54 @@ def ordered_faces(first, second, tolerance):
     left,right=(a,d),(c,b)
     if (a+d-c-b)@(a+b-c-d)<0:left,right=right,left
     return shapely.LineString(left),shapely.LineString(right),strip
+
+
+def compressed_faces(near, far, moved_cut, extra_cut, tolerance):
+    """Detect when a single non-hinge strip's posed cuts compressed past zero gap.
+
+    Returns ``(bridge_geom, join_patch)`` only when the rigid motion itself has
+    enough relative travel to close the nominal gap between ``near`` and ``far``
+    and at least one lateral side has reached or passed zero signed clearance.
+    Unrelated fork branches separated by a gap larger than the pose travel are
+    never matched.
+    """
+    if any(g is None or g.geom_type!='LineString' or g.length<=tolerance
+           for g in (near,far,moved_cut,extra_cut)):
+        return None
+    n=np.asarray(near.coords,float)[[0,-1]]
+    f=np.asarray(far.coords,float)[[0,-1]]
+    m=np.asarray(moved_cut.coords,float)[[0,-1]]
+    e=np.asarray(extra_cut.coords,float)[[0,-1]]
+    if (n[1]-n[0])@(f[1]-f[0])<0:
+        f=f[::-1];e=e[::-1]
+    if np.linalg.norm(m[0]-n[0])+np.linalg.norm(m[1]-n[1])>np.linalg.norm(m[1]-n[0])+np.linalg.norm(m[0]-n[1]):
+        m=m[::-1]
+    if np.linalg.norm(e[0]-f[0])+np.linalg.norm(e[1]-f[1])>np.linalg.norm(e[1]-f[0])+np.linalg.norm(e[0]-f[1]):
+        e=e[::-1]
+    rel_disp=float(np.max(np.linalg.norm((m-n)-(e-f),axis=1)))
+    if rel_disp<=tolerance:return None
+    if near.distance(far)>rel_disp+tolerance*8 or moved_cut.distance(extra_cut)>rel_disp+tolerance*8:
+        return None
+    u=n[1]-n[0];ul=float(np.linalg.norm(u))
+    v=f[1]-f[0];vl=float(np.linalg.norm(v))
+    if ul<=tolerance or vl<=tolerance:return None
+    u/=ul;v/=vl
+    mid_delta=f.mean(0)-n.mean(0)
+    n_in=np.array([-u[1],u[0]])
+    if n_in@mid_delta<0:n_in=-n_in
+    f_out=np.array([-v[1],v[0]])
+    if f_out@mid_delta<0:f_out=-f_out
+    up=m[1]-m[0];up/=max(float(np.linalg.norm(up)),1e-12)
+    vp=e[1]-e[0];vp/=max(float(np.linalg.norm(vp)),1e-12)
+    co1=float(u@up);si1=float(u[0]*up[1]-u[1]*up[0])
+    co2=float(v@vp);si2=float(v[0]*vp[1]-v[1]*vp[0])
+    n_in_p=np.array([co1*n_in[0]-si1*n_in[1],si1*n_in[0]+co1*n_in[1]])
+    f_out_p=np.array([co2*f_out[0]-si2*f_out[1],si2*f_out[0]+co2*f_out[1]])
+    axis=n_in_p+f_out_p;al=float(np.linalg.norm(axis))
+    if al<=1e-6:return None
+    gap_min=float(np.min((e-m)@(axis/al)))
+    if gap_min>tolerance*2:return None
+    hull=shapely.MultiPoint(np.vstack((m,e))).convex_hull
+    if hull.is_empty or not hull.is_valid:return None
+    bridge=hull if (hull.geom_type=='Polygon' and hull.area>tolerance**2) else shapely.Polygon()
+    return bridge,hull.buffer(tolerance*2)

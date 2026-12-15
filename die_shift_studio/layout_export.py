@@ -51,19 +51,25 @@ def write(snapshot,destination,dbu,options=None,issues=(),die_count=0,progress=l
     from .oas_errors import choose_error_layer,rectangles
     options=options or OutputOptions();dbu=options.dbu_um or dbu;path=Path(destination).resolve()
     if path.suffix.lower() not in ('.gds','.gdsii','.oas','.oasis'):raise ValueError('请选择GDS或OAS文件后缀')
-    layers={};total=max(1,len(snapshot.layers));dropped=0
+    is_oas=path.suffix.lower() in ('.oas','.oasis')
+    layers={};geos_by_layer={};total=max(1,len(snapshot.layers));dropped=0
+    from .short_edges import contract
     for n,(key,blobs) in enumerate(snapshot.layers.items()):
-        cancel_check();geos=[shapely.from_wkb(b) for b in blobs]
-        if options.merge_layers:geos=list(shapely.get_parts(shapely.union_all(geos)))
-        from .short_edges import contract
+        cancel_check();geos=list(shapely.from_wkb(blobs)) if blobs else []
+        if options.merge_layers and geos:geos=list(shapely.get_parts(shapely.union_all(geos)))
         if snapshot.minimum_edge_um:
             snapped=[shapely.transform(g,lambda xy:np.rint(xy/dbu)*dbu) for g in geos]
             geos=[contract(poly,snapshot.minimum_edge_um) for g in snapped
                   for poly in shapely.get_parts(shapely.make_valid(g)) if poly.geom_type=='Polygon']
-        layers[key]=tuple(g.wkb for g in geos if not g.is_empty)
+        geos=[g for g in geos if not g.is_empty]
+        if is_oas:
+            layers[key]=tuple(shapely.to_wkb(geos)) if geos else ()
+        else:
+            geos_by_layer[key]=geos
+            layers[key]=()
         if progress:progress(round(30*(n+1)/total),'整理输出层 '+key)
     error_layer=choose_error_layer(layers) if issues else None
-    if path.suffix.lower() in ('.oas','.oasis'):
+    if is_oas:
         from .oas_stream import Store
         store=Store(path.parent,dbu,error_layer=error_layer)
         try:
@@ -73,27 +79,36 @@ def write(snapshot,destination,dbu,options=None,issues=(),die_count=0,progress=l
         finally:store.close()
         return dict(result,path=str(path),format='OAS',error_layer=error_layer,dbu_um=dbu)
     lib=gdstk.Library(unit=1e-6,precision=dbu*1e-6);top=lib.new_cell('CurrentPreview')
-    def add(cell,key,blobs):
+    def _shoelace2(xy):
+        dx=xy-xy[0]
+        if int(np.max(np.abs(dx)))<(1<<30):
+            return int(np.sum(dx[:,0]*np.roll(dx[:,1],-1)-dx[:,1]*np.roll(dx[:,0],-1)))
+        return sum(int(a[0])*int(b[1])-int(a[1])*int(b[0]) for a,b in zip(xy,np.roll(xy,-1,axis=0)))
+    def add_geoms(cell,key,geoms):
         nonlocal dropped
         layer,datatype=map(int,key.split('/'))
         if not 0<=layer<=65535 or not 0<=datatype<=65535:raise ValueError('GDS图层编号超过16位范围')
-        for blob in blobs:
-            for g in shapely.get_parts(shapely.from_wkb(blob)):
+        for item in geoms:
+            for g in shapely.get_parts(item):
                 cancel_check()
                 if g.is_empty:continue
                 if g.geom_type!='Polygon' or not g.is_valid:raise ValueError('输出包含无效多边形')
-                xy=np.rint(winding_outline(g)/dbu)
+                outline=winding_outline(g) if g.interiors else shapely.get_coordinates(g.exterior)[:-1]
+                xy=np.rint(outline/dbu)
                 if np.max(abs(xy),initial=0)>2**31-1:raise ValueError('GDS坐标超过32位格点范围，请用OAS')
                 xy=xy.astype(np.int64);xy=xy[np.any(xy!=np.roll(xy,1,axis=0),axis=1)]
-                area=sum(int(a[0])*int(b[1])-int(a[1])*int(b[0]) for a,b in zip(xy,np.roll(xy,-1,axis=0)))
-                if len(xy)<3 or not area:dropped+=1;continue
+                if len(xy)<3:dropped+=1;continue
+                area=_shoelace2(xy)
+                if not area:dropped+=1;continue
+                if area<0 and not g.interiors:xy=xy[::-1]
                 cell.add(gdstk.Polygon(xy*dbu,layer=layer,datatype=datatype))
-    for key,blobs in layers.items():add(top,key,blobs)
+    for key,geoms in geos_by_layer.items():add_geoms(top,key,geoms)
     from .export_labels import add_layout_labels
     add_layout_labels(top,snapshot.labels)
     if issues:
         cell=lib.new_cell('ERROR');top.add(gdstk.Reference(cell))
-        for blobs in rectangles(list(issues),die_count,dbu).values():add(cell,f'{error_layer[0]}/{error_layer[1]}',blobs)
+        for blobs in rectangles(list(issues),die_count,dbu).values():
+            add_geoms(cell,f'{error_layer[0]}/{error_layer[1]}',list(shapely.from_wkb(blobs)) if blobs else ())
     fd,temp=tempfile.mkstemp(prefix='.dsa-export-',suffix='.gds',dir=path.parent);os.close(fd)
     try:
         if progress:progress(70,'写入当前姿态GDS')
@@ -138,9 +153,10 @@ def export_layout(w):
             from .drc import GlobalDRC
             model=ContactModel(data,case,roles,case['connections'],gc,motions,p)
             current=dict(frame or dict(states=np.zeros((len(case['dies']),3))))
-            replacements=current.get('reconstruction',{}).get('replacements',{}) if reconstruction else {}
-            pieces=current.get('reconstruction',{}).get('pieces',()) if reconstruction else ()
-            current['drc']=GlobalDRC(model,p).frame(current['states'],replacements,settings,progress_slice(progress,0,.35),pieces=pieces)
+            if 'drc' not in current or current['drc'] is None:
+                replacements=current.get('reconstruction',{}).get('replacements',{}) if reconstruction else {}
+                pieces=current.get('reconstruction',{}).get('pieces',()) if reconstruction else ()
+                current['drc']=GlobalDRC(model,p).frame(current['states'],replacements,settings,progress_slice(progress,0,.35),pieces=pieces)
             from .drc_policy import visible
             current['drc']=[q for q in current['drc'] if visible(settings,q)]
             issues=catalogue(current,case,model)
