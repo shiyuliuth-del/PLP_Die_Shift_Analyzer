@@ -1,4 +1,6 @@
-# Die Shift Analyze V134
+# Die Shift Analyze V135
+
+[V135 使用说明](docs/V135_使用说明.md) · 小圆点边线独立约束，支持强制使用内置 KLayout Python 包。
 
 [V134 使用说明](docs/V134_使用说明.md) · 合入 `v1214` 分支功能、总耗时断点持久化累计、独立进程阶段性写入最终 OAS 与缓存清理、替换为「图纸优化」边界优化插件算法。
 

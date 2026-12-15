@@ -97,10 +97,15 @@ def actual_runs(controls, copper, tol):
     rings=[shapely.LineString(r.coords) for p in parts(copper) for r in (p.exterior,*p.interiors)]
     if not rings:return ()
     tree=shapely.STRtree(rings)
-    result=[]
+    result=[];matched={}
     for edge in controls:
         expected=edge['geometry']
         if expected.geom_type!='LineString' or expected.length<=tol:continue
+        if edge.get('shared_run'):
+            reverse=matched.get(expected.reverse())
+            if reverse is not None:
+                result.append(dict(edge,geometry=reverse.reverse()))
+                continue
         points=shapely.line_interpolate_point(expected,np.linspace(0.,1.,9),normalized=True)
         radius=max(tol*8,edge['radius'])
         nearby=tree.query(expected,predicate='dwithin',distance=radius)
@@ -122,5 +127,115 @@ def actual_runs(controls, copper, tol):
                 candidates.append((error,line))
         if candidates:
             line=min(candidates,key=lambda item:item[0])[1]
+            if edge.get('shared_run'):matched[expected]=line
             result.append(dict(edge,geometry=line))
     return tuple(result)
+
+
+def run_constraints(groups, owners, policies, motions, center, reference, scale, tol):
+    """Pose vertices, not samples. Opposite traversals use the same polyline."""
+    from .preview import rigid_transform
+    from .selection import inverse_geometry
+    result={}
+    pins={}
+    for group in groups.values():
+        for edge in group:
+            pin=edge['pin']
+            if pin not in pins:
+                actual=inverse_geometry(pin,reference.center,reference.base) if reference is not None else pin
+                pins[pin]=actual.coords[0]
+    for group in groups.values():
+        seen=set()
+        for edge in group:
+            key=edge['id']
+            if key not in owners or key in seen:continue
+            cell=owners[key]
+            twin=next((e for e in group if e['id']!=key and e['side']==edge['side']
+                       and owners.get(e['id'])==cell),None) if edge.get('shared_run') else None
+            if edge['tip'] and key not in policies and not twin:continue
+            if twin:seen.add(twin['id'])
+            run=edge['nominal']
+            xy=np.asarray(run.coords)
+            stations=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(xy,axis=0),axis=1))]
+            base=motions[cell]
+            target=np.empty_like(xy)
+            for control in ((edge,twin) if twin else (edge,)):
+                state=policies.get(control['id'],base)
+                chosen=stations<=stations[-1]/2 if twin else np.ones(len(xy),bool)
+                if control is twin:chosen=~chosen
+                # Static means fixed in drawing coordinates, even when the
+                # local solver itself is moving with a different DIE.
+                target[chosen]=rigid_transform(xy[chosen],center,state)
+            if scale<1.:
+                anchor=reference.local_pose(np.zeros(3)) if reference is not None else np.zeros(3)
+                neutral=rigid_transform(xy,center,anchor)
+                target=neutral+scale*(target-neutral)
+            for pin,position in pins.items():
+                target[np.linalg.norm(xy-np.asarray(pin.coords[0]),axis=1)<=tol*.1]=position
+            result.setdefault(cell,[]).append((run,stations,target))
+    return result
+
+
+def place_runs(xy,out,groups,tol):
+    points=None
+    for group in groups:
+        for run,stations,target in group:
+            if len(xy)==len(target):
+                source=np.asarray(run.coords)
+                if np.array_equal(source,xy):return target.copy()
+                if np.array_equal(source[::-1],xy):return target[::-1].copy()
+            if points is None:points=shapely.points(xy)
+            hits=shapely.dwithin(points,run,tol*.05)
+            if not hits.any():continue
+            s=shapely.line_locate_point(run,points[hits])
+            for axis in (0,1):
+                out[hits,axis]=np.interp(s,stations,target[:,axis])
+    return out
+
+
+def triangle_patch(pin, ends, style, controls, runs, tol):
+    """Only the open side may curve. Both radial cuts share exactly one pin."""
+    a,b=np.asarray(ends,float)
+    straight=shapely.Polygon([pin,a,b])
+    if style=='linear' or not straight.is_valid or straight.area<=tol**2:return straight
+    from .connection_curves import biarc
+    chord=b-a
+    length=np.linalg.norm(chord)
+    directions=[chord/length,chord/length]
+    for edge in controls:
+        if not edge['tip']:continue
+        for group in runs.values():
+            for line,_,posed in group:
+                for end,other in ((0,1),(-1,-2)):
+                    side=edge['side']
+                    if np.linalg.norm(posed[end]-ends[side])>tol:continue
+                    v=posed[end]-posed[other]
+                    if side:v=-v
+                    size=np.linalg.norm(v)
+                    if size>tol and v@chord>0:directions[side]=v/size
+    u,v=directions
+    if style=='arc':
+        try:points=biarc(a,b,u,v,max(tol*.5,1.e-6))
+        except ValueError:return straight
+    else:
+        t=np.linspace(0.,1.,min(257,max(17,int(np.sqrt(length/max(tol,1.e-6))))))[:,None]
+        if style=='c1':
+            blend=t*t*(3-2*t)
+            rise=t*(1-t)**2;fall=t*t*(1-t)
+        else:
+            blend=t**3*(10-15*t+6*t*t)
+            rise=t*(1-t)**3*(1+3*t);fall=(1-t)*t**3*(4-3*t)
+        points=a+blend*chord+min(length,2*straight.area/length)*(rise*u-fall*v)
+        points[0]=a;points[-1]=b
+    # A tangent almost parallel to a blade can erase the tip after DBU
+    # rounding. Reduce curvature until both endpoints survive quantization.
+    chord_points=np.linspace(a,b,len(points))
+    for ratio in (1.,.75,.5,.25):
+        contour=points if ratio==1. else chord_points+ratio*(points-chord_points)
+        candidate=shapely.Polygon(np.vstack((pin,contour)))
+        if not candidate.is_valid or candidate.area<=tol**2:continue
+        grid=shapely.set_precision(candidate,tol)
+        if grid.geom_type=='Polygon' and not grid.is_empty and not grid.interiors and all(
+                grid.boundary.dwithin(shapely.Point(p),tol) for p in (pin,a,b)):
+            return candidate
+    return straight
