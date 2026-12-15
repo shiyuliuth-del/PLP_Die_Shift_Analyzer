@@ -507,7 +507,10 @@ class RealDataStabilityTests(unittest.TestCase):
             self.assertFalse(hasattr(win, 'edge_opt'))
             opts = win.geometry_options()
             self.assertFalse(opts['share_fixed_rdl'])
-            self.assertFalse(opts['optimize_drawing'])
+            self.assertTrue(opts['optimize_drawing'])
+            self.assertTrue(opts['compact'])
+            win.optimize_drawing.setChecked(False)
+            self.assertFalse(win.geometry_options()['optimize_drawing'])
             win.optimize_drawing.setChecked(True)
             self.assertTrue(win.geometry_options()['optimize_drawing'])
         finally:
@@ -653,7 +656,10 @@ class RealDataStabilityTests(unittest.TestCase):
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         win = Window()
         try:
-            # Parameter row hidden by default (optimize_drawing=False)
+            # Parameter row visible by default (compress_output=True and optimize_drawing=True)
+            self.assertFalse(win.optimize_params_row.isHidden())
+            self.assertTrue(win.optimize_params_row.isVisibleTo(win.task_tab))
+            win.optimize_drawing.setChecked(False)
             self.assertTrue(win.optimize_params_row.isHidden())
             win.optimize_drawing.setChecked(True)
             self.assertFalse(win.optimize_params_row.isHidden())
@@ -783,6 +789,111 @@ class RealDataStabilityTests(unittest.TestCase):
         self.assertEqual(logs, ['start'])
         self.assertEqual(partials, [{'ok': 1}])
         self.assertTrue(receiver.closed)
+
+    def test_v138_diagonal_optimization_excel_reload_layer_runner_and_python_launch(self):
+        import os
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from unittest import mock
+        import numpy as np
+        from die_shift_studio.qt_compat import QtWidgets
+        from RealDataAnalyse.boundary_optimizer import OptimizeConfig, optimize_ring
+        from RealDataAnalyse.gui import Window
+        from RealDataAnalyse.layer_runner import LayerRunner
+        from RealDataAnalyse.projects import reload_folder_files
+        from RealDataAnalyse.runner import Runner
+        from RealDataAnalyse import transport as rda_transport
+
+        cfg = OptimizeConfig(tolerance_um=0.05)
+        # 1. Quantized 30-deg diagonal parallelogram starting mid-diagonal -> exactly 4 corners (2 pts per diagonal)
+        t = np.linspace(0, 1, 101)
+        side1 = np.rint(np.column_stack([t * 100000, t * 57735])).astype(np.int64)
+        side2 = np.rint(np.column_stack([100000 + t * 0, 57735 + t * 20000])).astype(np.int64)
+        side3 = np.rint(np.column_stack([100000 - t * 100000, 77735 - t * 57735])).astype(np.int64)
+        side4 = np.rint(np.column_stack([t * 0, 20000 - t * 20000])).astype(np.int64)
+        poly_diag = np.roll(np.vstack([side1[:-1], side2[:-1], side3[:-1], side4[:-1]]), -50, axis=0)
+        r1 = optimize_ring(poly_diag, 50.0, cfg)
+        self.assertTrue(r1.changed)
+        self.assertEqual(len(r1.pts), 4)
+        self.assertLessEqual(r1.max_offset_dbu, 50.0)
+
+        # 2. Micro-staircase 45-deg diagonal -> collapses to 4 corners
+        stair = []
+        for k in range(50):
+            stair.append([k * 20, k * 20])
+            stair.append([(k + 1) * 20, k * 20])
+        stair.extend([[1000, 1000], [1000, 2000], [0, 1000]])
+        r2 = optimize_ring(np.array(stair, dtype=np.int64), 50.0, cfg)
+        self.assertTrue(r2.changed)
+        self.assertEqual(len(r2.pts), 4)
+        self.assertLessEqual(r2.max_offset_dbu, 50.0)
+
+        # 3. Diagonal + smooth tangent circular arc + horizontal run -> straight runs collapsed cleanly
+        diag_pts = np.rint(np.column_stack([np.linspace(0, 20000, 40), np.linspace(0, 20000, 40)])).astype(np.int64)
+        ang = np.linspace(np.pi * 0.75, np.pi * 0.5, 40)
+        R = 10000.0
+        cx, cy = 20000.0 + R * np.cos(np.pi * 0.25), 20000.0 - R * np.sin(np.pi * 0.25)
+        arc_pts = np.rint(np.column_stack([cx + R * np.cos(ang), cy + R * np.sin(ang)])).astype(np.int64)
+        horiz_pts = np.rint(np.column_stack([np.linspace(arc_pts[-1, 0], arc_pts[-1, 0] + 30000, 40),
+                                             np.full(40, arc_pts[-1, 1])])).astype(np.int64)
+        poly_mix = np.vstack([diag_pts[:-1], arc_pts[:-1], horiz_pts, [[horiz_pts[-1, 0], 0], [0, 0]]])
+        r3 = optimize_ring(poly_mix, 50.0, cfg)
+        self.assertTrue(r3.changed)
+        self.assertLessEqual(len(r3.pts), 12)
+        self.assertLessEqual(r3.max_offset_dbu, 50.0)
+
+        # 4. Excel reload_folder_files picks up added files and drops deleted files
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'Proj'
+            excel_dir = root / 'RealDataAnalyse' / 'Excel'
+            excel_dir.mkdir(parents=True)
+            f1 = excel_dir / 'die1.xlsx'
+            f1.write_bytes(b'dummy1')
+            first = reload_folder_files(root)
+            self.assertEqual([Path(e['path']).name for e in first['files']], ['die1.xlsx'])
+            f2 = excel_dir / 'die2.xlsx'
+            f2.write_bytes(b'dummy2')
+            f1.unlink()
+            second = reload_folder_files(root, previous_files=first['files'])
+            self.assertEqual([Path(e['path']).name for e in second['files']], ['die2.xlsx'])
+
+            # 5. LayerCompensation dispatches to LayerRunner (merged from v1215)
+            proj_json = root / 'p.re_gds.json'
+            proj_json.write_text('{}', encoding='utf8')
+            out_oas = root / 'RealDataAnalyse' / 'Output' / 'out.oas'
+            out_oas.parent.mkdir(parents=True, exist_ok=True)
+            runner = Runner(root / 'task.sqlite', root / 'ep.json', proj_json, out_oas, backend='LayerCompensation')
+            self.assertIsInstance(runner, LayerRunner)
+
+            # 6. Frozen mode accepts main.py as fallback when .exe is absent, and resolves a real python executable
+            py_app_dir = Path(tmp) / 'BackendPy'
+            py_app_dir.mkdir()
+            main_py = py_app_dir / 'main.py'
+            main_py.write_text('print("ok")\n', encoding='utf8')
+            with mock.patch.object(rda_transport.sys, 'frozen', True, create=True):
+                resolved_shift = rda_transport.resolve_app(rda_transport.BACKEND_DIE_SHIFT, py_app_dir)
+                resolved_warp = rda_transport.resolve_app(rda_transport.BACKEND_DIE_WARP, py_app_dir)
+                self.assertEqual(resolved_shift, main_py.resolve())
+                self.assertEqual(resolved_warp, main_py.resolve())
+                cmd = rda_transport._resolve_python_command(py_app_dir)
+                self.assertTrue(len(cmd) >= 1 and Path(cmd[0]).is_file())
+
+        # 7. GUI checks: default optimize_drawing + encoding, reload_excel_button, LayerCompensation label
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Window()
+        prev_backend = win.backend_combo.currentText()
+        try:
+            win.backend_combo.setCurrentText('DieShiftAnalyze')
+            self.assertTrue(win.optimize_drawing.isChecked())
+            self.assertTrue(win.encoding.isChecked())
+            self.assertEqual(win.reload_excel_button.text(), '重新读取')
+            self.assertTrue(hasattr(win, 'native_output_label'))
+            win.backend_combo.setCurrentText('LayerCompensation')
+            self.assertFalse(win.native_output_label.isHidden())
+            self.assertTrue(win.compress_output.isHidden())
+            self.assertEqual(win.run_button.text(), '运行 / 重新计算整板')
+        finally:
+            win.backend_combo.setCurrentText(prev_backend)
+            win.close()
 
 
 if __name__ == '__main__':

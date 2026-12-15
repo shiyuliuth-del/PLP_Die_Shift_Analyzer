@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V138 RealDataAnalyse 合入 v1215、斜线两点优化、默认选项、Excel 重读与双启动加速
+
+打包后的 `RealDataAnalyse.exe` 通过 `main.py` 启动后端时，依赖目标目录虚拟环境（`.venv`/`venv`）、环境变量 `DIE_SHIFT_PYTHON`/`RDA_PYTHON` 或系统 `PATH` 中的可用 Python 解释器。本轮在 Linux 环境完成 58 项专项回归、斜线与 256 封装合图基准验证及源码打包发布，Windows 端 EXE 打包与现场实测待用户侧确认。
+
 ## V137 小圆点边界线刚性平移优先级、显示完整性修复、重构良率提速与 EXE WinError 5 修复
 
 当小圆点相邻两侧显式设置相反大位移导致中心围合轮廓自相交或翻转时，仍按合同仅缩减运动侧位移比例（静止边线始终零位移）并保留诊断，最终铜继续接受完整连通与 DRC 核验。本轮在 Linux 环境完成 A12、SH22、10,368 合成组合及 52 项单元回归与源码发布验证；Windows PyInstaller EXE 构建及实际 Windows 环境下 `WinError 5` 复现验证待用户侧确认。

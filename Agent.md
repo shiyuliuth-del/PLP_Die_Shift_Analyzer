@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V138 RealDataAnalyse 合入 v1215、斜线两点优化、默认选项、Excel 重读与双启动加速
+
+在 V137（`ad08961`）基础上迭代发布。合入远端 `v1215` 分支新增的 `RealDataAnalyse/layer_runner.py`（`LayerRunner` 原生按封装/物理层建 Cell 整板输出，并加入 `tools/package_release.py` 白名单）及 `gui.py` / `runner.py` 对应 `LayerCompensation` 联动改动（完整保留全部 V130–V137 优化），并在合入后清理已合并分支 `v1215`。深度改进 `RealDataAnalyse/boundary_optimizer.py` 斜线与直线段优化（剔除虚假内部关键点、拆分直曲混合链防止均匀重采样在斜线上打点、后处理严格容差验证的直线/斜线/阶梯归并及孔桥锁定），使任意角度斜线在容差内精简为一首一尾两个点并支持有效 GDSII 孔桥多边形优化。GUI 默认勾选「图纸优化」与「紧凑编码」，在「Excel文件」复选框右侧新增「重新读取」按钮实时刷新项目文件夹下 Excel/测量表。`RealDataAnalyse/transport.py` 在打包与源码环境下均同时支持 `.exe` 与 `main.py`（通过 Python 解释器自动发现）启动后端。加速 `sealed_oas.py` OAS 编码查表与 `IncrementalOasWriter` 内存直出（免重复读盘）及 `result_geometry.py` 邻域盒复用。见 [V138 使用说明](docs/V138_使用说明.md)。
+
 ## V137 小圆点边界线刚性平移优先级、显示完整性修复、重构良率提速与 EXE WinError 5 修复
 
 在 V136（`32f55eb`）基础上针对 DieShiftAnalyze 迭代发布（未改动 `RealDataAnalyse/`）。小圆点（共点）模式新增 `hinge_edges.build_hinged_cells`：显式边界线随动严格优先于中心图形随动及相邻共点未设置控件，静止边线在大偏移/大旋转和折叠限幅下始终保持零位移；随动边线按刚体整体变换保持原形状与夹角不变，仅在两端做直线延长/裁剪/补线适配，以最终围合轮廓作为中心刚性图形边界；改进 `actual_runs` 双向距离评分与精确边界追踪，修复窄走线及大偏移下边线显示不完整或异常跨连。重构预演与良率全流程引入单弦半平面切分、NumPy 截面宽度与接缝预筛、全铜并集缓存、`fast_warp_scope` 统计免冗余回抽、KLayout 只读区域免 `.dup()`、刚性网常驻 DRC 缓存及 `pad_loss` 精确预筛。修复 Windows PyInstaller EXE 下 `main.py` 启动与后台进程池关闭触发 `PermissionError: [WinError 5]`：空闲进程池正常 `shutdown(wait=True)`、`--multiprocessing-fork` 异常安静退出、`run_background` 受阻自动进程内回退。见 [V137 使用说明](docs/V137_使用说明.md)。

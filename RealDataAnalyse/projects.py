@@ -215,6 +215,78 @@ def load_folder(folder, backend='DieShiftAnalyze'):
                 measurement=measurement, excluded_excel=sorted(map(str,excluded)))
 
 
+def reload_folder_files(folder, previous_files=(), previous_measurement=None):
+    """Rescan the project folder on disk and refresh Excel / measurement files cleanly."""
+    root = Path(folder).resolve()
+    if not root.is_dir():
+        raise ValueError('请选择已有项目文件夹')
+    workspace = provision_project(root)
+    excel = workspace / 'Excel'
+    legacy_excel = inside(root, 'Excel')
+    prev_by_path = {}
+    for item in previous_files:
+        try:
+            prev_by_path[inside(root, item['path'])] = item
+        except ValueError:
+            continue
+
+    panel = quadrants.discover(root, workspace)
+    die_folders = []
+    if panel is not None:
+        _, tables = quadrants.inputs(panel)
+        measurement = dict(previous_measurement or {}, root=str(panel), format=quadrants.FORMAT)
+        primary = [path.resolve() for (q, _), path in tables.items() if q]
+        files = []
+        for path in primary:
+            prev = prev_by_path.get(path)
+            entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
+            if prev and 'profile' in prev:
+                entry['profile'] = copy.deepcopy(prev['profile'])
+            files.append(entry)
+        die_count = len({chip for q, chip in tables if q})
+    else:
+        die_root = measurement_root(excel)
+        die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+        measurement = None
+        if die_folders:
+            measurement = dict(previous_measurement or {}, root=str(die_root))
+            measurement.pop('format', None)
+            scan_dirs = die_folders
+        else:
+            scan_dirs = [excel]
+            if legacy_excel.is_dir():
+                scan_dirs.append(legacy_excel)
+        discovered = []
+        seen = set()
+        for directory in scan_dirs:
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.iterdir()):
+                if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
+                    resolved = inside(directory, path)
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        discovered.append(resolved)
+        if not discovered and not measurement:
+            for path in sorted(root.iterdir()):
+                if table_file(path) and path.suffix.lower() == '.xlsx':
+                    resolved = inside(root, path)
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        discovered.append(resolved)
+        files = []
+        for path in discovered:
+            prev = prev_by_path.get(path)
+            entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
+            if prev and 'profile' in prev:
+                entry['profile'] = copy.deepcopy(prev['profile'])
+            files.append(entry)
+        die_count = len(die_folders)
+
+    default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
+    return dict(files=files, measurement=measurement, die_count=die_count, default_profile=copy.deepcopy(default_profile))
+
+
 def save_folder(folder, project, files, database, output, profile, controls, shared_mapping=True, template=None,
                 measurement=None, excluded_excel=()):
     root = Path(folder).resolve()

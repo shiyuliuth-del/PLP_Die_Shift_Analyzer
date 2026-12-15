@@ -229,6 +229,127 @@ def _closed_rdp_indices(pts: np.ndarray, tolerance: float) -> np.ndarray:
     return np.array(sorted(keep), dtype=np.int64)
 
 
+def _cyclic_slice(pts: np.ndarray, start: int, end: int) -> np.ndarray:
+    n = len(pts)
+    a = int(start) % n
+    b = int(end) % n
+    if b >= a:
+        return pts[a : b + 1]
+    return np.concatenate((pts[a:], pts[: b + 1]), axis=0)
+
+
+def _point_to_seg_scalar_dist2(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx = bx - ax
+    dy = by - ay
+    denom = dx * dx + dy * dy
+    qx = px - ax
+    qy = py - ay
+    if denom <= 0.0:
+        return qx * qx + qy * qy
+    t = (qx * dx + qy * dy) / denom
+    if t <= 0.0:
+        return qx * qx + qy * qy
+    if t >= 1.0:
+        rx = px - bx
+        ry = py - by
+        return rx * rx + ry * ry
+    rx = qx - t * dx
+    ry = qy - t * dy
+    return rx * rx + ry * ry
+
+
+def _duplicate_vertex_mask(pts: np.ndarray) -> np.ndarray:
+    """Identify repeated vertices (e.g. hole-bridge touch points) that must stay locked."""
+    n = len(pts)
+    mask = np.zeros(n, dtype=bool)
+    if n <= 3:
+        return mask
+    _, inv, counts = np.unique(pts, axis=0, return_inverse=True, return_counts=True)
+    if len(counts) < n:
+        mask = counts[inv] > 1
+    return mask
+
+
+def _corner_mask(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float) -> np.ndarray:
+    n = len(pts)
+    if n <= 3:
+        return np.ones(n, dtype=bool)
+    theta, _, lengths = turn_metrics(pts)
+    corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
+    min_adjacent = np.minimum(np.roll(lengths, 1), lengths)
+    short_corner = max(3.0, 1.5 * tol_dbu)
+    mask = _duplicate_vertex_mask(pts)
+    candidates = np.flatnonzero(theta >= corner_rad)
+    if not len(candidates):
+        return mask
+    short_ok = min_adjacent[candidates] >= short_corner
+    mask[candidates[short_ok]] = True
+    need_wide = candidates[~short_ok]
+    if len(need_wide):
+        window_steps = [k for k in (4, 8, 16, 32) if 2 * k < n]
+        if window_steps:
+            wide = np.zeros(len(need_wide), dtype=np.float64)
+            for steps in window_steps:
+                wide = np.maximum(wide, _wide_turn_at(pts, need_wide, steps))
+        else:
+            wide = theta[need_wide]
+        mask[need_wide] |= wide >= 0.7 * corner_rad
+    return mask
+
+
+def _prune_straight_keys(pts: np.ndarray, keys: np.ndarray, tol_dbu: float, corner_angle_deg: float) -> np.ndarray:
+    """Drop false interior key points that lie within tol_dbu of a straight/diagonal edge."""
+    if len(keys) <= 2 or tol_dbu <= 0:
+        return keys
+    n = len(pts)
+    pf = pts.astype(np.float64)
+    corners = _corner_mask(pts, tol_dbu, corner_angle_deg)
+    corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
+    tol2 = float(tol_dbu) * float(tol_dbu)
+    cur = [int(k) for k in keys]
+    changed = True
+    while changed and len(cur) > 2:
+        changed = False
+        i = 0
+        while i < len(cur) and len(cur) > 2:
+            m = len(cur)
+            k_prev = cur[(i - 1) % m]
+            k_curr = cur[i]
+            k_next = cur[(i + 1) % m]
+            if corners[k_curr]:
+                i += 1
+                continue
+            ax, ay = float(pf[k_prev, 0]), float(pf[k_prev, 1])
+            cx, cy = float(pf[k_curr, 0]), float(pf[k_curr, 1])
+            bx, by = float(pf[k_next, 0]), float(pf[k_next, 1])
+            # O(1) pre-filter: if k_curr itself is farther than tol_dbu from (k_prev, k_next), skip slice.
+            if _point_to_seg_scalar_dist2(cx, cy, ax, ay, bx, by) > tol2:
+                i += 1
+                continue
+            v1x, v1y = cx - ax, cy - ay
+            v2x, v2y = bx - cx, by - cy
+            ang = abs(math.atan2(v1x * v2y - v1y * v2x, v1x * v2x + v1y * v2y))
+            if ang >= corner_rad:
+                i += 1
+                continue
+            span = (k_next - k_prev) % n
+            if span == 0 or span >= n - 1:
+                i += 1
+                continue
+            sub = _cyclic_slice(pf, k_prev, k_next)
+            if len(sub) <= 2:
+                cur.pop(i)
+                changed = True
+                continue
+            dmax2 = float(_point_to_seg_dist2(sub[1:-1], ax, ay, bx, by).max(initial=0.0))
+            if dmax2 <= tol2:
+                cur.pop(i)
+                changed = True
+                continue
+            i += 1
+    return np.array(cur, dtype=np.int64)
+
+
 def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float = 20.0) -> np.ndarray:
     p = _as_int_points(pts)
     n = len(p)
@@ -316,6 +437,10 @@ def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float =
             for k in np.flatnonzero(np.diff(signs) != 0):
                 keys.add(int(reduced_map[significant[k + 1]]))
                 keys.add(int(reduced_map[significant[k]]))
+
+    if len(keys) >= 3:
+        pruned = _prune_straight_keys(p, np.array(sorted(keys), dtype=np.int64), tol_dbu, corner_angle_deg)
+        keys = {int(k) for k in pruned.tolist()}
 
     if len(keys) < 2:
         for idx in (
@@ -478,21 +603,106 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
     return None
 
 
+def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig) -> Optional[ChainResult]:
+    """Separate straight/diagonal spans from curved spans so uniform resampling never dots straight diagonals."""
+    n = len(chain)
+    if n < 5:
+        return None
+    keep = _rdp_indices(chain, tol_dbu)
+    if len(keep) <= 2 or len(keep) >= n:
+        return None
+    pf = chain.astype(np.float64)
+    # Identify which RDP spans are genuine straight/diagonal runs vs curved arcs.
+    span_is_straight = []
+    span_lens = []
+    for k in range(len(keep) - 1):
+        a, b = int(keep[k]), int(keep[k + 1])
+        dx = pf[b, 0] - pf[a, 0]
+        dy = pf[b, 1] - pf[a, 1]
+        chord = math.hypot(dx, dy)
+        span_lens.append(chord)
+        if b - a >= 2:
+            sub = pf[a + 1 : b]
+            dist2 = _point_to_seg_dist2(sub, pf[a, 0], pf[a, 1], pf[b, 0], pf[b, 1])
+            dmax = math.sqrt(float(dist2.max(initial=0.0)))
+            if dmax <= 0.35 * tol_dbu:
+                span_is_straight.append(True)
+                continue
+            if chord >= 6.0 * tol_dbu and dmax <= 0.65 * tol_dbu:
+                # Check if points cross both sides of the chord (quantized straight) rather than bowing one way.
+                signed = (sub[:, 0] - pf[a, 0]) * dy - (sub[:, 1] - pf[a, 1]) * dx
+                if float(signed.min()) * float(signed.max()) <= 0.0:
+                    span_is_straight.append(True)
+                    continue
+        span_is_straight.append(False)
+
+    # Also treat isolated long straight segments (e.g. tangent run next to a fine arc) as straight.
+    if len(span_lens) >= 3:
+        med = float(np.median(span_lens))
+        for k, chord in enumerate(span_lens):
+            if not span_is_straight[k] and chord >= max(6.0 * tol_dbu, 3.0 * med):
+                span_is_straight[k] = True
+
+    if not any(span_is_straight) or all(span_is_straight):
+        return None
+
+    # Group contiguous curved spans and optimize each independently; collapse straight spans to 2 points.
+    parts: List[np.ndarray] = []
+    max_dev = 0.0
+    methods = set()
+    idx = 0
+    m = len(span_is_straight)
+    while idx < m:
+        if span_is_straight[idx]:
+            a, b = int(keep[idx]), int(keep[idx + 1])
+            seg = np.array([chain[a], chain[b]], dtype=np.int64)
+            if b - a >= 2:
+                d2 = float(_point_to_seg_dist2(pf[a + 1 : b], pf[a, 0], pf[a, 1], pf[b, 0], pf[b, 1]).max(initial=0.0))
+                max_dev = max(max_dev, math.sqrt(d2))
+            parts.append(seg if not parts else seg[1:])
+            methods.add('straight')
+            idx += 1
+        else:
+            start_idx = idx
+            while idx < m and not span_is_straight[idx]:
+                idx += 1
+            a, b = int(keep[start_idx]), int(keep[idx])
+            sub_chain = chain[a : b + 1]
+            sub_res = None
+            if config.enable_arc_uniform:
+                sub_res = _optimize_arc(sub_chain, tol_dbu)
+            if sub_res is None:
+                sub_res = _optimize_general(sub_chain, tol_dbu, config.enable_curve_uniform)
+            if sub_res is not None:
+                arr = sub_res.pts
+                max_dev = max(max_dev, sub_res.max_dev)
+                methods.add(sub_res.method)
+            else:
+                arr = sub_chain
+                methods.add('kept')
+            parts.append(arr if not parts else arr[1:])
+    merged = _dedupe_open(np.concatenate(parts, axis=0))
+    if 2 <= len(merged) < n and max_dev <= tol_dbu + 1e-6:
+        return ChainResult(merged, True, max_dev, '+'.join(sorted(methods)))
+    return None
+
+
 def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool) -> Optional[ChainResult]:
     n = len(chain)
     if n <= 2:
         return None
     limit2 = (tol_dbu + 1e-9) ** 2
+    rdp_keep = _rdp_indices(chain, tol_dbu)
+    rdp_count = len(rdp_keep)
     if enable_uniform:
         keep = _rdp_indices(chain, 0.85 * tol_dbu)
         segments = len(keep) - 1
-        if segments < 1:
-            return None
         if segments >= 2 and segments + 1 < n:
             seen = set()
+            max_allowed = min(n - 1, max(rdp_count + 2, int(math.ceil(rdp_count * 1.35))))
             for cand_seg in (segments, segments + 1, int(math.ceil(segments * 1.25)),
                              int(math.ceil(segments * 1.5)), 2 * segments, int(math.ceil(segments * 2.5))):
-                if cand_seg in seen or not (1 <= cand_seg < n - 1):
+                if cand_seg in seen or not (1 <= cand_seg < max_allowed):
                     continue
                 seen.add(cand_seg)
                 candidate = _uniform_resample(chain, cand_seg)
@@ -501,8 +711,7 @@ def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool) -
                 dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
                 if dev2 <= limit2:
                     return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform')
-    keep = _rdp_indices(chain, tol_dbu)
-    simplified = chain[keep]
+    simplified = chain[rdp_keep]
     if 2 <= len(simplified) < n:
         dev2 = _chain_max_deviation2(chain, simplified, limit2=limit2)
         if dev2 <= limit2:
@@ -522,10 +731,188 @@ def optimize_chain(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig) ->
         arc = _optimize_arc(p, tol_dbu)
         if arc is not None:
             return arc
+    mixed = _optimize_mixed_straight_curved(p, tol_dbu, config)
+    if mixed is not None:
+        return mixed
     general = _optimize_general(p, tol_dbu, config.enable_curve_uniform)
     if general is not None:
         return general
     return ChainResult(p.copy(), False, 0.0, 'kept')
+
+
+def _assemble_ring_with_origins(chains: List[np.ndarray], chain_results: List[ChainResult],
+                                key_indices: np.ndarray, n_orig: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Assemble closed ring while tracking each output vertex's monotonic index in the original cleaned ring."""
+    pts_parts: List[np.ndarray] = []
+    idx_parts: List[np.ndarray] = []
+    m_keys = len(key_indices)
+    for j, (orig_chain, result) in enumerate(zip(chains, chain_results)):
+        arr = result.pts
+        if len(arr) == 0:
+            continue
+        start_k = int(key_indices[j]) % n_orig
+        end_k = int(key_indices[(j + 1) % m_keys]) % n_orig
+        n_c = len(orig_chain)
+        m_a = len(arr)
+        local_pos = np.empty(m_a, dtype=np.int64)
+        local_pos[0] = start_k
+        local_pos[-1] = end_k
+        if m_a > 2:
+            oc_f = orig_chain.astype(np.float64)
+            ar_f = arr.astype(np.float64)
+            cursor = 0
+            for q in range(1, m_a - 1):
+                sub = oc_f[cursor:n_c]
+                dx = sub[:, 0] - ar_f[q, 0]
+                dy = sub[:, 1] - ar_f[q, 1]
+                best = cursor + int(np.argmin(dx * dx + dy * dy))
+                cursor = min(best, n_c - 1)
+                local_pos[q] = (start_k + cursor) % n_orig
+        if j > 0:
+            arr = arr[1:]
+            local_pos = local_pos[1:]
+        if len(arr):
+            pts_parts.append(arr)
+            idx_parts.append(local_pos)
+    if not pts_parts:
+        return np.zeros((0, 2), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    ring = np.concatenate(pts_parts, axis=0)
+    orig_pos = np.concatenate(idx_parts, axis=0)
+    if len(ring) > 1:
+        keep = np.ones(len(ring), dtype=bool)
+        keep[1:] = np.any(ring[1:] != ring[:-1], axis=1)
+        ring = ring[keep]
+        orig_pos = orig_pos[keep]
+    if len(ring) > 1 and np.array_equal(ring[0], ring[-1]):
+        ring = ring[:-1]
+        orig_pos = orig_pos[:-1]
+    return ring, orig_pos
+
+
+def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned: np.ndarray,
+                            tol_dbu: float, corner_angle_deg: float) -> Tuple[np.ndarray, bool, float]:
+    """Collapse any remaining collinear or near-collinear straight/diagonal runs within tol_dbu of orig_cleaned."""
+    if len(ring) <= 3 or tol_dbu <= 0:
+        return ring, False, 0.0
+    changed = False
+    # Step 1: exact collinear cleanup keeping orig_pos aligned
+    while len(ring) > 3:
+        prev = ring - np.roll(ring, 1, axis=0)
+        nxt = np.roll(ring, -1, axis=0) - ring
+        cross = prev[:, 0] * nxt[:, 1] - prev[:, 1] * nxt[:, 0]
+        dot = prev[:, 0] * nxt[:, 0] + prev[:, 1] * nxt[:, 1]
+        remove = (cross == 0) & (dot > 0)
+        if not remove.any():
+            break
+        ring = ring[~remove]
+        orig_pos = orig_pos[~remove]
+        changed = True
+    if len(ring) <= 3:
+        return ring, changed, 0.0
+
+    # Step 2: rotate to sharpest corner so straight/diagonal spans never split across index 0
+    theta, _, lengths = turn_metrics(ring)
+    corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
+    min_adjacent = np.minimum(np.roll(lengths, 1), lengths)
+    short_corner = max(3.0, 1.5 * tol_dbu)
+    if np.all((theta >= corner_rad) & (min_adjacent >= short_corner)):
+        return ring, changed, 0.0
+
+    anchor = int(np.argmax(theta))
+    if anchor:
+        ring = np.concatenate((ring[anchor:], ring[:anchor]), axis=0)
+        orig_pos = np.concatenate((orig_pos[anchor:], orig_pos[:anchor]), axis=0)
+
+    corners = _corner_mask(ring, tol_dbu, corner_angle_deg)
+    orig_f = orig_cleaned.astype(np.float64)
+    ring_f = ring.astype(np.float64)
+    n_orig = len(orig_cleaned)
+    m = len(ring)
+    tol2 = float(tol_dbu) * float(tol_dbu)
+    lookahead_tol2 = 4.0 * tol2
+    max_dev2 = 0.0
+
+    out_indices = []
+    i = 0
+    while i < m:
+        out_indices.append(i)
+        ax, ay = float(ring_f[i, 0]), float(ring_f[i, 1])
+        # Fast scan on ring_f using O(1) scalar check before verifying against orig_cleaned.
+        cand_j = i + 1
+        misses = 0
+        j = i + 2
+        while j <= m:
+            if j - 1 < m and corners[j - 1]:
+                break
+            j_mod = j % m
+            if j_mod == i:
+                break
+            bx, by = float(ring_f[j_mod, 0]), float(ring_f[j_mod, 1])
+            # Quick O(1) rejection on the immediately preceding vertex
+            px, py = float(ring_f[j - 1, 0]), float(ring_f[j - 1, 1])
+            d2_last = _point_to_seg_scalar_dist2(px, py, ax, ay, bx, by)
+            if d2_last > lookahead_tol2:
+                break
+            if d2_last <= tol2:
+                if j == i + 2:
+                    d2_ring = d2_last
+                else:
+                    d2_ring = float(_point_to_seg_dist2(ring_f[i + 1 : j], ax, ay, bx, by).max(initial=0.0))
+                if d2_ring <= tol2:
+                    cand_j = j
+                    misses = 0
+                elif d2_ring <= lookahead_tol2 and misses < 2:
+                    misses += 1
+                else:
+                    break
+            elif misses < 2:
+                misses += 1
+            else:
+                break
+            j += 1
+
+        best_j = i + 1
+        best_d2 = 0.0
+        # Verify the maximal straight candidate against orig_cleaned (shrink only if needed).
+        for try_j in range(cand_j, i + 1, -1):
+            j_mod = try_j % m
+            span = (int(orig_pos[j_mod]) - int(orig_pos[i])) % n_orig
+            if span == 0 or span >= n_orig - 1:
+                continue
+            orig_slice = _cyclic_slice(orig_f, int(orig_pos[i]), int(orig_pos[j_mod]))
+            d2_orig = float(_point_to_seg_dist2(
+                orig_slice, ax, ay, float(ring_f[j_mod, 0]), float(ring_f[j_mod, 1])
+            ).max(initial=0.0))
+            if d2_orig <= tol2:
+                best_j = try_j
+                best_d2 = d2_orig
+                break
+        if best_j > i + 1:
+            changed = True
+            if best_d2 > max_dev2:
+                max_dev2 = best_d2
+        i = best_j
+
+    if len(out_indices) < 3:
+        return ring, changed, math.sqrt(max_dev2)
+
+    out_ring = ring[out_indices]
+    out_pos = orig_pos[out_indices]
+
+    # Step 3: check closing wrap-around at index 0 if index 0 is not a genuine corner
+    if len(out_ring) >= 4 and not corners[out_indices[0]]:
+        span = (int(out_pos[1]) - int(out_pos[-1])) % n_orig
+        if 0 < span < n_orig - 1:
+            orig_slice = _cyclic_slice(orig_f, int(out_pos[-1]), int(out_pos[1]))
+            a_pt, b_pt = out_ring[-1].astype(np.float64), out_ring[1].astype(np.float64)
+            d2_wrap = float(_point_to_seg_dist2(orig_slice, a_pt[0], a_pt[1], b_pt[0], b_pt[1]).max(initial=0.0))
+            if d2_wrap <= tol2:
+                out_ring = out_ring[1:]
+                changed = True
+                if d2_wrap > max_dev2:
+                    max_dev2 = d2_wrap
+
+    return out_ring, changed, math.sqrt(max_dev2)
 
 
 def _assemble_ring(chain_results: List[ChainResult]) -> np.ndarray:
@@ -562,18 +949,35 @@ def optimize_ring(pts: np.ndarray, tol_dbu: float, config: Optional[OptimizeConf
 
         keys = detect_key_points(cleaned, tol_dbu, cfg.corner_angle_deg)
         if len(keys) == len(cleaned):
+            # Fast exit: if every vertex is a long-edge sharp corner, no diagonal collapse is possible.
+            theta_c, _, lens_c = turn_metrics(cleaned)
+            corner_rad_c = math.radians(min(179.999, max(0.0, float(cfg.corner_angle_deg))))
+            short_c = max(3.0, 1.5 * tol_dbu)
+            if np.all((theta_c >= corner_rad_c) & (np.minimum(np.roll(lens_c, 1), lens_c) >= short_c)):
+                if cleanup_changed:
+                    return RingResult(cleaned + base, True, n0, len(cleaned), 0.0, 'cleanup')
+                return RingResult(original.copy(), False, n0, n0, 0.0, 'unchanged')
+            collapsed, col_changed, col_dev = _collapse_straight_runs(
+                cleaned, np.arange(len(cleaned), dtype=np.int64), cleaned, tol_dbu, cfg.corner_angle_deg
+            )
+            if col_changed and len(collapsed) >= 3:
+                original_area = _signed_area2(work)
+                new_area = _signed_area2(collapsed)
+                if new_area != 0.0 and (new_area > 0.0) == (original_area > 0.0) and col_dev <= tol_dbu + 1e-6:
+                    return RingResult(collapsed + base, True, n0, len(collapsed), float(col_dev), 'straight')
             if cleanup_changed:
                 return RingResult(cleaned + base, True, n0, len(cleaned), 0.0, 'cleanup')
             return RingResult(original.copy(), False, n0, n0, 0.0, 'unchanged')
 
         chains = split_chains(cleaned, keys)
         results = [optimize_chain(chain, tol_dbu, cfg) for chain in chains]
-        if not any(r.changed for r in results):
+        ring, orig_pos = _assemble_ring_with_origins(chains, results, keys, len(cleaned))
+        ring, post_changed, post_dev = _collapse_straight_runs(ring, orig_pos, cleaned, tol_dbu, cfg.corner_angle_deg)
+        if not any(r.changed for r in results) and not post_changed:
             if cleanup_changed:
                 return RingResult(cleaned + base, True, n0, len(cleaned), 0.0, 'cleanup')
             return RingResult(original.copy(), False, n0, n0, 0.0, 'unchanged')
 
-        ring = _assemble_ring(results)
         if len(ring) < 3:
             return RingResult(original.copy(), False, n0, n0, 0.0, 'rejected:degenerate')
         if np.array_equal(ring[0], ring[-1]):
@@ -586,11 +990,14 @@ def optimize_ring(pts: np.ndarray, tol_dbu: float, config: Optional[OptimizeConf
         if new_area == 0.0 or (new_area > 0.0) != (original_area > 0.0):
             return RingResult(original.copy(), False, n0, n0, 0.0, 'rejected:area')
 
-        max_dev = max((r.max_dev for r in results), default=0.0)
+        max_dev = max(max((r.max_dev for r in results), default=0.0), post_dev)
         if max_dev > tol_dbu + 1e-6:
             return RingResult(original.copy(), False, n0, n0, 0.0, 'rejected:deviation')
 
-        methods = '+'.join(sorted({r.method for r in results}))
+        methods_set = {r.method for r in results}
+        if post_changed:
+            methods_set.add('straight')
+        methods = '+'.join(sorted(methods_set))
         return RingResult(ring + base, True, n0, len(ring), float(max_dev), methods)
     except Exception:
         return RingResult(original.copy(), False, n0, n0, 0.0, 'error')

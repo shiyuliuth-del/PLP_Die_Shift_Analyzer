@@ -141,12 +141,59 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
         gc.collect()
 
 
+def _build_uint_table(limit=4096):
+    table = [None] * limit
+    for i in range(limit):
+        if i < 128:
+            table[i] = bytes((i,))
+        else:
+            table[i] = bytes(((i & 127) | 128, i >> 7))
+    return table
+
+
+_UINT_TABLE = _build_uint_table(4096)
+_SINT_OFFSET = 2048
+_SINT_TABLE = [
+    _UINT_TABLE[(abs(v) << 1) | (1 if v < 0 else 0)] if ((abs(v) << 1) | (1 if v < 0 else 0)) < 4096 else None
+    for v in range(-_SINT_OFFSET, _SINT_OFFSET)
+]
+
+
+def _fast_uint(n, _tbl=_UINT_TABLE):
+    if 0 <= n < 4096:
+        return _tbl[n]
+    if n < 0:
+        raise ValueError('Negative unsigned OAS integer')
+    out = bytearray()
+    while n >= 128:
+        out.append((n & 127) | 128)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def _fast_sint(n, _stbl=_SINT_TABLE, _utbl=_UINT_TABLE):
+    idx = n + _SINT_OFFSET
+    if 0 <= idx < 4096:
+        val = _stbl[idx]
+        if val is not None:
+            return val
+    u = (-n << 1) | 1 if n < 0 else (n << 1)
+    if u < 4096:
+        return _utbl[u]
+    out = bytearray()
+    while u >= 128:
+        out.append((u & 127) | 128)
+        u >>= 7
+    out.append(u)
+    return bytes(out)
+
+
 def _encode_cell_blocks(cell, names, dbu, level, template_text, skip_template=False, stop=None):
-    import gdstk
     import math
     import numpy as np
     import zlib
-    from die_shift_studio.oas_stream import placement, polygon_record, record_at, sint, string, uint
+    from die_shift_studio.oas_stream import real, string
 
     if cell.paths:
         raise ValueError('封存图纸含有不支持的路径记录')
@@ -154,12 +201,62 @@ def _encode_cell_blocks(cell, names, dbu, level, template_text, skip_template=Fa
     is_template = cell.name == 'G_TEMPLATE'
     body = bytearray()
     out = []
+    _uint = _fast_uint
+    _sint = _fast_sint
+    _utbl = _UINT_TABLE
+    poly_hdr_cache = {}
+    rect_hdr_cache = {}
+    name_str_cache = {}
 
     def flush():
         encoder = zlib.compressobj(level, zlib.DEFLATED, -15)
         data = encoder.compress(body) + encoder.flush()
-        out.append(b'\x22\0' + uint(len(body)) + uint(len(data)) + data)
+        out.append(b'\x22\0' + _uint(len(body)) + _uint(len(data)) + data)
         body.clear()
+
+    def append_polygon(layer, datatype, xy_list):
+        n = len(xy_list)
+        if n == 4:
+            p0, p1, p2, p3 = xy_list
+            if ((p0[0] == p1[0] or p0[1] == p1[1]) and (p1[0] == p2[0] or p1[1] == p2[1])
+                    and (p2[0] == p3[0] or p2[1] == p3[1]) and (p3[0] == p0[0] or p3[1] == p0[1])):
+                xs = (p0[0], p1[0], p2[0], p3[0])
+                ys = (p0[1], p1[1], p2[1], p3[1])
+                xmin, xmax = min(xs), max(xs)
+                ymin, ymax = min(ys), max(ys)
+                if (xmin < xmax and ymin < ymax
+                        and {(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1]), (p3[0], p3[1])}
+                        == {(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)}):
+                    key = (layer, datatype)
+                    rh = rect_hdr_cache.get(key)
+                    if rh is None:
+                        rh = b'\x14\x7b' + _uint(layer) + _uint(datatype)
+                        rect_hdr_cache[key] = rh
+                    body.extend(rh)
+                    body.extend(_uint(xmax - xmin))
+                    body.extend(_uint(ymax - ymin))
+                    body.extend(_sint(xmin))
+                    body.extend(_sint(ymin))
+                    return
+        key = (layer, datatype)
+        ph = poly_hdr_cache.get(key)
+        if ph is None:
+            ph = b'\x15\x3b' + _uint(layer) + _uint(datatype) + b'\x04'
+            poly_hdr_cache[key] = ph
+        body.extend(ph)
+        body.extend(_uint(n - 1))
+        px, py = xy_list[0]
+        x0, y0 = px, py
+        for idx in range(1, n):
+            nx, ny = xy_list[idx]
+            dx = nx - px
+            dy = ny - py
+            px, py = nx, ny
+            ux = (-dx << 2) | 3 if dx < 0 else (dx << 2) | 1
+            body.extend(_utbl[ux] if ux < 4096 else _uint(ux))
+            body.extend(_sint(dy))
+        body.extend(_sint(x0))
+        body.extend(_sint(y0))
 
     if stop is not None and stop.is_set():
         raise InterruptedError('已停止整合封存图纸')
@@ -169,14 +266,15 @@ def _encode_cell_blocks(cell, names, dbu, level, template_text, skip_template=Fa
             raise ValueError('封存图纸含有未识别的属性记录')
         rep = poly.repetition
         if not rep.size:
-            xy = np.rint(poly.points * inv_dbu).astype(np.int64)
-            body.extend(record_at(polygon_record(poly.layer, poly.datatype, xy)))
+            xy_list = np.rint(poly.points * inv_dbu).astype(np.int64).tolist()
+            append_polygon(poly.layer, poly.datatype, xy_list)
             if len(body) >= 1024**2:
                 flush()
         else:
+            pts = poly.points
             for offset in rep.get_offsets():
-                xy = np.rint((poly.points + offset) * inv_dbu).astype(np.int64)
-                body.extend(record_at(polygon_record(poly.layer, poly.datatype, xy)))
+                xy_list = np.rint((pts + offset) * inv_dbu).astype(np.int64).tolist()
+                append_polygon(poly.layer, poly.datatype, xy_list)
                 if len(body) >= 1024**2:
                     flush()
 
@@ -184,17 +282,22 @@ def _encode_cell_blocks(cell, names, dbu, level, template_text, skip_template=Fa
         if label.properties:
             raise ValueError('封存图纸含有未识别的属性记录')
         text = template_text.get(label.text, label.text) if is_template else label.text
+        prefix = b'\x13\x5b' + string(text) + _uint(label.layer) + _uint(label.texttype)
         rep = label.repetition
         if not rep.size:
             x, y = round(label.origin[0] * inv_dbu), round(label.origin[1] * inv_dbu)
-            body.extend(b'\x13\x5b' + string(text) + uint(label.layer) + uint(label.texttype) + sint(x) + sint(y))
+            body.extend(prefix)
+            body.extend(_sint(x))
+            body.extend(_sint(y))
             if len(body) >= 1024**2:
                 flush()
         else:
-            origin = np.asarray(label.origin)
+            ox, oy = float(label.origin[0]), float(label.origin[1])
             for offset in rep.get_offsets():
-                x, y = np.rint((origin + offset) * inv_dbu).astype(np.int64)
-                body.extend(b'\x13\x5b' + string(text) + uint(label.layer) + uint(label.texttype) + sint(int(x)) + sint(int(y)))
+                x, y = round((ox + float(offset[0])) * inv_dbu), round((oy + float(offset[1])) * inv_dbu)
+                body.extend(prefix)
+                body.extend(_sint(x))
+                body.extend(_sint(y))
                 if len(body) >= 1024**2:
                     flush()
 
@@ -206,16 +309,25 @@ def _encode_cell_blocks(cell, names, dbu, level, template_text, skip_template=Fa
         if ref.x_reflection or ref.magnification != 1:
             raise ValueError('封存图纸实例变换超出实测输出约定')
         target_name = names[ref.cell_name]
-        rot_deg = math.degrees(ref.rotation)
+        name_bytes = name_str_cache.get(target_name)
+        if name_bytes is None:
+            name_bytes = string(target_name)
+            name_str_cache[target_name] = name_bytes
+        rot = ref.rotation
+        prefix = (b'\x12\xb2' + name_bytes + real(math.degrees(rot))) if rot else (b'\x11\xb0' + name_bytes)
+        ox, oy = float(ref.origin[0]), float(ref.origin[1])
         rep = ref.repetition
         if not rep.size:
-            body.extend(placement(target_name, ref.origin, rot_deg, dbu))
+            body.extend(prefix)
+            body.extend(_sint(round(ox * inv_dbu)))
+            body.extend(_sint(round(oy * inv_dbu)))
             if len(body) >= 1024**2:
                 flush()
         else:
-            origin = np.asarray(ref.origin)
             for offset in rep.get_offsets():
-                body.extend(placement(target_name, origin + offset, rot_deg, dbu))
+                body.extend(prefix)
+                body.extend(_sint(round((ox + float(offset[0])) * inv_dbu)))
+                body.extend(_sint(round((oy + float(offset[1])) * inv_dbu)))
                 if len(body) >= 1024**2:
                     flush()
 
@@ -469,8 +581,11 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
             if cmd[0] == 'append':
                 _, idx, stage_path, polish_args = cmd
                 opt_digest = None
+                layout = None
                 if polish_args is not None:
-                    rewrite(*polish_args[:8], cancel_ev, via_layers=polish_args[8] if len(polish_args) > 8 else ())
+                    layout = rewrite(*polish_args[:8], cancel_ev,
+                                     via_layers=polish_args[8] if len(polish_args) > 8 else (),
+                                     return_layout=True)
                     target = Path(polish_args[1])
                     opt_digest = verify_crc_and_sha256(target, stop=cancel_ev)
                     if opt_digest is None:
@@ -478,7 +593,8 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                     stage_path = str(target)
                 if cancel_ev.is_set():
                     raise InterruptedError('已停止阶段性写入')
-                layout = gdstk.read_oas(stage_path)
+                if layout is None:
+                    layout = gdstk.read_oas(stage_path)
                 current = (layout.unit, layout.precision, layout.layer_names)
                 if signature is None:
                     signature = current
