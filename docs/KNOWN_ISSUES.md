@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V134 RealDataAnalyse 总耗时持久化、阶段性写图与「图纸优化」
+
+从已部分封存的中断任务续算时，阶段性写图仅在新启多段任务生效，续算任务自动回退至批后原生 C++ `compose()` / 流式 `compose_streamed()` 合图。本轮在 Linux 完成专项回归与源码打包发布，Windows 端打包与整板实测待用户侧验证。
+
 ## V133 RealDataAnalyse 多实例自动排队、原生高速合图与全场景续算恢复
 
 若用户手动在外部提前打开了独立的 `DieWarpStudio` 窗口（非 RealDataAnalyse 子进程启动），`recycle()` 仅发送 `app.shutdown` 而不会强杀外部进程。本轮在 Linux 环境完成专项测试与源码发布，Windows 端多实例实测与构建待用户侧确认。

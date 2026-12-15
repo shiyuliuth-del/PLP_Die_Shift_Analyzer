@@ -75,12 +75,6 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
 def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=False, on_launch=None,
             backend=BACKEND_DIE_SHIFT, app_dir=None):
     backend = normalize_backend(backend)
-    if backend == 'LayerCompensation':
-        from .rigid_backend import LocalTransport, project_info
-        if stop.is_set():raise InterruptedError('已停止打开工程')
-        progress('读取完整分层图纸与补偿设置（本地计算）')
-        transport = LocalTransport(preferred,project=project)
-        return transport,project_info(project),False
     project = Path(project).resolve()
     if not project.is_file():
         raise FileNotFoundError('工程文件不存在')
@@ -119,7 +113,7 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             if endpoint == preferred:
                 break
         elif (not info.get('project') and not info.get('batch') and not info.get('running')
-              and info.get('backend') == 'DieWarpStudio' and exact):
+              and info.get('backend') in ('DieWarpStudio', 'LayerCompensation') and exact):
             idle_matches.append((transport, info))
         elif exact and info.get('project'):
             raise ValueError('指定IPC入口属于其他工程，未发送指令')

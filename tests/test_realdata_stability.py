@@ -166,7 +166,7 @@ class RealDataStabilityTests(unittest.TestCase):
                 self.assertEqual(len(segments), 2)
                 self.assertTrue(all(seg.get('optimized_sha256') for seg in segments))
                 events = [msg for (msg,) in ledger.db.execute('select message from events').fetchall()]
-                self.assertTrue(any('后台独立进程' in msg for msg in events), f'Background polisher did not start: {events}')
+                self.assertTrue(any('后台进程' in msg for msg in events), f'Background worker did not start: {events}')
 
     def test_polish_worker_count_scales_and_respects_backoff(self):
         with tempfile.TemporaryDirectory() as name:
@@ -419,20 +419,24 @@ class RealDataStabilityTests(unittest.TestCase):
             service = CompressFakeService(root)
             out = root / 'final.oas'
 
-            # First run: force 2 segments, then simulate crash after publish record written & Joined.oas lost.
+            # First run: force 2 segments, simulate crash right after publish record is written (before atomic rename & cleanup).
             runner = Runner(db, root / 'ipc.json', root / 'case.json', out,
                             workers=2, retries=0, transport=service)
             runner.shard_limit = 2
-            res1 = runner.run()
-            self.assertEqual(res1['state'], 'completed')
+            orig_publish = runner.publish
+            def crash_before_rename():
+                if runner.ledger.get('publish'):
+                    raise RuntimeError('simulated crash before rename')
+                return orig_publish()
+            runner.publish = crash_before_rename
+            with self.assertRaises(RuntimeError):
+                runner.run()
 
-            # Simulate abnormal stop before atomic rename: remove output & Joined.oas, leave publish record + sealed_segments
-            out.unlink()
+            # Now remove Joined.oas while sealed_segments remain intact on disk
             with closing(Ledger(db)) as ledger:
                 pub = ledger.get('publish')
+                self.assertIsNotNone(pub)
                 Path(pub['stage']).unlink(missing_ok=True)
-                with ledger.db:
-                    ledger.db.execute("update packages set state='saved'")
                 ledger.set('state', 'blocked')
                 ledger.set('recovery_limits', dict(workers=1, shard_limit=2, polish_lanes=1, recycle_backend=False, reason='bad allocation'))
 
@@ -444,6 +448,78 @@ class RealDataStabilityTests(unittest.TestCase):
             self.assertEqual(res2['state'], 'completed')
             self.assertEqual(service.begin_count, before_begins)
             self.assertTrue(out.is_file())
+            # Batch cache directory must be cleaned up after successful completion
+            with closing(Ledger(db)) as ledger:
+                run_id = ledger.get('run_id')
+            self.assertFalse((root / 'Cache' / 'Batches' / run_id).exists())
+
+    def test_elapsed_seconds_persists_across_pause_and_resume(self):
+        import os
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from die_shift_studio.qt_compat import QtWidgets
+        from RealDataAnalyse.gui import ProgressBar
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            files = generate_example(root, count=4, die_count=2)
+            db = root / 'run.sqlite'
+            import_files(files, db, 2, 1, threading.Event())
+            service = CompressFakeService(root)
+            out = root / 'final.oas'
+            with closing(Ledger(db)) as ledger:
+                ledger.set('elapsed_seconds', 125.0)
+            res = Runner(db, root / 'ipc.json', root / 'case.json', out,
+                         workers=1, transport=service).run()
+            self.assertEqual(res['state'], 'completed')
+            with closing(Ledger(db)) as ledger:
+                saved_elapsed = ledger.get('elapsed_seconds', 0.0)
+            self.assertGreaterEqual(saved_elapsed, 125.0)
+
+            app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+            bar = ProgressBar()
+            bar.begin(base_elapsed=125.0)
+            self.assertIn('00:02:05', bar.label(0.5))
+            bar.finish()
+
+    def test_drawing_optimizer_reduces_arc_vertices_and_gui_has_optimize_checkbox(self):
+        import os
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from die_shift_studio.qt_compat import QtWidgets
+        from RealDataAnalyse.boundary_optimizer import OptimizeConfig, optimize_ring
+        from RealDataAnalyse.gui import Window, layer_result_text
+
+        # Dense circle (360 vertices) should be simplified significantly within 0.05 um (50 dbu at 0.001 grid)
+        angles = np.linspace(0, 2 * np.pi, 360, endpoint=False)
+        circle = np.rint(np.column_stack([np.cos(angles) * 10000, np.sin(angles) * 10000])).astype(np.int64)
+        res = optimize_ring(circle, tol_dbu=50.0, config=OptimizeConfig(tolerance_um=0.05))
+        self.assertTrue(res.changed)
+        self.assertLess(res.n_after, res.n_before // 3)
+        self.assertLessEqual(res.max_offset_dbu, 50.0 + 1e-6)
+
+        # Verify GUI has 图纸优化 and removed old 固定RDL拆分/精简阈值/边缘优化 widgets
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Window()
+        try:
+            self.assertTrue(hasattr(win, 'optimize_drawing'))
+            self.assertEqual(win.optimize_drawing.text(), '图纸优化')
+            self.assertFalse(hasattr(win, 'share_fixed_rdl'))
+            self.assertFalse(hasattr(win, 'simplify_angle'))
+            self.assertFalse(hasattr(win, 'edge_opt'))
+            opts = win.geometry_options()
+            self.assertFalse(opts['share_fixed_rdl'])
+            self.assertFalse(opts['optimize_drawing'])
+            win.optimize_drawing.setChecked(True)
+            self.assertTrue(win.geometry_options()['optimize_drawing'])
+        finally:
+            win.close()
+
+        # Verify merged v1214 layer_result_text features
+        st, summary, detail = layer_result_text(
+            dict(feasible=False, retained_failed_geometry=True, bad_ports=1, bad_edges=0, poses={}),
+            'committed_with_issues',
+        )
+        self.assertEqual(st, '已输出（未达标候选）')
+        self.assertIn('保留搜索到的最接近候选完整图形', detail)
 
 
 if __name__ == '__main__':

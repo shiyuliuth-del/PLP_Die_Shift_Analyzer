@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V134 RealDataAnalyse 合入 v1214、总耗时持久化、阶段性写图与「图纸优化」
+
+合入 GitHub `v1214` 分支关于外置 IPC `LayerCompensation`（`retain_best_candidate`、未达标候选与原图直出提示）及 `result_geometry` `preserve_layers` 的改动。任务总耗时 `elapsed_seconds` 持久化至 SQLite 账本，中断或重开软件自动恢复累计计时。多段计算期间单开独立进程 `IncrementalOasWriter` 阶段性写入最终 OAS，发布完成后自动清理 `Cache/Batches/<run_id>` 临时段缓存（保留 `Cache/History`）。移除「固定 RDL 拆分到 Cell / 精简阈值 / 边缘优化」选项，`G_COMMON` 仅存放固定过孔（不含手动运动固定过孔）与封装静止图形；新增「图纸优化」复选框，勾选后调用移植自 `poly_boundary_optimizer` 的纯 NumPy 关键点保真 + 圆弧/曲线均匀化算法减小输出体积，未勾选且无紧凑编码时跳过多余重写。
+
 ## V133 RealDataAnalyse 多实例自动排队、原生高速合图与全场景续算恢复
 
 RealDataAnalyse 新增全机级协作排队锁 `GlobalRunQueue`，同时开启多个窗口运行计算/保存时自动排队依次执行并支持排队期间安全停止，彻底消除资源争抢导致的并发错误与 `bad allocation`。最终 OAS 合并在可用内存充足时优先启用原生 C++ `gdstk` 合图（较纯 Python 流式编码提速 10×–20×），遇 `MemoryError` / `bad allocation` 自动无缝回退流式低内存合并。全面打通异常停止、内存不足及重开软件后的续算路径：识别 `bad allocation` 并持久化降级参数（含 `polish_lanes`）、支持对空闲自启 `DieWarpStudio` / `DieShiftAnalyze` 后端安全回收重启、等待残留任务排空、自动修复缺失合图暂存并在 GUI 自动恢复原冻结配置。
