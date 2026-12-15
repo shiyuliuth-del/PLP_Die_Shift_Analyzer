@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V136 过孔同形嵌套 Cell、图纸优化参数与加速、DieShiftAnalyze 管道修复
+
+基于 `origin/main`（V135 `87d4eea`）开发。删除远端已合并分支 `v1214` 仅保留 `main`；在 `RealDataAnalyse/result_geometry.py`、`sealed_oas.py`、`runner.py` 实现全过孔层同形归类嵌套 `G_VIA_*` 共享 Cell 及跨段嵌套 `G_*` 拓扑合图；在 `gui.py` 复选框下一行新增随开关自动显隐的图纸优化参数行；优化 `boundary_optimizer.py` 与 `result_geometry.py` 热路径（256 封装模拟段整理 316.4 ms，体积压缩 75.8%）；修复 `die_shift_studio/reconstruction_workers.py` Windows `WinError 109` 管道异常。通过 `tools/check_contribution.py` 及 51 项单元测试回归。
+
 ## V135 共点边线和内置 KLayout
 
 基于 V134 发布提交 6776c6f。A12 三姿态无硬断连。合成双 DIE 四边六策略，四连接样式、两组位移共 10368 项几何组合，修复后复验受影响组。测试入口为 test_v135，完整组合可设置 DSA_FULL_HINGE_MATRIX=1。

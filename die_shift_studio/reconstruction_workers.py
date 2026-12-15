@@ -323,7 +323,10 @@ def _background_analysis(output, stop, inputs):
     except InterruptedError:
         pass
     except Exception as exc:
-        output.send(('failed', str(exc)+'\n'+traceback.format_exc()))
+        try:
+            output.send(('failed', str(exc)+'\n'+traceback.format_exc()))
+        except (BrokenPipeError, OSError):
+            pass
     finally:
         output.close()
 
@@ -349,13 +352,17 @@ def run_background(inputs, cancelled, publish, log, progress=None):
                 stopping = monotonic()
             if stopping is not None and monotonic()-stopping >= 5.:
                 break
-            if not receiver.poll(.1):
+            try:
+                ready = receiver.poll(.1)
+            except (EOFError, BrokenPipeError, OSError):
+                break
+            if not ready:
                 if not process.is_alive():
                     break
                 continue
             try:
                 kind, payload = receiver.recv()
-            except EOFError:
+            except (EOFError, BrokenPipeError, OSError):
                 break
             if stopping is not None:
                 continue
@@ -369,6 +376,7 @@ def run_background(inputs, cancelled, publish, log, progress=None):
                 publish(payload)
             elif kind == 'done':
                 value = payload
+                break
             elif kind == 'failed':
                 raise RuntimeError(payload)
         if cancelled.is_set():

@@ -521,6 +521,269 @@ class RealDataStabilityTests(unittest.TestCase):
         self.assertEqual(st, '已输出（未达标候选）')
         self.assertIn('保留搜索到的最接近候选完整图形', detail)
 
+    def test_via_shape_cell_deduplication_and_nested_oas_merge(self):
+        import gdstk
+        import numpy as np
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
+        from RealDataAnalyse.result_geometry import rewrite, settings
+        from RealDataAnalyse.sealed_oas import IncrementalOasWriter, compose, compose_streamed
+
+        # Irregular L-shaped via (6 vertices) and irregular chamfered via (7 vertices)
+        l_shape = np.array([[0, 0], [6, 0], [6, 2], [2, 2], [2, 5], [0, 5]], dtype=np.float64)
+        oct_shape = np.array([[1, 0], [3, 0], [4, 1], [4, 3], [3, 4], [1, 4], [0, 3], [0, 1]], dtype=np.float64)
+        chamfer = np.array([[0, 0], [5, 0], [7, 2], [7, 5], [4, 6], [1, 6], [0, 3]], dtype=np.float64)
+        unique_via = np.array([[0, 0], [9, 0], [8, 4], [1, 3]], dtype=np.float64)
+        rdl_poly = np.array([[0, 40], [80, 40], [80, 45], [0, 45]], dtype=np.float64)
+
+        def build_shard(path, pkg_start):
+            lib = gdstk.Library(unit=1e-6, precision=1e-9)
+            top = lib.new_cell('TopCell')
+            common = lib.new_cell('G_COMMON')
+            # 4 identical L-shaped fixed vias (including CW reversal and cyclic vertex shift)
+            common.add(gdstk.Polygon(l_shape + [0, 0], layer=2, datatype=0))
+            common.add(gdstk.Polygon(l_shape[::-1] + [10, 0], layer=2, datatype=0))
+            common.add(gdstk.Polygon(np.roll(l_shape, 2, axis=0) + [20, 0], layer=2, datatype=0))
+            common.add(gdstk.Polygon(np.roll(l_shape[::-1], 3, axis=0) + [30, 0], layer=2, datatype=0))
+            # 3 identical octagonal fixed vias
+            for k in range(3):
+                common.add(gdstk.Polygon(oct_shape + [k * 10, 15], layer=2, datatype=0))
+            # 1 unique fixed via (count == 1 -> should stay direct polygon)
+            common.add(gdstk.Polygon(unique_via + [50, 0], layer=2, datatype=0))
+            # Non-via fixed layer polygon
+            common.add(gdstk.Polygon(rdl_poly, layer=5, datatype=0))
+
+            die_cell = lib.new_cell('G_DIE_1')
+            for k in range(3):
+                die_cell.add(gdstk.Polygon(chamfer + [k * 12, 60], layer=4, datatype=0))
+            die_cell.add(gdstk.Polygon(rdl_poly + [0, 30], layer=6, datatype=0))
+
+            for idx in range(pkg_start, pkg_start + 2):
+                pkg = lib.new_cell(f'Package_{idx:06d}')
+                pkg.add(gdstk.Reference(common, origin=(0, 0)))
+                pkg.add(gdstk.Reference(die_cell, origin=(idx * 0.5, 0)))
+                # Per-package moving via with identical chamfer shape -> should share same G_VIA_4_0_* cell
+                pkg.add(gdstk.Polygon(chamfer + [50 + idx, 60], layer=4, datatype=0))
+                top.add(gdstk.Reference(pkg, origin=(idx * 200.0, 0.0)))
+            lib.write_oas(path, compression_level=3, detect_rectangles=True, validation='crc32')
+
+        def canonical_flat(oas_path):
+            lib = gdstk.read_oas(oas_path)
+            top = lib['TopCell']
+            out = []
+            for p in top.get_polygons():
+                xy = np.rint(p.points / 1e-3).astype(np.int64)
+                area2 = int(np.sum(xy[:, 0] * np.roll(xy[:, 1], -1) - np.roll(xy[:, 0], -1) * xy[:, 1]))
+                if area2 < 0:
+                    xy = xy[::-1]
+                min_x = xy[:, 0].min()
+                cand = np.flatnonzero(xy[:, 0] == min_x)
+                start = int(cand[int(np.argmin(xy[cand, 1]))])
+                xy = np.roll(xy, -start, axis=0)
+                out.append((p.layer, p.datatype, tuple(map(tuple, xy.tolist()))))
+            return sorted(out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1_raw, s2_raw = root / 's1.oas', root / 's2.oas'
+            s1_opt, s2_opt = root / 's1_opt.oas', root / 's2_opt.oas'
+            s1_flat = root / 's1_flat.oas'
+            build_shard(s1_raw, 1)
+            build_shard(s2_raw, 3)
+
+            opts = settings(angle=0, edge=False, area=0, compact=False, level=3, share_fixed_rdl=False)
+            via_layers = [(2, 0), (4, 0)]
+            rewrite(s1_raw, s1_opt, opts, False, [], None, True, {}, threading.Event(), via_layers=via_layers)
+            rewrite(s2_raw, s2_opt, opts, False, [], None, True, {}, threading.Event(), via_layers=via_layers)
+            rewrite(s1_raw, s1_flat, opts, False, [], None, False, {}, threading.Event(), via_layers=via_layers)
+
+            lib1 = gdstk.read_oas(s1_opt)
+            via_cell_names = sorted(c.name for c in lib1.cells if c.name.startswith('G_VIA_'))
+            self.assertEqual(len(via_cell_names), 3)  # L-shape (2/0), octagon (2/0), chamfer (4/0)
+            self.assertEqual(sum(n.startswith('G_VIA_2_0_') for n in via_cell_names), 2)
+            self.assertEqual(sum(n.startswith('G_VIA_4_0_') for n in via_cell_names), 1)
+            # Unique fixed via stays as polygon in G_COMMON (plus 1 RDL polygon = 2 polygons total)
+            self.assertEqual(len(lib1['G_COMMON'].polygons), 2)
+            self.assertEqual(len(lib1['G_COMMON'].references), 7)  # 4 L-shapes + 3 octagons
+            self.assertEqual(len(lib1['G_DIE_1'].references), 3)
+            # Geometry must be bit-for-bit identical on integer grid
+            self.assertEqual(canonical_flat(s1_raw), canonical_flat(s1_opt))
+            self.assertEqual(canonical_flat(s1_raw), canonical_flat(s1_flat))
+
+            # Verify all 3 multi-segment OAS merge engines handle nested G_* -> G_VIA_* cleanly
+            segs = [{'stage': str(s1_opt)}, {'stage': str(s2_opt)}]
+            expected_merged = sorted(canonical_flat(s1_raw) + canonical_flat(s2_raw))
+
+            out_fast = root / 'merged_fast.oas'
+            compose(segs, out_fast, threading.Event(), level=3, compact=False)
+            self.assertIsNotNone(verify_crc_and_sha256(out_fast))
+            self.assertEqual(canonical_flat(out_fast), expected_merged)
+            merged_lib = gdstk.read_oas(out_fast)
+            # G_VIA_* cells must be deduplicated across segments (still exactly 3, not 6!)
+            self.assertEqual(sum(c.name.startswith('G_VIA_') for c in merged_lib.cells), 3)
+
+            out_stream = root / 'merged_stream.oas'
+            compose_streamed(segs, out_stream, threading.Event(), level=3)
+            self.assertIsNotNone(verify_crc_and_sha256(out_stream))
+            self.assertEqual(canonical_flat(out_stream), expected_merged)
+            self.assertEqual(sum(c.name.startswith('G_VIA_') for c in gdstk.read_oas(out_stream).cells), 3)
+
+            out_inc = root / 'merged_inc.oas'
+            writer = IncrementalOasWriter(out_inc, level=3)
+            try:
+                self.assertTrue(writer.start())
+                writer.submit_segment(0, s1_opt)
+                writer.submit_segment(1, s2_opt)
+                finished = writer.finish(stop=threading.Event())
+                self.assertEqual(finished, out_inc)
+            finally:
+                writer.close(abort=False)
+            self.assertIsNotNone(verify_crc_and_sha256(out_inc))
+            self.assertEqual(canonical_flat(out_inc), expected_merged)
+            self.assertEqual(sum(c.name.startswith('G_VIA_') for c in gdstk.read_oas(out_inc).cells), 3)
+
+    def test_drawing_optimization_params_ui_and_fast_rewrite(self):
+        import os
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        import gdstk
+        import numpy as np
+        from die_shift_studio.qt_compat import QtWidgets
+        from RealDataAnalyse.gui import Window
+        from RealDataAnalyse.result_geometry import rewrite, settings
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        win = Window()
+        try:
+            # Parameter row hidden by default (optimize_drawing=False)
+            self.assertTrue(win.optimize_params_row.isHidden())
+            win.optimize_drawing.setChecked(True)
+            self.assertFalse(win.optimize_params_row.isHidden())
+            self.assertTrue(win.optimize_params_row.isVisibleTo(win.task_tab))
+            win.compress_output.setChecked(False)
+            self.assertTrue(win.optimize_params_row.isHidden())
+            win.compress_output.setChecked(True)
+            self.assertFalse(win.optimize_params_row.isHidden())
+            self.assertTrue(win.optimize_params_row.isVisibleTo(win.task_tab))
+
+            win.opt_tolerance.setValue(0.12)
+            win.opt_corner_angle.setValue(30.0)
+            win.opt_arc_uniform.setChecked(False)
+            win.opt_curve_uniform.setChecked(False)
+            opts = win.geometry_options()
+            self.assertAlmostEqual(opts['tolerance_um'], 0.12, places=3)
+            self.assertAlmostEqual(opts['corner_angle_deg'], 30.0, places=1)
+            self.assertFalse(opts['enable_arc_uniform'])
+            self.assertFalse(opts['enable_curve_uniform'])
+            validated = settings(**opts)
+            self.assertEqual(validated['tolerance_um'], 0.12)
+            self.assertEqual(validated['corner_angle_deg'], 30.0)
+            self.assertFalse(validated['enable_arc_uniform'])
+            self.assertFalse(validated['enable_curve_uniform'])
+        finally:
+            win.close()
+
+        # Verify fast translation-invariant rewrite with 64 shifted packages + neighbor protection
+        angles = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+        dense_circle = np.column_stack([np.cos(angles) * 10.0, np.sin(angles) * 10.0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'dense.oas'
+            dst = root / 'dense_opt.oas'
+            lib = gdstk.Library(unit=1e-6, precision=1e-9)
+            top = lib.new_cell('TopCell')
+            for i in range(64):
+                pkg = lib.new_cell(f'Package_{i + 1:06d}')
+                # Shifted dense circle (isolated -> fast bbox accept + rel cache hit)
+                pkg.add(gdstk.Polygon(dense_circle + [i * 0.123, i * 0.071], layer=1, datatype=0))
+                # Identical dense via (layer 2/0 -> both simplified and factored into G_VIA_2_0_*)
+                pkg.add(gdstk.Polygon(dense_circle * 0.5 + [40.0 + i * 0.1, 0.0], layer=2, datatype=0))
+                top.add(gdstk.Reference(pkg, origin=(i * 100.0, 0.0)))
+            lib.write_oas(src, compression_level=3, detect_rectangles=True, validation='crc32')
+
+            t0 = time.monotonic()
+            opts = settings(angle=0, edge=False, area=0, compact=False, level=3,
+                            share_fixed_rdl=False, optimize_drawing=True, tolerance_um=0.05)
+            rewrite(src, dst, opts, False, [], None, True, {}, threading.Event(), via_layers=[(2, 0)])
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 5.0)
+            self.assertLess(dst.stat().st_size, src.stat().st_size)
+            out_lib = gdstk.read_oas(dst)
+            pkg1_pts = len(out_lib['Package_000001'].polygons[0].points)
+            self.assertLess(pkg1_pts, 60)
+            self.assertEqual(sum(c.name.startswith('G_VIA_2_0_') for c in out_lib.cells), 1)
+
+    def test_reconstruction_worker_broken_pipe_after_done(self):
+        from unittest import mock
+        from die_shift_studio import reconstruction_workers as rw
+
+        class FakeReceiver:
+            def __init__(self, events):
+                self._events = list(events)
+                self.closed = False
+
+            def poll(self, timeout=0):
+                if not self._events:
+                    raise BrokenPipeError(109, '管道已结束')
+                return True
+
+            def recv(self):
+                item = self._events.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+            def close(self):
+                self.closed = True
+
+        class FakeSender:
+            def close(self):
+                pass
+
+        class FakeProcess:
+            pid = 12345
+            exitcode = 0
+
+            def start(self):
+                pass
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                pass
+
+            def terminate(self):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeContext:
+            def __init__(self, receiver):
+                self._receiver = receiver
+
+            def Pipe(self, duplex=False):
+                return self._receiver, FakeSender()
+
+            def Event(self):
+                return threading.Event()
+
+            def Process(self, target=None, args=(), name=None):
+                return FakeProcess()
+
+        logs = []
+        partials = []
+        receiver = FakeReceiver([
+            ('log', 'start'),
+            ('partial', {'ok': 1}),
+            ('done', {'yield': 0.98}),
+        ])
+        with mock.patch.object(rw.multiprocessing, 'get_context', return_value=FakeContext(receiver)):
+            result = rw.run_background({}, threading.Event(), partials.append, logs.append)
+        self.assertEqual(result, {'yield': 0.98})
+        self.assertEqual(logs, ['start'])
+        self.assertEqual(partials, [{'ok': 1}])
+        self.assertTrue(receiver.closed)
+
 
 if __name__ == '__main__':
     unittest.main()

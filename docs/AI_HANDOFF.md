@@ -1,4 +1,8 @@
 
+## V136 过孔同形嵌套 Cell、图纸优化参数与加速、DieShiftAnalyze 管道修复
+
+`RealDataAnalyse/result_geometry.py` 新增 `_canonical_via_shape` 与 `factor_vias`，对所有过孔层（通过 `canonical_roles` 识别 `固定过孔`/`运动过孔`）中完全相同形状（忽略平移、绕向与循环起点）且出现 ≥2 次的任意多边形建立确定性哈希命名子 Cell `G_VIA_<layer>_<dtype>_<hash10>` 并嵌套引用；与「结果图纸压缩」同步启停。`sealed_oas.py` 新增 `_ordered_g_cells` 并在 `definition()`、`compose()`、`_encode_segment_worker()`、`compose_streamed()`、`IncrementalOasWriter` 全面支持嵌套 `G_*` 拓扑排序与跨段去重。`boundary_optimizer.py` 优化 2×2 闭式圆拟合、直接线段距离和偏差短路；`result_geometry.py` 实现平移无关整数格点缓存、精确并集包围盒预筛与 `G_*` 扁平化邻域盒索引。`gui.py` 在「图纸优化」下方新增自动显隐的参数行（`tolerance_um`、`corner_angle_deg`、`enable_arc_uniform`、`enable_curve_uniform`）。`die_shift_studio/reconstruction_workers.py` 在 `run_background()` 收到 `'done'` 后立即 `break` 并捕获 `poll`/`recv` 的 `BrokenPipeError`/`EOFError`/`OSError`。
+
 ## V135 共点边线和内置 KLayout
 
 hinge_edges.run_constraints 建立边线顶点映射，triangle_patch 连接开口侧。branch_regions.assemble 在合铜前验证折叠。native_ui.NativeTools 控制本机偏好，native_backend.backend 在扫描安装路径前处理强制模块模式。

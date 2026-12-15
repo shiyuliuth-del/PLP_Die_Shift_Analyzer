@@ -8,22 +8,32 @@ import shapely
 
 
 def settings(angle=.1, edge=False, area=1., compact=False, level=9, share_fixed_rdl=True,
-             optimize_drawing=False, tolerance_um=0.05):
+             optimize_drawing=False, tolerance_um=0.05, corner_angle_deg=20.0,
+             enable_arc_uniform=True, enable_curve_uniform=True):
     if (type(angle) not in (int, float) or not 0 <= angle < 180
             or type(area) not in (int, float) or not math.isfinite(area) or area < 0
             or type(edge) is not bool or type(compact) is not bool
             or type(share_fixed_rdl) is not bool
             or type(optimize_drawing) is not bool
-            or type(tolerance_um) not in (int, float) or not math.isfinite(tolerance_um) or tolerance_um <= 0
+            or type(tolerance_um) not in (int, float) or not math.isfinite(tolerance_um) or not 0 < tolerance_um <= 100
+            or type(corner_angle_deg) not in (int, float) or not math.isfinite(corner_angle_deg) or not 0 < corner_angle_deg < 180
+            or type(enable_arc_uniform) is not bool
+            or type(enable_curve_uniform) is not bool
             or type(level) is not int or not 1 <= level <= 9):
-        raise ValueError('精简角须在 [0,180) 度内，面积容差须非负，编码等级须为 1～9')
+        raise ValueError('精简角或图纸优化参数须在有效范围内，面积容差须非负，编码等级须为 1～9')
     result = dict(angle=angle, edge=edge, area=area, compact=compact, level=level)
     if not share_fixed_rdl:
         result['share_fixed_rdl'] = False
     if optimize_drawing:
         result['optimize_drawing'] = True
-        if tolerance_um != 0.05:
+        if float(tolerance_um) != 0.05:
             result['tolerance_um'] = float(tolerance_um)
+        if float(corner_angle_deg) != 20.0:
+            result['corner_angle_deg'] = float(corner_angle_deg)
+        if not enable_arc_uniform:
+            result['enable_arc_uniform'] = False
+        if not enable_curve_uniform:
+            result['enable_curve_uniform'] = False
     return result
 
 
@@ -112,12 +122,22 @@ def ring(points, grid, options):
     return xy * grid
 
 
+def _optimize_config(options):
+    from .boundary_optimizer import OptimizeConfig
+    return OptimizeConfig(
+        tolerance_um=float(options.get('tolerance_um', 0.05)),
+        corner_angle_deg=float(options.get('corner_angle_deg', 20.0)),
+        enable_arc_uniform=bool(options.get('enable_arc_uniform', True)),
+        enable_curve_uniform=bool(options.get('enable_curve_uniform', True)),
+    )
+
+
 def contour_change(original, grid, options):
     if options.get('optimize_drawing'):
-        from .boundary_optimizer import OptimizeConfig, optimize_ring
+        from .boundary_optimizer import optimize_ring
         xy = np.rint(original / grid).astype(np.int64)
-        tol_um = float(options.get('tolerance_um', 0.05))
-        res = optimize_ring(xy, tol_um / grid, OptimizeConfig(tolerance_um=tol_um))
+        cfg = _optimize_config(options)
+        res = optimize_ring(xy, cfg.tolerance_um / grid, cfg)
         if not res.changed:
             return None
         points = res.pts.astype(np.float64) * grid
@@ -136,12 +156,144 @@ def contour_change(original, grid, options):
     return points, before.symmetric_difference(after)
 
 
-def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None):
+def _poly_bboxes(polygons):
+    count = len(polygons)
+    boxes = np.empty((count, 4), dtype=np.float64)
+    for idx, shape in enumerate(polygons):
+        bb = shape.bounding_box()
+        if bb is not None:
+            boxes[idx, 0], boxes[idx, 1] = bb[0]
+            boxes[idx, 2], boxes[idx, 3] = bb[1]
+        else:
+            boxes[idx] = (math.inf, math.inf, -math.inf, -math.inf)
+    return boxes
+
+
+def _ring_boundary(shape):
+    pts = shape.points
+    return shapely.LinearRing(pts) if len(pts) >= 3 else shapely.Polygon(pts).boundary
+
+
+def _transformed_bbox(minx, miny, maxx, maxy, ref):
+    if not ref.rotation and ref.magnification == 1 and not ref.x_reflection:
+        ox, oy = ref.origin
+        return minx + ox, miny + oy, maxx + ox, maxy + oy
+    corners = np.array([[minx, miny], [maxx, miny], [maxx, maxy], [minx, maxy]], dtype=np.float64)
+    if ref.x_reflection:
+        corners[:, 1] = -corners[:, 1]
+    if ref.magnification != 1:
+        corners *= ref.magnification
+    if ref.rotation:
+        c, s = math.cos(ref.rotation), math.sin(ref.rotation)
+        x = corners[:, 0] * c - corners[:, 1] * s
+        y = corners[:, 0] * s + corners[:, 1] * c
+        corners[:, 0] = x
+        corners[:, 1] = y
+    corners[:, 0] += ref.origin[0]
+    corners[:, 1] += ref.origin[1]
+    return float(corners[:, 0].min()), float(corners[:, 1].min()), float(corners[:, 0].max()), float(corners[:, 1].max())
+
+
+def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None, rel_cache=None,
+             touches_bbox=None, touches_exact=None):
     shapes = cell.polygons
     # Protect every contour where the changed sliver could affect a neighbor.
     # Index local and referenced geometry; keep diagnostics and templates exact.
     if not shapes:
         return ()
+    if options.get('optimize_drawing') and rel_cache is not None:
+        all_polys = None
+        local_boxes = None
+        ring_cache_local = {}
+        updated = list(shapes)
+        eps = max(grid * 1e-3, 1e-9)
+        for i, p in enumerate(shapes):
+            if stop.is_set():
+                raise InterruptedError('已停止图纸精简')
+            if (p.layer, p.datatype) in protected:
+                continue
+            original = p.points
+            if len(original) <= 4:
+                continue
+            xy = np.rint(original / grid).astype(np.int64)
+            base = xy[0]
+            rel = xy - base
+            rel_pts = rel_cache(rel.tobytes())
+            if rel_pts is None:
+                continue
+            points = (rel_pts + base).astype(np.float64) * grid
+            if points.shape == original.shape and np.allclose(points, original, rtol=0, atol=grid * 1e-5):
+                continue
+            if local_boxes is None:
+                all_polys = list(shapes)
+                box_parts = [_poly_bboxes(shapes)]
+                for ref in cell.references:
+                    if not ref.rotation and ref.magnification == 1 and not ref.x_reflection and not ref.repetition.size:
+                        ref_polys = ref.cell.polygons if not ref.cell.references else ref.get_polygons()
+                        if ref_polys:
+                            rb = _poly_bboxes(ref_polys)
+                            if not ref.cell.references:
+                                ox, oy = ref.origin
+                                if ox or oy:
+                                    rb[:, 0] += ox
+                                    rb[:, 2] += ox
+                                    rb[:, 1] += oy
+                                    rb[:, 3] += oy
+                                all_polys.extend((p, ox, oy) for p in ref_polys)
+                            else:
+                                all_polys.extend(ref_polys)
+                            box_parts.append(rb)
+                    else:
+                        ref_polys = ref.get_polygons()
+                        if ref_polys:
+                            all_polys.extend(ref_polys)
+                            box_parts.append(_poly_bboxes(ref_polys))
+                local_boxes = np.vstack(box_parts) if len(box_parts) > 1 else box_parts[0]
+            bb0 = p.bounding_box()
+            minx = min(bb0[0][0], float(points[:, 0].min())) - eps
+            miny = min(bb0[0][1], float(points[:, 1].min())) - eps
+            maxx = max(bb0[1][0], float(points[:, 0].max())) + eps
+            maxy = max(bb0[1][1], float(points[:, 1].max())) + eps
+            hit = (
+                (local_boxes[:, 0] <= maxx) & (local_boxes[:, 2] >= minx) &
+                (local_boxes[:, 1] <= maxy) & (local_boxes[:, 3] >= miny)
+            )
+            hit[i] = False
+            local_hits = np.flatnonzero(hit)
+            ext_hits = touches_bbox(minx, miny, maxx, maxy) if touches_bbox is not None else None
+            if len(local_hits) > 0 or ext_hits:
+                delta = shapely.Polygon(original).symmetric_difference(shapely.Polygon(points))
+                if not delta.is_empty:
+                    blocked = False
+                    if len(local_hits) > 0:
+                        for j in local_hits:
+                            idx = int(j)
+                            boundary = ring_cache_local.get(idx)
+                            if boundary is None:
+                                item = all_polys[idx]
+                                if isinstance(item, tuple):
+                                    poly_ref, ox, oy = item
+                                    pts = poly_ref.points + np.array([ox, oy], dtype=np.float64) if (ox or oy) else poly_ref.points
+                                    boundary = shapely.LinearRing(pts) if len(pts) >= 3 else shapely.Polygon(pts).boundary
+                                else:
+                                    boundary = _ring_boundary(item)
+                                ring_cache_local[idx] = boundary
+                            if delta.intersects(boundary):
+                                blocked = True
+                                break
+                    if not blocked and ext_hits and touches_exact is not None and touches_exact(delta, ext_hits):
+                        blocked = True
+                    if blocked:
+                        continue
+            new = gdstk.Polygon(points, layer=p.layer, datatype=p.datatype)
+            new.properties, new.repetition = p.properties, p.repetition
+            updated[i] = new
+        changes = tuple((i, polygon.points) for i, polygon in enumerate(updated) if polygon is not shapes[i])
+        if changes:
+            cell.remove(*shapes)
+            cell.add(*updated)
+        return changes
+
     tree = None
     updated = list(shapes)
     for i, p in enumerate(shapes):
@@ -161,12 +313,9 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             if (not options.get('optimize_drawing') and options['angle'] == 0 and not options['edge']) or (touches and touches(delta)):
                 continue
             if tree is None:
-                boundaries = [shapely.LinearRing(shape.points) if len(shape.points) >= 3 else shapely.Polygon(shape.points).boundary
-                              for shape in shapes]
+                boundaries = [_ring_boundary(shape) for shape in shapes]
                 for ref in cell.references:
-                    boundaries.extend(
-                        shapely.LinearRing(shape.points) if len(shape.points) >= 3 else shapely.Polygon(shape.points).boundary
-                        for shape in ref.get_polygons())
+                    boundaries.extend(_ring_boundary(shape) for shape in ref.get_polygons())
                 tree = shapely.STRtree(boundaries)
             if np.any(tree.query(delta, predicate='intersects') != i):
                 continue
@@ -178,6 +327,118 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
         cell.remove(*shapes)
         cell.add(*updated)
     return changes
+
+
+def _canonical_via_shape(points, grid):
+    """Canonicalize a polygon on the integer grid modulo translation, winding, and cyclic start."""
+    xy = np.rint(points / grid).astype(np.int64)
+    n = len(xy)
+    if n < 3:
+        return None
+    if np.any(np.all(xy[1:] == xy[:-1], axis=1)):
+        keep = np.ones(n, dtype=bool)
+        keep[1:] = np.any(xy[1:] != xy[:-1], axis=1)
+        xy = xy[keep]
+    if len(xy) > 1 and xy[0, 0] == xy[-1, 0] and xy[0, 1] == xy[-1, 1]:
+        xy = xy[:-1]
+    if len(xy) < 3:
+        return None
+    # Normalize winding to CCW so identical CW/CCW shapes group together (slice shoelace, zero roll copies).
+    x = xy[:, 0]
+    y = xy[:, 1]
+    area2 = int(np.dot(x[:-1], y[1:]) - np.dot(x[1:], y[:-1]) + x[-1] * y[0] - x[0] * y[-1])
+    if area2 == 0:
+        return None
+    if area2 < 0:
+        xy = xy[::-1]
+        x = xy[:, 0]
+        y = xy[:, 1]
+    # Rotate cyclic start to lexicographically smallest (x, y) vertex.
+    min_x = int(x.min())
+    cand = np.flatnonzero(x == min_x)
+    start = int(cand[0]) if len(cand) == 1 else int(cand[int(np.argmin(y[cand]))])
+    if start:
+        xy = np.concatenate((xy[start:], xy[:start]), axis=0)
+    oy = int(y.min())
+    rel = np.empty_like(xy)
+    rel[:, 0] = xy[:, 0] - min_x
+    rel[:, 1] = xy[:, 1] - oy
+    return rel, (min_x, oy)
+
+
+def factor_vias(layout, via_layers, grid, stop, protected=()):
+    """Group completely identical-shape polygons across all via layers into shared G_VIA_* sub-cells."""
+    from collections import Counter
+    from hashlib import sha1
+
+    via_set = set(map(tuple, via_layers)) - set(map(tuple, protected))
+    if not via_set:
+        return 0
+
+    counts = Counter()
+    cell_entries = []
+    rel_shapes = {}
+    for cell in layout.cells:
+        if cell.name == 'G_TEMPLATE' or cell.name.startswith('G_VIA_'):
+            continue
+        entries = []
+        for idx, poly in enumerate(cell.polygons):
+            if (poly.layer, poly.datatype) not in via_set:
+                continue
+            if poly.properties or poly.repetition.size:
+                continue
+            if idx % 256 == 0 and stop.is_set():
+                raise InterruptedError('已停止过孔同形归类')
+            canon = _canonical_via_shape(poly.points, grid)
+            if canon is None:
+                continue
+            rel, origin = canon
+            key = (poly.layer, poly.datatype, rel.tobytes())
+            counts[key] += 1
+            if key not in rel_shapes:
+                rel_shapes[key] = rel
+            entries.append((poly, key, origin))
+        if entries:
+            cell_entries.append((cell, entries))
+
+    shared_keys = [key for key, count in counts.items() if count >= 2]
+    if not shared_keys:
+        return 0
+
+    existing_names = {cell.name for cell in layout.cells}
+    via_cells = {}
+    for key in sorted(shared_keys, key=lambda k: (k[0], k[1], k[2])):
+        if stop.is_set():
+            raise InterruptedError('已停止过孔同形归类')
+        layer, datatype, raw = key
+        digest = sha1(f'{layer}/{datatype}:'.encode() + raw).hexdigest()[:10]
+        base_name = f'G_VIA_{layer}_{datatype}_{digest}'
+        name = base_name
+        suffix = 2
+        while name in existing_names:
+            name = f'{base_name}_{suffix}'
+            suffix += 1
+        existing_names.add(name)
+        via_cell = layout.new_cell(name)
+        via_cell.add(gdstk.Polygon(rel_shapes[key].astype(np.float64) * grid, layer=layer, datatype=datatype))
+        via_cells[key] = via_cell
+
+    for cell, entries in cell_entries:
+        if stop.is_set():
+            raise InterruptedError('已停止过孔同形归类')
+        to_remove = []
+        to_add = []
+        for poly, key, (ox, oy) in entries:
+            via_cell = via_cells.get(key)
+            if via_cell is None:
+                continue
+            to_remove.append(poly)
+            to_add.append(gdstk.Reference(via_cell, origin=(ox * grid, oy * grid)))
+        if to_remove:
+            cell.remove(*to_remove)
+            cell.add(*to_add)
+
+    return len(via_cells)
 
 
 def shared_boundary_chains(identities, stop):
@@ -354,7 +615,7 @@ def restore_warp_copper(layout, packages, layers, grid, stop):
     return eligible
 
 
-def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop):
+def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop, via_layers=()):
     import os
     from pathlib import Path
     layout = gdstk.read_oas(source)
@@ -370,12 +631,27 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     protected = {(item['layer'],item['datatype']) for key in ('error_layer','error2_layer','failure_layer')
                  if (item := receipt.get(key))}
     protected.update(map(tuple, receipt.get('preserve_layers', ())))
-    do_simplify = bool(options.get('optimize_drawing') or options.get('angle', 0) > 0 or options.get('edge', False))
+    opt_drawing = bool(options.get('optimize_drawing'))
+    do_simplify = bool(opt_drawing or options.get('angle', 0) > 0 or options.get('edge', False))
     from functools import lru_cache
 
     @lru_cache(maxsize=8192)
     def simplify_ring(points):
         return contour_change(np.frombuffer(points).reshape(-1, 2), grid, options)
+
+    opt_cfg = _optimize_config(options) if opt_drawing else None
+    opt_tol_dbu = opt_cfg.tolerance_um / grid if opt_cfg is not None else 0.0
+
+    @lru_cache(maxsize=16384)
+    def optimize_rel_ring(raw_rel):
+        from .boundary_optimizer import optimize_ring
+        rel = np.frombuffer(raw_rel, dtype=np.int64).reshape(-1, 2)
+        res = optimize_ring(rel, opt_tol_dbu, opt_cfg)
+        if not res.changed:
+            return None
+        if not shapely.Polygon(rel).is_valid or not shapely.Polygon(res.pts).is_valid:
+            return None
+        return res.pts
 
     from collections import OrderedDict
     from hashlib import sha256
@@ -389,7 +665,8 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             shapes = cell.polygons
             refs = cell.references
             if any(item.repetition.size for item in (*shapes, *refs)):
-                simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+                simplify(cell, grid, options, protected, stop,
+                         ring_cache=simplify_ring, rel_cache=optimize_rel_ring if opt_drawing else None)
                 continue
             signature = sha256()
             for polygon in shapes:
@@ -401,8 +678,10 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             key = signature.digest()
             package_signatures[cell] = key
             if key not in package_cache:
-                package_cache[key] = simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
-                if len(package_cache) > 16:
+                package_cache[key] = simplify(cell, grid, options, protected, stop,
+                                              ring_cache=simplify_ring,
+                                              rel_cache=optimize_rel_ring if opt_drawing else None)
+                if len(package_cache) > 64:
                     package_cache.popitem(last=False)
                 continue
             package_cache.move_to_end(key)
@@ -418,7 +697,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         # A shared edge must be safe in every placement. Transform each
         # changed area into package coordinates and protect adjoining geometry.
         # Deduplicate identical package+placement contexts (e.g., nominal copies)
-        # so STRtree is built and queried once per distinct neighborhood.
+        # so neighbor boxes/rings are built and queried once per distinct neighborhood.
         from shapely import affinity
         placements = {}
         seen_contexts = {}
@@ -436,6 +715,104 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             if cell.name == 'G_TEMPLATE' or not cell.name.startswith('G_'):
                 continue
             contexts = placements.get(cell.name, ())
+            if opt_drawing and contexts:
+                ctx_cache = {}
+                flat_index = [None]
+
+                def _ctx_data(package, ref):
+                    entry = ctx_cache.get(ref)
+                    if entry is None:
+                        nbrs = list(package.polygons)
+                        for neighbor in package.references:
+                            if neighbor is not ref:
+                                nbrs.extend(neighbor.get_polygons())
+                        boxes = _poly_bboxes(nbrs) if nbrs else np.empty((0, 4), dtype=np.float64)
+                        entry = (nbrs, boxes, {})
+                        ctx_cache[ref] = entry
+                    return entry
+
+                def _build_flat_index():
+                    # For unrotated placements (e.g. G_COMMON across 256 packages),
+                    # transform all neighbor boxes into cell-local coordinates once so
+                    # touches_bbox performs a single vectorized NumPy comparison.
+                    local_parts = []
+                    meta = []
+                    rotated_ctxs = []
+                    for package, ref in contexts:
+                        if stop.is_set():
+                            raise InterruptedError('已停止公共边界精简')
+                        nbrs, boxes, _ = _ctx_data(package, ref)
+                        if len(boxes) == 0:
+                            continue
+                        if not ref.rotation and ref.magnification == 1 and not ref.x_reflection:
+                            ox, oy = ref.origin
+                            shifted = boxes.copy()
+                            if ox:
+                                shifted[:, 0] -= ox
+                                shifted[:, 2] -= ox
+                            if oy:
+                                shifted[:, 1] -= oy
+                                shifted[:, 3] -= oy
+                            local_parts.append(shifted)
+                            meta.extend((package, ref, j) for j in range(len(boxes)))
+                        else:
+                            rotated_ctxs.append((package, ref))
+                    stacked = np.vstack(local_parts) if local_parts else np.empty((0, 4), dtype=np.float64)
+                    return stacked, meta, rotated_ctxs
+
+                def touches_bbox(minx, miny, maxx, maxy):
+                    if flat_index[0] is None:
+                        flat_index[0] = _build_flat_index()
+                    stacked, meta, rotated_ctxs = flat_index[0]
+                    matches = []
+                    if len(stacked):
+                        hit = (
+                            (stacked[:, 0] <= maxx) & (stacked[:, 2] >= minx) &
+                            (stacked[:, 1] <= maxy) & (stacked[:, 3] >= miny)
+                        )
+                        idxs = np.flatnonzero(hit)
+                        if len(idxs):
+                            grouped = {}
+                            for k in idxs:
+                                package, ref, j = meta[int(k)]
+                                grouped.setdefault(ref, (package, []))[1].append(j)
+                            for ref, (package, jlist) in grouped.items():
+                                matches.append((package, ref, jlist))
+                    for package, ref in rotated_ctxs:
+                        if stop.is_set():
+                            raise InterruptedError('已停止公共边界精简')
+                        _, boxes, _ = _ctx_data(package, ref)
+                        px0, py0, px1, py1 = _transformed_bbox(minx, miny, maxx, maxy, ref)
+                        hit = (
+                            (boxes[:, 0] <= px1) & (boxes[:, 2] >= px0) &
+                            (boxes[:, 1] <= py1) & (boxes[:, 3] >= py0)
+                        )
+                        idxs = np.flatnonzero(hit)
+                        if len(idxs):
+                            matches.append((package, ref, idxs))
+                    return matches
+
+                def touches_exact(delta, matches):
+                    for package, ref, idxs in matches:
+                        if stop.is_set():
+                            raise InterruptedError('已停止公共边界精简')
+                        nbrs, _, rings = _ctx_data(package, ref)
+                        posed = affinity.rotate(delta, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else delta
+                        posed = affinity.translate(posed, *ref.origin)
+                        for j in idxs:
+                            idx = int(j)
+                            boundary = rings.get(idx)
+                            if boundary is None:
+                                boundary = _ring_boundary(nbrs[idx])
+                                rings[idx] = boundary
+                            if posed.intersects(boundary):
+                                return True
+                    return False
+
+                simplify(cell, grid, options, protected, stop, rel_cache=optimize_rel_ring,
+                         touches_bbox=touches_bbox, touches_exact=touches_exact)
+                continue
+
             indices = {}
             def touches(delta):
                 for package,ref in contexts:
@@ -446,9 +823,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                         for neighbor in package.references:
                             if neighbor is not ref:
                                 shapes.extend(neighbor.get_polygons())
-                        indices[ref] = shapely.STRtree([
-                            shapely.LinearRing(p.points) if len(p.points) >= 3 else shapely.Polygon(p.points).boundary
-                            for p in shapes])
+                        indices[ref] = shapely.STRtree([_ring_boundary(p) for p in shapes])
                     posed = affinity.rotate(delta,ref.rotation,origin=(0,0),use_radians=True) if ref.rotation else delta
                     posed = affinity.translate(posed,*ref.origin)
                     if len(indices[ref].query(posed,predicate='intersects')):
@@ -456,6 +831,9 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                 return False
             simplify(cell,grid,options if contexts else settings(0,False,0),protected,stop,touches,
                      ring_cache=simplify_ring if contexts else None)
+
+    if via_layers:
+        factor_vias(layout, via_layers, grid, stop, protected=protected)
     def flatten(trial):
         top = trial['TopCell']
         packages = [c for c in trial.cells if c.name.startswith('Package_')]
@@ -518,6 +896,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     with Path(target).open('rb+') as stream:
         os.fsync(stream.fileno())
     simplify_ring.cache_clear()
+    optimize_rel_ring.cache_clear()
     package_cache.clear()
     del layout, packages
     gc.collect()
@@ -528,5 +907,5 @@ def initialize_rewrite(stop):
     _rewrite_stop = stop
 
 
-def rewrite_shard(source, target, options, warp, layers, bounds, keep_cells, receipt):
-    rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, _rewrite_stop)
+def rewrite_shard(source, target, options, warp, layers, bounds, keep_cells, receipt, via_layers=()):
+    rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, _rewrite_stop, via_layers=via_layers)

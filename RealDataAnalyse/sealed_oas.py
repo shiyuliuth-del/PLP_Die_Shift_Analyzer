@@ -7,16 +7,50 @@ import tempfile
 
 
 def definition(cell):
-    """Identity of the simple, package-local shared cells from both writers."""
+    """Identity of package-local shared cells, including nested G_* references."""
     parts = []
     for polygon in cell.polygons:
         parts.append((polygon.layer, polygon.datatype, polygon.points.tobytes()))
-    labels = sorted((label.layer, label.texttype, label.text, label.origin) for label in cell.labels)
-    digest = hashlib.sha256(repr(labels).encode())
+    labels = sorted((label.layer, label.texttype, label.text, tuple(label.origin)) for label in cell.labels)
+    refs = []
+    for ref in cell.references:
+        rep = ref.repetition
+        rep_key = tuple(map(tuple, rep.get_offsets().tolist())) if rep.size else ()
+        refs.append((ref.cell_name, float(ref.origin[0]), float(ref.origin[1]),
+                     float(ref.rotation), float(ref.magnification), bool(ref.x_reflection), rep_key))
+    refs.sort()
+    digest = hashlib.sha256(repr((labels, refs)).encode())
     for layer, datatype, coords in sorted(parts):
         digest.update(repr((layer, datatype, len(coords))).encode())
         digest.update(coords)
     return digest.digest()
+
+
+def _ordered_g_cells(layout):
+    """Return G_* cells in topological order so nested children (e.g., G_VIA_*) precede parents."""
+    g_cells = [cell for cell in layout.cells if cell.name.startswith('G_')]
+    by_name = {cell.name: cell for cell in g_cells}
+    order = []
+    state = {}
+
+    def visit(cell):
+        st = state.get(cell.name, 0)
+        if st == 2:
+            return
+        if st == 1:
+            raise ValueError('封存的公共 Cell 含循环引用')
+        state[cell.name] = 1
+        for ref in cell.references:
+            child = by_name.get(ref.cell_name)
+            if child is None:
+                raise ValueError('封存的公共 Cell 含未识别的下级引用')
+            visit(child)
+        state[cell.name] = 2
+        order.append(cell)
+
+    for cell in g_cells:
+        visit(cell)
+    return order
 
 
 def compose(segments, destination, stop, *, level=3, compact=False, template_text=None):
@@ -35,39 +69,48 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
             if len(roots) != 1:
                 raise ValueError('封存图纸必须具有一个 TopCell')
             top = roots[0]
+            ordered_g = _ordered_g_cells(layout)
             if combined is None:
                 combined = layout
                 top_cell = top
                 cells = {cell.name: cell for cell in combined.cells}
-                for name, cell in cells.items():
-                    if name.startswith('G_') and not cell.references:
-                        shared[name, definition(cell)] = cell
+                for cell in ordered_g:
+                    shared[cell.name, definition(cell)] = cell
                 continue
             if (layout.unit, layout.precision, layout.layer_names) != (combined.unit, combined.precision, combined.layer_names):
                 raise ValueError('封存图纸的格点或命名图层与首段不一致')
             replacements = {}
-            for cell in layout.cells:
-                if cell is top:
-                    continue
-                name = cell.name
-                if name.startswith('G_') and not cell.references:
-                    key = name, definition(cell)
-                    if key in shared:
-                        replacements[name] = shared[key]
-                        continue
-                    shared[key] = cell
-                if name in cells:
-                    if not name.startswith('G_') or name == 'G_TEMPLATE':
-                        raise ValueError('封存封装或模板 Cell 冲突：' + name)
-                    cell.name = f'{name}_S{index + 1}'
-                    if cell.name in cells:
-                        raise ValueError('封存图纸共享 Cell 名称冲突')
-                cells[cell.name] = cell
-                combined.add(cell)
-            for cell in layout.cells:
+            for cell in ordered_g:
+                orig_name = cell.name
                 for ref in cell.references:
                     if ref.cell_name in replacements:
                         ref.cell = replacements[ref.cell_name]
+                key = orig_name, definition(cell)
+                if key in shared:
+                    replacements[orig_name] = shared[key]
+                    continue
+                if orig_name in cells:
+                    if orig_name == 'G_TEMPLATE':
+                        raise ValueError('封存封装或模板 Cell 冲突：' + orig_name)
+                    cell.name = f'{orig_name}_S{index + 1}'
+                    if cell.name in cells:
+                        raise ValueError('封存图纸共享 Cell 名称冲突')
+                shared[key] = cell
+                cells[cell.name] = cell
+                combined.add(cell)
+            for cell in layout.cells:
+                if cell is top or cell.name.startswith('G_'):
+                    continue
+                if cell.name in cells:
+                    raise ValueError('封存封装或模板 Cell 冲突：' + cell.name)
+                for ref in cell.references:
+                    if ref.cell_name in replacements:
+                        ref.cell = replacements[ref.cell_name]
+                cells[cell.name] = cell
+                combined.add(cell)
+            for ref in top.references:
+                if ref.cell_name in replacements:
+                    ref.cell = replacements[ref.cell_name]
             top_cell.add(*top.polygons, *top.paths, *top.labels)
             top_cell.add(*(ref for ref in top.references if ref.cell_name != 'G_TEMPLATE'))
             del layout
@@ -193,11 +236,7 @@ def _encode_segment_worker(stage_path, idx, level, template_text):
         raise ValueError('封存图纸缺少模板 Cell')
 
     g_cells = []
-    for cell in layout.cells:
-        if not cell.name.startswith('G_'):
-            continue
-        if cell.references:
-            raise ValueError('封存的公共 Cell 含未识别的下级引用')
+    for cell in _ordered_g_cells(layout):
         encoded = _encode_cell_blocks(cell, names, dbu, level, template_text)
         digest = hashlib.sha256(b''.join(encoded)).digest()
         g_cells.append((cell.name, digest, encoded))
@@ -248,11 +287,7 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
         if template_text and 'G_TEMPLATE' not in names:
             raise ValueError('封存图纸缺少模板 Cell')
         g_out = []
-        for cell in layout.cells:
-            if not cell.name.startswith('G_'):
-                continue
-            if cell.references:
-                raise ValueError('封存的公共 Cell 含未识别的下级引用')
+        for cell in _ordered_g_cells(layout):
             encoded = _encode_cell_blocks(cell, names, dbu, level, template_text, stop=stop)
             key = cell.name, hashlib.sha256(b''.join(encoded)).digest()
             if key not in shared_map:
@@ -306,23 +341,25 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                         emit_header(signature)
                     elif current != signature:
                         raise ValueError('封存段的图层或单位不一致')
-                    renamed = False
-                    g_emit = []
-                    for gname, digest, encoded in g_cells:
+                    existing_names = set(shared.values())
+                    needs_local = False
+                    for gname, digest, _ in g_cells:
                         key = gname, digest
-                        if key not in shared:
-                            assigned = gname if gname not in shared.values() else f'{gname}_S{idx + 1}'
-                            if assigned != gname and gname == 'G_TEMPLATE':
-                                raise ValueError('封存图纸模板不一致')
-                            shared[key] = assigned
-                            g_emit.append((assigned, encoded))
-                        if shared[key] != gname:
-                            renamed = True
-                    if not renamed:
-                        for name, encoded in g_emit:
-                            emit(b'\x0e' + string(name))
-                            for data in encoded:
-                                emit(data)
+                        if key in shared:
+                            if shared[key] != gname:
+                                needs_local = True
+                                break
+                        elif gname in existing_names:
+                            needs_local = True
+                            break
+                    if not needs_local:
+                        for gname, digest, encoded in g_cells:
+                            key = gname, digest
+                            if key not in shared:
+                                shared[key] = gname
+                                emit(b'\x0e' + string(gname))
+                                for data in encoded:
+                                    emit(data)
                         for cname, encoded in other_cells:
                             emit(b'\x0e' + string(cname))
                             for data in encoded:
@@ -331,28 +368,7 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                             top_body.write(data)
                         return
                     # Rare case: a G_* cell collided with a different definition in an earlier segment;
-                    # re-encode this segment locally with the resolved rename map.
-                    for name, encoded in g_emit:
-                        emit(b'\x0e' + string(name))
-                        for data in encoded:
-                            emit(data)
-                    layout = gdstk.read_oas(stage_path)
-                    dbu = layout.precision / layout.unit
-                    names = {c.name: c.name for c in layout.cells}
-                    for gname, digest, _ in g_cells:
-                        names[gname] = shared[gname, digest]
-                    for cell in layout.cells:
-                        if cell.name.startswith('G_'):
-                            continue
-                        if cell.name == 'TopCell':
-                            for data in _encode_cell_blocks(cell, names, dbu, level, template_text, skip_template=(idx > 0), stop=stop):
-                                top_body.write(data)
-                        else:
-                            emit(b'\x0e' + string(cell.name))
-                            for data in _encode_cell_blocks(cell, names, dbu, level, template_text, stop=stop):
-                                emit(data)
-                    del layout, names
-                    return
+                    # re-encode this segment locally with topological rename resolution.
 
                 current, g_out, other_out, top_out = encode_local(idx, stage_path, shared)
                 if signature is None:
@@ -454,7 +470,7 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                 _, idx, stage_path, polish_args = cmd
                 opt_digest = None
                 if polish_args is not None:
-                    rewrite(*polish_args, cancel_ev)
+                    rewrite(*polish_args[:8], cancel_ev, via_layers=polish_args[8] if len(polish_args) > 8 else ())
                     target = Path(polish_args[1])
                     opt_digest = verify_crc_and_sha256(target, stop=cancel_ev)
                     if opt_digest is None:
@@ -478,11 +494,7 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                 names = {c.name: c.name for c in layout.cells}
                 if template_text and 'G_TEMPLATE' not in names:
                     raise ValueError('封存图纸缺少模板 Cell')
-                for cell in layout.cells:
-                    if not cell.name.startswith('G_'):
-                        continue
-                    if cell.references:
-                        raise ValueError('封存的公共 Cell 含未识别的下级引用')
+                for cell in _ordered_g_cells(layout):
                     encoded = _encode_cell_blocks(cell, names, dbu, level, template_text, stop=cancel_ev)
                     key = cell.name, hashlib.sha256(b''.join(encoded)).digest()
                     if key not in shared:
