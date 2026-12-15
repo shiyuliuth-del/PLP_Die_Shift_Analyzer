@@ -1,4 +1,8 @@
 
+## V140 边界拖动与实测反馈
+
+在 reconstruction_route 中按有序里程查找局部线段。branch_regions 保留手动边界所依附的刚性铜。missing_drag_handles 承认合并路径别名，缺边界则撤回本次拖动。详见 V140_使用说明.md。
+
 ## V139 极端补线区普适修复、计算缓存与 DXF/OAS/GDS/工程保存深度提速
 
 `die_shift_studio/connection_curves.py` 新增 `compressed_faces(near, far, moved_cut, extra_cut, tolerance)`，按相对位移可行性（`near.distance(far) <= rel_disp + 8*tol` 与 `moved_cut.distance(extra_cut) <= rel_disp + 8*tol`）及最小有向间距（`gap_min <= 2*tol`）识别单条非共点补线区完全压穿场景，由 `reconstruction._compose_feature` 采纳截面凸包与局部 `join_patches` 放行相邻两刚体接缝重叠（仍由 `_incident_fold`、孔洞数、异网与禁布区门禁严格保护）；`hinge_edges.triangle_patch` 新增 `cut_nodes` 在切口斜边显式插入相邻 `built_cells` 共线裁剪点，同时 `_compose_feature` 在独立格点量化导致图分支分片数增加时回退至未量化联合并集再统一 `set_precision`，彻底消除半 DBU 斜缝断开；`topology_routing.preserves_pins` 容差调整为 `r.tol * 2` 并在 `hinge_moved=True` 时允许交点位于实心铜内部；`settings.reconstruction_key` 升至 `nominal-route-continuity-v139`。性能与导出方面：`session_cache.EphemeralCache.put` 改用 `_estimate_size` 替代 `pickle.dumps` 并保护 `SessionCache.__del__`；`branch_regions.consolidate` 缓存名义几何 `.wkb`；`project_results` 缓存类型表并改用紧凑 JSON + `zlib-3`；`layout_export` 免除 GDS 冗余 WKB 往返、无孔直取 `get_coordinates`、矢量鞋带面积及复用帧内已有 DRC；`oas_stream` 内联变长整数与批量 WKB / 矢量面积；`short_edges`、`dxf_circles`（2×2 闭式圆拟合）、`dxf_straighten`（未变环直通）、`dxf_export`/`dxf_document`/`region_export`（缓冲 `PairWriter` + 单遍 `_verify` 与 SHA-256）全面提速。

@@ -183,6 +183,8 @@ class ProgressBar(W.QProgressBar):
 class Window(W.QMainWindow):
     def __init__(self, plan_path=None):
         super().__init__()
+        from die_shift_studio.app_icon import window_icon
+        self.setWindowIcon(window_icon(green=True))
         self.setWindowTitle('RealDataAnalyse ' + __version__)
         self.resize(1120, 860)
         self.worker = None
@@ -684,10 +686,12 @@ class Window(W.QMainWindow):
             except Exception as exc:
                 self.log(str(exc))
                 self.logger.error('%s', exc)
-                self.response.setPlainText(str(exc))
+                from die_shift_studio.user_errors import describe
+                message=describe(operation,exc,'本次操作未全部完成。批量任务请先核对已完成的封装。')
+                self.response.setPlainText(message)
                 self.progress.failed = True
                 if not count_only:
-                    self.progress.status(operation + '停止 · ' + str(exc))
+                    self.progress.status(message.splitlines()[0] + ' · 详情见任务反馈')
                 if failure:
                     failure(str(exc))
         worker.done.connect(result)
@@ -1649,6 +1653,8 @@ class Window(W.QMainWindow):
 def launch():
     app = W.QApplication.instance() or W.QApplication([])
     app.setApplicationName('RealDataAnalyse')
+    from die_shift_studio.app_icon import window_icon
+    app.setWindowIcon(window_icon(green=True))
     window = Window()
     window.show()
     return app.exec() if hasattr(app, 'exec') else app.exec_()

@@ -28,7 +28,7 @@ def export(window):
     if not source_path:return
     try:source=template(source_path)
     except (OSError,ValueError,SyntaxError) as exc:
-        window.error(str(exc));return
+        window.error(f'APD 模板读取失败，未输出规则。请检查模板格式与读取权限。\n{exc}');return
     dialog=W.QDialog(window);dialog.setWindowTitle('APD 导体层对应')
     layout=W.QFormLayout(dialog)
     selectors={}
@@ -72,4 +72,4 @@ def export(window):
         W.QMessageBox.information(window,'APD规则输出',f'已生成 {count} 个约束区。\n\n'
             f'在 APD 加载 {script.name} 并执行 dsa_apd_regions()。\n'
             f'然后在 Constraint Manager 中以 Merge 模式导入 {dcfx.name}。')
-    window.start_worker(work,complete,interactive=True)
+    window.start_worker(work,complete,interactive=True,operation='APD 规则输出')

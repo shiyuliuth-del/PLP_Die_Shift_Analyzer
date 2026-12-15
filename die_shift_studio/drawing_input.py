@@ -95,4 +95,4 @@ def open_dxf(window,path):
         window.load_gds(output,source_metadata=metadata,layer_role_hints={k:v for k,v in roles.items() if v!='不参与'})
     # A worker delivers success before releasing the main worker slot.
     from .qt_compat import QtCore
-    window.start_worker(convert,lambda result:QtCore.QTimer.singleShot(0,lambda:opened(result)))
+    window.start_worker(convert,lambda result:QtCore.QTimer.singleShot(0,lambda:opened(result)),operation='DXF 转换')

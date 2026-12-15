@@ -18,7 +18,7 @@ def edit_settings(parent,project):
         project_data=settings if is_re_project(settings) else None
         if project_data:settings=manufacturing_settings(project_data)
     except (OSError,ValueError) as exc:
-        W.QMessageBox.warning(parent,'设置读取失败',str(exc));return False
+        W.QMessageBox.warning(parent,'设置读取失败',f'无法载入刚体设置，当前设置未更新。请检查文件路径与格式。\n{exc}');return False
     dialog=W.QDialog(parent);dialog.setWindowTitle('分层补偿设置');dialog.resize(710,740)
     layout=W.QVBoxLayout(dialog);form=W.QFormLayout();layout.addLayout(form)
     source=W.QLineEdit(settings['source']);source_row=W.QHBoxLayout();source_row.addWidget(source)
@@ -101,6 +101,6 @@ def edit_settings(parent,project):
             else:
                 path.parent.mkdir(parents=True,exist_ok=True);atomic_save(path,result)
             dialog.accept()
-        except (OSError,ValueError,KeyError,AttributeError) as exc:W.QMessageBox.warning(dialog,'设置未保存',str(exc))
+        except (OSError,ValueError,KeyError,AttributeError) as exc:W.QMessageBox.warning(dialog,'设置未保存',f'刚体设置写入失败，本次修改未保存。请检查参数及目录权限。\n{exc}')
     buttons.accepted.connect(save);buttons.rejected.connect(dialog.reject)
     return run_dialog(dialog)==ACCEPTED

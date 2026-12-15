@@ -11,7 +11,7 @@ from die_shift_studio.app_icon import write_ico
 
 icon = Path(workpath) / 'RealDataAnalyse.ico'
 icon.parent.mkdir(parents=True, exist_ok=True)
-write_ico(icon)
+write_ico(icon,green=True)
 qt = 'PyQt6' if importlib.util.find_spec('PyQt6') else 'PyQt5'
 a = Analysis([str(root / 'RealDataAnalyse' / 'main.py')], pathex=[str(root)],
              binaries=[], datas=[], hiddenimports=['openpyxl'],

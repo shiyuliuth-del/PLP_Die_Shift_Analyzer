@@ -59,7 +59,7 @@ def interior_interfaces(source,domain,rigid,tolerance,*,exterior=None):
 
 def path_sections(rows):
     return [q.get('branch_section') or q['route_plan'].partition(*q['interval'],q.get('boundary_angles',(0.,0.)),
-            tight=True if q.get('loop_cut') else None) for q in rows]
+            tight=True if q.get('loop_cut') or q.get('manual') else None) for q in rows]
 
 
 def transition_domains(source,rows,tol,sections=None):
@@ -221,6 +221,12 @@ def _nominal_graph(r,source,rows):
     fixed_vias=shapely.union_all([g for q in rows for g in getattr(q['route_plan'],'terminal_vias',((moving,),(nominal_fixed,)))[1]])
     physical_fixed=fixed_vias if seam.is_empty else shapely.union_all([seam,fixed_vias])
     merged_rigid=merge_rigid_cells(rigid_cells,r.tol)
+    manual_faces=[p[name] for q,p in zip(rows,sections) if q.get('manual') and p is not None
+                  for name in ('near','far') if p[name].geom_type=='LineString']
+    def supports_handle(cell):
+        return any(cell.boundary.dwithin(line,r.tol) and
+                   cell.boundary.intersection(line.buffer(r.tol*2,cap_style='flat')).length>r.tol*4
+                   for line in manual_faces)
     # Absorb tiny non-terminal crossing-cut slivers into the adjacent active
     # domain or neighbouring rigid cell so they never steal display blades.
     sliver_area=max(r.tol**2*64,source.area*1e-6)
@@ -228,7 +234,7 @@ def _nominal_graph(r,source,rows):
     kept_rigid=[]
     for g in merged_rigid:
         m=g.intersection(physical_moving).area>r.tol*r.tol;f=g.intersection(physical_fixed).area>r.tol*r.tol
-        if not imported and not m and not f and g.area<=sliver_area and 2.*g.area/max(g.length,1e-6)<=sliver_width and active.boundary.intersection(g.boundary.buffer(r.tol*.1)).length>r.tol*4:
+        if not imported and not m and not f and g.area<=sliver_area and not supports_handle(g) and 2.*g.area/max(g.length,1e-6)<=sliver_width and active.boundary.intersection(g.boundary.buffer(r.tol*.1)).length>r.tol*4:
             active=shapely.union_all([active,g]);continue
         kept_rigid.append((g,m,f))
     keep_loop=imported or any(q.get('strict_box') is not None or q.get('loop_cut') for q in rows)
@@ -250,7 +256,7 @@ def _nominal_graph(r,source,rows):
         absorbed=set()
         domain_tree=shapely.STRtree(domains)
         for i,g in enumerate(rigid):
-            if i in known or policies[i][0]==STATIONARY:continue
+            if i in known or policies[i][0]==STATIONARY or supports_handle(g):continue
             hit_ids=domain_tree.query(g,predicate='dwithin',distance=r.tol*4*(1+1e-6))
             if len(hit_ids)<2:continue
             touching=[domains[int(idx)] for idx in hit_ids if domains[int(idx)].distance(g)<=r.tol*4]
@@ -546,19 +552,20 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         contributors=[(rows[i],sections[i]) for i in contributors_by_domain[domain_index]]
         members=[q for q,part in contributors]
         if not members:continue
-        if not ids and not any(m.get('boxed') for m in members):continue
+        manual=any(m.get('manual') for m in members)
+        if not ids and not manual and not any(m.get('boxed') for m in members):continue
         q=dict(members[0]);posed=None;flow_steps=0
         hinge_parts=[part for _,part in contributors if part is not None and part.get('hinge') is not None]
         q.pop('serial_between_block',None)
         q.pop('local_boundary_states',None)
         high=max((values[i] for i in ids),default=0.);low=min((values[i] for i in ids),default=0.)
-        if not complex_motion and high<=1e-10 and not floating and not any(m.get('boxed') or m.get('loop_cut') for m in members) and not any(
+        if not manual and not complex_motion and high<=1e-10 and not floating and not any(m.get('boxed') or m.get('loop_cut') for m in members) and not any(
                 memberships[i]>1 and i not in known for i in touching):
             # A fixed-only isolated cut is not a transition. Its material
             # still belongs to the feature when another domain is emitted.
             static_domains.append(group)
             continue
-        explicit_faces=bool(floating or complex_motion or hinge_parts or any(m.get('independent_cut') for m in members))
+        explicit_faces=bool(manual or floating or complex_motion or hinge_parts or any(m.get('independent_cut') for m in members))
         val_sig=tuple((i,round(values[i],10)) for i in ids)
         dface_key=('domain-faces-v137',nominal_key,domain_index,val_sig,explicit_faces) if nominal_key is not None else None
         cached_faces=r.branch_nominal.get(dface_key) if dface_key is not None else None
@@ -578,7 +585,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 if hinge_parts:
                     return hinge_parts[0]['far' if side else 'near']
                 seam=interior_interfaces(source,group,[rigid[i] for i in ids if i<physical_count and abs(values[i]-weight)<1e-10],r.tol,exterior=source_exterior)
-                if len(contributors)==1 and contributors[0][1] is not None and (floating or members[0].get('independent_cut')):
+                if len(contributors)==1 and contributors[0][1] is not None and (manual or floating or members[0].get('independent_cut')):
                     requested=contributors[0][1]['far' if side else 'near']
                     if adjacent_cell(requested) is not None:
                         if requested.difference(group.boundary.buffer(r.tol*3)).length<=r.tol*8:return requested
@@ -806,7 +813,7 @@ def consolidate(r,pieces,states,local_states=None,owner_frames=None,*,shared=Non
             return b[1]
         def geometry_key(row):
             section=row.get('branch_section')
-            return (row['route_identity'],row['interval'],row['boundary_angles'],row.get('boxed'),row.get('box_groups'),row.get('independent_cut'),
+            return (row['route_identity'],row['interval'],row['boundary_angles'],row.get('manual'),row.get('boxed'),row.get('box_groups'),row.get('independent_cut'),
                     tuple(_wkb(row['nominal_regions'][k]) for k in 'ABC'),
                     tuple(_wkb(row.get(k))
                           for k in ('moving_nominal','fixed_nominal','ownership_seam','strict_box')),

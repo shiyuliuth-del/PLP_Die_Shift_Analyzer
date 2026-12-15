@@ -54,9 +54,11 @@ if __name__=='__main__':
         from die_shift_studio.jobs import installation_root
         error=traceback.format_exc()
         try:(installation_root()/'startup-error.log').write_text(error,encoding='utf-8')
-        except OSError:pass
+        except OSError:hint='无法打开图纸，也无法写入启动日志。请检查程序目录的写权限。'
+        else:hint='无法进入图纸界面。请查看程序目录的 startup-error.log。'
         if sys.platform=='win32' and not console_mode:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None,'启动未完成，请查看程序目录 startup-error.log。\n'+str(error[-1800:]),'Die Shift Analyze',16)
+            from die_shift_studio.user_errors import describe
+            ctypes.windll.user32.MessageBoxW(None,describe('Die Shift Analyze 启动',error,hint),'Die Shift Analyze',16)
         else:print(error,file=sys.stderr)
         raise SystemExit(1)
