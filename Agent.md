@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
+
+在 V140（`5631503`）基础上针对 RealDataAnalyse 迭代发布。彻底消除全开「图纸优化 + 过孔同形嵌套 + 紧凑编码」时 OAS 收尾单核卡顿：`boundary_optimizer.py` 对小切片 RDP 走纯 Python 标量快路径并复用 RDP 结果（`optimize_ring` 提速 6×）；`result_geometry.py` 缓存平移无关相对差集 `rel_delta` 及分片小包围盒，改为按同层 `(layer, datatype)` 单次批量 C++ `STRtree.query`（真实 GD55 64 封装实测整理耗时从 **54.58s 降至 3.33s，提速 16.4×**，且消除跨层误拦截使体积压缩量提升 **2.8×**）；多段批中由 `_BackgroundPolisher`（1–2 路并行）以快速中间压缩档并行整理，批后由多路 `optimized_segments()` 补齐并优先调用原生 C++ `compose()`（带 `detect_trapezoids`）高速合图，合图全过程通过 `on_progress` 实时汇报逐段进度。自动排队拆分为 `global-compute` 与 `global-finalize` 两级错峰锁：前任务进入整理/合图/保存阶段立即释放计算锁让后任务并行开算，并通过 `is_lock_held()` 自动预留 CPU/RAM 裕量避免资源冲突。全流程统一编号阶段 `[1/8]..[8/8]`（`LayerRunner` 为 `[1/6]..[6/6]`），所有日志、阶段与进度条均归属明确阶段，到达末阶段即代表本轮任务完成。见 [V141 使用说明](docs/V141_使用说明.md)。
+
 ## V140 边界拖动与实测反馈
 
 以 0522d04 为基础合入 v1215 的 d54766c，保留队列与批量写入。检查跨孔手动拖动时，须同时核对草稿、重新分割及合并后的两条可操作边界。

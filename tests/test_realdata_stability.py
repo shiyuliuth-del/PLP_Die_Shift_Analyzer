@@ -895,6 +895,218 @@ class RealDataStabilityTests(unittest.TestCase):
             win.backend_combo.setCurrentText(prev_backend)
             win.close()
 
+    def test_v141_staggered_queue_compute_and_finalize_overlap(self):
+        from RealDataAnalyse.storage import GlobalRunQueue, is_lock_held
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compute_lock = root / 'global-compute'
+            finalize_lock = root / 'global-finalize'
+
+            self.assertFalse(is_lock_held(compute_lock))
+            self.assertFalse(is_lock_held(finalize_lock))
+
+            # Instance A holds finalize lock (saving OAS); Instance B must acquire compute lock immediately!
+            with GlobalRunQueue(finalize_lock, role='finalize'):
+                self.assertTrue(is_lock_held(finalize_lock))
+                t0 = time.monotonic()
+                with GlobalRunQueue(compute_lock, role='compute'):
+                    self.assertTrue(is_lock_held(compute_lock))
+                    self.assertLess(time.monotonic() - t0, 0.3)
+                self.assertFalse(is_lock_held(compute_lock))
+
+                # Another instance requesting finalize must wait until Instance A releases it.
+                stop = threading.Event()
+                waited = []
+                def wait_finalize():
+                    try:
+                        with GlobalRunQueue(finalize_lock, role='finalize', stop=stop, progress=waited.append):
+                            pass
+                    except InterruptedError:
+                        waited.append('cancelled')
+                th = threading.Thread(target=wait_finalize)
+                th.start()
+                time.sleep(0.15)
+                stop.set()
+                th.join(timeout=3)
+                self.assertIn('cancelled', waited)
+            self.assertFalse(is_lock_held(finalize_lock))
+
+    def test_v141_numbered_stages_and_detailed_compose_progress(self):
+        import gdstk
+        import numpy as np
+        from RealDataAnalyse.result_geometry import settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / 'Tasks' / 'task.sqlite'
+            db.parent.mkdir(parents=True)
+            out = root / 'Output' / 'final.oas'
+            out.parent.mkdir(parents=True)
+            proj = root / 'proj.dshift.json'
+            proj.write_text(json.dumps({'roles': {'2/0': '固定过孔', '5/0': '固定RDL'}}), encoding='utf8')
+            with closing(Ledger(db)) as ledger:
+                ledger.set('count', 4)
+                ledger.set('die_count', 1)
+                with ledger.db:
+                    for seq in range(1, 5):
+                        payload = json.dumps({
+                            'cell': f'Package_{seq:06d}', 'position_um': [seq * 100.0, 0.0],
+                            'dies': [{'die': 1, 'dx_um': 0.1 * seq, 'dy_um': 0.0, 'angle_deg': 0.0}],
+                        })
+                        ledger.db.execute(
+                            'insert into packages(seq,package,cell,payload) values(?,?,?,?)',
+                            (seq, f'P{seq}', f'Package_{seq:06d}', payload),
+                        )
+
+            angles = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+            circle = np.column_stack([np.cos(angles) * 8.0, np.sin(angles) * 8.0])
+
+            class MultiShardTransport:
+                def __init__(self):
+                    self.output_dir = None
+                    self.batch_id = None
+                    self.batch_owner = None
+                    self.stage_name = None
+                    self.cells = []
+                    self.tasks = {}
+
+                def alive(self):
+                    return True
+
+                def request(self, command, args=None, request_id=None, stop=None, retries=5):
+                    args = args or {}
+                    if command == 'info':
+                        return {'status': 'ok', 'result': {
+                            'ready': True, 'project': str(proj), 'die_count': 1,
+                            'session_identity': 'v141-stage-test', 'instance_id': 'inst-1',
+                            'board_bounds_um': [0, 0, 100, 100], 'dies': [{'center_um': [50, 50]}],
+                            'batch': self.batch_id, 'batch_owner': self.batch_owner, 'running': False,
+                        }}
+                    if command == 'output.configure':
+                        self.output_dir = Path(args['output_directory'])
+                        return {'status': 'ok', 'result': {}}
+                    if command == 'batch.begin':
+                        self.batch_id = 'b-' + request_id[:6]
+                        self.batch_owner = args['client_id']
+                        self.stage_name = args['filename']
+                        self.cells = []
+                        return {'status': 'ok', 'result': {
+                            'batch_id': self.batch_id, 'threads': 2, 'queue_limit': 4,
+                            'create_cells': True, 'compress_output': True,
+                            'output_policy': 'omit_failed_regions',
+                        }}
+                    if command == 'batch.submit':
+                        tid = 't-' + args['cell']
+                        self.cells.append(args['cell'])
+                        self.tasks[tid] = {
+                            'cell': args['cell'], 'fixed_rdl_drc_checked': True,
+                            'drc_count': 0, 'connection_failure_count': 0,
+                            'error_rectangles': 0, 'error2_rectangles': 0,
+                            'omitted_region_count': 0, 'failed_packages': 0,
+                        }
+                        return {'status': 'accepted', 'task_id': tid}
+                    if command == 'batch.end':
+                        stage_path = self.output_dir / self.stage_name
+                        lib = gdstk.Library(unit=1e-6, precision=1e-9)
+                        top = lib.new_cell('TopCell')
+                        common = lib.new_cell('G_COMMON')
+                        common.add(gdstk.Polygon(circle * 0.4 + [10, 10], layer=2, datatype=0))
+                        common.add(gdstk.Polygon(circle * 0.4 + [30, 10], layer=2, datatype=0))
+                        for idx, cname in enumerate(self.cells):
+                            c = lib.new_cell(cname)
+                            c.add(gdstk.Reference(common, origin=(0, 0)))
+                            c.add(gdstk.Polygon(circle + [50 + idx * 0.2, 50], layer=5, datatype=0))
+                            top.add(gdstk.Reference(c, origin=(idx * 100.0, 0.0)))
+                        lib.write_oas(stage_path, compression_level=3, detect_rectangles=True, validation='crc32')
+                        self.batch_id = None
+                        self.batch_owner = None
+                        tid = 'end-' + request_id[:6]
+                        self.tasks[tid] = {
+                            'cells': len(self.cells), 'path': str(stage_path),
+                            'create_cells': True, 'compress_output': True,
+                            'error_layer': {'name': 'ERROR', 'layer': 90, 'datatype': 0},
+                            'error_packages': 0, 'error_rectangles': 0, 'error2_rectangles': 0,
+                            'failed_packages': 0, 'nominal_packages': 0,
+                        }
+                        return {'status': 'accepted', 'task_id': tid}
+                    if command == 'compute.cancel':
+                        self.batch_id = None
+                        self.batch_owner = None
+                        return {'status': 'ok', 'result': {}}
+                    raise AssertionError(f'unexpected command {command}')
+
+                def wait_task(self, task_id, stop, timeout=0, batch_poll=False):
+                    return self.tasks[task_id]
+
+            events = []
+            runner = Runner(
+                db, root / 'ep.json', proj, out,
+                transport=MultiShardTransport(),
+                create_cells=True, compress_output=True,
+                result_options=settings(0, False, 0, True, 9, share_fixed_rdl=False, optimize_drawing=True),
+                progress=events.append,
+            )
+            runner.shard_limit = 2  # Force 2 segments so full polish + compose pipeline executes
+            res = runner.run()
+            self.assertEqual(res['state'], 'completed')
+            self.assertTrue(out.is_file())
+
+            # Every emitted phase/note message must belong to a numbered [k/8] stage
+            for e in events:
+                if isinstance(e, dict) and e.get('package_count'):
+                    self.assertRegex(e.get('stage', ''), r'^\[[1-8]/8\] ')
+                else:
+                    txt = e['text'] if isinstance(e, dict) else str(e)
+                    self.assertRegex(txt, r'^\[[1-8]/8\] ', f'Message missing stage prefix: {txt}')
+            texts = [
+                (f"{e['stage']} · {e['text']}" if isinstance(e, dict) and e.get('package_count')
+                 else (e['text'] if isinstance(e, dict) else str(e)))
+                for e in events
+            ]
+            for stage_num in range(1, 9):
+                self.assertTrue(any(txt.startswith(f'[{stage_num}/8] ') for txt in texts),
+                                f'Missing stage [{stage_num}/8] in events')
+            # Detailed merge progress emitted inside stage [6/8]
+            self.assertTrue(any('[6/8]' in txt and '加载并去重第 1/2 段' in txt for txt in texts))
+            self.assertTrue(any('[6/8]' in txt and '加载并去重第 2/2 段' in txt for txt in texts))
+            self.assertTrue(any(isinstance(e, dict) and e.get('published') and '[8/8]' in e.get('stage', '') for e in events))
+
+    def test_v141_per_layer_strtree_preserves_same_layer_and_optimizes_cross_layer(self):
+        import gdstk
+        import numpy as np
+        from RealDataAnalyse.result_geometry import rewrite, settings
+
+        angles = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+        dense_circle = np.column_stack([np.cos(angles) * 10.0, np.sin(angles) * 10.0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'layers.oas'
+            dst = root / 'layers_opt.oas'
+            lib = gdstk.Library(unit=1e-6, precision=1e-9)
+            top = lib.new_cell('TopCell')
+            pkg = lib.new_cell('Package_000001')
+            # Circle A on layer 7/0 crossed by a rectangle on DIFFERENT metal layer 9/0 -> MUST optimize!
+            pkg.add(gdstk.Polygon(dense_circle + [0.0, 0.0], layer=7, datatype=0))
+            pkg.add(gdstk.rectangle((-20.0, -2.0), (20.0, 2.0), layer=9, datatype=0))
+            # Circle B on layer 7/0 with a SAME-layer 7/0 blocker intersecting its chord sliver -> MUST stay protected!
+            pkg.add(gdstk.Polygon(dense_circle + [60.0, 0.0], layer=7, datatype=0))
+            pkg.add(gdstk.rectangle((69.97, -1.0), (75.0, 1.0), layer=7, datatype=0))
+            top.add(gdstk.Reference(pkg, origin=(0, 0)))
+            lib.write_oas(src, compression_level=3, detect_rectangles=True, validation='crc32')
+
+            opts = settings(0, False, 0, True, 9, share_fixed_rdl=False, optimize_drawing=True, tolerance_um=0.05)
+            rewrite(src, dst, opts, False, [], None, True, {}, threading.Event())
+            out_lib = gdstk.read_oas(dst)
+            l7 = [p for p in out_lib['Package_000001'].polygons if p.layer == 7 and len(p.points) > 4]
+            l7.sort(key=lambda p: p.bounding_box()[0][0])
+            self.assertEqual(len(l7), 2)
+            # Circle A (cross-layer only) simplified cleanly (< 60 pts from 180)
+            self.assertLess(len(l7[0].points), 60)
+            # Circle B (same-layer neighbor 0.005 um away) strictly preserved (still 180 pts)
+            self.assertEqual(len(l7[1].points), 180)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,4 +1,8 @@
 
+## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
+
+`RealDataAnalyse/boundary_optimizer.py` 的 `_rdp_indices` 为 `span <= 24` 引入纯 Python 标量快路径并在 `optimize_chain` 复用 `rdp_keep`；`result_geometry.py` 在 `optimize_rel_ring` 中缓存相对差集 `rel_delta` 及 `sliver_parts` 数组，`simplify()` 改按同层 `(layer, datatype)` 合并所有变更分片并执行单次 C++ `STRtree.query(flat_parts, predicate='intersects')`，同时支持 `write_level`/`write_trapezoids` 以便多段中间文件使用快速压缩档（最终 `Joined.oas` 仍使用用户完整紧凑编码等级）。`sealed_oas.py` 为 `compose()`、`compose_streamed()` 与 `IncrementalOasWriter.finish()` 增加 `on_progress` 实时逐段进度回调。`storage.py` 新增 `default_queue_lock_path(role='compute'|'finalize')` 与非阻塞 `is_lock_held()`，支持 `GlobalRunQueue(role=...)` 错峰排队。`runner.py` 拆出计算期 `global-compute` 与收尾期 `global-finalize` 锁，并按对手锁状态自适应调节整理并发与内存占用；`Runner` 引入 `set_stage(1..8)` 统一 `[1/8]..[8/8]` 阶段编号（`LayerRunner` 为 `[1/6]..[6/6]`），`gui.py` 的 `ProgressBar.package_status` 同步展示阶段编号前缀。
+
 ## V140 边界拖动与实测反馈
 
 在 reconstruction_route 中按有序里程查找局部线段。branch_regions 保留手动边界所依附的刚性铜。missing_drag_handles 承认合并路径别名，缺边界则撤回本次拖动。详见 V140_使用说明.md。

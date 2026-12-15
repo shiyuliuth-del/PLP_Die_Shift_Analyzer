@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
+
+基于 `origin/main`（V140 `5631503`）迭代。用真实 GD55_1105.gds 64 封装剖析定位到全开优化时 72% 耗时来自重复 `symmetric_difference` 与跨层逐片 Python `intersects` 循环，优化为相对差集缓存 + 同层单次批量 C++ `STRtree.query` + 标量 RDP，实测耗时由 54.58s 降至 3.33s（16.4× 提速）且压缩收益提升 2.8×；移除单核串行 `IncrementalOasWriter` 瓶颈，改为批中 1–2 路并行整理 + 批后多路补齐 + 原生 C++ `compose()` 高速合图并实时汇报逐段进度；实现 `global-compute` / `global-finalize` 错峰自动排队与自适应资源限流；全流程统一 `[1/8]..[8/8]`（`LayerRunner` 为 `[1/6]..[6/6]`）阶段编号。通过 `tools/check_contribution.py` 及 72 项回归测试（含 `test_v140` 与 `test_layer_compensation`）。
+
 ## V140 边界拖动与实测反馈
 
 SH22 的 54 次局部边界重建中，缺失从 11 次降至 0 次。另测越孔、共点、限位、分层报告回退和图标透明度。拖动投影独立计时不代表整帧。

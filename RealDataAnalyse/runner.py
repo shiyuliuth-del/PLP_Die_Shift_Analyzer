@@ -14,7 +14,10 @@ import threading
 import time
 import uuid
 
-from .storage import GlobalRunQueue, Ledger, Lease, completion_text, copy_and_sha256, dumps, sha256
+from .storage import (
+    GlobalRunQueue, Ledger, Lease, completion_text, copy_and_sha256,
+    default_queue_lock_path, dumps, is_lock_held, sha256,
+)
 from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, stop_reason
 
 
@@ -45,12 +48,13 @@ class _BatchAbort(threading.Event):
 
 
 class _BackgroundPolisher:
-    """Overlap OAS boundary/common-geometry polishing in a single dedicated process while compute runs."""
+    """Overlap OAS boundary/via/common-geometry polishing in 1-2 background processes while compute runs."""
     def __init__(self, runner):
         self.runner = runner
         self.ctx = None
         self.cancel = None
         self.pool = None
+        self.lanes = 1
         self.pending = {}
         self.submitted = set()
         self.disabled = False
@@ -69,24 +73,28 @@ class _BackgroundPolisher:
         per_worker = max(192, math.ceil(largest_bytes * 20 / 1024**2))
         if profile['available_memory_mb'] < max(1024, per_worker * 2):
             return False
+        bg_lanes = 2 if (profile['cpu'] >= 8 and profile['available_memory_mb'] >= max(2048, per_worker * 4)) else 1
+        if self.runner.workers:
+            bg_lanes = min(bg_lanes, max(1, self.runner.workers))
         try:
             self.ctx = multiprocessing.get_context('spawn')
             self.cancel = self.ctx.Event()
-            self.pool = ProcessPoolExecutor(1, mp_context=self.ctx, initializer=initialize_rewrite,
+            self.lanes = bg_lanes
+            self.pool = ProcessPoolExecutor(bg_lanes, mp_context=self.ctx, initializer=initialize_rewrite,
                                             initargs=(self.cancel,))
-            self.runner.note('已启动后台独立进程，在批量计算期间同步整理已封存 OAS 段')
+            self.runner.note(f'已启动后台进程（{bg_lanes} 路），在批量计算期间并行优化已封存 OAS 段')
             return True
         except Exception as exc:
             self.disabled = True
             self.runner.note(f'后台图纸整理进程启动受限，将在计算完成后统一整理：{exc}', 'WARNING')
             return False
 
-    def submit(self, index, segment):
+    def submit(self, index, segment, *, multi_segment=True):
         if (self.disabled or not self.runner.result_options or 'optimize' not in segment
                 or index in self.submitted or segment.get('optimized_sha256')):
             return
         from .result_geometry import rewrite_shard
-        args = self.runner._polish_args(segment)
+        args = self.runner._polish_args(segment, multi_segment=multi_segment)
         try:
             size = args[0].stat().st_size
         except OSError:
@@ -114,9 +122,10 @@ class _BackgroundPolisher:
             segments[index]['optimized_sha256'] = digest
             self.runner._remember_digest(target, digest)
             self.runner.ledger.set('sealed_segments', segments)
-            self.runner.note(f'后台图纸整理完成：第 {index + 1} 段已校验')
+            done_cnt = sum(1 for seg in segments if seg.get('optimized_sha256'))
+            self.runner.note(f'后台图纸整理完成：第 {index + 1} 段已校验（累计 {done_cnt}/{len(segments)} 段）')
 
-    def collect_ready(self, segments, *, block=False):
+    def collect_ready(self, segments, *, block=False, report_phase=False):
         if not self.pending:
             return
         try:
@@ -126,6 +135,9 @@ class _BackgroundPolisher:
                     done = wait(self.pending, timeout=.25, return_when=FIRST_COMPLETED).done
                     for future in done:
                         self._finish_future(future, segments)
+                        if report_phase:
+                            done_cnt = sum(1 for seg in segments if seg.get('optimized_sha256'))
+                            self.runner.phase(f'等待批中后台整理 · 已完成 {done_cnt}/{len(segments)} 段')
             else:
                 for future in [f for f in list(self.pending) if f.done()]:
                     self._finish_future(future, segments)
@@ -218,6 +230,27 @@ class Runner:
         self._verified_digests = {}
         self._elapsed_base = 0.0
         self._run_started = None
+        self._stage = (1, 8, '核对配置与输入')
+
+    TOTAL_STAGES = 8
+
+    def set_stage(self, index, title, detail=None):
+        self._stage = (index, self.TOTAL_STAGES, title)
+        label = f'[{index}/{self.TOTAL_STAGES}] {title}'
+        text = f'{label} · {detail}' if detail else label
+        if self.ledger is not None:
+            self.ledger.event(text)
+        self.progress(dict(phase=True, stage_index=index, stage_total=self.TOTAL_STAGES, text=text))
+
+    def _stage_prefix(self):
+        idx, total, title = self._stage
+        return f'[{idx}/{total}] {title}'
+
+    def _with_stage(self, message):
+        text = str(message)
+        if text.startswith('['):
+            return text
+        return f'{self._stage_prefix()} · {text}'
 
     def _current_elapsed(self):
         if self._run_started is None:
@@ -247,12 +280,16 @@ class Runner:
         return digest
 
     def note(self, message, level='INFO'):
-        self.ledger.event(message, level)
-        self.progress(message)
+        tagged = self._with_stage(message)
+        if self.ledger is not None:
+            self.ledger.event(tagged, level)
+        self.progress(tagged)
 
     def phase(self, message):
-        self.ledger.event(message)
-        self.progress(dict(phase=True, text=message))
+        tagged = self._with_stage(message)
+        if self.ledger is not None:
+            self.ledger.event(tagged)
+        self.progress(dict(phase=True, stage_index=self._stage[0], stage_total=self._stage[1], text=tagged))
 
     def report_packages(self, completed, failed_packages, error_packages=None, *, published=False):
         # A replay replaces the failed temporary OAS. Its work catches up to
@@ -262,6 +299,7 @@ class Runner:
             self.failed_count = failed_packages
             self.error_count = max(failed_packages, error_packages if error_packages is not None else failed_packages)
         self.progress(dict(text=f'已完成 {self.completed_count} / {self.total}',
+                           stage=self._stage_prefix(),
                            current=self.completed_count, total=self.total,
                            package_count=True, published=published,
                            failed_packages=self.failed_count, error_packages=self.error_count,
@@ -550,6 +588,17 @@ class Runner:
             raise FileExistsError('批次暂存名已经存在，拒绝覆盖')
         ledger.set('stage', str(stage))
         from die_shift_studio.resources import resource_profile
+        # If another instance is concurrently finalizing/saving an OAS and free RAM is tight,
+        # pause briefly before launching a new compute batch so neither process hits bad allocation.
+        if isinstance(self.transport, Transport):
+            finalize_lock = default_queue_lock_path('finalize')
+            waited_mem = False
+            while is_lock_held(finalize_lock) and resource_profile()['available_memory_mb'] < 1536:
+                if not waited_mem:
+                    waited_mem = True
+                    self.phase('另一实例正在保存最终图纸且可用内存偏低，短暂等待内存释放')
+                if self.stop.wait(.5):
+                    raise InterruptedError('用户停止')
         budget_mb = resource_profile()['memory_budget_mb']
         if self.memory_mb:
             budget_mb = min(budget_mb, self.memory_mb)
@@ -636,7 +685,7 @@ class Runner:
             raise ValueError('批次开始时工程身份或归属已变化，未提交任何封装；请确认正确工程后重试')
         ledger.set('state', 'running')
         ledger.store_receipts([], prior, reset=True)
-        self.note(f'批次{attempt}：待算{remaining}封装，已封存{sealed_count}封装；服务实际{actual_threads}路（{begin.get("execution","threads")}）')
+        self.set_stage(3, '批量计算封装', f'批次 {attempt} · 待算 {remaining} · 已封存 {sealed_count} · {actual_threads} 路')
         abort = _BatchAbort()
         error = None
         pending = {}
@@ -755,7 +804,7 @@ class Runner:
             if self.stop.is_set():
                 raise InterruptedError('已停止，保留此前封存的图纸')
             raise ValueError('批次没有可封存的封装')
-        self.phase(f'OAS 封存第 {len(segments)+1} 段')
+        self.set_stage(4, 'OAS 分段封存校验', f'封存第 {len(segments) + 1} 段（{completed} 封装）')
         # Once sealing starts, a stop waits for the OAS and its ledger row.
         sealing = threading.Event()
         reply = self.batch_request('batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, sealing)
@@ -850,24 +899,37 @@ class Runner:
             raise ValueError('封存图纸与任务记录的封装数不一致')
         return saved
 
-    def _polish_args(self, segment):
+    def _polish_args(self, segment, *, multi_segment=False):
         geometry = segment['optimize']
         stage = Path(segment['stage'])
         target = stage.with_name(stage.stem + '_result.oas')
+        # For multi-segment runs, write intermediate _result.oas at fast compression level 3
+        # (no trapezoid detection); the final merged Joined.oas applies the full compact level.
+        w_level = 3 if multi_segment else None
+        w_traps = False if multi_segment else None
         return (stage, target, self.result_options, geometry['warp'], geometry['layers'],
-                geometry['bounds'], self.create_cells, segment['receipt'], geometry.get('via_layers', ()))
+                geometry['bounds'], self.create_cells, segment['receipt'], geometry.get('via_layers', ()),
+                w_level, w_traps)
 
     def _polish_worker_count(self, job_count, largest_bytes):
         from die_shift_studio.resources import resource_profile
         profile = resource_profile()
         cpu = profile['cpu']
-        cpu_cap = max(1, cpu - 2) if cpu >= 6 else (max(1, cpu - 1) if cpu >= 3 else 1)
+        compute_active = is_lock_held(default_queue_lock_path('compute'))
+        if compute_active:
+            # Another RealDataAnalyse instance is computing packages in parallel;
+            # leave generous CPU and RAM headroom so neither instance stalls or OOMs.
+            cpu_cap = max(1, min(3, cpu // 3))
+            mem_fraction = .35
+        else:
+            cpu_cap = max(1, cpu - 2) if cpu >= 6 else (max(1, cpu - 1) if cpu >= 3 else 1)
+            mem_fraction = .55
         frozen = bool(getattr(sys, 'frozen', False))
         max_procs = min(cpu_cap, 6 if frozen else 8)
         if self.workers:
             max_procs = min(max_procs, self.workers)
         per_worker = max(192, math.ceil(largest_bytes * 20 / 1024**2))
-        avail_budget = max(256, int(profile['available_memory_mb'] * .55))
+        avail_budget = max(256, int(profile['available_memory_mb'] * mem_fraction))
         budget = min(avail_budget, self.memory_mb) if self.memory_mb else avail_budget
         mem_cap = max(1, budget // per_worker)
         backoff_cap = getattr(self, '_polish_lanes', max_procs)
@@ -880,6 +942,7 @@ class Runner:
 
         jobs = []
         result = list(segments)
+        multi_segment = len(segments) > 1
 
         def accepted(index, target, digest):
             segment = segments[index]
@@ -901,7 +964,7 @@ class Runner:
             self.check_publication_stop()
             if 'optimize' not in segment:
                 continue
-            args = self._polish_args(segment)
+            args = self._polish_args(segment, multi_segment=multi_segment)
             target = args[1]
             digest = segment.get('optimized_sha256')
             if digest and target.is_file() and self._cached_sha256(target) == digest:
@@ -910,6 +973,7 @@ class Runner:
                 jobs.append((index, args))
 
         if not jobs:
+            self.phase(f'全部 {len(segments)} 段已整理就绪')
             return result
 
         largest = max(args[0].stat().st_size for _, args in jobs)
@@ -936,7 +1000,7 @@ class Runner:
                             pending[pool.submit(rewrite_shard, *args)] = (index, args[1])
 
                     try:
-                        self.phase(f'OAS 边界与公共图形整理 · {finished}/{len(segments)} 段，{lanes} 并发')
+                        self.phase(f'已完成 {finished}/{len(segments)} 段，{lanes} 并发整理中')
                         for _ in range(lanes):
                             submit()
                         while pending:
@@ -947,7 +1011,7 @@ class Runner:
                                 future.result()
                                 verified(index, target)
                                 finished += 1
-                                self.phase(f'OAS 边界与公共图形整理 · {finished}/{len(segments)} 段，{lanes} 并发')
+                                self.phase(f'已完成 {finished}/{len(segments)} 段，{lanes} 并发整理中')
                                 submit()
                     finally:
                         cancel.set()
@@ -957,10 +1021,13 @@ class Runner:
         else:
             for index, args in jobs:
                 self.check_publication_stop()
-                self.phase(f'OAS 边界与公共图形整理 · {finished + 1}/{len(segments)} 段（单路整理）')
-                rewrite(*args[:8], self.stop, via_layers=args[8] if len(args) > 8 else ())
+                self.phase(f'正在整理第 {finished + 1}/{len(segments)} 段（单路）')
+                rewrite(*args[:8], self.stop, via_layers=args[8] if len(args) > 8 else (),
+                        write_level=args[9] if len(args) > 9 else None,
+                        write_trapezoids=args[10] if len(args) > 10 else None)
                 verified(index, args[1])
                 finished += 1
+                self.phase(f'已完成 {finished}/{len(segments)} 段')
         gc.collect()
         return result
 
@@ -989,7 +1056,7 @@ class Runner:
             for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
                 if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
                     raise ValueError('封存图纸的诊断图层或模板不一致')
-            self.phase('OAS 最终校验 · CRC 与 SHA-256')
+            self.set_stage(6, '合并最终 OAS 图纸', '最终校验 · CRC32 与 SHA-256')
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('阶段性合图 OAS 的 CRC 校验失败')
@@ -1005,14 +1072,15 @@ class Runner:
             ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
             self.publish()
             return
+        self.set_stage(5, '图形优化与过孔整理', f'准备整理 {len(segments)} 段')
         segments = self.optimized_segments(segments)
         receipt = dict(segments[0]['receipt'])
         stage = Path(segments[0]['stage'])
         digest = segments[0]['sha256']
+        self.set_stage(6, '合并最终 OAS 图纸', f'共 {len(segments)} 段')
         if len(segments) > 1 or template_text:
             from die_shift_studio.resources import resource_profile
             from .sealed_oas import compose, compose_streamed
-            self.phase(f'OAS 合并 {len(segments)} 段已封存图纸')
             stage = stage.with_name('Joined.oas')
             for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
                 if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
@@ -1022,21 +1090,26 @@ class Runner:
             level = options.get('level', 6) if compact else 3
             seg_bytes = sum(Path(segment['stage']).stat().st_size for segment in segments)
             avail_bytes = resource_profile()['available_memory_mb'] * 1024**2
-            # Native C++ gdstk compose is 10x-20x faster than Python streaming.
-            # Use it whenever expanded geometry fits comfortably in RAM, with
-            # automatic streaming fallback on MemoryError / C++ bad allocation.
-            use_fast_compose = (self.total <= 256) or (seg_bytes * 48 <= avail_bytes * .45)
+            # Native C++ gdstk compose is 8x-20x faster than Python streaming and supports
+            # trapezoid detection. Use it whenever expanded geometry fits in RAM (with tighter
+            # headroom if another instance is concurrently computing), falling back to streaming.
+            ram_ratio = .35 if is_lock_held(default_queue_lock_path('compute')) else .45
+            use_fast_compose = (self.total <= 256) or (seg_bytes * 48 <= avail_bytes * ram_ratio)
             if use_fast_compose:
                 try:
-                    compose(segments, stage, self.stop, level=level, compact=compact, template_text=template_text)
+                    compose(segments, stage, self.stop, level=level, compact=compact,
+                            template_text=template_text, on_progress=self.phase)
                 except (MemoryError, RuntimeError) as exc:
                     if isinstance(exc, RuntimeError) and not self._is_memory_error(exc):
                         raise
                     gc.collect()
                     self.note(f'内存受限，自动切换流式低内存模式合并图纸：{exc}', 'WARNING')
-                    compose_streamed(segments, stage, self.stop, level, template_text=template_text)
+                    compose_streamed(segments, stage, self.stop, level,
+                                     template_text=template_text, on_progress=self.phase)
             else:
-                compose_streamed(segments, stage, self.stop, level, template_text=template_text)
+                compose_streamed(segments, stage, self.stop, level,
+                                 template_text=template_text, on_progress=self.phase)
+            self.phase('最终校验 · CRC32 与 SHA-256')
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('整合图纸的CRC校验失败')
@@ -1048,6 +1121,8 @@ class Runner:
             if template_text:
                 receipt['template_sha256'] = self.template_sha256
             receipt.pop('unique_geometry_cells', None)
+        else:
+            self.phase('单段无需合并 · 已通过校验')
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
         self.publish()
@@ -1060,7 +1135,7 @@ class Runner:
         self.validate_failure_receipt(record.get('receipt'))
         if self.stop.is_set():
             raise InterruptedError('已停止发布；验证后的暂存文件保留供继续')
-        self.phase('最终提交 · 校验新旧文件与原子替换')
+        self.set_stage(7, '原子替换与缓存清理', '校验新旧文件与原子替换')
         stage = Path(record['stage'])
         digest = record['sha256']
         if self.output.is_file() and self._cached_sha256(self.output) == digest:
@@ -1126,6 +1201,7 @@ class Runner:
         if run_id:
             shutil.rmtree(self.cache / 'Batches' / run_id, ignore_errors=True)
         nominal=ledger.get('nominal_packages',0)
+        self.set_stage(8, '本轮任务完成', f'共 {ledger.get("count")} 封装 · 最终 OAS 已保存')
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}，SHA-256 {digest}')
         serious = ledger.get('error2_rectangles', 0)
         ordinary = ledger.get('error_rectangles', 0) - serious
@@ -1153,12 +1229,11 @@ class Runner:
         task_locks = task_root / 'Cache' / 'Locks'
         task_locks.mkdir(parents=True, exist_ok=True)
         task_lock = task_locks / ('task-' + hashlib.sha256(os.path.normcase(str(self.database)).encode()).hexdigest())
-        queue_guard = (GlobalRunQueue(stop=self.stop, progress=self.progress)
-                       if isinstance(self.transport, Transport) else nullcontext())
-        with Lease(task_lock), Lease(lock), queue_guard:
+        with Lease(task_lock), Lease(lock):
             self.ledger = Ledger(self.database)
             ledger = self.ledger
             try:
+                self.set_stage(1, '核对配置与输入', '载入任务账本与冻结设置')
                 self.total = ledger.get('count', 0)
                 if not self.total:
                     raise ValueError('数据库没有完整导入的封装')
@@ -1214,23 +1289,26 @@ class Runner:
                     # during the previous-file hash must leave this retryable.
                     ledger.set('config', config)
                 if ledger.get('publish'):
-                    try:
-                        if self.publish():
-                            return self.completed_result()
-                    except ValueError as exc:
-                        # If the temporary Joined.oas was lost after a crash but all
-                        # sealed segments remain intact on disk, recover by re-merging.
-                        if '已完成批次文件缺失' in str(exc):
-                            try:
-                                if self.sealed_segments() == self.total:
-                                    self.note('上次合图暂存已缺失，已确认封存段完整，自动重新合并并发布', 'WARNING')
-                                    ledger.set('publish', None)
-                                else:
-                                    raise
-                            except Exception:
-                                raise exc from None
-                        else:
-                            raise
+                    finalize_guard = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
+                                      if isinstance(self.transport, Transport) else nullcontext())
+                    with finalize_guard:
+                        try:
+                            if self.publish():
+                                return self.completed_result()
+                        except ValueError as exc:
+                            # If the temporary Joined.oas was lost after a crash but all
+                            # sealed segments remain intact on disk, recover by re-merging.
+                            if '已完成批次文件缺失' in str(exc):
+                                try:
+                                    if self.sealed_segments() == self.total:
+                                        self.note('上次合图暂存已缺失，已确认封存段完整，自动重新合并并发布', 'WARNING')
+                                        ledger.set('publish', None)
+                                    else:
+                                        raise
+                                except Exception:
+                                    raise exc from None
+                            else:
+                                raise
                 recovery = ledger.get('recovery_limits')
                 if isinstance(recovery, dict):
                     if recovery.get('workers'):
@@ -1250,76 +1328,45 @@ class Runner:
                     attempt = ledger.get('attempt', 0) + 1
                     ledger.set('attempt', attempt)
                     bg_polisher = _BackgroundPolisher(self)
-                    inc_writer = None
                     try:
                         saved = self.sealed_segments()
-                        started_fresh = (saved == 0)
-                        while saved < self.total:
-                            backend_lock = nullcontext()
-                            if isinstance(self.transport, Transport):
-                                endpoint = self.transport.endpoint
-                                endpoint.parent.mkdir(parents=True, exist_ok=True)
-                                backend_lock = GlobalRunQueue(str(endpoint) + '.batch-run', stop=self.stop,
-                                                              progress=self.progress, label='同一后端入口已有其他任务运行')
-                            with backend_lock:
-                                self.prepare()
-                                self.batch(attempt)
-                            segments = ledger.get('sealed_segments', [])
-                            saved = sum(part['receipt']['cells'] for part in segments)
-                            if inc_writer is not None:
-                                for ack_idx, opt_digest, final_stage in inc_writer.drain_acks():
-                                    if opt_digest and ack_idx < len(segments):
-                                        segments[ack_idx]['optimized_sha256'] = opt_digest
-                                        self._remember_digest(final_stage, opt_digest)
-                                        ledger.set('sealed_segments', segments)
-                                if inc_writer.failed:
-                                    self.note(f'后台阶段性写图已回退至批后合并：{inc_writer.error_message}', 'WARNING')
-                                    inc_writer = None
-                            else:
-                                bg_polisher.collect_ready(segments, block=False)
-                            if saved < self.total:
-                                if started_fresh and inc_writer is None and len(segments) == 1:
-                                    from .sealed_oas import IncrementalOasWriter
-                                    options = self.result_options or {}
-                                    level = options.get('level', 6) if options.get('compact') else 3
-                                    template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
-                                    joined_stage = Path(segments[0]['stage']).with_name('Joined.oas')
-                                    candidate_writer = IncrementalOasWriter(joined_stage, level=level, template_text=template_text)
-                                    if candidate_writer.start():
-                                        inc_writer = candidate_writer
-                                        self.note('已启动独立后台进程，在批量计算期间阶段性写入最终 OAS')
-                                if inc_writer is not None and segments:
-                                    idx = len(segments) - 1
-                                    seg = segments[idx]
-                                    p_args = self._polish_args(seg) if ('optimize' in seg and self.result_options) else None
-                                    inc_writer.submit_segment(idx, seg['stage'], p_args)
-                                elif self.result_options and segments:
-                                    bg_polisher.submit(len(segments) - 1, segments[-1])
-                                attempt += 1
-                                ledger.set('attempt', attempt)
-                                if self.stop.is_set():
-                                    raise InterruptedError('用户停止')
-
+                        if saved < self.total:
+                            self.set_stage(2, '排队与连接后端', '等待计算队列并连接预演服务')
+                            compute_queue = (GlobalRunQueue(role='compute', stop=self.stop, progress=self.progress)
+                                             if isinstance(self.transport, Transport) else nullcontext())
+                            with compute_queue:
+                                while saved < self.total:
+                                    backend_lock = nullcontext()
+                                    if isinstance(self.transport, Transport):
+                                        endpoint = self.transport.endpoint
+                                        endpoint.parent.mkdir(parents=True, exist_ok=True)
+                                        backend_lock = GlobalRunQueue(str(endpoint) + '.batch-run', stop=self.stop,
+                                                                      progress=self.progress, label='同一后端入口已有其他任务运行')
+                                    with backend_lock:
+                                        self.set_stage(2, '排队与连接后端', '核对后端工程与任务身份')
+                                        self.prepare()
+                                        self.batch(attempt)
+                                    segments = ledger.get('sealed_segments', [])
+                                    saved = sum(part['receipt']['cells'] for part in segments)
+                                    bg_polisher.collect_ready(segments, block=False)
+                                    if saved < self.total:
+                                        if self.result_options and segments:
+                                            bg_polisher.submit(len(segments) - 1, segments[-1], multi_segment=True)
+                                        attempt += 1
+                                        ledger.set('attempt', attempt)
+                                        if self.stop.is_set():
+                                            raise InterruptedError('用户停止')
+                            # Compute queue lock is now RELEASED so the next waiting instance can
+                            # start batch computing packages while this instance polishes & saves OAS.
                         segments = ledger.get('sealed_segments', [])
-                        premerged_stage = None
-                        if inc_writer is not None and not inc_writer.failed:
-                            idx = len(segments) - 1
-                            seg = segments[idx]
-                            p_args = self._polish_args(seg) if ('optimize' in seg and self.result_options) else None
-                            inc_writer.submit_segment(idx, seg['stage'], p_args)
-                            self.phase('OAS 阶段性写入收尾 · 完成最终合图')
-                            def _on_ack(ack_idx, opt_digest, final_stage):
-                                if opt_digest and ack_idx < len(segments):
-                                    segments[ack_idx]['optimized_sha256'] = opt_digest
-                                    self._remember_digest(final_stage, opt_digest)
-                                    ledger.set('sealed_segments', segments)
-                            premerged_stage = inc_writer.finish(stop=self.stop, on_ack=_on_ack)
-                            if premerged_stage is None and inc_writer.failed:
-                                self.note(f'后台阶段性写图收尾回退至批后合并：{inc_writer.error_message}', 'WARNING')
-                        else:
-                            bg_polisher.collect_ready(segments, block=True)
+                        finalize_queue = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
+                                          if isinstance(self.transport, Transport) else nullcontext())
+                        with finalize_queue:
+                            if bg_polisher.pending:
+                                self.set_stage(5, '图形优化与过孔整理', f'回收批中后台整理任务（{len(bg_polisher.pending)} 段在途）')
+                                bg_polisher.collect_ready(segments, block=True, report_phase=True)
                             bg_polisher.close(cancel=False)
-                        self.publish_segments(premerged_stage=premerged_stage)
+                            self.publish_segments()
                         return self.completed_result()
                     except InterruptedError:
                         raise
@@ -1356,8 +1403,6 @@ class Runner:
                         if self.stop.wait(min(5, retry + 1)):
                             raise InterruptedError('用户停止')
                     finally:
-                        if inc_writer is not None:
-                            inc_writer.close(abort=True)
                         bg_polisher.close(cancel=True)
                 raise RuntimeError('自动恢复耗尽')
             except Exception as exc:

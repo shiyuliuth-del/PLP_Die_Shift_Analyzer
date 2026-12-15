@@ -171,13 +171,14 @@ class ProgressBar(W.QProgressBar):
         self.setToolTip(self.label(self.value() / max(1, self.maximum()), include_end=True))
         self.update()
 
-    def package_status(self, completed, total, published, failed_packages=0, error_packages=None):
+    def package_status(self, completed, total, published, failed_packages=0, error_packages=None, *, stage=None):
         self.count_only = True
         self.package_label = f'已完成 {completed} / {total}'
         self.failed_packages = failed_packages
         self.error_packages = max(failed_packages, error_packages if error_packages is not None else failed_packages)
         fill = round(10000 * completed / max(1,total))
-        self.status(self.package_label, 10000 if published else min(fill, 9900), 10000)
+        display = f'{stage} · {self.package_label}' if stage else self.package_label
+        self.status(display, 10000 if published else min(fill, 9900), 10000)
 
 
 class Window(W.QMainWindow):
@@ -613,10 +614,11 @@ class Window(W.QMainWindow):
                 if 'elapsed_seconds' in message:
                     self.progress.sync_elapsed(message['elapsed_seconds'])
                 self.progress.package_status(message['current'], message['total'], message['published'],
-                                             message.get('failed_packages',0), message.get('error_packages'))
+                                             message.get('failed_packages',0), message.get('error_packages'),
+                                             stage=message.get('stage'))
                 return
             if message.get('phase') and self.progress.count_only:
-                self.progress.status(f'{self.progress.package_label} · {message["text"]}')
+                self.progress.status(f'{message["text"]} · {self.progress.package_label}')
                 return
             if not self.progress.count_only:
                 self.progress.status(message.get('text', ''), message.get('current'), message.get('total'))
@@ -1268,8 +1270,9 @@ class Window(W.QMainWindow):
                 raise ValueError('Excel勾选、列映射、DIE数量或测量失败选项与任务记录不符，请先创建新任务')
             from .storage import sha256
             inputs = [*meta.get('sources', []), *meta.get('coordinate_sources', [])]
+            stage_total = 6 if kwargs.get('backend') == 'LayerCompensation' else 8
             for index, source in enumerate(inputs, 1):
-                progress(dict(text=f'核对测量输入 · {index}/{len(inputs)} · {Path(source["path"]).name}',
+                progress(dict(phase=True, text=f'[1/{stage_total}] 核对配置与输入 · 核对测量输入 {index}/{len(inputs)} · {Path(source["path"]).name}',
                               current=index - 1, total=len(inputs)))
                 if sha256(source['path'], stop) != source['sha256']:
                     raise ValueError('测量输入已修改，请先校验并创建新任务')

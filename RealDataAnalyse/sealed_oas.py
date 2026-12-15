@@ -53,17 +53,20 @@ def _ordered_g_cells(layout):
     return order
 
 
-def compose(segments, destination, stop, *, level=3, compact=False, template_text=None):
+def compose(segments, destination, stop, *, level=3, compact=False, template_text=None, on_progress=None):
     """Keep each package hierarchy and merge the shard roots at TopCell in native C++ gdstk."""
     import gdstk
 
     combined = None
     cells = {}
     shared = {}
+    total_segs = len(segments)
     try:
         for index, segment in enumerate(segments):
             if stop.is_set():
                 raise InterruptedError('已停止整合封存图纸')
+            if on_progress is not None:
+                on_progress(f'原生高速合图 · 加载并去重第 {index + 1}/{total_segs} 段')
             layout = gdstk.read_oas(segment['stage'])
             roots = [cell for cell in layout.cells if cell.name == 'TopCell']
             if len(roots) != 1:
@@ -129,8 +132,12 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
         fd, temp = tempfile.mkstemp(prefix='.resume-', suffix='.oas', dir=destination.parent)
         os.close(fd)
         try:
+            if on_progress is not None:
+                on_progress(f'原生高速合图 · 写出最终 OAS（{total_segs} 段，压缩等级 {level}）')
             combined.write_oas(temp, compression_level=level, detect_rectangles=True,
                                detect_trapezoids=compact, validation='crc32')
+            if on_progress is not None:
+                on_progress('原生高速合图 · 同步落盘 fsync')
             with open(temp, 'rb+') as stream:
                 os.fsync(stream.fileno())
             os.replace(temp, destination)
@@ -367,7 +374,7 @@ def _encode_segment_worker(stage_path, idx, level, template_text):
     return signature, g_cells, other_cells, top_blocks
 
 
-def compose_streamed(segments, destination, stop, level=6, *, template_text=None):
+def compose_streamed(segments, destination, stop, level=6, *, template_text=None, on_progress=None):
     """Join writer-generated shards with bounded parallel encoding; spool only the top body on disk."""
     from concurrent.futures import ProcessPoolExecutor
     from concurrent.futures.process import BrokenProcessPool
@@ -524,6 +531,8 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                                 next_submit += 1
                             write_segment_data(idx, segments[idx]['stage'], preencoded)
                             written_idx = idx + 1
+                            if on_progress is not None:
+                                on_progress(f'流式并行合图 · 已写入 {written_idx}/{len(segments)} 段（{max_workers} 并发）')
                             del preencoded
                             if written_idx % 8 == 0:
                                 gc.collect()
@@ -531,9 +540,13 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                     gc.collect()
             for idx in range(written_idx, len(segments)):
                 write_segment_data(idx, segments[idx]['stage'])
+                if on_progress is not None:
+                    on_progress(f'流式合图 · 已写入 {idx + 1}/{len(segments)} 段')
                 if (idx + 1) % 4 == 0:
                     gc.collect()
 
+            if on_progress is not None:
+                on_progress(f'流式合图 · 写入 TopCell 与 CRC32 校验尾')
             emit(b'\x0e' + string('TopCell'))
             top_body.seek(0)
             while data := top_body.read(4 * 1024 * 1024):
@@ -737,7 +750,7 @@ class IncrementalOasWriter:
             self.close(abort=True)
         return acks
 
-    def finish(self, stop=None, on_ack=None):
+    def finish(self, stop=None, on_ack=None, on_progress=None, total_segments=0):
         """Wait for all queued segments and finalize the OAS file."""
         import queue
         if self.failed or self._proc is None:
@@ -762,7 +775,12 @@ class IncrementalOasWriter:
                 self.appended_indices.add(idx)
                 if on_ack:
                     on_ack(idx, opt_digest, final_stage)
+                if on_progress is not None:
+                    total = total_segments or (len(self.appended_indices) + self.pending_count)
+                    on_progress(f'阶段性合图 · 已写入 {len(self.appended_indices)}/{total} 段')
             elif msg[0] == 'finished':
+                if on_progress is not None:
+                    on_progress('阶段性合图 · 最终 OAS 写入完成')
                 self.close(abort=False)
                 return Path(msg[1])
             elif msg[0] == 'error':
