@@ -5,7 +5,17 @@ import os
 import sys
 
 if __name__=='__main__':
-    multiprocessing.freeze_support()
+    try:
+        multiprocessing.freeze_support()
+    except (PermissionError, OSError, EOFError):
+        # On Windows onefile PyInstaller builds, a spawned child process whose
+        # parent has already closed/terminated (or hit a handle-duplication
+        # access race) raises WinError 5 in multiprocessing.reduction.duplicate.
+        # Exit quietly for orphaned --multiprocessing-fork children instead of
+        # showing an unhandled-exception popup.
+        if any(arg == '--multiprocessing-fork' or arg.startswith('--multiprocessing-fork') for arg in sys.argv[1:]):
+            raise SystemExit(0)
+        raise
     try:
         from die_shift_studio.openssl_compat import disable_legacy_provider
         disable_legacy_provider()

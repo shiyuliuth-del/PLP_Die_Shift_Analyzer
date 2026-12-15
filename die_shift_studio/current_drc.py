@@ -74,13 +74,18 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
     for ref,g in overrides.items():
         node=m.nodes[m.ids[ref]]
         owner=linked.get(ref,node['owner'])
-        if g is node['poly'] and (owner<0 or not np.any(states[owner])):
+        poly=node['poly']
+        if g is poly and (owner<0 or not np.any(states[owner])):
             proved[ref]=owner
+            continue
+        if shapely.get_num_coordinates(g)!=shapely.get_num_coordinates(poly):
+            continue
+        if abs(g.area-poly.area)>max(dbu*dbu,poly.area*1.e-8):
             continue
         gb=g.bounds
         normalized=None
         for owner in dict.fromkeys([linked.get(ref,node['owner']),*sorted(checker.rigid_candidates.get(ref,()))]):
-            expected=m.moved(node['poly'],owner,states)
+            expected=m.moved(poly,owner,states)
             eb=expected.bounds
             if (abs(gb[0]-eb[0])>bound_tol or abs(gb[1]-eb[1])>bound_tol or
                     abs(gb[2]-eb[2])>bound_tol or abs(gb[3]-eb[3])>bound_tol):
@@ -126,11 +131,11 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
         angle=getattr(settings,'drc_min_angle_deg',0) if enabled(settings,'angle') else 0.
         mixed=len(rules)>1
         if angle and mixed:
-            for kind,g in checker.cached(checked,0.,0.,angle):add_rule(kind,g,angle,angular=True)
+            for kind,g in checker.cached(checked,0.,0.,angle,rigid=rigid):add_rule(kind,g,angle,angular=True)
         for role,(width,space) in rules.items():
             # Different declared rules on a net still see its complete copper.
             region=shapely.union_all([r['node']['poly'] if rigid else r['geometry'] for r in rows if r['role']==role]) if mixed else None
-            for kind,g in checker.cached(checked,width if enabled(settings,'width') else 0.,space if enabled(settings,'space') else 0.,0. if mixed else angle):
+            for kind,g in checker.cached(checked,width if enabled(settings,'width') else 0.,space if enabled(settings,'space') else 0.,0. if mixed else angle,rigid=rigid):
                 if kind=='最小内角不足':add_rule(kind,g,angle,angular=True)
                 elif region is None or g.intersects(region):add_rule(kind,g,width if kind=='线宽不足' else space)
     spacing=enabled(settings,'space')

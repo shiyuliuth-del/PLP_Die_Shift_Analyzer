@@ -21,10 +21,25 @@ class Landing:
 
 def pad_loss(copper, pads, tol):
     """Ignore area changes below the possible one-grid rounding strip."""
-    from .native_backend import subtract_areas
-    affected=[pad for pad in pads if not copper.covers(pad)]
+    if not pads:return 0.
+    from .native_backend import packed,subtract_areas
+    if len(pads)>1:shapely.prepare(copper)
+    affected=[]
+    for pad in pads:
+        if copper.covers(pad):continue
+        # Continuous GEOS area differs from DBU area by at most ~0.5*tol*length;
+        # anything below 0.25*tol*length is guaranteed to yield 0 after tolerance.
+        if pad.difference(copper).area<=pad.length*tol*.25:continue
+        affected.append(pad)
     if not affected:return 0.
-    areas=subtract_areas(tuple(pad.wkb for pad in affected),copper.wkb,tol)
+    cwkb=copper.wkb
+    packed(cwkb,tol,copper)
+    pwkbs=[]
+    for pad in affected:
+        pw=pad.wkb
+        packed(pw,tol,pad)
+        pwkbs.append(pw)
+    areas=subtract_areas(tuple(pwkbs),cwkb,tol)
     return sum(max(0.,area-pad.length*tol) for pad,area in zip(affected,areas))
 
 

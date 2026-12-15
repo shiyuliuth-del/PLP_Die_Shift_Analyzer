@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V137 小圆点边界线刚性平移优先级、显示完整性修复、重构良率提速与 EXE WinError 5 修复
+
+基于 `origin/main`（V136 `32f55eb`）开展 DieShiftAnalyze 专项迭代（与 RealDataAnalyse 对话并列，未改动 `RealDataAnalyse/`，未触碰远端 `v1215`）。实现小圆点边界线显式随动覆盖中心图形与相邻未设控件、刚性整体变换与两端直线补线适配、静止边线严格零位移及 `actual_runs` 完整性修复；重构预演与良率热路径全面提速并核对快慢路径最终成铜 100% 一致；修复 Windows PyInstaller EXE `PermissionError: [WinError 5]` 与进程池关闭竞态。在临时目录使用 A12（45 μm / 5°）、随附 SH22（72 帧组合，40 μm / 4°）、10,368 合成组合及 `tests/test_v137.py` 等 52 项回归验证全部通过；私有测试数据未进入仓库。
+
 ## V136 过孔同形嵌套 Cell、图纸优化参数与加速、DieShiftAnalyze 管道修复
 
 基于 `origin/main`（V135 `87d4eea`）开发。删除远端已合并分支 `v1214` 仅保留 `main`；在 `RealDataAnalyse/result_geometry.py`、`sealed_oas.py`、`runner.py` 实现全过孔层同形归类嵌套 `G_VIA_*` 共享 Cell 及跨段嵌套 `G_*` 拓扑合图；在 `gui.py` 复选框下一行新增随开关自动显隐的图纸优化参数行；优化 `boundary_optimizer.py` 与 `result_geometry.py` 热路径（256 封装模拟段整理 316.4 ms，体积压缩 75.8%）；修复 `die_shift_studio/reconstruction_workers.py` Windows `WinError 109` 管道异常。通过 `tools/check_contribution.py` 及 51 项单元测试回归。

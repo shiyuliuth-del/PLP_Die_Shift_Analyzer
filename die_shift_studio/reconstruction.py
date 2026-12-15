@@ -151,13 +151,20 @@ def _compose_feature(source,ps,tolerance,moving,nominal_cache=None):
                     for q in ps:q.update(branch_rigid_unresolved=True)
                     return _posed_failure_geometry(ps,source,tolerance),occupied
         for q in ps:q['fixed']=fixed;q['regions']['B']=fixed;q['fixed_area_um2']=fixed.area
-        materials=[fixed,*[q['regions'][k] for q in ps for k in 'AC']]
-        try:geometry=shapely.union_all(materials,grid_size=tolerance if moving else None)
-        except shapely.errors.GEOSException:
-            # Snap rounding the long stationary segment together with all
-            # transitions can orphan a sub-grid hole. Union before rounding.
-            from .reconstruction_route import union_region_masks
-            geometry=shapely.set_precision(union_region_masks(materials,tolerance),tolerance)
+        precomputed=None
+        if whole_source and moving and not ps[0].get('seam_reordered'):
+            from .reconstruction_route import lookup_full_union
+            precomputed=lookup_full_union(fixed,ps[0]['regions']['A'],ps[0]['regions']['C'],tolerance)
+        if precomputed is not None:
+            geometry=precomputed
+        else:
+            materials=[fixed,*[q['regions'][k] for q in ps for k in 'AC']]
+            try:geometry=shapely.union_all(materials,grid_size=tolerance if moving else None)
+            except shapely.errors.GEOSException:
+                # Snap rounding the long stationary segment together with all
+                # transitions can orphan a sub-grid hole. Union before rounding.
+                from .reconstruction_route import union_region_masks
+                geometry=shapely.set_precision(union_region_masks(materials,tolerance),tolerance)
     # With no material motion and a source-preserving style, partition overlay
     # round-off must neither create holes nor invent a failed connector.
     if not moving:return source,occupied
@@ -1177,7 +1184,7 @@ class Reconstructor:
             block=entry.get('serial_block',EMPTY)
             same_candidate=(part.get('box_invalid') or part.get('box_complex') or entry.get('graph_branch')
                             or getattr(entry['plan'],'plane_domain',False) or 'serial_left' in entry or not np.any(pose))
-            local_key=(entry['plan'].key,entry['plan'].identity,part_key(part),part.get('manual_angles'),bool(manual),bool(diagnostics),bool(quick and not same_candidate),self.rules.identity,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,tuple(self.model.bound.centers[entry['owner']]),token[1],entry.get('serial_left'),entry.get('serial_right'),serial_states,block.wkb,
+            local_key=(entry['plan'].key,entry['plan'].identity,part_key(part),part.get('manual_angles'),bool(manual),bool(diagnostics),bool(statistics_only),bool(quick and not same_candidate),self.rules.identity,self.settings.reconstruction_style,self.settings.reconstruction_boundary_mode,tuple(self.model.bound.centers[entry['owner']]),token[1],entry.get('serial_left'),entry.get('serial_right'),serial_states,block.wkb,
                        getattr(entry['plan'],'via_crossing_overrides',None))
             cached=self.geometry_pool.get(local_key)
             if cached is not None:
@@ -1209,9 +1216,11 @@ class Reconstructor:
             if render_cache is not None:render_cache[token]=(part,manual,None if regions is None else dict(regions),error,warning)
             return part,manual,regions,error,warning
         from .resources import parallel_map
+        from .reconstruction_route import fast_warp_scope
         # Sampling already parallelizes across poses. Small per-pose thread
         # pools compete for the interpreter and slow down interactive redraw.
-        rendered=parallel_map(render,entries) if len(entries)>64 and not statistics_only else list(map(render,entries))
+        with fast_warp_scope(statistics_only):
+            rendered=parallel_map(render,entries) if len(entries)>64 and not statistics_only else list(map(render,entries))
         for number,(entry,prepared) in enumerate(zip(entries,rendered)):
 
             layer,index,owner=entry['layer'],entry['index'],entry['owner'];source=entry['source'];plan=entry['plan']

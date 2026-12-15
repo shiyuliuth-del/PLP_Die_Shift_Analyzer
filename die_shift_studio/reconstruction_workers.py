@@ -16,8 +16,8 @@ class _WorkerResourceError(OSError):
 
 
 def _worker_resource_error(error):
-    return isinstance(error, _WorkerResourceError) or (
-        isinstance(error, OSError) and getattr(error, 'winerror', None) in (8, 14, 1450, 1455)
+    return isinstance(error, (_WorkerResourceError, PermissionError)) or (
+        isinstance(error, OSError) and getattr(error, 'winerror', None) in (5, 8, 14, 1450, 1455)
     )
 
 
@@ -208,10 +208,10 @@ class _ProcessLanes:
         pending,self.pending=self.pending,{}
         self.executor=None
         for future in pending:future.cancel()
-        still_running=bool(pending and wait(pending,timeout=1.).not_done)
+        still_running=bool(pending and wait(pending,timeout=1.5).not_done)
         forced=False
         children=tuple((getattr(executor,'_processes',None) or {}).values())
-        if still_running or (not pending and any(child.is_alive() for child in children)):
+        if still_running:
             terminate=getattr(executor,'terminate_workers',None)
             if terminate is not None:
                 terminate();forced=True
@@ -220,7 +220,7 @@ class _ProcessLanes:
                     if child.is_alive():
                         child.terminate();forced=True
                 for child in children:
-                    child.join(timeout=1.)
+                    child.join(timeout=2.)
                     if child.is_alive():
                         try:child.kill()
                         except OSError:pass
@@ -331,6 +331,59 @@ def _background_analysis(output, stop, inputs):
         output.close()
 
 
+def _run_background_inprocess(inputs, cancelled, publish, log, progress=None):
+    """Fallback when Windows blocks child-process handle duplication (WinError 5)."""
+    from time import monotonic
+    from .contact import ContactModel
+    from .core import build_case
+    from .fast_preview import GeometryCache
+    from .reconstruction import Reconstructor
+    from .reconstruction_pipeline import analyse, stage_progress
+    from .resources import configure_limits
+    from .scheduling import job_budget
+    from .stack import Connections
+
+    data, case, roles, order, cache, parameters, settings, prepared, level, threshold, threads, processes, memory = inputs
+    configure_limits(threads, memory)
+    previous_spawn = spawn_enabled
+    try:
+        # Disable nested spawn during fallback so we do not re-trigger WinError 5.
+        globals()['spawn_enabled'] = False
+        with cancellation_scope(cancelled), job_budget(threads, 1):
+            if cache is None:
+                cache = GeometryCache(data)
+            connections = case.get('connections') if case is not None else None
+            if connections is None:
+                connections = Connections(data, roles, order, cache.geometries)
+                case = build_case(data, roles, connections=connections)
+            model = ContactModel(data, case, roles, connections, cache, parameters=parameters)
+            engine = Reconstructor(model, parameters, settings)
+            try:
+                last_time = 0.
+                last_stage = ''
+                def log_progress(percent, message):
+                    nonlocal last_time, last_stage
+                    now = monotonic()
+                    stage = message.split(' ', 1)[0]
+                    step = (stage, percent // 10)
+                    if step != last_stage or now - last_time >= 2.:
+                        log(message)
+                        if progress is not None:
+                            progress(round(percent), message)
+                        last_time, last_stage = now, step
+                prepare = stage_progress(log_progress, 1)
+                prepare(0, '准备名义路线' if prepared is None else '复用当前预演路线')
+                if prepared is not None:
+                    apply_plan_snapshot(engine, prepared)
+                engine._plans_for_all_poses(prepare)
+                return analyse(engine, parameters, settings, None, level, log_progress,
+                               threshold=threshold, publish=publish)
+            finally:
+                engine.close()
+    finally:
+        globals()['spawn_enabled'] = previous_spawn
+
+
 def run_background(inputs, cancelled, publish, log, progress=None):
     """Relay results while leaving the main progress bar and Qt event loop free."""
     from time import monotonic
@@ -343,8 +396,15 @@ def run_background(inputs, cancelled, publish, log, progress=None):
     process = context.Process(target=_background_analysis, args=(sender, stop, inputs), name='DSA-ReconstructionYield')
     stopping = None
     value = None
+    received_any = False
     try:
-        process.start()
+        try:
+            process.start()
+        except (PermissionError, OSError) as exc:
+            if not _worker_resource_error(exc):
+                raise
+            log('后台子进程启动受限，已自动回退到线程模式继续计算良率')
+            return _run_background_inprocess(inputs, cancelled, publish, log, progress)
         sender.close()
         while True:
             if cancelled.is_set() and stopping is None:
@@ -364,6 +424,7 @@ def run_background(inputs, cancelled, publish, log, progress=None):
                 kind, payload = receiver.recv()
             except (EOFError, BrokenPipeError, OSError):
                 break
+            received_any = True
             if stopping is not None:
                 continue
             if kind == 'log':
@@ -382,6 +443,9 @@ def run_background(inputs, cancelled, publish, log, progress=None):
         if cancelled.is_set():
             raise InterruptedError('用户取消')
         if value is None:
+            if not received_any and isinstance(inputs, tuple) and len(inputs) == 13:
+                log('后台子进程未能建立通信管道，已自动回退到线程模式继续计算良率')
+                return _run_background_inprocess(inputs, cancelled, publish, log, progress)
             raise RuntimeError(f'良率后台进程提前退出（退出码 {process.exitcode}）')
         return value
     finally:
@@ -389,8 +453,8 @@ def run_background(inputs, cancelled, publish, log, progress=None):
         receiver.close()
         sender.close()
         if process.pid is not None:
-            process.join(timeout=1.)
+            process.join(timeout=5. if value is not None else 1.)
             if process.is_alive():
                 process.terminate()
-                process.join()
+                process.join(timeout=2.)
             process.close()
