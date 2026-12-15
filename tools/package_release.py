@@ -61,7 +61,7 @@ def tagged_sources(ref):
         files={info.name:tar.extractfile(info).read() for info in tar if info.isfile()}
     kernels={'die_shift_studio/cuda_kernels.cu','die_shift_studio/cuda_kernels.ptx'}
     root_files={name for name in files if '/' not in name}
-    client_files={'RealDataAnalyse/'+n for n in ('__init__.py','main.py','gui.py','excel.py','measurements.py','quadrants.py','backend_template.py','result_geometry.py','runner.py','sealed_oas.py','storage.py','transport.py','projects.py','conversation.py','instances.py','plans.py','plan_ui.py','widgets.py','RealDataAnalyse.spec','requirements.txt','README.md')}
+    client_files={'RealDataAnalyse/'+n for n in ('__init__.py','main.py','gui.py','excel.py','measurements.py','quadrants.py','backend_template.py','boundary_optimizer.py','result_geometry.py','runner.py','sealed_oas.py','storage.py','transport.py','projects.py','conversation.py','instances.py','plans.py','plan_ui.py','widgets.py','RealDataAnalyse.spec','requirements.txt','README.md')}
     client_files.update('RealDataAnalyse/'+n for n in ('re_project_format.py','rigid_settings.py','rigid_backend.py',
                          'rigid_engine/__init__.py','rigid_engine/core.py','rigid_engine/dual.py','RE项目接入.md'))
     admin_files={'LicenseManager/'+n for n in ('main.py','manager.py','LicenseManager.spec','README.md')}
