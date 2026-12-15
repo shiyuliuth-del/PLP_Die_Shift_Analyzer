@@ -129,6 +129,63 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(len(prepare(doc,cfg)),5)
             self.assertTrue(analyze_dual(doc,cfg).feasible)
 
+    def test_native_dispatch_publication_and_cancel(self):
+        from unittest.mock import patch
+        from .layer_runner import LayerRunner
+
+        class Service:
+            endpoint='test'
+            def request(self,command,args,**kw):
+                if command=='output.configure':
+                    self.folder=Path(args['output_directory'])
+                    return {}
+                if command=='batch.begin':
+                    return dict(result=dict(batch_id='run',output_mode=args['output_mode'],
+                                            segmented_output=False,queue_limit=1,threads=1))
+                if command=='batch.submit':
+                    return dict(task_id=args['cell'])
+                if command=='batch.end':
+                    return dict(task_id='end')
+                raise AssertionError(command)
+
+            def wait_task(self,task_id,stop,timeout):
+                if task_id!='end':
+                    return dict(cell=task_id,output_mode='per_layer_cells',feasible=True,
+                                failed_packages=0,error_rectangles=0,error2_rectangles=0)
+                stage=self.folder/'panel.oas'
+                report=self.folder/'result.csv'
+                stage.write_bytes(b'panel')
+                report.write_bytes(b'report')
+                return dict(path=str(stage),compensation_report=str(report),cells=1,
+                            failed_packages=0,segmented_output=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            task=root/'test.sqlite'
+            out=root/'Output'/'native.oas'
+            project=root/'project.json'
+            project.write_text('{}')
+            with closing_ledger(task) as ledger:
+                ledger.set('die_count',2)
+                ledger.set('count',1)
+                ledger.db.execute('insert into packages(seq,package,cell,payload) values(1,?,?,?)',
+                                  ('1','P1',json.dumps(dict(cell='P1',dies=[]))))
+                ledger.db.commit()
+            info=dict(capabilities=dict(native_layer_cells=True),die_count=2,session_identity='test',source=str(root/'source.gds'))
+            stop=threading.Event()
+            def dispatch():
+                return Runner(str(task),'unused',str(project),str(out),1,backend='LayerCompensation',stop=stop)
+            with patch('RealDataAnalyse.layer_runner.connect',return_value=(Service(),info,False)) as connect:
+                runner=dispatch()
+                self.assertIsInstance(runner,LayerRunner)
+                result=runner.run()
+                report=out.parent/'native_reports'/'compensation.csv'
+                self.assertTrue(report.samefile(result['compensation_report']))
+                stop.set()
+                with self.assertRaises(InterruptedError):dispatch().run()
+                self.assertEqual(connect.call_count,1)
+                self.assertEqual((out.read_bytes(),report.read_bytes()),(b'panel',b'report'))
+
     def test_completed_panel_and_receipts(self):
         with tempfile.TemporaryDirectory() as tmp:
             task=Path(tmp)/'panel.sqlite'
@@ -142,13 +199,13 @@ class IntegrationTests(unittest.TestCase):
                     ledger.db.execute('insert into packages(seq,package,cell,payload) values(?,?,?,?)',
                                       (seq,str(seq),payload['cell'],json.dumps(payload)))
                 ledger.db.commit()
-            runner=Runner(str(task),'unused',str(PROJECT),str(out),2,backend='LayerCompensation')
+            runner=backend.RigidRunner(task,PROJECT,out,workers=2)
             result=runner.run()
             self.assertEqual(result['passed_packages'],2)
             self.assertEqual(len(gdstk.read_oas(out).top_level()[0].references),2)
             self.assertTrue((Path(result['reports'])/'manifest.json').is_file())
 
-    def test_runner_dispatch_and_cancel_preserves_previous_output(self):
+    def test_rigid_cancel_preserves_previous_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             task=Path(tmp)/'test.sqlite';out=Path(tmp)/'previous.oas';out.write_bytes(b'previous-output')
             with closing_ledger(task) as ledger:
@@ -156,8 +213,7 @@ class IntegrationTests(unittest.TestCase):
                 payload=dict(cell='Package_000000001',position_um=[0,0],dies=[dict(die=i+1,dx_um=0,dy_um=0,angle_deg=0) for i in range(2)])
                 ledger.db.execute('insert into packages(seq,package,cell,payload) values(1,?,?,?)',('test',payload['cell'],json.dumps(payload)));ledger.db.commit()
             stop=threading.Event();stop.set()
-            # Positional arguments are how the existing plan runner invokes Runner.
-            runner=Runner(str(task),'unused',str(PROJECT),str(out),1,backend='LayerCompensation',stop=stop)
+            runner=backend.RigidRunner(task,PROJECT,out,workers=1,stop=stop)
             self.assertIsInstance(runner,backend.RigidRunner)
             with self.assertRaises(InterruptedError):runner.run()
             self.assertEqual(out.read_bytes(),b'previous-output')

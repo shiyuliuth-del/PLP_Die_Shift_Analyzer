@@ -6,12 +6,37 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
 import uuid
 
 from .storage import GlobalRunQueue, Ledger, Lease, dumps, sha256
 from .instances import connect
+
+
+def publish_panel(stage, output, source_report, stop):
+    """Publish the stable report and restore its predecessor on OAS failure."""
+    folder = output.parent / (output.stem + '_reports')
+    folder.mkdir(exist_ok=True)
+    report = folder / 'compensation.csv'
+    with tempfile.TemporaryDirectory(prefix='.compensation-', dir=folder) as work:
+        pending, backup = Path(work)/'new.csv', Path(work)/'old.csv'
+        shutil.copy2(source_report, pending)
+        if report.exists():
+            shutil.copy2(report, backup)
+        if stop.is_set():
+            raise InterruptedError('分层补偿已取消，原图纸和报告均未替换。')
+        os.replace(pending, report)
+        try:
+            os.replace(stage, output)
+        except OSError as exc:
+            if backup.exists():
+                os.replace(backup, report)
+            else:
+                report.unlink(missing_ok=True)
+            raise OSError(f'分层补偿图纸保存失败，旧图纸和报告已保留。请检查写入权限及文件占用。{exc}') from exc
+    return report
 
 
 class LayerRunner:
@@ -214,13 +239,7 @@ class LayerRunner:
                 current = sha256(self.output, self.stop) if self.output.exists() else None
                 if current != previous:
                     raise ValueError('目标图纸在计算期间被修改，未覆盖')
-                report_dir = self.output.parent / (self.output.stem + '_reports_' + owner[:10])
-                report_dir.mkdir()
-                report = report_dir / 'compensation.csv'
-                shutil.copy2(receipt['compensation_report'], report)
-                if self.stop.is_set():
-                    raise InterruptedError('已停止发布，旧图纸未替换')
-                os.replace(stage, self.output)
+                report = publish_panel(stage, self.output, receipt['compensation_report'], self.stop)
                 finished = True
                 with ledger.db:
                     ledger.db.execute("update packages set state=case when state='computed_with_issues' then 'committed_with_issues' else 'committed' end")

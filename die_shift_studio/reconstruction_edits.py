@@ -390,3 +390,19 @@ def reset_partition(settings):
     from .edit_history import RECONSTRUCTION_FIELDS
     # Keep process controls, DRC waivers and independent fixed via settings.
     return replace(settings,**{k:() for k in RECONSTRUCTION_FIELDS if k!='reconstruction_fixed_via_follows'})
+
+
+def missing_drag_handles(before, after, reconstruction):
+    """A committed drag must still have two handles, possibly on a merged zone."""
+    existing={row[:5]:row[5:] for row in before.reconstruction_intervals}
+    pending={row[:5] for row in after.reconstruction_intervals if existing.get(row[:5])!=row[5:]}
+    if not pending:return pending
+    for piece in reconstruction.get('pieces',()):
+        if any(piece.get(name) is None or piece[name].is_empty for name in ('moved_cut','extra_cut')):continue
+        for member in piece.get('graph_members') or (piece,):
+            plan=member.get('route_plan')
+            if plan is not None:
+                pending.discard(key(plan))
+                pending.difference_update(getattr(plan,'merged_keys',()))
+        if not pending:break
+    return pending

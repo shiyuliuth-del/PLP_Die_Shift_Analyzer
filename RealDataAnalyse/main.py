@@ -68,10 +68,15 @@ if __name__ == '__main__':
         import traceback
         from RealDataAnalyse.transport import installation
         error = traceback.format_exc()
-        (installation() / 'RealDataAnalyse-startup-error.log').write_text(error, encoding='utf8')
+        try:
+            (installation() / 'RealDataAnalyse-startup-error.log').write_text(error, encoding='utf8')
+            hint='无法启动实测任务。请查看程序目录的 RealDataAnalyse-startup-error.log。'
+        except OSError:
+            hint='无法启动实测任务，也无法保存启动日志。请检查程序目录的写权限。'
         if sys.platform == 'win32':
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, error[-1800:], 'RealDataAnalyse 启动失败', 16)
+            from die_shift_studio.user_errors import describe
+            ctypes.windll.user32.MessageBoxW(None, describe('RealDataAnalyse 启动',error,hint), 'RealDataAnalyse 启动失败', 16)
         else:
             print(error, file=sys.stderr)
         raise SystemExit(1)

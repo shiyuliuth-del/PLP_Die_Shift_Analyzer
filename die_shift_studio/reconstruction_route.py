@@ -445,16 +445,33 @@ class RoutePlan:
         left,right=self.cut_limits()
         lo=max(min(0.,left) if side in (None,0) else 0.,previous-reach)
         hi=min(max(self.length,right) if side in (None,1) else self.length,previous+reach)
-        indices=np.flatnonzero((self.marks[:-1]<=hi)&(self.marks[1:]>=lo))
+        # Arclength marks are sorted. Only visit the local subpath, even
+        # when the full conductor has thousands of vertices.
+        first_i=max(0,int(self.marks.searchsorted(lo,'left'))-1)
+        last_i=min(len(self.lengths),int(self.marks.searchsorted(hi,'right')))
         best=None
-        for i in indices:
-            length=self.lengths[i]
-            if length<=1e-12:continue
-            unit=(self.xy[i+1]-self.xy[i])/length
-            s=float(np.clip(self.marks[i]+(cursor-self.xy[i])@unit,max(lo,self.marks[i]),min(hi,self.marks[i+1])))
-            projected=self.xy[i]+(s-self.marks[i])*unit
-            score=(float(np.linalg.norm(cursor-projected)),abs(s-previous))
-            if best is None or score<best[0]:best=(score,s)
+        if last_i-first_i>=6:
+            idx=np.arange(first_i,last_i)
+            idx=idx[self.lengths[idx]>1e-12]
+            if len(idx):
+                starts=self.xy[idx]
+                unit=(self.xy[idx+1]-starts)/self.lengths[idx,None]
+                station=np.clip(self.marks[idx]+np.einsum('ij,ij->i',cursor-starts,unit),
+                                np.maximum(lo,self.marks[idx]),np.minimum(hi,self.marks[idx+1]))
+                delta=cursor-(starts+(station-self.marks[idx])[:,None]*unit)
+                dist=np.einsum('ij,ij->i',delta,delta)
+                i=np.lexsort((abs(station-previous),dist))[0]
+                s=float(station[i])
+                best=((float(np.sqrt(dist[i])),abs(s-previous)),s)
+        else:
+            for i in range(first_i,last_i):
+                length=self.lengths[i]
+                if length<=1e-12:continue
+                unit=(self.xy[i+1]-self.xy[i])/length
+                s=max(lo,self.marks[i],min(hi,self.marks[i+1],self.marks[i]+(cursor-self.xy[i])@unit))
+                projected=self.xy[i]+(s-self.marks[i])*unit
+                score=(float(np.linalg.norm(cursor-projected)),abs(s-previous))
+                if best is None or score<best[0]:best=(score,float(s))
         for endpoint,first,last in ((0.,lo,min(hi,0.)),(self.length,max(lo,self.length),hi)):
             if first>=last:continue
             unit=self.tangent(endpoint);origin=self._point_at(endpoint)
@@ -509,7 +526,10 @@ class RoutePlan:
             start=shapely.Point(origin)
             parts=shapely.get_parts(self.source.intersection(ray))
             length=max((g.length for g in parts if g.geom_type=='LineString' and g.distance(start)<=self.tolerance),default=0.)
-            last=max(0.,length-max(self.tolerance*8,1.e-4))
+            # A tangential cut can leave a cap smaller than the graph's
+            # cleanup threshold. Keep a real landing beyond the via centre.
+            inset=max(self.tolerance*16,min(length*.04,1.0),1.e-4)
+            last=max(0.,length-inset)
             self.cache[key]=end+last if side else -last
         return self.cache[key]
 
@@ -999,12 +1019,14 @@ class RoutePlan:
         return best[3]
 
     def edit(self,a,b,which,position,allow_pad=True,corner_snap=None,angles_at=None,accept=None):
-        self.cut_mode='manual'
         target=self.snap(position,which,b if which==0 else a,allow_pad,corner_snap)
         start=a if which==0 else b
         def attempt(value):
             lo,hi=(a,value) if which else (value,b)
-            part=self.partition(lo,hi,angles_at(lo,hi) if angles_at is not None else (0.,0.))
+            part=self.partition(lo,hi,angles_at(lo,hi) if angles_at is not None else (0.,0.),tight=True)
+            if part is not None and (lo<0 or hi>self.length):
+                from .zone_limits import attached_faces
+                if not attached_faces(part,self.tolerance):return None
             return part if part is not None and (accept is None or accept(part)) else None
         part=attempt(target)
         if part is not None:return part,abs(target-position)>max(self.tolerance*8,.01)
@@ -1039,7 +1061,7 @@ class RoutePlan:
             return linear_gap(candidate,self,center,state)
         minimum=self.tolerance*16
         if clearance(part)>minimum:return part,clamped
-        old=self.partition(a,b,angles_at(a,b) if angles_at is not None else (0.,0.))
+        old=self.partition(a,b,angles_at(a,b) if angles_at is not None else (0.,0.),tight=True)
         if old is None or clearance(old)<=minimum:
             # A new extreme itself can reverse the endpoints. Retain the user's
             # interval and expose a disconnected red result; never invent a line.
@@ -1047,7 +1069,12 @@ class RoutePlan:
         start=a if which==0 else b;target=part['a'] if which==0 else part['b']
         good=old;lo,hi=0.,1.
         for _ in range(16):
-            t=(lo+hi)/2;probe,_=self.edit(a,b,which,start+t*(target-start),allow_pad=False,corner_snap=corner_snap,angles_at=angles_at,accept=accept)
+            if (hi-lo)*abs(target-start)<self.tolerance*.1:break
+            t=(lo+hi)/2
+            position=self.snap(start+t*(target-start),which,b if which==0 else a,False,corner_snap)
+            left,right=(a,position) if which else (position,b)
+            probe=self.partition(left,right,angles_at(left,right) if angles_at else (0.,0.),tight=True)
+            if probe is not None and accept is not None and not accept(probe):probe=None
             if probe is not None and clearance(probe)>minimum:lo=t;good=probe
             else:hi=t
         return good,True

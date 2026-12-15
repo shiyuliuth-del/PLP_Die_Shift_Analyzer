@@ -62,7 +62,7 @@ class Manager(W.QWidget):
         try:
             action()
         except (LicenseError, OSError, sqlite3.Error, ValueError) as exc:
-            W.QMessageBox.warning(self,'操作未完成',str(exc))
+            W.QMessageBox.warning(self,'授权管理未完成',f'本次授权操作未能完成。请核对输入和目标文件后再试。\n{exc}')
 
     def ask_password(self, title):
         echo = getattr(W.QLineEdit,'EchoMode',W.QLineEdit).Password

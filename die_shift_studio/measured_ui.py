@@ -53,7 +53,7 @@ class MeasuredOutput(QtCore.QObject):
             try:self.enable()
             except Exception as exc:
                 self.toggle.blockSignals(True);self.toggle.setChecked(False);self.toggle.blockSignals(False)
-                self.w.error(str(exc))
+                self.w.error(f'实测输出未启动，外部程序暂时无法提交任务。请检查服务配置。\n{exc}')
         else:self.stop(disable=True)
     def enable(self,endpoint=None):
         if self.active():return

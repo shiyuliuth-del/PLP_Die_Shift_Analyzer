@@ -23,12 +23,12 @@ def import_regions(window):
         window.dxf_directory=str(Path(name).parent)
         window.refresh_jobs()
         window.log_bus.emit(f'已从 DXF 导入 {len(data.layers)} 层并替换当前图纸与图层设置。')
-    window.start_worker(work,complete)
+    window.start_worker(work,complete,operation='动静区输入')
 
 
 def export_dxf(window,regions=False):
     if window.data is None:
-        window.error('请先打开GDS');return
+        window.error('DXF 未输出，请先打开图纸。');return
     if window.worker is not None or getattr(window,'preview_workers',None) or getattr(window,'preview_pending',None) or getattr(getattr(window,'cut_drag',None),'state',None) or getattr(window,'reconstruction_pending',False) or getattr(window,'pending_layout_ops',None):
         window.error('请先完成当前预演及待应用的重构修改后再输出');return
     selected=window.export_layers()
@@ -116,4 +116,4 @@ def export_dxf(window,regions=False):
             if result.get('unresolved_regions'):message+=f" {result['unresolved_regions']}个重构区域未完成有效连接；输出当前实际实体，红色提示区不导出。"
         if result['ignored']:message+=f"已跳过导入时未能识别的{result['ignored']}个图形。"
         window.log_bus.emit(message);window.statusBar().showMessage(message)
-    window.start_worker(work,complete)
+    window.start_worker(work,complete,operation='动静区输出' if regions else 'DXF 输出')

@@ -959,7 +959,7 @@ class MainWindow(W.QMainWindow):
         old_settings=self.view_settings;updated=ViewSettings.from_dict(dict(asdict(self.view_settings),**values))
         from .drc_rules import effective_rules
         try:effective_rules(self.params(),updated)
-        except ValueError as exc:self.load_view_settings();self.error(str(exc));return
+        except ValueError as exc:self.load_view_settings();self.operation_error('更新设置',exc,'已恢复上一次有效设置。');return
         deform=False;numeric=(updated.numeric_key()!=self.view_settings.numeric_key());self.view_settings=updated;self.enable_settings();self.refresh_extreme_colors();self.cache_group.limit(updated.cache_max_entries);self.refresh_cache_status()
         live_motion=any(getattr(updated,k)!=getattr(old_settings,k) for k in ('animation_enabled','animation_return_zero','animation_duration_ms','animation_fps','animation_speed','animation_strategy'))
         reconstruction_shape=updated.reconstruction_key()!=old_settings.reconstruction_key()
@@ -1340,18 +1340,30 @@ class MainWindow(W.QMainWindow):
         self.scheme_figure.clear();self.scheme_canvas.draw_idle()
         if redraw:self.plot_layout(preserve=True)
         self.update_histograms()
+    def operation_error(self,operation,details,impact):
+        from .user_errors import describe
+        self.log_bus.emit(f'{operation}失败\n{details}','ERROR')
+        self.error(describe(operation,details,impact))
     def error(self,text):
         if getattr(self,'remote_locked',False):
             self.log_bus.emit(str(text),'ERROR');self.measured_output.fail_transition(str(text));return
-        self.log_bus.emit(text,'ERROR');W.QMessageBox.warning(self,'操作未完成',str(text))
-    def start_worker(self,fn,success,interactive=False):
-        if self.worker is not None:self.error('上一项操作尚未完成');return
+        from .user_errors import describe
+        self.log_bus.emit(str(text),'ERROR')
+        msg=str(text)
+        if 'Traceback (' in msg:msg=describe('图纸操作',msg,'本次操作未能正常结束。')
+        W.QMessageBox.warning(self,'操作未完成',msg)
+    def start_worker(self,fn,success,interactive=False,operation='图纸处理'):
+        if self.worker is not None:self.error(f'{operation}尚未启动。请等当前任务结束或取消后重试。');return
         if self.progress_enabled():self.progress.show();self.progress.setValue(0)
         self.run_button.setEnabled(False);self.controls.setEnabled(interactive);self.job_combo.setEnabled(False);self.save_button.setEnabled(False)
         worker=Worker(fn,self);self.worker=worker
         worker.report_progress=self.progress_enabled()
-        self.watch_worker(worker,'主计算')
-        worker.done.connect(lambda result:success(result) if not worker.cancelled.is_set() else None);worker.failed.connect(lambda text:(self.refresh_jobs(),self.error(text)));worker.finished.connect(lambda:self.finish_worker(worker));worker.start()
+        self.watch_worker(worker,operation)
+        def failed(text):
+            self.refresh_jobs()
+            impact='本次输出没有完成，请勿使用未完成的文件。' if '输出' in operation else '本次结果不可用，请检查当前图纸和设置。'
+            self.operation_error(operation,text,impact)
+        worker.done.connect(lambda result:success(result) if not worker.cancelled.is_set() else None);worker.failed.connect(failed);worker.finished.connect(lambda:self.finish_worker(worker));worker.start()
     def finish_worker(self,worker):
         self.controls.setEnabled(True);self.job_combo.setEnabled(True);self.save_button.setEnabled(True);self.run_button.setEnabled(True)
         if self.worker is worker:self.worker=None
@@ -1444,7 +1456,7 @@ class MainWindow(W.QMainWindow):
             self.project_path=Path(project_path).resolve() if settings and project_path else None
             if self.project_path is not None:self.autosave.saved(self.project_path)
             self.refresh_jobs()
-        self.start_worker(read_and_prepare,accepted)
+        self.start_worker(read_and_prepare,accepted,operation='打开工程或图纸')
     def set_data(self,data,project=None,project_path=None,*,request_analysis=True):
         if project_path is None:self.autosave.reset()
         self.cut_drag.cancel();self.reconstruction_overlay.hide();self.constraint_feedback.cancel()
@@ -1649,11 +1661,11 @@ class MainWindow(W.QMainWindow):
             metadata=dict(dxf_source=self.dxf_source,dxf_layer_names=self.dxf_layer_names,drawing_import_options=self.drawing_import_options) if self.drawing_import_options else None
             self.load_gds(self.data.path,name,source_metadata=metadata)
     def validate_geometry(self):
-        if not self.data:self.error('请先打开GDS');return
+        if not self.data:self.error('未打开图纸，无法继续。请先通过「打开图纸」载入工程图形。');return
         try:
             self.case=build_case(self.data,self.roles(),layer_order=self.ordered_layers());self.plot_layout()
             self.statusBar().showMessage(f"几何有效：{len(self.case['dies'])}颗芯片；运动过孔{sum(map(len,self.case['pins']))}个；固定过孔{len(self.case['fixed_via'])}个")
-        except Exception as e:self.error(e)
+        except Exception as e:self.operation_error('图形校验',e,'无法确认当前图纸的连通关系。')
     def reset_plot(self):
         if hasattr(self,'navigation'):self.navigation.cancel()
         self.stop_animation()
@@ -2015,9 +2027,16 @@ class MainWindow(W.QMainWindow):
     def finish_reconstruction_edit(self,key,frame):
         edit=self._reconstruction_edit
         if edit is None or edit['data'] is not self.data or key!=edit['key']:return
-        self._reconstruction_edit=None
         reconstruction=(frame or {}).get('reconstruction') or {}
         if reconstruction.get('configuration')!=key:return
+        if edit['operation']=='拖动动区':
+            from .reconstruction_edits import missing_drag_handles
+            missing=missing_drag_handles(edit['settings'],self.view_settings,reconstruction)
+            if missing:
+                layer,index,*_=next(iter(missing))
+                self.rollback_reconstruction_edit(f'{layer} 图形 #{index+1} 无法保留两侧完整边界，请减小拖动距离或检查相邻动区。',key)
+                return
+        self._reconstruction_edit=None
         conflicts={}
         for q in reconstruction.get('pieces',()):
             if q.get('box_invalid') or q.get('branch_conflict') is not None:
@@ -2056,7 +2075,7 @@ class MainWindow(W.QMainWindow):
             self.plot_layout(preserve=True)
         except Exception:
             self.log_bus.emit('恢复画布失败：\n'+traceback.format_exc(),'ERROR')
-        if not cancelled:self.error(f"{edit['operation']}未完成，已恢复操作前状态。详情见运行信息。")
+        if not cancelled:self.operation_error(edit['operation'],details,'已恢复到本次操作前的状态。')
         return True
 
     def apply_reconstruction_edit(self,updated,operation):
@@ -2879,14 +2898,14 @@ class MainWindow(W.QMainWindow):
                 details=traceback.format_exc()
                 if not self.rollback_reconstruction_edit(details,settings.reconstruction_key()):
                     self.log_bus.emit('无法显示已计算的预演：\n'+details,'ERROR')
-                    self.error('预演无法显示。详情见运行信息。')
+                    self.operation_error('显示预演',details,'请勿以当前画面判断本次姿态。')
                 return
             self.finish_reconstruction_edit(settings.reconstruction_key(),frame)
         def rejected(message):
             if revision!=self.revision or data is not self.data or worker.view_ticket!=self.preview_ticket or self._closing:return
             if self.rollback_reconstruction_edit(message,settings.reconstruction_key()):return
             self.statusBar().showMessage('预演未应用')
-            self.error('预演未完成。详情见运行信息。')
+            self.operation_error('生成预演',message,'当前画面未应用本次计算结果。')
         worker.done.connect(accepted);worker.failed.connect(rejected)
         def finished():
             if actual is not None:actual.busy=False
@@ -2936,9 +2955,9 @@ class MainWindow(W.QMainWindow):
         self.distribution_canvas.draw_idle()
     def run_evaluation(self,automatic=False):
         if self.remote_locked or getattr(self,'requested_measured',False):return
-        if not self.data:self.error('请先打开GDS');return
+        if not self.data:self.error('未打开图纸，无法继续。请先通过「打开图纸」载入工程图形。');return
         try:p=self.params();roles=self.roles();order=self.ordered_layers()
-        except Exception as e:self.error(e);return
+        except Exception as e:self.operation_error('方案评估',e,'本次评估未启动。');return
         if self.worker is not None:return
         self._evaluation_requested=True
         self.view_settings=self._preserved_settings()
@@ -2982,7 +3001,7 @@ class MainWindow(W.QMainWindow):
             if group is not self.cache_group:return
             group.engines[(engine.signature,id(engine))]=engine
             self.display_result(r,catalog,preserve=automatic or waited_for_drag,summary=summary,retain_frame=waited_for_drag)
-        self.start_worker(work,accepted,interactive=True)
+        self.start_worker(work,accepted,interactive=True,operation='方案评估')
     def display_result(self,r,catalog=None,preserve=False,summary=None,retain_frame=False):
         saved=(self.active_preview,self.manual_states,self.preview_page)
         self.cache_group.last_assessment=(self.assessment_identity(self.data,self.roles(),self.ordered_layers(),self.params(),self.view_settings),r)
@@ -3108,7 +3127,7 @@ class MainWindow(W.QMainWindow):
             if key!=self._coupled_key or group is not self.cache_group or data is not self.data:return
             self._coupled_data=q;self.filter_changed();self.plot_layout(preserve=True)
         def fail(exc):
-            if key==self._coupled_key:self._coupled_error=True;self.error(exc)
+            if key==self._coupled_key:self._coupled_error=True;self.operation_error('关联计算',exc,'本次联动结果没有更新。')
         def finish():
             self.filter_job=None;job.deleteLater()
             if not self._closing:QtCore.QTimer.singleShot(0,self.schedule_coupled_filter)
@@ -3559,7 +3578,7 @@ class MainWindow(W.QMainWindow):
         finally:self.loading=False
         self.refresh_jobs();self.statusBar().showMessage('当前为未命名工程，尚未打开图纸')
     def save_project(self):
-        if not self.data:self.error('请先输入GDS');return
+        if not self.data:self.error('工程未保存。请先打开图纸，再保存工程。');return
         path=self.project_path
         if path is None:
             name,ok=W.QInputDialog.getText(self,'保存工程','工程名称：')
@@ -3567,7 +3586,7 @@ class MainWindow(W.QMainWindow):
             try:
                 path=job_path(self.jobs_dir,name)
                 if path.exists():raise ValueError('同名工程已存在，请从下拉菜单打开后保存，或使用不同名称')
-            except ValueError as exc:self.error(exc);return
+            except ValueError as exc:self.operation_error('保存工程',exc,'没有创建新工程。');return
         if Path(path).parent.resolve()==self.jobs_dir.resolve():path=job_path(self.jobs_dir,Path(path).name.removesuffix('.json').removesuffix('.dshift'))
         def report(n,text):
             if not self.progress_enabled():return
@@ -3580,7 +3599,7 @@ class MainWindow(W.QMainWindow):
         try:
             self.write_project(path,progress=report);self.refresh_jobs()
             self.statusBar().showMessage('工程已保存：'+Path(path).stem)
-        except Exception as exc:self.error(exc)
+        except Exception as exc:self.operation_error('保存工程',exc,'最新改动可能尚未写入工程，请先不要关闭软件。')
         finally:
             self.autosave.manual_save=False
             self.save_button.setEnabled(True)
@@ -3887,7 +3906,7 @@ class MainWindow(W.QMainWindow):
             elif case is not None:self.request_preview(pose_change=True)
             commit()
             self.log_bus.emit('工程图形、连通和分析缓存已更新。')
-        self.start_worker(prepare,accepted)
+        self.start_worker(prepare,accepted,operation='更新图形节点')
 
     def write_project(self,path,progress=None,*,autosave=False,settings=None):
         if progress:progress(5,'准备工程目录与源文件')
@@ -3955,7 +3974,7 @@ class MainWindow(W.QMainWindow):
                 self.measured_output.saved_overlays={name:saved.get('footprint' if name=='probability' else name,False) for name in self.measured_output.saved_overlays}
                 project['overlays']={key:False for key in OVERLAY_DEFAULTS}
             self.load_gds(gds,project.get('top_cell'),project,project_path=path)
-        except Exception as exc:self.refresh_jobs();self.error(exc)
+        except Exception as exc:self.refresh_jobs();self.operation_error('打开工程',exc,'目标工程未成功载入。')
     def closeEvent(self,event):
         measured=getattr(self,'measured_output',None)
         if measured and (measured.active() or measured.running or measured.stopping):

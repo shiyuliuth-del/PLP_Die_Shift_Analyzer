@@ -167,4 +167,4 @@ def export_layout(w):
         return write(frozen,path,data.dbu_um,options,issues,len(case['dies']) if case else 0,progress_slice(progress,55,.45))
     def done(result):
         message=f"当前姿态{result['format']}已输出：{result['path']}";w.log_bus.emit(message);w.statusBar().showMessage(message)
-    w.start_worker(work,done)
+    w.start_worker(work,done,operation='GDS/OAS 输出')

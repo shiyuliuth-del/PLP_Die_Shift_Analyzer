@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V140 边界拖动与实测反馈
+
+以 0522d04 为基础合入 v1215 的 d54766c，保留队列与批量写入。检查跨孔手动拖动时，须同时核对草稿、重新分割及合并后的两条可操作边界。
+
 ## V139 极端补线区普适修复、计算缓存与 DXF/OAS/GDS/工程保存深度提速
 
 在 V138（`9af9f39`）基础上针对 DieShiftAnalyze 迭代发布（未改动 `RealDataAnalyse/`，保留外部刚推送的 `origin/v1215` 交由并列 RealDataAnalyse 窗口处理）。普适修复三类极端姿态补线区异常：`connection_curves.compressed_faces` 与 `_compose_feature` 识别单条非共点补线区被相对位移压穿零间距的场景并用截面凸包无缝合铜（仍严格拦截真实非相邻分叉碰撞）；`hinge_edges.triangle_patch` 显式插入斜向切口裁剪中点且 `_compose_feature` 增加未量化联合并集再统一格点化的兜底，消除独立量化导致的半 DBU 微缝断开；`topology_routing.preserves_pins` 适配 `2 * tol` 格点舍入及显式共点边线向外平移包覆原交点的合法场景。性能与输出保存全面提速：`EphemeralCache.put` 用 `_estimate_size` 替代高频 `pickle.dumps` 并修复退出 `__del__` 异常；`branch_regions.consolidate` 缓存名义 `.wkb`；`layout_export` / `oas_stream` / `short_edges` / `dxf_export` / `dxf_document` / `region_export` / `dxf_circles` / `dxf_straighten` / `project_results` 全链路向量化、缓冲写出、单遍校验哈希与紧凑压缩（A12 实测 10 帧提速 3.54×，DXF/OAS/GDS/动静区 DXF/工程缓存保存提速 2.51×–3.69×）。见 [V139 使用说明](docs/V139_使用说明.md)。

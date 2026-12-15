@@ -54,7 +54,7 @@ class ManualPreview(W.QDialog):
             self.w.case=self.w.case or build_case(self.w.data,self.w.roles(),layer_order=self.w.ordered_layers())
             if not self.isVisible():self.sync()
             self.show();self.raise_();self.activateWindow()
-        except Exception as exc:self.w.error(exc)
+        except Exception as exc:self.w.operation_error('打开手动偏移',exc,'无法编辑芯片姿态。请检查图层用途。')
 
     def preview(self):
         w=self.w
@@ -76,7 +76,7 @@ class ManualPreview(W.QDialog):
             w.manual_states=states;w.active_preview=None
             w.extreme_table.blockSignals(True);w.extreme_table.setCurrentCell(-1,0);w.extreme_table.blockSignals(False)
             w.request_preview(pose_change=True)
-        except Exception as exc:w.error(exc)
+        except Exception as exc:w.operation_error('手动偏移预演',exc,'无法确认新姿态，请检查各芯片的偏移与旋转中心。')
 
     def restore(self):
         self.w.restore_preview();self.sync(np.zeros((len(self.rows),3)))

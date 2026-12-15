@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V140 边界拖动与实测反馈
+
+SH22 的 54 次局部边界重建中，缺失从 11 次降至 0 次。另测越孔、共点、限位、分层报告回退和图标透明度。拖动投影独立计时不代表整帧。
+
 ## V139 极端补线区普适修复、计算缓存与 DXF/OAS/GDS/工程保存深度提速
 
 基于 `origin/main`（V138 `9af9f39`）开展 DieShiftAnalyze 专项迭代（未改动 `RealDataAnalyse/`，保留外部刚推送的 `origin/v1215` 交由并列窗口处理）。使用新上传 `A12.zip`（仅于临时目录，未入库）复现并普适修复三类极端补线区异常（单区压缩压穿误判、斜向接缝半 DBU 独立量化裂缝、显式共点外扩及亚 2-DBU 交点误报），复测 316 组极端姿态（20/25/35 μm 及单芯片/随机连续）硬失败 0/316。同时优化 `session_cache`、`branch_regions`、`project_results`、`layout_export`、`oas_stream`、`short_edges`、`dxf_export`/`dxf_document`/`region_export`/`dxf_circles`/`dxf_straighten`，实测 A12 10 帧提速 3.54×、各导出与保存链路提速 2.51×–3.69×。通过 `tools/check_contribution.py` 及 `tests/test_v139.py` 等 100 项专项回归。

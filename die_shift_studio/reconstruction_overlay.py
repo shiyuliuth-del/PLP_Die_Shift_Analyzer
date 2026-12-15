@@ -323,12 +323,16 @@ class ReconstructionOverlay:
                         route=member.get('route_plan')
                         if route is None:continue
                         saved=next((row for row in self.w.view_settings.reconstruction_intervals if (row[0],row[1],row[2],normalize_via_refs(row[3]),row[4])==(*route.key,route.identity)),None)
-                        part=route.partition(*saved[-2:]) if saved is not None else None
+                        part=None
+                        if saved is not None:
+                            from .reconstruction_edits import apply_via_crossing,via_crossing_map,blade_angles
+                            cfg=self.w.view_settings
+                            route=apply_via_crossing(route,via_crossing_map(cfg))
+                            angles,_=blade_angles(cfg,route,*saved[-2:],member.get('boundary_angles',(0.,0.)))
+                            part=route.partition(*saved[-2:],angles,tight=True)
                         if part is None:
                             if member.get(name) is not None:staged.append(member[name])
                             continue
-                        from .reconstruction_edits import apply_angles
-                        part=apply_angles(self.w.view_settings,route,part) or part
                         staged.append(transform(part['far' if side else 'near'],*boundary_pose(q,frame,side)));changed=True
                     if changed:g=shapely.union_all(staged)
                 if g is None:continue
@@ -1136,7 +1140,7 @@ class CutDrag:
             self.w.error('本次拖动未完成，已恢复操作前状态。详情见运行信息。')
 
     def _move_boundaries(self,state,world):
-        from .reconstruction_edits import apply_angles,apply_via_crossing,blade_angles,rotate,via_crossing_map
+        from .reconstruction_edits import apply_via_crossing,blade_angles,rotate,via_crossing_map
         from .reconstruction_snap import AlignmentGuides,node_snap
         options=state['settings'];frame=state['frame'];cfg=state['updated']
         displacement=world-state['press_world']
@@ -1152,7 +1156,15 @@ class CutDrag:
         for item in state['edited_handles']:
             side=item['side'];primary_part=None
             for control in item['controls']:
-                piece=control['piece'];route=apply_via_crossing(piece['route_plan'],policies)
+                piece=control['piece']
+                route=control.get('_drag_plan')
+                if route is None:
+                    from copy import copy
+                    from itertools import islice
+                    route=copy(apply_via_crossing(piece['route_plan'],policies))
+                    route.cache={k:route.cache[k] for k in islice(reversed(route.cache),256)}
+                    route.cut_mode='manual'
+                    control['_drag_plan']=route
                 center,pose=boundary_pose(piece,frame,side)
                 origin=control['origin']
                 dx,dy=displacement+group_shift;co,si=math.cos(pose[2]),math.sin(pose[2])
@@ -1233,6 +1245,7 @@ class CutDrag:
         for control,projected,cursor,part in pending_controls:
             control.update(projection=projected,cursor=cursor,part=part)
         intervals={row[:5]:row for row in cfg.reconstruction_intervals}
+        if cfg is state['updated'] and all(intervals.get(k)==v for k,v in updates.items()):return
         intervals.update(updates)
         state['updated']=replace(cfg,reconstruction_intervals=tuple(intervals.values()))
         self._show_dragged_boundaries(preview)
@@ -1367,6 +1380,8 @@ class CutDrag:
             if not active and key[0]!=self.w.view_settings.reconstruction_key():return
             current=self.w.current_frame
             if current is not original and current is not state.get('live_frame'):return
+            from .reconstruction_edits import missing_drag_handles
+            if missing_drag_handles(state['settings'],settings,frame['reconstruction']):return
             for handle,marker in zip(state['edited_handles'],markers):
                 if marker is not None:handle['painted_marker']=marker
             frame['reconstruction']['draft_refs']=tuple(sorted(refs|set(base['reconstruction'].get('draft_refs',()))))
