@@ -454,21 +454,18 @@ def write_regions(snapshot,reconstruction,roles,path,progress=lambda *_:None,*,s
                 cancel_check()
                 doc._write_insert(w,block,handles['block_record_model'])
                 if progress and i%128==0:progress(65+round(25*i/len(blocks)),'写出按源图形和图层分组的CAD块')
-            w.add(0,'ENDSEC');doc._write_objects(w,handles);stream.flush();os.fsync(stream.fileno())
+            w.add(0,'ENDSEC');doc._write_objects(w,handles);w.flush();stream.flush();os.fsync(stream.fileno())
         count+=len(extra)
-        _verify(temp,count+len(labels),extent)
+        _,digest_hex=_verify(temp,count+len(labels),extent,return_sha256=True)
         if progress:progress(92,'回读核对CAD块、闭合与重复轮廓')
         topology=verify_written_contours(temp,expected_blocks=blocks,expected_references=references,shared_layers=shared,
                                         allow_closed_blocks=bool(getattr(options,'region_auto_join',False)),expected_standard=standard_entities)
-        digest=hashlib.sha256()
-        with open(temp,'rb') as stream:
-            for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
         cancel_check()
         os.replace(temp,path)
     finally:
         if os.path.exists(temp):os.unlink(temp)
     if progress:progress(100,'动静区DXF输出完成')
-    return dict(path=str(path),polygons=count,layers=len(names),sha256=digest.hexdigest(),ignored=snapshot.ignored_count,
+    return dict(path=str(path),polygons=count,layers=len(names),sha256=digest_hex,ignored=snapshot.ignored_count,
                 input_polygons=inputs,merged_polygons=merged,flattened=True,merge_layers=True,scale=options.scale,regions=True,topology=topology,
                 straightened=straightened,straighten_tolerance_deg=tolerance,
                 extra_layers=len({entity.layer for entity in extra}),

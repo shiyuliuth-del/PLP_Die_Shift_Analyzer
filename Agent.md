@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V139 极端补线区普适修复、计算缓存与 DXF/OAS/GDS/工程保存深度提速
+
+在 V138（`9af9f39`）基础上针对 DieShiftAnalyze 迭代发布（未改动 `RealDataAnalyse/`，保留外部刚推送的 `origin/v1215` 交由并列 RealDataAnalyse 窗口处理）。普适修复三类极端姿态补线区异常：`connection_curves.compressed_faces` 与 `_compose_feature` 识别单条非共点补线区被相对位移压穿零间距的场景并用截面凸包无缝合铜（仍严格拦截真实非相邻分叉碰撞）；`hinge_edges.triangle_patch` 显式插入斜向切口裁剪中点且 `_compose_feature` 增加未量化联合并集再统一格点化的兜底，消除独立量化导致的半 DBU 微缝断开；`topology_routing.preserves_pins` 适配 `2 * tol` 格点舍入及显式共点边线向外平移包覆原交点的合法场景。性能与输出保存全面提速：`EphemeralCache.put` 用 `_estimate_size` 替代高频 `pickle.dumps` 并修复退出 `__del__` 异常；`branch_regions.consolidate` 缓存名义 `.wkb`；`layout_export` / `oas_stream` / `short_edges` / `dxf_export` / `dxf_document` / `region_export` / `dxf_circles` / `dxf_straighten` / `project_results` 全链路向量化、缓冲写出、单遍校验哈希与紧凑压缩（A12 实测 10 帧提速 3.54×，DXF/OAS/GDS/动静区 DXF/工程缓存保存提速 2.51×–3.69×）。见 [V139 使用说明](docs/V139_使用说明.md)。
+
 ## V138 RealDataAnalyse 合入 v1215、斜线两点优化、默认选项、Excel 重读与双启动加速
 
 在 V137（`ad08961`）基础上迭代发布。合入远端 `v1215` 分支新增的 `RealDataAnalyse/layer_runner.py`（`LayerRunner` 原生按封装/物理层建 Cell 整板输出，并加入 `tools/package_release.py` 白名单）及 `gui.py` / `runner.py` 对应 `LayerCompensation` 联动改动（完整保留全部 V130–V137 优化），并在合入后清理已合并分支 `v1215`。深度改进 `RealDataAnalyse/boundary_optimizer.py` 斜线与直线段优化（剔除虚假内部关键点、拆分直曲混合链防止均匀重采样在斜线上打点、后处理严格容差验证的直线/斜线/阶梯归并及孔桥锁定），使任意角度斜线在容差内精简为一首一尾两个点并支持有效 GDSII 孔桥多边形优化。GUI 默认勾选「图纸优化」与「紧凑编码」，在「Excel文件」复选框右侧新增「重新读取」按钮实时刷新项目文件夹下 Excel/测量表。`RealDataAnalyse/transport.py` 在打包与源码环境下均同时支持 `.exe` 与 `main.py`（通过 Python 解释器自动发现）启动后端。加速 `sealed_oas.py` OAS 编码查表与 `IncrementalOasWriter` 内存直出（免重复读盘）及 `result_geometry.py` 邻域盒复用。见 [V138 使用说明](docs/V138_使用说明.md)。

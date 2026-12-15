@@ -400,7 +400,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
     manual_before={ref:objects[ref] for ref in manual_masks}
     stationary={ref:union_region_masks([q['stationary_regions'] for q in rows if 'stationary_regions' in q],r.tol)
                 for ref,rows in by_ref.items() if any('stationary_regions' in q for q in rows)}
-    pins={ref:tuple({q.get('posed_hinge',q['hinge']) for q in rows if q.get('hinge') is not None})
+    pins={ref:tuple({(q.get('posed_hinge',q['hinge']),bool(q.get('hinge_moved'))) for q in rows if q.get('hinge') is not None})
           for ref,rows in by_ref.items() if any(q.get('hinge') is not None for q in rows)}
     def preserves_box(ref,g,pad=None):
         if ref not in manual_masks:return True
@@ -411,7 +411,7 @@ def resolve(r,replacements,pieces,states,progress=None,*,statistics_only=False):
         fixed=stationary.get(ref)
         return fixed is None or g.covers(fixed) or fixed.difference(g.buffer(r.tol)).area<=r.tol*r.tol
     def preserves_pins(ref,g):
-        return ref not in pins or all(shapely.dwithin(g.boundary,pin,r.tol) for pin in pins[ref])
+        return ref not in pins or all(shapely.dwithin(g if moved else g.boundary,pin,r.tol*2) for pin,moved in pins[ref])
     changed=set();repairs={};blocked=list(link_failures);external={};immutable={}
     indexed_refs=tuple(objects);indexed_order={ref:i for i,ref in enumerate(indexed_refs)};copper_index=None
     for ref,values in ports.items():

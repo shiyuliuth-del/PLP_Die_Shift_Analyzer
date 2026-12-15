@@ -258,12 +258,15 @@ def _write_hatch(writer, hatch, owner):
         else:
             vertices = loop["vertices"]
             writer.add(93, len(vertices))
-            for index, first in enumerate(vertices):
-                second = vertices[(index + 1) % len(vertices)]
-                writer.extend((
-                    (72, 1), (10, first[0]), (20, first[1]),
-                    (11, second[0]), (21, second[1]),
-                ))
+            if hasattr(writer, "write_hatch_edges"):
+                writer.write_hatch_edges(vertices)
+            else:
+                for index, first in enumerate(vertices):
+                    second = vertices[(index + 1) % len(vertices)]
+                    writer.extend((
+                        (72, 1), (10, first[0]), (20, first[1]),
+                        (11, second[0]), (21, second[1]),
+                    ))
         writer.extend(((97, 0),))
     writer.extend((
         (75, 0), (76, 1), (98, 1),
@@ -281,8 +284,11 @@ def _write_outline(writer, loop, layer, handle, owner, *, model=True):
         (6, "CONTINUOUS"), (370, -1), (100, "AcDbPolyline"),
         (90, len(vertices)), (70, 1 if loop.get("closed", True) else 0), (43, 0.0), (38, 0.0), (39, 0.0),
     ))
-    for point in vertices:
-        writer.extend(((10, point[0]), (20, point[1])))
+    if hasattr(writer, "write_vertices"):
+        writer.write_vertices(vertices)
+    else:
+        for point in vertices:
+            writer.extend(((10, point[0]), (20, point[1])))
     writer.extend(((210, 0.0), (220, 0.0), (230, 1.0)))
 
 def _write_circle(writer, circle, layer, handle, owner):

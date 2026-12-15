@@ -637,7 +637,12 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 far_ends.append(posed_faces[blade].coords[endpoint])
                 if posed_pin is None:posed_pin=posed_faces[blade].coords[1-endpoint]
             from .hinge_edges import triangle_patch
-            triangle=triangle_patch(posed_pin,far_ends,style,edge_defs.get(q['route_identity'],()),runs,r.tol)
+            cut_nodes=[]
+            for blade in (near_original,far_original):
+                cid=face_cells.get(blade)
+                if cid in built_cells and not built_cells[cid].is_empty:
+                    cut_nodes.extend(shapely.get_coordinates(built_cells[cid].exterior))
+            triangle=triangle_patch(posed_pin,far_ends,style,edge_defs.get(q['route_identity'],()),runs,r.tol,cut_nodes=cut_nodes)
             if triangle.is_valid and triangle.area>r.tol**2:posed=triangle
         # A common trunk with exactly two material seams is a normal strip,
         # even if several terminal paths share it. Use endpoint-matched curves
@@ -786,14 +791,27 @@ def consolidate(r,pieces,states,local_states=None,owner_frames=None,*,shared=Non
         from .between_motion import parse_die_mode
         die_override_states=tuple(states[owner].tobytes() for o in (*ref_overrides,*ref_edge_overrides)
                                   if (owner:=parse_die_mode(o[-1])) is not None and owner<len(states))
+        wkb_memo=getattr(r,'_wkb_memo',None)
+        if wkb_memo is None:
+            wkb_memo={}
+            r._wkb_memo=wkb_memo
+        def _wkb(g):
+            if g is None:return None
+            gid=id(g)
+            b=wkb_memo.get(gid)
+            if b is None or b[0] is not g:
+                b=(g,g.wkb)
+                if len(wkb_memo)>4096:wkb_memo.clear()
+                wkb_memo[gid]=b
+            return b[1]
         def geometry_key(row):
             section=row.get('branch_section')
             return (row['route_identity'],row['interval'],row['boundary_angles'],row.get('boxed'),row.get('box_groups'),row.get('independent_cut'),
-                    tuple(row['nominal_regions'][k].wkb for k in 'ABC'),
-                    tuple(row[k].wkb if row.get(k) is not None else None
+                    tuple(_wkb(row['nominal_regions'][k]) for k in 'ABC'),
+                    tuple(_wkb(row.get(k))
                           for k in ('moving_nominal','fixed_nominal','ownership_seam','strict_box')),
-                    tuple(section[k].wkb for k in ('near','far')) if section else ())
-        nominal_key=(ref,rows[0]['die'],source.wkb,tuple(map(geometry_key,rows)))
+                    tuple(_wkb(section[k]) for k in ('near','far')) if section else ())
+        nominal_key=(ref,rows[0]['die'],_wkb(source),tuple(map(geometry_key,rows)))
         cache_key=('branch-assembly-edges-v137',r.rules.identity,r.settings.reconstruction_style,
                    getattr(r.settings,'reconstruction_between_motion','max'),ref_overrides,ref_ep_overrides,ref_edge_overrides,
                    tuple(getattr(q['route_plan'],'via_crossing_overrides',(None,None)) for q in rows),

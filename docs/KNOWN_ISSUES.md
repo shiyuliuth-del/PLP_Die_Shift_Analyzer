@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V139 极端补线区普适修复、计算缓存与 DXF/OAS/GDS/工程保存深度提速
+
+当单条补线区压穿后导致刚体凸出到两截面凸包之外、触发异网接触或产生额外孔洞时，仍按安全合同阻断并保留诊断。远端新推送的 `origin/v1215`（`d54766c`，仅涉及 `RealDataAnalyse/layer_runner.py`）按协作分工保留给并列 RealDataAnalyse 窗口处理。本轮在 Linux 环境完成 A12 316 组极端姿态复测、导出保存基准及 100 项专项回归验证，Windows 端 EXE 打包与实机体验待用户侧确认。
+
 ## V138 RealDataAnalyse 合入 v1215、斜线两点优化、默认选项、Excel 重读与双启动加速
 
 打包后的 `RealDataAnalyse.exe` 通过 `main.py` 启动后端时，依赖目标目录虚拟环境（`.venv`/`venv`）、环境变量 `DIE_SHIFT_PYTHON`/`RDA_PYTHON` 或系统 `PATH` 中的可用 Python 解释器。本轮在 Linux 环境完成 58 项专项回归、斜线与 256 封装合图基准验证及源码打包发布，Windows 端 EXE 打包与现场实测待用户侧确认。

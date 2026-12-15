@@ -92,7 +92,7 @@ def straighten_path(xy, tolerance_deg, *, closed=True):
 def node_count(geometry):
     if geometry.is_empty:
         return 0
-    return len(geometry.exterior.coords) + sum(len(ring.coords) for ring in geometry.interiors)
+    return int(shapely.get_num_coordinates(geometry))
 
 
 def straighten_polygon(polygon, tolerance_deg, *, preserve_rings=()):
@@ -101,12 +101,22 @@ def straighten_polygon(polygon, tolerance_deg, *, preserve_rings=()):
     if not 0. < tolerance <= LIMIT_DEGREES or polygon.is_empty:
         return polygon
 
-    def ring(index, coordinates):
-        reduced = coordinates if index in preserve_rings else straighten_path(coordinates, tolerance, closed=True)
-        return [tuple(point) for point in np.asarray(reduced, dtype=float)[:-1]]
+    changed = False
 
-    exterior = ring(0, polygon.exterior.coords)
-    holes = [ring(index, interior.coords) for index, interior in enumerate(polygon.interiors, 1)]
+    def ring(index, linear_ring):
+        nonlocal changed
+        orig = shapely.get_coordinates(linear_ring)
+        if index in preserve_rings:
+            return orig[:-1]
+        reduced = straighten_path(orig, tolerance, closed=True)
+        if len(reduced) != len(orig) or reduced is not orig:
+            changed = True
+        return np.asarray(reduced, dtype=float)[:-1]
+
+    exterior = ring(0, polygon.exterior)
+    holes = [ring(index, interior) for index, interior in enumerate(polygon.interiors, 1)]
+    if not changed:
+        return polygon
     if len(exterior) < 3 or any(len(hole) < 3 for hole in holes):
         return polygon
     candidate = shapely.Polygon(exterior, holes)

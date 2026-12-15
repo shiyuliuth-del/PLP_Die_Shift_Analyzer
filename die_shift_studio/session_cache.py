@@ -11,6 +11,8 @@ import tempfile
 import threading
 import json
 from pathlib import Path
+import numpy as np
+import shapely
 
 
 def fingerprint(value):
@@ -165,6 +167,33 @@ class ProjectCacheRegistry:
         self.groups.clear();self.retired.clear()
 
 
+def _estimate_size(value, depth=0):
+    """Fast bounded memory estimate for EphemeralCache without pickle.dumps."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return 32
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) + 48
+    if isinstance(value, str):
+        return len(value) + 56
+    if isinstance(value, np.ndarray):
+        return int(value.nbytes) + 128
+    if isinstance(value, shapely.Geometry):
+        return int(shapely.get_num_coordinates(value)) * 16 + 160
+    if depth >= 4:
+        return 256
+    if isinstance(value, dict):
+        return 240 + sum(_estimate_size(k, depth + 1) + _estimate_size(v, depth + 1) for k, v in value.items())
+    if isinstance(value, (tuple, list, set, frozenset)):
+        n = len(value)
+        if n <= 32:
+            return 80 + sum(_estimate_size(v, depth + 1) for v in value)
+        # Sample evenly for very large collections to keep put() O(1).
+        step = max(1, n // 16)
+        sample = list(value)[::step] if not isinstance(value, (tuple, list)) else value[::step]
+        return 80 + int(sum(_estimate_size(v, depth + 1) for v in sample) * (n / max(1, len(sample))))
+    return 256
+
+
 class EphemeralCache:
     """Bounded intermediate cache shared safely by geometry worker threads."""
     def __init__(self,budget=32*1024**2,max_entries=64):
@@ -175,7 +204,7 @@ class EphemeralCache:
             if entry is None:return None
             self.memory.move_to_end(key);return entry[0]
     def put(self,key,value,size=None):
-        if size is None:size=2*len(pickle.dumps(value,protocol=5))
+        if size is None:size=2*_estimate_size(value)
         with self.lock:
             old=self.memory.pop(key,None)
             if old is not None:self.used-=old[1]
@@ -290,4 +319,6 @@ class SessionCache(MutableMapping):
             while not pending.wait(.05):cancel_check()  # No GUI/disk lock is held.
 
     def __del__(self):
-        if hasattr(self,'directory') and not getattr(self,'closed',True):self.close()
+        try:
+            if hasattr(self,'directory') and not getattr(self,'closed',True):self.close()
+        except Exception:pass

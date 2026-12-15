@@ -72,17 +72,25 @@ def _compose_feature(source,ps,tolerance,moving,nominal_cache=None):
     from .reconstruction_route import EMPTY
     # Shared nets: each source fragment has one owner. Overlap between
     # independent nominal supports is ambiguous; do not double-move copper.
-    from .connection_curves import ordered_faces
-    occupied=EMPTY;ambiguous=False;by_owner={}
+    from .connection_curves import ordered_faces,compressed_faces
+    occupied=EMPTY;ambiguous=False;by_owner={};join_patches={}
     if moving:
-        for q in ps:
+        for i,q in enumerate(ps):
             if q.get('hinge') is not None or q.get('box_invalid'):continue
             repaired=ordered_faces(q.get('moved_cut'),q.get('extra_cut'),tolerance)
-            if repaired is None:continue
-            q['moved_cut'],q['extra_cut'],strip=repaired
-            q['bridge']=q['regions']['A']=strip
-            q['bridge_area_um2']=strip.area
-            q['seam_reordered']=True
+            if repaired is not None:
+                q['moved_cut'],q['extra_cut'],strip=repaired
+                q['bridge']=q['regions']['A']=strip
+                q['bridge_area_um2']=strip.area
+                q['seam_reordered']=True
+                continue
+            compressed=compressed_faces(q.get('cut'),q.get('nominal_extra_cut'),q.get('moved_cut'),q.get('extra_cut'),tolerance)
+            if compressed is not None:
+                strip,patch=compressed
+                q['bridge']=q['regions']['A']=strip
+                q['bridge_area_um2']=strip.area
+                q['seam_reordered']=True
+                join_patches[i]=patch
     whole_source=len(ps)==1 and ps[0].get('source_scope_complete',True)
     # Reuse only source-space masks, never the posed B or the final union.
     key=None
@@ -118,6 +126,7 @@ def _compose_feature(source,ps,tolerance,moving,nominal_cache=None):
         geometry=_posed_failure_geometry(ps,source,tolerance)
     else:
         graph=any(q.get('graph_members') for q in ps)
+        raw_materials=[fixed,*[q['regions'][k] for q in ps for k in 'AC']] if (moving and graph) else None
         if moving and graph:
             # Quantize every physical branch on the same layout grid before
             # union. Keep the drawn A/B/C and the exported material consistent.
@@ -128,7 +137,7 @@ def _compose_feature(source,ps,tolerance,moving,nominal_cache=None):
                     q['regions'][tag]=q[geometry_key]=material
                     q[area_key]=material.area
             from .topology_checks import BRANCH_CONTACT,branch_cells,branch_contacts
-            joins=[(i,q['cut'],q['nominal_extra_cut'],q['bridge'].buffer(tolerance*2))
+            joins=[(i,q['cut'],q['nominal_extra_cut'],join_patches.get(i,q['bridge'].buffer(tolerance*2)))
                    for i,q in enumerate(ps) if q.get('seam_reordered') and q.get('cut') is not None
                    and q.get('nominal_extra_cut') is not None]
             contacts=branch_contacts(branch_cells(ps),tolerance,joins)
@@ -165,6 +174,15 @@ def _compose_feature(source,ps,tolerance,moving,nominal_cache=None):
                 # transitions can orphan a sub-grid hole. Union before rounding.
                 from .reconstruction_route import union_region_masks
                 geometry=shapely.set_precision(union_region_masks(materials,tolerance),tolerance)
+            if raw_materials is not None:
+                from .reconstruction_route import parts as _parts,union_region_masks
+                if not geometry.is_valid or len(_parts(geometry))>len(_parts(source)):
+                    # Independent DBU rounding of a T-junction/sub-segment cut
+                    # can open a half-DBU wedge slit; union raw geometry once
+                    # before grid snapping so shared seams stay noded.
+                    joint=shapely.set_precision(union_region_masks(raw_materials,tolerance),tolerance)
+                    if joint.is_valid and len(_parts(joint))<=len(_parts(geometry)):
+                        geometry=joint
     # With no material motion and a source-preserving style, partition overlay
     # round-off must neither create holes nor invent a failed connector.
     if not moving:return source,occupied

@@ -57,6 +57,16 @@ def placement(name,origin=(0.,0.),angle=0.,dbu=.001):
     return (b'\x12\xb2'+string(name)+real(angle) if angle else b'\x11\xb0'+string(name))+sint(int(xy[0]))+sint(int(xy[1]))
 
 
+def _put_uint(out, n):
+    if n < 128:
+        out.append(n)
+        return
+    while n >= 128:
+        out.append((n & 127) | 128)
+        n >>= 7
+    out.append(n)
+
+
 def polygon_record(layer,datatype,xy,*,canonical=False):
     if len(xy)==4 and np.all(np.any(xy==np.roll(xy,1,axis=0),axis=1)):
         xmin,ymin=map(int,xy.min(axis=0));xmax,ymax=map(int,xy.max(axis=0))
@@ -67,8 +77,14 @@ def polygon_record(layer,datatype,xy,*,canonical=False):
         start=np.lexsort((xy[:,1],xy[:,0]))[0]
         xy=np.roll(xy,-start,axis=0)
     out=bytearray(b'\x15\x3b'+uint(layer)+uint(datatype)+b'\x04'+uint(len(xy)-1))
-    for x,y in np.diff(xy,axis=0):
-        out.extend(uint((abs(int(x))<<2)|(3 if x<0 else 1))+sint(int(y)))
+    diffs=np.diff(xy,axis=0)
+    for x,y in diffs.tolist():
+        vx=(-x<<2)|3 if x<0 else (x<<2)|1
+        if vx<128:out.append(vx)
+        else:_put_uint(out,vx)
+        vy=(-y<<1)|1 if y<0 else (y<<1)
+        if vy<128:out.append(vy)
+        else:_put_uint(out,vy)
     return bytes(out),int(xy[0,0]),int(xy[0,1])
 
 
@@ -79,30 +95,39 @@ def record_at(record,dx=0,dy=0):
     return header+sint(x)+sint(y)
 
 
+def _signed_area2(xy):
+    if len(xy)<3:return 0
+    dx=xy-xy[0]
+    if int(np.max(np.abs(dx)))<(1<<30):
+        return int(np.sum(dx[:,0]*np.roll(dx[:,1],-1)-dx[:,1]*np.roll(dx[:,0],-1)))
+    return sum(int(a[0])*int(b[1])-int(a[1])*int(b[0]) for a,b in zip(xy,np.roll(xy,-1,axis=0)))
+
+
 def polygon_rings(blobs,dbu,translation=(0,0),stats=None):
     from .gds_merge import winding_outline
-    for blob in blobs:
-        cancel_check();geometry=shapely.from_wkb(blob)
+    if not blobs:return
+    geoms=shapely.from_wkb(blobs)
+    tx,ty=int(translation[0]),int(translation[1])
+    has_shift=bool(tx or ty)
+    for geometry in geoms:
+        cancel_check()
         if not geometry.is_valid:raise ValueError('Cannot output invalid copper')
         for g in shapely.get_parts(geometry):
             if g.is_empty:continue
             if g.geom_type!='Polygon':raise ValueError('Output copper must be polygonal')
             # Quantize before translating; ties-to-even is not translation invariant.
-            if g.interiors:
-                outline=winding_outline(g)
-            else:
-                ring=g.exterior
-                outline=np.asarray(ring.coords)[:-1]
-                if not ring.is_ccw:
-                    outline=outline[::-1]
-            xy=np.rint(outline/dbu)+translation
+            has_holes=bool(g.interiors)
+            outline=winding_outline(g) if has_holes else shapely.get_coordinates(g.exterior)[:-1]
+            xy=np.rint(outline/dbu)
+            if has_shift:xy+=translation
             if not np.isfinite(xy).all() or np.max(abs(xy),initial=0)>2**52:raise ValueError('Polygon coordinates outside safe range')
             xy=xy.astype(np.int64);xy=xy[np.any(xy!=np.roll(xy,1,axis=0),axis=1)]
-            # Python integers avoid shoelace overflow on the output grid.
-            area2=sum(int(a[0])*int(b[1])-int(a[1])*int(b[0]) for a,b in zip(xy,np.roll(xy,-1,axis=0))) if len(xy)>=3 else 0
+            area2=_signed_area2(xy)
             if not area2:
                 if stats is not None:stats['discarded_subgrid_fragments']=stats.get('discarded_subgrid_fragments',0)+1
                 continue
+            if area2<0 and not has_holes:
+                xy=xy[::-1]
             yield xy
 
 

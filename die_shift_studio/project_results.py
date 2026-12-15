@@ -8,27 +8,43 @@ from . import __version__
 from .session_cache import logical_fingerprint
 
 
+_DATA_TYPES=None
+_TYPE_TO_TAG=None
+_ROUTE_PLAN_CLS=None
+
+
 def data_types():
-    from types import SimpleNamespace
-    from .extreme_filter import PoseClause
-    from .width_grid import WidthGrid
-    from .statistics import ExtremeCatalog
-    return dict(clause=PoseClause,width_grid=WidthGrid,extreme_grid=ExtremeCatalog,index=SimpleNamespace)
+    global _DATA_TYPES,_TYPE_TO_TAG
+    if _DATA_TYPES is None:
+        from types import SimpleNamespace
+        from .extreme_filter import PoseClause
+        from .width_grid import WidthGrid
+        from .statistics import ExtremeCatalog
+        _DATA_TYPES=dict(clause=PoseClause,width_grid=WidthGrid,extreme_grid=ExtremeCatalog,index=SimpleNamespace)
+        _TYPE_TO_TAG={v:k for k,v in _DATA_TYPES.items()}
+    return _DATA_TYPES
 
 
 def encode(x):
-    if x is None or isinstance(x,(str,bool,int,float)):return x
-    if isinstance(x,bytes):return ['bytes',base64.b64encode(x).decode('ascii')]
-    if type(x) in data_types().values():return ['record',next(k for k,v in data_types().items() if type(x) is v),encode(x.__dict__)]
-    if isinstance(x,np.generic):return encode(x.item())
+    if x is None or type(x) in (str,bool,int,float):return x
+    if isinstance(x,dict):return ['dict',[[encode(k),encode(v)] for k,v in x.items()]]
+    if isinstance(x,(tuple,list)):return [type(x).__name__,[encode(v) for v in x]]
+    if isinstance(x,np.generic):return x.item()
     if isinstance(x,np.ndarray):
         if x.dtype.hasobject:return ['object_array',encode(x.tolist())]
         return ['array',x.dtype.str,list(x.shape),base64.b64encode(x.tobytes()).decode('ascii')]
     if isinstance(x,shapely.Geometry):return ['geometry',x.wkb_hex]
-    if isinstance(x,dict):return ['dict',[[encode(k),encode(v)] for k,v in x.items()]]
-    if isinstance(x,(tuple,list,set,frozenset)):return [type(x).__name__,[encode(v) for v in x]]
-    from .reconstruction_route import RoutePlan
-    if isinstance(x,RoutePlan):return ['plane_route' if getattr(x,'plane_domain',False) else 'route',encode(x.__getstate__())]
+    if isinstance(x,(str,bool,int,float)):return x
+    if isinstance(x,bytes):return ['bytes',base64.b64encode(x).decode('ascii')]
+    if isinstance(x,(set,frozenset)):return [type(x).__name__,[encode(v) for v in x]]
+    if _TYPE_TO_TAG is None:data_types()
+    tag=_TYPE_TO_TAG.get(type(x))
+    if tag is not None:return ['record',tag,encode(x.__dict__)]
+    global _ROUTE_PLAN_CLS
+    if _ROUTE_PLAN_CLS is None:
+        from .reconstruction_route import RoutePlan
+        _ROUTE_PLAN_CLS=RoutePlan
+    if isinstance(x,_ROUTE_PLAN_CLS):return ['plane_route' if getattr(x,'plane_domain',False) else 'route',encode(x.__getstate__())]
     raise TypeError('不支持的结果类型：'+type(x).__name__)
 
 
@@ -91,7 +107,8 @@ def save(w,path,progress=None):
         encoded[k]=encode(v)
         if progress:progress(25+round(35*(i+1)/max(1,len(items))),f'序列化工程结果 ({i+1}/{len(items)})')
     if progress:progress(62,'生成并压缩工程结果快照')
-    raw=zlib.compress(json.dumps(dict(version=__version__,identity=identity(w),payload=['dict',[[k,v] for k,v in encoded.items()]]),ensure_ascii=False,allow_nan=True).encode(),6)
+    ident=identity(w)
+    raw=zlib.compress(json.dumps(dict(version=__version__,identity=ident,payload=['dict',[[k,v] for k,v in encoded.items()]]),ensure_ascii=False,allow_nan=True,separators=(',',':')).encode(),3)
     if progress:progress(78,'写入结果缓存文件')
     digest=hashlib.sha256(raw).hexdigest();target=folder/(path.stem+'.'+digest[:20]+'.dsresults')
     fd,name=tempfile.mkstemp(prefix='.results-',dir=folder)
@@ -101,7 +118,7 @@ def save(w,path,progress=None):
     finally:
         if os.path.exists(name):os.unlink(name)
     if progress:progress(85,'结果缓存已保存')
-    return dict(path=portable_path(target,path.parent),sha256=digest,identity=identity(w))
+    return dict(path=portable_path(target,path.parent),sha256=digest,identity=ident)
 
 
 def preload(project,path,progress=None):
