@@ -180,7 +180,7 @@ class IntegrationTests(unittest.TestCase):
                 self.assertIsInstance(runner,LayerRunner)
                 result=runner.run()
                 report=out.parent/'native_reports'/'compensation.csv'
-                self.assertEqual(Path(result['compensation_report']),report)
+                self.assertTrue(report.samefile(result['compensation_report']))
                 stop.set()
                 with self.assertRaises(InterruptedError):dispatch().run()
                 self.assertEqual(connect.call_count,1)
