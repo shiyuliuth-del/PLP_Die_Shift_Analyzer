@@ -29,7 +29,8 @@ def layer_result_text(receipt,state,angle_direction='ccw'):
     """Readable status and detail for the measured rigid-layer result table."""
     passed=receipt['feasible']
     published=state in ('committed','committed_with_issues')
-    status=('已输出（达标）' if passed else '已输出 FAIL 标记') if published else ('已计算（达标）' if passed else '已计算（未达标）')
+    retained=receipt.get('retained_failed_geometry') is True
+    status=('已输出（达标）' if passed else ('已输出（未达标候选）' if retained else '已输出 FAIL 标记')) if published else ('已计算（达标）' if passed else '已计算（未达标）')
     ports,edges=receipt.get('bad_ports',0),receipt.get('bad_edges',0)
     summary=('全部达标' if passed else f'孔口未达标 {ports} 处 · 边距未达标 {edges} 处')
     if passed:
@@ -37,7 +38,11 @@ def layer_result_text(receipt,state,angle_direction='ccw'):
     details=[summary]
     if not passed:
         details.append('当前搜索未找到全部达标方案，不代表数学上证明无解。')
-        details.append('该封装仅输出 FAIL 标记，不输出制造铜皮。' if published else '最终出图时仅保留该封装的 FAIL 标记。')
+        if retained:details.append('保留搜索到的最接近候选完整图形，并标注 FAIL / ERROR。')
+        else:details.append('该历史封装仅输出 FAIL 标记，不输出制造铜皮。' if published else '该历史任务最终只保留 FAIL 标记。')
+    if receipt.get('use_nominal'):
+        status='已输出（原图直出，未检查）' if published else '已计算（原图直出，未检查）'
+        summary='原图直出；未校核实际偏移下的 overlap / 边距。';details=[summary]
     direction=-1 if angle_direction=='ccw' else 1
     details.append('\n各层补偿（角度与测量输入方向一致）：')
     for name,p in sorted(receipt.get('poses',{}).items()):
@@ -91,7 +96,8 @@ class ProgressBar(W.QProgressBar):
         self.started = None
         self.start_time = None
         self.end_time = None
-        self.elapsed = 0
+        self.elapsed = 0.0
+        self.base_elapsed = 0.0
         self.failed = False
         self.count_only = False
         self.error_packages = 0
@@ -120,7 +126,7 @@ class ProgressBar(W.QProgressBar):
 
     def label(self, fraction, *, include_end=False):
         percent = f'{round(fraction * 100)}% · ' if not self.count_only and self.maximum() > 1 else ''
-        elapsed = int(time.monotonic() - self.started) if self.started is not None else self.elapsed
+        elapsed = int(self.base_elapsed + (time.monotonic() - self.started)) if self.started is not None else int(self.elapsed)
         started = time.strftime('%H:%M:%S', time.localtime(self.start_time)) if self.start_time is not None else '--:--:--'
         duration = f'{elapsed // 3600:02d}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}'
         times = f'开始 {started} · 总耗时 {duration} · '
@@ -128,7 +134,9 @@ class ProgressBar(W.QProgressBar):
             times += f'结束 {time.strftime("%H:%M:%S", time.localtime(self.end_time))} · '
         return f'{percent}{times}ERROR {self.error_packages} · FAIL {self.failed_packages} · {self.detail}'
 
-    def begin(self):
+    def begin(self, base_elapsed=0.0):
+        self.base_elapsed = max(0.0, float(base_elapsed or 0.0))
+        self.elapsed = self.base_elapsed
         self.started = time.monotonic()
         self.start_time = time.time()
         self.end_time = None
@@ -137,9 +145,17 @@ class ProgressBar(W.QProgressBar):
         self.failed_packages = 0
         self.clock_timer.start()
 
+    def sync_elapsed(self, elapsed_seconds):
+        value = max(0.0, float(elapsed_seconds or 0.0))
+        self.base_elapsed = value
+        self.elapsed = value
+        if self.started is not None:
+            self.started = time.monotonic()
+
     def finish(self):
         self.end_time = time.time()
-        self.elapsed = int(time.monotonic() - self.started)
+        if self.started is not None:
+            self.elapsed = self.base_elapsed + max(0.0, time.monotonic() - self.started)
         self.started = None
         self.clock_timer.stop()
         self.refresh_label()
@@ -325,43 +341,29 @@ class Window(W.QMainWindow):
         self.create_cells.setToolTip('勾选时每个封装建一个 Cell，并在其中引用已压缩的公共图形。关闭时直接输出到结果顶层。')
         self.compress_output = W.QCheckBox('结果图纸压缩')
         self.compress_output.setChecked(True)
-        self.compress_output.setToolTip('相同的名义图形和可安全分割的固定铜在 OAS 中共用 Cell。')
-        self.share_fixed_rdl = W.QCheckBox('固定 RDL 拆分到 Cell')
-        self.share_fixed_rdl.setChecked(True)
-        self.share_fixed_rdl.setToolTip('将适合复用的固定 RDL 放入公共 Cell。关闭后固定 RDL 随各封装输出。')
+        self.compress_output.setToolTip('G_COMMON 仅存放固定过孔和封装静止图形，不在公共 Cell 中拆分固定 RDL。')
+        self.optimize_drawing = W.QCheckBox('图纸优化')
+        self.optimize_drawing.setChecked(False)
+        self.optimize_drawing.setToolTip('勾选后按边界关键点保真与圆弧/曲线均匀化算法优化多边形边界，减小最终图纸体积。')
         task_options = W.QHBoxLayout()
         task_options.addWidget(self.ignore_measurement_failure)
         task_options.addWidget(self.create_cells)
         task_options.addWidget(self.compress_output)
-        self.simplify_angle = W.QDoubleSpinBox()
-        self.simplify_angle.setRange(0, 179.999)
-        self.simplify_angle.setDecimals(3)
-        self.simplify_angle.setValue(.1)
-        self.simplify_angle.setSuffix(' °')
-        self.edge_opt = W.QCheckBox('边缘优化')
-        self.area_tolerance = W.QDoubleSpinBox()
-        self.area_tolerance.setDecimals(3)
-        self.area_tolerance.setRange(0, 1000000)
-        self.area_tolerance.setValue(1)
-        self.area_tolerance.setSuffix(' μm²')
         self.encoding = W.QCheckBox('紧凑编码')
         self.level = W.QSpinBox()
         self.level.setRange(1,9)
         self.level.setValue(9)
-        angle_label, area_label, level_label = (W.QLabel(text) for text in ('精简阈值','面积容差','压缩等级'))
-        self.geometry_widgets = (self.share_fixed_rdl,angle_label,self.simplify_angle,self.edge_opt,area_label,self.area_tolerance,
-                                 self.encoding,level_label,self.level)
+        level_label = W.QLabel('压缩等级')
+        self.geometry_widgets = (self.optimize_drawing, self.encoding, level_label, self.level)
         for widget in self.geometry_widgets:
             task_options.addWidget(widget)
         def show_options():
             enabled = self.compress_output.isChecked()
             for widget in self.geometry_widgets:
                 widget.setVisible(enabled)
-            for widget in (area_label,self.area_tolerance):
-                widget.setVisible(enabled and self.edge_opt.isChecked())
-            for widget in (level_label,self.level):
+            for widget in (level_label, self.level):
                 widget.setVisible(enabled and self.encoding.isChecked())
-        for toggle in (self.compress_output,self.edge_opt,self.encoding):
+        for toggle in (self.compress_output, self.encoding):
             toggle.toggled.connect(show_options)
         show_options()
         task_options.addStretch()
@@ -553,6 +555,8 @@ class Window(W.QMainWindow):
                 self.logger.info('%s', message['text'])
                 return
             if message.get('package_count'):
+                if 'elapsed_seconds' in message:
+                    self.progress.sync_elapsed(message['elapsed_seconds'])
                 self.progress.package_status(message['current'], message['total'], message['published'],
                                              message.get('failed_packages',0), message.get('error_packages'))
                 return
@@ -592,13 +596,13 @@ class Window(W.QMainWindow):
         self.stop_button.setEnabled(on)
         if not on:self.update_backend_status()
 
-    def execute(self, fn, callback=None, failure=None, operation='操作', count_only=False):
+    def execute(self, fn, callback=None, failure=None, operation='操作', count_only=False, *, base_elapsed=0.0):
         if self.worker:
             return
         self.operation = operation
         self.busy(True)
         self.progress.failed = False
-        self.progress.begin()
+        self.progress.begin(base_elapsed=base_elapsed)
         if count_only:
             self.progress.package_status(0, 0, False)
         else:
@@ -695,23 +699,17 @@ class Window(W.QMainWindow):
 
     def update_backend_status(self):
         backend = self.current_backend()
-        local = backend == 'LayerCompensation'
+        local = False
         for widget in self.endpoint_widgets:
             if widget is not None:widget.setVisible(not local)
         self.start_button.setText('读取分层图纸' if local else '启动预演软件')
         self.connect_button.setText('检查工程' if local else '连接状态')
         self.tabs.setTabEnabled(2,not local)
         for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(not local and self.worker is None)
-        self.layer_settings_button.setVisible(local)
+        self.layer_settings_button.setVisible(False)
         self.backend_dir_button.setVisible(not local)
         for widget in (self.bypass_enabled,self.skip_drc_enabled,self.create_cells,self.compress_output):
             widget.setEnabled(not local and self.worker is None)
-        if local:
-            self.bypass_enabled.setChecked(False);self.skip_drc_enabled.setChecked(False)
-            self.create_cells.setChecked(True);self.compress_output.setChecked(False)
-            self.backend_dir_label.setText('分层刚体补偿 · 本地计算 · 无需启动重构软件')
-            self.backend_dir_label.setStyleSheet('QLabel { color: #237844; }')
-            return
         saved_dir = self.current_backend_dir(backend)
         try:
             app = resolve_app(backend, saved_dir or None)
@@ -752,9 +750,6 @@ class Window(W.QMainWindow):
         self.log(f'已设置 {backend} 程序目录：{app.parent}（IPC入口已刷新为 {self.endpoint.text()}）')
 
     def connect_server(self):
-        if self.current_backend() == 'LayerCompensation':
-            self.start_server()
-            return
         endpoint = self.endpoint.text()
         backend, app_dir = self.current_backend(), self.current_backend_dir() or None
         self.execute(lambda stop, progress: Transport(endpoint, trace=self.conversation, backend=backend, app_dir=app_dir).request('info', stop=stop),
@@ -840,6 +835,7 @@ class Window(W.QMainWindow):
                     frozen = meta.get('config') or {}
                     config['failed_packages'] = meta.get('display_progress',[0,meta.get('failed_packages',0)])[1]
                     config['error_packages'] = max(config['failed_packages'], meta.get('issue_packages',0))
+                    config['elapsed_seconds'] = float(meta.get('elapsed_seconds', 0.0) or 0.0)
                     if meta.get('measurement') and meta.get('state') != 'completed':
                         config['resume_skip_failed'] = skips_failed_measurements(meta)
                     if meta.get('state') != 'completed' and frozen.get('project') == config['project']:
@@ -873,6 +869,8 @@ class Window(W.QMainWindow):
                 self.endpoint.setText(config['resume_endpoint'])
             self.progress.failed_packages = config.get('failed_packages',0)
             self.progress.error_packages = max(self.progress.failed_packages, config.get('error_packages',0))
+            self.progress.sync_elapsed(config.get('elapsed_seconds', 0.0))
+            self.progress.refresh_label()
             self.shared_profile = copy.deepcopy(config['profile'])
             self.file_profiles = {entry['path']: copy.deepcopy(entry['profile']) for entry in config['files'] if 'profile' in entry}
             self.mapping_file = None
@@ -897,10 +895,7 @@ class Window(W.QMainWindow):
             self.compress_output.setChecked(config.get('resume_compress_output',
                                                         config['controls'].get('compress_output',True) is True))
             options = config.get('resume_options') or config['controls'].get('result_options', {})
-            self.share_fixed_rdl.setChecked(options.get('share_fixed_rdl', True))
-            self.simplify_angle.setValue(options.get('angle', .1))
-            self.area_tolerance.setValue(options.get('area', 1.))
-            self.edge_opt.setChecked(options.get('edge', False))
+            self.optimize_drawing.setChecked(options.get('optimize_drawing', False))
             self.encoding.setChecked(options.get('compact', False))
             self.level.setValue(options.get('level', 9))
             self.logger = configure_logging(config['workspace'])
@@ -1011,9 +1006,9 @@ class Window(W.QMainWindow):
         return dict(sheet=self.sheet.text().strip(), header_row=self.header_row.value(), columns=columns)
 
     def geometry_options(self):
-        return dict(angle=self.simplify_angle.value(), area=self.area_tolerance.value(),
-                    edge=self.edge_opt.isChecked(), compact=self.encoding.isChecked(), level=self.level.value(),
-                    share_fixed_rdl=self.share_fixed_rdl.isChecked())
+        return dict(angle=0, area=0, edge=False, compact=self.encoding.isChecked(),
+                    level=self.level.value(), share_fixed_rdl=False,
+                    optimize_drawing=self.optimize_drawing.isChecked())
 
     def controls(self):
         return {**{key:getattr(self,key).value() for key in ('dies','workers','memory','retries','timeout')},
@@ -1206,14 +1201,24 @@ class Window(W.QMainWindow):
                 self.completion_path = output_path
             self.completion_path.setText(value['output'])
             if self.current_backend() == 'LayerCompensation':
-                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {value.get("passed_packages",0)} / FAIL {value.get("failed_packages",0)}\n'
-                    'FAIL 封装仅保留标记；补偿明细见输出旁 reports 文件夹。')
+                total=value.get('chip_summary',{}).get('packages',0);failed=value.get('failed_packages',0)
+                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-failed)} / FAIL {failed}\n'
+                    '未达标封装保留搜索到的最接近补偿方案，并标注 FAIL / ERROR。')
             else:self.completion_summary.setText('最终 OAS 已保存')
             self.completion_dialog.show()
-        self.execute(run, done, operation='批量计算与OAS输出', count_only=True)
+        prior_elapsed = 0.0
+        try:
+            if Path(kwargs['database']).is_file():
+                meta_preview = read_task_metadata(kwargs['database'])
+                if meta_preview.get('state') != 'completed':
+                    prior_elapsed = float(meta_preview.get('elapsed_seconds', 0.0) or 0.0)
+        except Exception:
+            prior_elapsed = 0.0
+        self.execute(run, done, operation='批量计算与OAS输出', count_only=True, base_elapsed=prior_elapsed)
 
     def command_changed(self, command):
         args = dict(COMMANDS[command])
+        if command=='batch.begin' and self.current_backend()=='LayerCompensation':args['output_policy']='retain_best_candidate'
         if command == 'project.open':
             args['path'] = self.project.text()
         if command == 'output.configure':

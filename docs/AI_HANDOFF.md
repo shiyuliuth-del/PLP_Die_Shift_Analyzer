@@ -1,4 +1,8 @@
 
+## V134 RealDataAnalyse 合入 v1214、总耗时持久化、阶段性写图与「图纸优化」
+
+新增 `RealDataAnalyse/boundary_optimizer.py` 移植 `poly_boundary_optimizer` 纯 NumPy 边界优化核心，由 `result_geometry.py` 在 `optimize_drawing=True` 时调用；默认 `share_fixed_rdl=False`，未开启优化/紧凑编码且非 Warp 时跳过重写。`sealed_oas.py` 新增 `IncrementalOasWriter` 后台进程在多段计算间阶段性写出 `Joined.oas`，`publish()` 成功后自动清理 `Cache/Batches/<run_id>`。`runner.py`/`rigid_backend.py`/`gui.py` 持久化并恢复 `elapsed_seconds`。同步合入 `origin/v1214` 的 `LayerCompensation` IPC 及 `preserve_layers` 支持。
+
 ## V133 RealDataAnalyse 多实例自动排队、原生高速合图与全场景续算恢复
 
 `RealDataAnalyse/storage.py` 新增 `GlobalRunQueue` 协作文件锁，在 `Runner.run()`、`RigidRunner.run()` 及同入口 `backend_lock` 处自动排队。`RealDataAnalyse/runner.py` 新增 `_is_memory_error` 识别 `bad allocation` 并持久化 `polish_lanes`，`Transport.recycle()` 支持对空闲自启 `DieWarpStudio` 子进程安全 `terminate()`；`publish_segments()` 在内存预算内优先使用原生 C++ `sealed_oas.compose()`（4096 封装实测 0.31s），遇内存异常自动回退 `compose_streamed()`；`gui.py` 在 `do_run` 自动补齐恢复未完成任务的全部冻结配置项。

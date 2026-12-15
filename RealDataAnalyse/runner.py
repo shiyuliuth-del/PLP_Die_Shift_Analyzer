@@ -216,6 +216,13 @@ class Runner:
         self.failed_count = 0
         self.error_count = 0
         self._verified_digests = {}
+        self._elapsed_base = 0.0
+        self._run_started = None
+
+    def _current_elapsed(self):
+        if self._run_started is None:
+            return round(self._elapsed_base, 2)
+        return round(self._elapsed_base + max(0.0, time.monotonic() - self._run_started), 2)
 
     def _remember_digest(self, path, digest):
         try:
@@ -257,7 +264,8 @@ class Runner:
         self.progress(dict(text=f'已完成 {self.completed_count} / {self.total}',
                            current=self.completed_count, total=self.total,
                            package_count=True, published=published,
-                           failed_packages=self.failed_count, error_packages=self.error_count))
+                           failed_packages=self.failed_count, error_packages=self.error_count,
+                           elapsed_seconds=self._current_elapsed()))
 
     def prepare(self):
         self.note('连接预演软件 · 核对工程与任务身份')
@@ -661,7 +669,8 @@ class Runner:
                 if current >= self.completed_count:
                     failed = totals['failed_packages']
                     errors = max(failed, totals['issue_packages'])
-                    ledger.store_receipts(pending_receipts, dict(totals, display_progress=[current, failed]))
+                    ledger.store_receipts(pending_receipts, dict(totals, display_progress=[current, failed],
+                                                                 elapsed_seconds=self._current_elapsed()))
                     if (current, failed, errors) != (self.completed_count, self.failed_count, self.error_count):
                         self.report_packages(current, failed, errors)
                 else:
@@ -730,7 +739,7 @@ class Runner:
                                 '封装%s：DRC %s项，连接失败 %s项，诊断矩形 %s个（ERROR2 %s个）', seq,
                                 result.get('drc_count', 0), result.get('connection_failure_count', 0),
                                 result.get('error_rectangles', 0), result.get('error2_rectangles', 0))
-                        if completed == 1 or completed % 20 == 0 or completed == self.total:
+                        if completed == 1 or completed % 50 == 0 or completed == limit:
                             self.note(f'计算完成 {sealed_count + completed}/{self.total}；等待图纸提交')
                 if pending_receipts and (len(pending_receipts) >= flush_batch or time.monotonic() - last_flush >= flush_interval or abort.is_set() or not pending):
                     flush_receipts()
@@ -766,10 +775,19 @@ class Runner:
         self._remember_digest(stage, digest)
         part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
         if self.result_options:
-            project = json.loads(Path(self.project).read_bytes())
-            layers = [tuple(map(int, key.split('/'))) for key, role in project.get('roles', {}).items()
-                      if role == '固定RDL']
-            part['optimize'] = dict(warp=is_diewarp, layers=layers, bounds=locked.get('board_bounds_um'))
+            needs_rewrite = (
+                is_diewarp or not self.create_cells
+                or bool(self.result_options.get('optimize_drawing'))
+                or bool(self.result_options.get('compact'))
+                or self.result_options.get('angle', 0) > 0
+                or bool(self.result_options.get('edge'))
+                or self.result_options.get('share_fixed_rdl', True)
+            )
+            if needs_rewrite:
+                project = json.loads(Path(self.project).read_bytes())
+                layers = [tuple(map(int, key.split('/'))) for key, role in project.get('roles', {}).items()
+                          if role == '固定RDL']
+                part['optimize'] = dict(warp=is_diewarp, layers=layers, bounds=locked.get('board_bounds_um'))
         segments.append(part)
         ledger.seal_segment(segments, sealed_count + completed, prior['failed_packages'] + counts['failed_packages'])
         recovery = ledger.get('recovery_limits')
@@ -948,17 +966,39 @@ class Runner:
             raise ValueError('模板图纸已改变，请重新创建任务')
         return self._warp_template
 
-    def publish_segments(self):
+    def publish_segments(self, *, premerged_stage=None):
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         ledger = self.ledger
         segments = ledger.get('sealed_segments', [])
         if sum(segment['receipt']['cells'] for segment in segments) != self.total:
             raise ValueError('还有封装未封存，不能提交最终图纸')
+        template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
+        if premerged_stage is not None and Path(premerged_stage).is_file() and (len(segments) > 1 or template_text):
+            stage = Path(premerged_stage)
+            receipt = dict(segments[0]['receipt'], create_cells=self.create_cells)
+            for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
+                if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
+                    raise ValueError('封存图纸的诊断图层或模板不一致')
+            self.phase('OAS 最终校验 · CRC 与 SHA-256')
+            digest = verify_crc_and_sha256(stage, stop=self.stop)
+            if digest is None:
+                raise ValueError('阶段性合图 OAS 的 CRC 校验失败')
+            self._remember_digest(stage, digest)
+            for field in ('cells', 'nominal_packages', 'failed_packages', 'error_packages',
+                          'error_rectangles', 'error2_rectangles', 'discarded_subgrid_fragments'):
+                receipt[field] = sum(segment['receipt'].get(field, 0) for segment in segments)
+            receipt.update(path=str(stage), bytes=stage.stat().st_size)
+            if template_text:
+                receipt['template_sha256'] = self.template_sha256
+            receipt.pop('unique_geometry_cells', None)
+            self.validate_failure_receipt(receipt)
+            ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
+            self.publish()
+            return
         segments = self.optimized_segments(segments)
         receipt = dict(segments[0]['receipt'])
         stage = Path(segments[0]['stage'])
         digest = segments[0]['sha256']
-        template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
         if len(segments) > 1 or template_text:
             from die_shift_studio.resources import resource_profile
             from .sealed_oas import compose, compose_streamed
@@ -1068,7 +1108,13 @@ class Runner:
         with ledger.db:
             ledger.db.execute("update packages set state=case when state in ('computed_with_issues','saved_with_issues','committed_with_issues') then 'committed_with_issues' else 'committed' end")
         ledger.set('recovery_limits', None)
+        ledger.set('elapsed_seconds', self._current_elapsed())
         ledger.set('state', 'completed')
+        # Clean up temporary per-run batch shards now that the verified final OAS
+        # is atomically published. Cache/History is preserved untouched.
+        run_id = ledger.get('run_id')
+        if run_id:
+            shutil.rmtree(self.cache / 'Batches' / run_id, ignore_errors=True)
         nominal=ledger.get('nominal_packages',0)
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}，SHA-256 {digest}')
         serious = ledger.get('error2_rectangles', 0)
@@ -1109,6 +1155,8 @@ class Runner:
                 self.completed_count = 0
                 self.failed_count = 0
                 self.error_count = 0
+                self._elapsed_base = float(ledger.get('elapsed_seconds', 0.0) or 0.0)
+                self._run_started = time.monotonic()
                 self.report_packages(*ledger.get('display_progress',[0,0]), ledger.get('issue_packages',0))
                 self.production = bool(ledger.get('measurement'))
                 if self.managed_output:
@@ -1192,8 +1240,10 @@ class Runner:
                     attempt = ledger.get('attempt', 0) + 1
                     ledger.set('attempt', attempt)
                     bg_polisher = _BackgroundPolisher(self)
+                    inc_writer = None
                     try:
                         saved = self.sealed_segments()
+                        started_fresh = (saved == 0)
                         while saved < self.total:
                             backend_lock = nullcontext()
                             if isinstance(self.transport, Transport):
@@ -1206,9 +1256,34 @@ class Runner:
                                 self.batch(attempt)
                             segments = ledger.get('sealed_segments', [])
                             saved = sum(part['receipt']['cells'] for part in segments)
-                            bg_polisher.collect_ready(segments, block=False)
+                            if inc_writer is not None:
+                                for ack_idx, opt_digest, final_stage in inc_writer.drain_acks():
+                                    if opt_digest and ack_idx < len(segments):
+                                        segments[ack_idx]['optimized_sha256'] = opt_digest
+                                        self._remember_digest(final_stage, opt_digest)
+                                        ledger.set('sealed_segments', segments)
+                                if inc_writer.failed:
+                                    self.note(f'后台阶段性写图已回退至批后合并：{inc_writer.error_message}', 'WARNING')
+                                    inc_writer = None
+                            else:
+                                bg_polisher.collect_ready(segments, block=False)
                             if saved < self.total:
-                                if self.result_options and segments:
+                                if started_fresh and inc_writer is None and len(segments) == 1:
+                                    from .sealed_oas import IncrementalOasWriter
+                                    options = self.result_options or {}
+                                    level = options.get('level', 6) if options.get('compact') else 3
+                                    template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
+                                    joined_stage = Path(segments[0]['stage']).with_name('Joined.oas')
+                                    candidate_writer = IncrementalOasWriter(joined_stage, level=level, template_text=template_text)
+                                    if candidate_writer.start():
+                                        inc_writer = candidate_writer
+                                        self.note('已启动独立后台进程，在批量计算期间阶段性写入最终 OAS')
+                                if inc_writer is not None and segments:
+                                    idx = len(segments) - 1
+                                    seg = segments[idx]
+                                    p_args = self._polish_args(seg) if ('optimize' in seg and self.result_options) else None
+                                    inc_writer.submit_segment(idx, seg['stage'], p_args)
+                                elif self.result_options and segments:
                                     bg_polisher.submit(len(segments) - 1, segments[-1])
                                 attempt += 1
                                 ledger.set('attempt', attempt)
@@ -1216,9 +1291,25 @@ class Runner:
                                     raise InterruptedError('用户停止')
 
                         segments = ledger.get('sealed_segments', [])
-                        bg_polisher.collect_ready(segments, block=True)
-                        bg_polisher.close(cancel=False)
-                        self.publish_segments()
+                        premerged_stage = None
+                        if inc_writer is not None and not inc_writer.failed:
+                            idx = len(segments) - 1
+                            seg = segments[idx]
+                            p_args = self._polish_args(seg) if ('optimize' in seg and self.result_options) else None
+                            inc_writer.submit_segment(idx, seg['stage'], p_args)
+                            self.phase('OAS 阶段性写入收尾 · 完成最终合图')
+                            def _on_ack(ack_idx, opt_digest, final_stage):
+                                if opt_digest and ack_idx < len(segments):
+                                    segments[ack_idx]['optimized_sha256'] = opt_digest
+                                    self._remember_digest(final_stage, opt_digest)
+                                    ledger.set('sealed_segments', segments)
+                            premerged_stage = inc_writer.finish(stop=self.stop, on_ack=_on_ack)
+                            if premerged_stage is None and inc_writer.failed:
+                                self.note(f'后台阶段性写图收尾回退至批后合并：{inc_writer.error_message}', 'WARNING')
+                        else:
+                            bg_polisher.collect_ready(segments, block=True)
+                            bg_polisher.close(cancel=False)
+                        self.publish_segments(premerged_stage=premerged_stage)
                         return self.completed_result()
                     except InterruptedError:
                         raise
@@ -1255,10 +1346,13 @@ class Runner:
                         if self.stop.wait(min(5, retry + 1)):
                             raise InterruptedError('用户停止')
                     finally:
+                        if inc_writer is not None:
+                            inc_writer.close(abort=True)
                         bg_polisher.close(cancel=True)
                 raise RuntimeError('自动恢复耗尽')
             except Exception as exc:
                 user_stopped = isinstance(exc, InterruptedError) and self.stop.is_set()
+                ledger.set('elapsed_seconds', self._current_elapsed())
                 ledger.set('state', 'paused' if user_stopped else 'blocked')
                 self.note(f'已保留任务，可修复后继续：{exc}', 'ERROR')
                 try:
@@ -1267,4 +1361,9 @@ class Runner:
                     self.note(f'安全取消未确认：{cleanup}；不强杀原生计算', 'WARNING')
                 raise
             finally:
+                try:
+                    if self._run_started is not None:
+                        ledger.set('elapsed_seconds', self._current_elapsed())
+                except Exception:
+                    pass
                 ledger.close()

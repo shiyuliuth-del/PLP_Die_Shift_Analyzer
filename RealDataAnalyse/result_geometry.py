@@ -7,16 +7,23 @@ import numpy as np
 import shapely
 
 
-def settings(angle=.1, edge=False, area=1., compact=False, level=9, share_fixed_rdl=True):
+def settings(angle=.1, edge=False, area=1., compact=False, level=9, share_fixed_rdl=True,
+             optimize_drawing=False, tolerance_um=0.05):
     if (type(angle) not in (int, float) or not 0 <= angle < 180
             or type(area) not in (int, float) or not math.isfinite(area) or area < 0
             or type(edge) is not bool or type(compact) is not bool
             or type(share_fixed_rdl) is not bool
+            or type(optimize_drawing) is not bool
+            or type(tolerance_um) not in (int, float) or not math.isfinite(tolerance_um) or tolerance_um <= 0
             or type(level) is not int or not 1 <= level <= 9):
         raise ValueError('精简角须在 [0,180) 度内，面积容差须非负，编码等级须为 1～9')
     result = dict(angle=angle, edge=edge, area=area, compact=compact, level=level)
     if not share_fixed_rdl:
         result['share_fixed_rdl'] = False
+    if optimize_drawing:
+        result['optimize_drawing'] = True
+        if tolerance_um != 0.05:
+            result['tolerance_um'] = float(tolerance_um)
     return result
 
 
@@ -106,6 +113,20 @@ def ring(points, grid, options):
 
 
 def contour_change(original, grid, options):
+    if options.get('optimize_drawing'):
+        from .boundary_optimizer import OptimizeConfig, optimize_ring
+        xy = np.rint(original / grid).astype(np.int64)
+        tol_um = float(options.get('tolerance_um', 0.05))
+        res = optimize_ring(xy, tol_um / grid, OptimizeConfig(tolerance_um=tol_um))
+        if not res.changed:
+            return None
+        points = res.pts.astype(np.float64) * grid
+        if points.shape == original.shape and np.allclose(points, original, rtol=0, atol=grid * 1e-5):
+            return None
+        before, after = shapely.Polygon(original), shapely.Polygon(points)
+        if not before.is_valid or not after.is_valid:
+            return None
+        return points, before.symmetric_difference(after)
     points = ring(original, grid, options)
     if points.shape == original.shape and np.allclose(points, original, rtol=0, atol=grid*1e-5):
         return None
@@ -137,7 +158,7 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             continue
         points, delta = change
         if not delta.is_empty:
-            if (options['angle'] == 0 and not options['edge']) or (touches and touches(delta)):
+            if (not options.get('optimize_drawing') and options['angle'] == 0 and not options['edge']) or (touches and touches(delta)):
                 continue
             if tree is None:
                 boundaries = [shapely.LinearRing(shape.points) if len(shape.points) >= 3 else shapely.Polygon(shape.points).boundary
@@ -348,6 +369,8 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             raise ValueError('后端公共 Cell 的放置方式无法展开固定 RDL；已保留原结果')
     protected = {(item['layer'],item['datatype']) for key in ('error_layer','error2_layer','failure_layer')
                  if (item := receipt.get(key))}
+    protected.update(map(tuple, receipt.get('preserve_layers', ())))
+    do_simplify = bool(options.get('optimize_drawing') or options.get('angle', 0) > 0 or options.get('edge', False))
     from functools import lru_cache
 
     @lru_cache(maxsize=8192)
@@ -359,79 +382,80 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
 
     package_cache = OrderedDict()
     package_signatures = {}
-    for cell in packages:
-        if stop.is_set():
-            raise InterruptedError('已停止图纸精简')
-        shapes = cell.polygons
-        refs = cell.references
-        if any(item.repetition.size for item in (*shapes, *refs)):
-            simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
-            continue
-        signature = sha256()
-        for polygon in shapes:
-            points = polygon.points
-            signature.update(f'{polygon.layer}/{polygon.datatype}/{len(points)}:'.encode())
-            signature.update(points.tobytes())
-        signature.update(repr([(r.cell_name,r.origin,r.rotation,r.magnification,r.x_reflection)
-                               for r in refs]).encode())
-        key = signature.digest()
-        package_signatures[cell] = key
-        if key not in package_cache:
-            package_cache[key] = simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
-            if len(package_cache) > 16:
-                package_cache.popitem(last=False)
-            continue
-        package_cache.move_to_end(key)
-        changes = package_cache[key]
-        if changes:
-            for index, points in changes:
-                old = shapes[index]
-                new = gdstk.Polygon(points, layer=old.layer, datatype=old.datatype)
-                new.properties = old.properties
-                shapes[index] = new
-            cell.remove(*cell.polygons)
-            cell.add(*shapes)
-    # A shared edge must be safe in every placement. Transform each
-    # changed area into package coordinates and protect adjoining geometry.
-    # Deduplicate identical package+placement contexts (e.g., nominal copies)
-    # so STRtree is built and queried once per distinct neighborhood.
-    from shapely import affinity
-    placements = {}
-    seen_contexts = {}
-    for package in packages:
-        pkg_sig = package_signatures.get(package)
-        for ref in package.references:
-            if pkg_sig is not None and not ref.repetition.size:
-                ctx_key = (ref.cell_name, pkg_sig, tuple(ref.origin), ref.rotation, ref.magnification, ref.x_reflection)
-                bucket = seen_contexts.setdefault(ref.cell_name, set())
-                if ctx_key in bucket:
-                    continue
-                bucket.add(ctx_key)
-            placements.setdefault(ref.cell_name, []).append((package, ref))
-    for cell in layout.cells:
-        if cell.name == 'G_TEMPLATE' or not cell.name.startswith('G_'):
-            continue
-        contexts = placements.get(cell.name, ())
-        indices = {}
-        def touches(delta):
-            for package,ref in contexts:
-                if stop.is_set():
-                    raise InterruptedError('已停止公共边界精简')
-                if ref not in indices:
-                    shapes = list(package.polygons)
-                    for neighbor in package.references:
-                        if neighbor is not ref:
-                            shapes.extend(neighbor.get_polygons())
-                    indices[ref] = shapely.STRtree([
-                        shapely.LinearRing(p.points) if len(p.points) >= 3 else shapely.Polygon(p.points).boundary
-                        for p in shapes])
-                posed = affinity.rotate(delta,ref.rotation,origin=(0,0),use_radians=True) if ref.rotation else delta
-                posed = affinity.translate(posed,*ref.origin)
-                if len(indices[ref].query(posed,predicate='intersects')):
-                    return True
-            return False
-        simplify(cell,grid,options if contexts else settings(0,False,0),protected,stop,touches,
-                 ring_cache=simplify_ring if contexts else None)
+    if do_simplify:
+        for cell in packages:
+            if stop.is_set():
+                raise InterruptedError('已停止图纸精简')
+            shapes = cell.polygons
+            refs = cell.references
+            if any(item.repetition.size for item in (*shapes, *refs)):
+                simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+                continue
+            signature = sha256()
+            for polygon in shapes:
+                points = polygon.points
+                signature.update(f'{polygon.layer}/{polygon.datatype}/{len(points)}:'.encode())
+                signature.update(points.tobytes())
+            signature.update(repr([(r.cell_name,r.origin,r.rotation,r.magnification,r.x_reflection)
+                                   for r in refs]).encode())
+            key = signature.digest()
+            package_signatures[cell] = key
+            if key not in package_cache:
+                package_cache[key] = simplify(cell, grid, options, protected, stop, ring_cache=simplify_ring)
+                if len(package_cache) > 16:
+                    package_cache.popitem(last=False)
+                continue
+            package_cache.move_to_end(key)
+            changes = package_cache[key]
+            if changes:
+                for index, points in changes:
+                    old = shapes[index]
+                    new = gdstk.Polygon(points, layer=old.layer, datatype=old.datatype)
+                    new.properties = old.properties
+                    shapes[index] = new
+                cell.remove(*cell.polygons)
+                cell.add(*shapes)
+        # A shared edge must be safe in every placement. Transform each
+        # changed area into package coordinates and protect adjoining geometry.
+        # Deduplicate identical package+placement contexts (e.g., nominal copies)
+        # so STRtree is built and queried once per distinct neighborhood.
+        from shapely import affinity
+        placements = {}
+        seen_contexts = {}
+        for package in packages:
+            pkg_sig = package_signatures.get(package)
+            for ref in package.references:
+                if pkg_sig is not None and not ref.repetition.size:
+                    ctx_key = (ref.cell_name, pkg_sig, tuple(ref.origin), ref.rotation, ref.magnification, ref.x_reflection)
+                    bucket = seen_contexts.setdefault(ref.cell_name, set())
+                    if ctx_key in bucket:
+                        continue
+                    bucket.add(ctx_key)
+                placements.setdefault(ref.cell_name, []).append((package, ref))
+        for cell in layout.cells:
+            if cell.name == 'G_TEMPLATE' or not cell.name.startswith('G_'):
+                continue
+            contexts = placements.get(cell.name, ())
+            indices = {}
+            def touches(delta):
+                for package,ref in contexts:
+                    if stop.is_set():
+                        raise InterruptedError('已停止公共边界精简')
+                    if ref not in indices:
+                        shapes = list(package.polygons)
+                        for neighbor in package.references:
+                            if neighbor is not ref:
+                                shapes.extend(neighbor.get_polygons())
+                        indices[ref] = shapely.STRtree([
+                            shapely.LinearRing(p.points) if len(p.points) >= 3 else shapely.Polygon(p.points).boundary
+                            for p in shapes])
+                    posed = affinity.rotate(delta,ref.rotation,origin=(0,0),use_radians=True) if ref.rotation else delta
+                    posed = affinity.translate(posed,*ref.origin)
+                    if len(indices[ref].query(posed,predicate='intersects')):
+                        return True
+                return False
+            simplify(cell,grid,options if contexts else settings(0,False,0),protected,stop,touches,
+                     ring_cache=simplify_ring if contexts else None)
     def flatten(trial):
         top = trial['TopCell']
         packages = [c for c in trial.cells if c.name.startswith('Package_')]

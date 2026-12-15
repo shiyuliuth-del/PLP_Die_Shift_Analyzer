@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V134 RealDataAnalyse 合入 v1214、总耗时持久化、阶段性写图与「图纸优化」
+
+基于 `main`（V133）合并 `origin/v1214` 有效功能（保留全部 V130–V133 优化），新增 `RealDataAnalyse/boundary_optimizer.py`（移植 `poly_boundary_optimizer` 算法）、`IncrementalOasWriter` 阶段性写图进程与完结缓存清理、`elapsed_seconds` 断点持久化累计计时，并将 UI 几何选项精简为「图纸优化」+「紧凑编码」。已通过 `tools/check_contribution.py` 及 30 项专项单元测试回归。
+
 ## V133 RealDataAnalyse 多实例自动排队、原生高速合图与全场景续算恢复
 
 改动限定在 `RealDataAnalyse/` 与对应测试（版本号同步至 `die_shift_studio/__init__.py`）。实现 `GlobalRunQueue` 多实例自动排队、`publish_segments()` 内存感知原生 C++ `gdstk` 高速合图（带 `bad allocation` 流式回退）、`bad allocation` 识别与 `DieWarpStudio` 空闲自启回收、残留 `running` 排空、缺失 `Joined.oas` 自愈及 GUI 冻结配置全量自动恢复。已通过 `tools/check_contribution.py` 及 37 项专项单元测试回归。

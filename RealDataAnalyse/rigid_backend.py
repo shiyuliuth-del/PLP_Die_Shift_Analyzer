@@ -332,6 +332,8 @@ class RigidRunner:
                             engine_sha256=engine_hashes())
             run_id=uuid.uuid4().hex
             ledger.set('layer_compensation',dict(snapshot,run_id=run_id))
+            elapsed_base = float(ledger.get('elapsed_seconds', 0.0) or 0.0)
+            run_started = time.monotonic()
             ledger.set('state','running');ledger.set('display_progress',[0,0])
             jobs=ledger.db.execute('select seq,package,payload from packages order by seq').fetchall()
             if not jobs:raise ValueError('任务没有封装记录')
@@ -354,10 +356,14 @@ class RigidRunner:
                                 ledger.db.execute('update packages set state=?,result=? where seq=?',
                                                   ('computed' if record['feasible'] else 'computed_with_issues',dumps(record),seq))
                             failed=sum(not r['feasible'] for r in results)
+                            cur_elapsed=round(elapsed_base+max(0.0,time.monotonic()-run_started),2)
                             ledger.set('display_progress',[len(results),failed])
+                            ledger.set('elapsed_seconds',cur_elapsed)
                             self.progress(dict(current=len(results),total=len(jobs),package_count=True,published=False,
-                                               failed_packages=failed,error_packages=failed,text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
+                                               failed_packages=failed,error_packages=failed,elapsed_seconds=cur_elapsed,
+                                               text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
                 finally:
+                    ledger.set('elapsed_seconds',round(elapsed_base+max(0.0,time.monotonic()-run_started),2))
                     if pending or self.stop.is_set():marker.touch()
                     pool.shutdown(wait=True,cancel_futures=True)
                 if self.stop.is_set():raise InterruptedError('已停止；原输出未替换')

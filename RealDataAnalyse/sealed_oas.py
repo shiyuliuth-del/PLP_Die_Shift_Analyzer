@@ -419,3 +419,243 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
         os.replace(tmp, destination)
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, cancel_ev):
+    """Dedicated background process that polishes (if requested) and streams sealed segments into the final OAS."""
+    import gdstk
+    import struct
+    import zlib
+    from die_shift_studio.oas_stream import real, string, uint
+    from die_shift_studio.oas_validation import verify_crc_and_sha256
+    from .result_geometry import rewrite
+
+    destination = Path(destination)
+    template_text = template_text or {}
+    shared = {}
+    signature = None
+    crc = 0
+    fd, tmp = tempfile.mkstemp(prefix='.inc-joined-', dir=destination.parent)
+    out = os.fdopen(fd, 'wb', buffering=4 * 1024 * 1024)
+    top_body = tempfile.TemporaryFile(dir=destination.parent, buffering=4 * 1024 * 1024)
+    finished = False
+
+    def emit(data):
+        nonlocal crc
+        out.write(data)
+        crc = zlib.crc32(data, crc)
+
+    try:
+        while True:
+            cmd = cmd_q.get()
+            if cmd is None or cmd[0] == 'abort':
+                return
+            if cmd[0] == 'append':
+                _, idx, stage_path, polish_args = cmd
+                opt_digest = None
+                if polish_args is not None:
+                    rewrite(*polish_args, cancel_ev)
+                    target = Path(polish_args[1])
+                    opt_digest = verify_crc_and_sha256(target, stop=cancel_ev)
+                    if opt_digest is None:
+                        raise ValueError('后台整理后 OAS 校验失败')
+                    stage_path = str(target)
+                if cancel_ev.is_set():
+                    raise InterruptedError('已停止阶段性写入')
+                layout = gdstk.read_oas(stage_path)
+                current = (layout.unit, layout.precision, layout.layer_names)
+                if signature is None:
+                    signature = current
+                    dbu = layout.precision / layout.unit
+                    emit(b'%SEMI-OASIS\r\n\x01' + string('1.0') + real(1 / dbu) + b'\0' * 13)
+                    for (layer, dtype), lnames in layout.layer_names.items():
+                        for kind, name in enumerate(lnames):
+                            if name:
+                                emit(bytes([11 + kind]) + string(template_text.get(name, name)) + b'\x03' + uint(layer) + b'\x03' + uint(dtype))
+                elif current != signature:
+                    raise ValueError('封存段的图层或单位不一致')
+                dbu = layout.precision / layout.unit
+                names = {c.name: c.name for c in layout.cells}
+                if template_text and 'G_TEMPLATE' not in names:
+                    raise ValueError('封存图纸缺少模板 Cell')
+                for cell in layout.cells:
+                    if not cell.name.startswith('G_'):
+                        continue
+                    if cell.references:
+                        raise ValueError('封存的公共 Cell 含未识别的下级引用')
+                    encoded = _encode_cell_blocks(cell, names, dbu, level, template_text, stop=cancel_ev)
+                    key = cell.name, hashlib.sha256(b''.join(encoded)).digest()
+                    if key not in shared:
+                        assigned = cell.name if cell.name not in shared.values() else f'{cell.name}_S{idx + 1}'
+                        if assigned != cell.name and cell.name == 'G_TEMPLATE':
+                            raise ValueError('封存图纸模板不一致')
+                        shared[key] = assigned
+                        emit(b'\x0e' + string(assigned))
+                        for data in encoded:
+                            emit(data)
+                    names[cell.name] = shared[key]
+                for cell in layout.cells:
+                    if cell.name.startswith('G_'):
+                        continue
+                    if cell.name == 'TopCell':
+                        for data in _encode_cell_blocks(cell, names, dbu, level, template_text, skip_template=(idx > 0), stop=cancel_ev):
+                            top_body.write(data)
+                    else:
+                        emit(b'\x0e' + string(cell.name))
+                        for data in _encode_cell_blocks(cell, names, dbu, level, template_text, stop=cancel_ev):
+                            emit(data)
+                del layout, names
+                if (idx + 1) % 4 == 0:
+                    gc.collect()
+                ack_q.put(('appended', idx, opt_digest, stage_path))
+            elif cmd[0] == 'finish':
+                if signature is None:
+                    raise ValueError('没有可写入的封存段')
+                emit(b'\x0e' + string('TopCell'))
+                top_body.seek(0)
+                while data := top_body.read(4 * 1024 * 1024):
+                    if cancel_ev.is_set():
+                        raise InterruptedError('已停止整合封存图纸')
+                    emit(data)
+                emit(b'\x02' + uint(248) + b'\0' * 248 + b'\x01')
+                out.write(struct.pack('<I', crc))
+                out.flush()
+                os.fsync(out.fileno())
+                out.close()
+                top_body.close()
+                os.replace(tmp, destination)
+                finished = True
+                ack_q.put(('finished', str(destination)))
+                return
+    except Exception as exc:
+        ack_q.put(('error', type(exc).__name__, str(exc)))
+    finally:
+        if not finished:
+            try:
+                out.close()
+            except Exception:
+                pass
+            try:
+                top_body.close()
+            except Exception:
+                pass
+            Path(tmp).unlink(missing_ok=True)
+
+
+class IncrementalOasWriter:
+    """Single dedicated background process that incrementally writes sealed shards into the final OAS."""
+    def __init__(self, destination, level=3, template_text=None):
+        import multiprocessing
+        self.destination = Path(destination)
+        self.level = level
+        self.template_text = template_text or {}
+        self._ctx = multiprocessing.get_context('spawn')
+        self._cmd_q = self._ctx.Queue()
+        self._ack_q = self._ctx.Queue()
+        self._cancel = self._ctx.Event()
+        self._proc = None
+        self.pending_count = 0
+        self.appended_indices = set()
+        self.failed = False
+        self.error_message = ''
+
+    def start(self):
+        if self._proc is not None or self.failed:
+            return not self.failed
+        try:
+            self.destination.parent.mkdir(parents=True, exist_ok=True)
+            self._proc = self._ctx.Process(
+                target=_incremental_writer_main,
+                args=(str(self.destination), self.level, self.template_text, self._cmd_q, self._ack_q, self._cancel),
+                name='rda-oas-writer',
+                daemon=True,
+            )
+            self._proc.start()
+            return True
+        except Exception as exc:
+            self.failed = True
+            self.error_message = str(exc)
+            return False
+
+    def submit_segment(self, idx, stage_path, polish_args=None):
+        if self.failed or not self.start():
+            return False
+        self._cmd_q.put(('append', idx, str(stage_path), polish_args))
+        self.pending_count += 1
+        return True
+
+    def drain_acks(self):
+        """Non-blocking drain of completed segment acknowledgements."""
+        import queue
+        acks = []
+        while True:
+            try:
+                msg = self._ack_q.get_nowait()
+            except queue.Empty:
+                break
+            if msg[0] == 'appended':
+                _, idx, opt_digest, final_stage = msg
+                self.pending_count = max(0, self.pending_count - 1)
+                self.appended_indices.add(idx)
+                acks.append((idx, opt_digest, final_stage))
+            elif msg[0] == 'error':
+                self.failed = True
+                self.error_message = f'{msg[1]}: {msg[2]}'
+                self.close(abort=True)
+                break
+        if self._proc is not None and not self._proc.is_alive() and self.pending_count > 0 and not self.failed:
+            self.failed = True
+            self.error_message = f'后台写图进程意外退出（exitcode={self._proc.exitcode}）'
+            self.close(abort=True)
+        return acks
+
+    def finish(self, stop=None, on_ack=None):
+        """Wait for all queued segments and finalize the OAS file."""
+        import queue
+        if self.failed or self._proc is None:
+            return None
+        self._cmd_q.put(('finish',))
+        while True:
+            if stop is not None and stop.is_set():
+                self.close(abort=True)
+                raise InterruptedError('已停止整合封存图纸')
+            try:
+                msg = self._ack_q.get(timeout=.25)
+            except queue.Empty:
+                if not self._proc.is_alive():
+                    self.failed = True
+                    self.error_message = f'后台写图进程提前退出（exitcode={self._proc.exitcode}）'
+                    self.close(abort=True)
+                    return None
+                continue
+            if msg[0] == 'appended':
+                _, idx, opt_digest, final_stage = msg
+                self.pending_count = max(0, self.pending_count - 1)
+                self.appended_indices.add(idx)
+                if on_ack:
+                    on_ack(idx, opt_digest, final_stage)
+            elif msg[0] == 'finished':
+                self.close(abort=False)
+                return Path(msg[1])
+            elif msg[0] == 'error':
+                self.failed = True
+                self.error_message = f'{msg[1]}: {msg[2]}'
+                self.close(abort=True)
+                return None
+
+    def close(self, *, abort=False):
+        if abort:
+            self._cancel.set()
+            try:
+                self._cmd_q.put_nowait(('abort',))
+            except Exception:
+                pass
+        if self._proc is not None:
+            try:
+                self._proc.join(timeout=5 if abort else 15)
+                if self._proc.is_alive() and abort:
+                    self._proc.terminate()
+                    self._proc.join(timeout=2)
+            except Exception:
+                pass
+            self._proc = None
