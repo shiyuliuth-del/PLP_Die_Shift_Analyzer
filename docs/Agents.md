@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V138 RealDataAnalyse 合入 v1215、斜线两点优化、默认选项、Excel 重读与双启动加速
+
+基于 `origin/main`（V137 `ad08961`）合入 `origin/v1215` 的 `LayerRunner` 与 GUI/Runner 联动功能（保留 V130–V137 全部特性并清理 `v1215` 分支）；升级 `boundary_optimizer.py` 实现斜线/阶梯/直曲混合链两点精简与孔桥保护；GUI 默认勾选「图纸优化」和「紧凑编码」并在「Excel文件」复选框右侧新增「重新读取」按钮；`transport.py` 支持 `.exe` 与 `main.py` 双启动；加速 `sealed_oas.py` 编码查表与 `IncrementalOasWriter` 内存复用。通过 `tools/check_contribution.py` 及 58 项专项回归测试。
+
 ## V137 小圆点边界线刚性平移优先级、显示完整性修复、重构良率提速与 EXE WinError 5 修复
 
 基于 `origin/main`（V136 `32f55eb`）开展 DieShiftAnalyze 专项迭代（与 RealDataAnalyse 对话并列，未改动 `RealDataAnalyse/`，未触碰远端 `v1215`）。实现小圆点边界线显式随动覆盖中心图形与相邻未设控件、刚性整体变换与两端直线补线适配、静止边线严格零位移及 `actual_runs` 完整性修复；重构预演与良率热路径全面提速并核对快慢路径最终成铜 100% 一致；修复 Windows PyInstaller EXE `PermissionError: [WinError 5]` 与进程池关闭竞态。在临时目录使用 A12（45 μm / 5°）、随附 SH22（72 帧组合，40 μm / 4°）、10,368 合成组合及 `tests/test_v137.py` 等 52 项回归验证全部通过；私有测试数据未进入仓库。

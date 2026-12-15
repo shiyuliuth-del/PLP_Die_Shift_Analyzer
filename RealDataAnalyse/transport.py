@@ -30,14 +30,56 @@ def installation():
 
 def _backend_candidates(backend, frozen):
     if backend == BACKEND_DIE_WARP:
-        return ('DieWarpStudio.exe',) if frozen else ('main.py', 'DieWarpStudio.exe')
-    return ('Die_Shift_Analyze.exe',) if frozen else ('main.py', 'Die_Shift_Analyze.exe')
+        return ('DieWarpStudio.exe', 'main.py') if frozen else ('main.py', 'DieWarpStudio.exe')
+    if backend == BACKEND_LAYER:
+        return ('LayerCompensation.exe', 'main.py') if frozen else ('main.py', 'LayerCompensation.exe')
+    return ('Die_Shift_Analyze.exe', 'main.py') if frozen else ('main.py', 'Die_Shift_Analyze.exe')
+
+
+def _resolve_python_command(app_dir=None):
+    """Return a command prefix capable of running a backend main.py (works both unfrozen and frozen)."""
+    import shutil
+    if not getattr(sys, 'frozen', False):
+        return [sys.executable]
+    for env_key in ('RDA_PYTHON', 'DIE_SHIFT_PYTHON', 'PYTHON_EXECUTABLE'):
+        candidate = (os.environ.get(env_key) or '').strip()
+        if candidate and Path(candidate).is_file():
+            return [candidate]
+    roots = []
+    if app_dir:
+        roots.append(Path(app_dir).resolve())
+    inst = installation()
+    if inst not in roots:
+        roots.append(inst)
+    rel_paths = (
+        ('.venv/Scripts/python.exe', 'venv/Scripts/python.exe', 'python/python.exe', '.venv/Scripts/pythonw.exe')
+        if os.name == 'nt' else
+        ('.venv/bin/python3', '.venv/bin/python', 'venv/bin/python3')
+    )
+    for base in roots:
+        for rel in rel_paths:
+            exe = base / rel
+            if exe.is_file():
+                return [str(exe)]
+    fallback_stub = None
+    for name in ('python', 'python3'):
+        found = shutil.which(name)
+        if found:
+            if os.name == 'nt' and 'windowsapps' in found.lower():
+                fallback_stub = fallback_stub or found
+                continue
+            return [found]
+    if os.name == 'nt':
+        py_launcher = shutil.which('py')
+        if py_launcher:
+            return [py_launcher, '-3']
+    if fallback_stub:
+        return [fallback_stub]
+    raise FileNotFoundError('已找到 main.py，但当前打包环境未检测到可用的 Python 解释器（请将 python 加入 PATH 或配置 .venv / DIE_SHIFT_PYTHON）')
 
 
 def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
     backend = normalize_backend(backend)
-    if backend == BACKEND_LAYER:
-        return installation() / 'RealDataAnalyze_RUN.bat'
     frozen = bool(getattr(sys, 'frozen', False))
     names = _backend_candidates(backend, frozen)
     if app_dir:
@@ -46,7 +88,12 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
             # An installation copied to a new directory can still carry a
             # saved path from the old one. Use the current sibling in that case.
             return resolve_app(backend)
-        roots = (base, base / 'dist', base / 'DieWarpStudio') if backend == BACKEND_DIE_WARP else (base,)
+        if backend == BACKEND_DIE_WARP:
+            roots = (base, base / 'dist', base / 'DieWarpStudio')
+        elif backend == BACKEND_LAYER:
+            roots = (base, base / 'dist', base / 'LayerCompensation')
+        else:
+            roots = (base, base / 'dist')
         for root in roots:
             if not root.is_dir():
                 continue
@@ -56,6 +103,15 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
                     return app
         raise FileNotFoundError(f'在所选目录中未找到 {backend} 程序（需要 {" / ".join(names)}）：{base}')
     root = installation()
+    if backend == BACKEND_LAYER:
+        for folder in (root / 'LayerCompensation', root.parent / 'LayerCompensation'):
+            if not folder.is_dir():
+                continue
+            for name in names:
+                app = folder / name
+                if app.is_file():
+                    return app
+        return root / 'RealDataAnalyze_RUN.bat'
     if backend == BACKEND_DIE_WARP:
         roots = (root, root / 'DieWarpStudio', root.parent / 'DieWarpStudio')
         for folder in roots:
@@ -69,10 +125,11 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
                 if app.is_file():
                     return app
         raise FileNotFoundError('未找到 DieWarpStudio 程序；请点击「选择程序目录」手动指定 DieWarpStudio 所在目录')
-    app = root / ('Die_Shift_Analyze.exe' if frozen else 'main.py')
-    if not app.is_file():
-        raise FileNotFoundError(f'未找到同目录程序 {app}；请点击「选择程序目录」手动指定 {backend} 所在目录')
-    return app
+    for name in names:
+        app = root / name
+        if app.is_file():
+            return app
+    raise FileNotFoundError(f'未找到同目录程序（需要 {" / ".join(names)}）；请点击「选择程序目录」手动指定 {backend} 所在目录')
 
 
 def sibling_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
@@ -202,7 +259,7 @@ class Transport:
                     continue
                 if Path(args[args.index('--project')+1]).resolve() != Path(project).resolve():
                     raise RuntimeError('同一IPC入口已有其他工程正在启动')
-                program_matches = any(Path(arg).resolve() == app for arg in args[:2])
+                program_matches = any(Path(arg).resolve() == app for arg in args[:3])
                 if program_matches and process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
                     self.starting = (process.pid, process.info['create_time'])
                     return True
@@ -261,7 +318,7 @@ class Transport:
         if not project.is_file():
             raise FileNotFoundError('重启需要已保存的工程文件')
         self.endpoint.parent.mkdir(parents=True, exist_ok=True)
-        command = [str(app)] if app.suffix.lower() == '.exe' else [sys.executable, str(app)]
+        command = [str(app)] if app.suffix.lower() == '.exe' else [*_resolve_python_command(app.parent), str(app)]
         command += ['--measured-output', '--ipc-endpoint', str(self.endpoint), '--project', str(project)]
         logs = measured_workspace(project) / 'logs'
         logs.mkdir(parents=True, exist_ok=True)

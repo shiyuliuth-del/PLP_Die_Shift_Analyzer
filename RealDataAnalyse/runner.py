@@ -152,12 +152,12 @@ class _BackgroundPolisher:
 class Runner:
     def __new__(cls,*args,**kwargs):
         if cls is Runner and kwargs.get('backend') == 'LayerCompensation':
-            from .rigid_backend import RigidRunner
+            from .layer_runner import LayerRunner
             from inspect import signature
             bound = signature(cls.__init__).bind(None,*args,**kwargs)
             bound.apply_defaults()
             values = dict(bound.arguments);values.pop('self')
-            return RigidRunner(**values)
+            return LayerRunner(**values)
         return super().__new__(cls)
 
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0,
@@ -463,7 +463,9 @@ class Runner:
             result = self.transport.wait_task(task, stop, self.timeout, batch_poll=True)
         else:
             result = self.transport.wait_task(task, stop, self.timeout)
-        self.validate_pose(result, payload['cell'], use_nominal, skip_drc, allow_diewarp=getattr(self, '_legacy_diewarp', False))
+        self.validate_pose(result, payload['cell'], use_nominal, skip_drc,
+                           allow_diewarp=getattr(self, '_legacy_diewarp', False),
+                           allow_retained=getattr(self.transport, 'backend', None) == 'LayerCompensation')
         if self._is_diewarp and 'die_issue_summary' not in result and (
                 result.get('drc_count') or result.get('connection_failure_count')):
             from die_shift_studio.measured_issues import summarize_dies
@@ -498,7 +500,7 @@ class Runner:
         return None
 
     @staticmethod
-    def validate_pose(result, cell, use_nominal=False, skip_drc=False, *, allow_diewarp=False):
+    def validate_pose(result, cell, use_nominal=False, skip_drc=False, *, allow_diewarp=False, allow_retained=False):
         if result.get('cell') != cell:
             raise ValueError('封装回执名称不匹配')
         for key in ('connection_failure_count', 'drc_count', 'error_rectangles', 'error2_rectangles', 'omitted_region_count', 'failed_packages'):
@@ -520,7 +522,9 @@ class Runner:
                 raise ValueError('忽略DRC回执缺少有效检查状态')
         elif result.get('fixed_rdl_drc_checked') is not True:
             raise ValueError('服务未完成当前姿态DRC，不能把未知问题数当作零')
-        if result.get('connection_failure_count',0) and (result.get('partial_output') is not True or not result.get('omitted_region_count')):
+        retained = (allow_retained and result.get('retained_failed_geometry') is True
+                    and result.get('partial_output') is False and result.get('omitted_region_count') == 0)
+        if result.get('connection_failure_count',0) and not retained and (result.get('partial_output') is not True or not result.get('omitted_region_count')):
             raise ValueError('连接失败但未确认移除失败位置，保留记录等待正确服务回执')
         failed=int(bool(result.get('connection_failure_count',0)))
         if result.get('failed_packages',0)!=failed:
@@ -569,7 +573,8 @@ class Runner:
         remaining = self.total - sealed_count
         limit = min(remaining, getattr(self, 'shard_limit',256), max(16, min(256,budget_mb//4)))
         self.last_shard_limit = limit
-        request = dict(filename=stage_name,client_id=run,output_policy='omit_failed_regions',package_count=limit)
+        expected_policy = 'retain_best_candidate' if getattr(t, 'backend', None) == 'LayerCompensation' else 'omit_failed_regions'
+        request = dict(filename=stage_name,client_id=run,output_policy=expected_policy,package_count=limit)
         if not is_diewarp:
             request['write_partial_oas'] = False
         if not self.backend_cells:
@@ -617,7 +622,7 @@ class Runner:
             raise ValueError('预演软件不支持忽略DRC，请使用配套新版本')
         legacy_diewarp = getattr(self, '_is_diewarp', False) and begin.get('output_policy') != 'omit_failed_regions'
         self._legacy_diewarp = legacy_diewarp
-        if not legacy_diewarp and begin.get('output_policy') != 'omit_failed_regions':
+        if not legacy_diewarp and begin.get('output_policy') != expected_policy:
             raise ValueError('预演软件不支持局部问题输出与ERROR层，请使用配套新版本')
         counts = dict.fromkeys(COUNT_FIELDS, 0)
         prior = {key: sum(segment['counts'][key] for segment in segments) for key in COUNT_FIELDS}

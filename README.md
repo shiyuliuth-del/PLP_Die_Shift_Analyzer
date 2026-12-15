@@ -1,4 +1,6 @@
-# Die Shift Analyze V137
+# Die Shift Analyze V138
+
+[V138 使用说明](docs/V138_使用说明.md) · RealDataAnalyse 合入 `v1215` 分支（`LayerRunner` 原生分层 Cell 整板输出）、图纸优化斜线两点化彻底去除冗余边界点、默认勾选「图纸优化」与「紧凑编码」、Excel 复选框旁新增「重新读取」按钮、同时支持 `.exe` 与 `main.py` 方式启动后端，并持续优化 OAS 编码与保存速度。
 
 [V137 使用说明](docs/V137_使用说明.md) · 小圆点边界线随动优先于中心图形且保持刚性整体平移与两端补线适配、静止边线严格保静、修复边界线显示不完整与异常连接、重构预演及良率全流程提速，并修复 Windows 打包 EXE `multiprocessing` `PermissionError: [WinError 5]` 报错。
 

@@ -194,8 +194,17 @@ def _transformed_bbox(minx, miny, maxx, maxy, ref):
     return float(corners[:, 0].min()), float(corners[:, 1].min()), float(corners[:, 0].max()), float(corners[:, 1].max())
 
 
+def _symmetric_delta(original, points):
+    before, after = shapely.Polygon(original), shapely.Polygon(points)
+    if not before.is_valid:
+        before = before.buffer(0)
+    if not after.is_valid:
+        after = after.buffer(0)
+    return before.symmetric_difference(after)
+
+
 def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None, rel_cache=None,
-             touches_bbox=None, touches_exact=None):
+             touches_bbox=None, touches_exact=None, own_boxes_out=None):
     shapes = cell.polygons
     # Protect every contour where the changed sliver could affect a neighbor.
     # Index local and referenced geometry; keep diagnostics and templates exact.
@@ -204,6 +213,7 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
     if options.get('optimize_drawing') and rel_cache is not None:
         all_polys = None
         local_boxes = None
+        own_boxes = None
         ring_cache_local = {}
         updated = list(shapes)
         eps = max(grid * 1e-3, 1e-9)
@@ -226,7 +236,8 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                 continue
             if local_boxes is None:
                 all_polys = list(shapes)
-                box_parts = [_poly_bboxes(shapes)]
+                own_boxes = _poly_bboxes(shapes)
+                box_parts = [own_boxes]
                 for ref in cell.references:
                     if not ref.rotation and ref.magnification == 1 and not ref.x_reflection and not ref.repetition.size:
                         ref_polys = ref.cell.polygons if not ref.cell.references else ref.get_polygons()
@@ -262,7 +273,10 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             local_hits = np.flatnonzero(hit)
             ext_hits = touches_bbox(minx, miny, maxx, maxy) if touches_bbox is not None else None
             if len(local_hits) > 0 or ext_hits:
-                delta = shapely.Polygon(original).symmetric_difference(shapely.Polygon(points))
+                try:
+                    delta = _symmetric_delta(original, points)
+                except shapely.GEOSException:
+                    continue
                 if not delta.is_empty:
                     blocked = False
                     if len(local_hits) > 0:
@@ -288,10 +302,16 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             new = gdstk.Polygon(points, layer=p.layer, datatype=p.datatype)
             new.properties, new.repetition = p.properties, p.repetition
             updated[i] = new
+            if own_boxes is not None:
+                nbb = new.bounding_box()
+                if nbb is not None:
+                    own_boxes[i] = (nbb[0][0], nbb[0][1], nbb[1][0], nbb[1][1])
         changes = tuple((i, polygon.points) for i, polygon in enumerate(updated) if polygon is not shapes[i])
         if changes:
             cell.remove(*shapes)
             cell.add(*updated)
+        if own_boxes_out is not None and own_boxes is not None:
+            own_boxes_out[cell] = own_boxes
         return changes
 
     tree = None
@@ -615,7 +635,8 @@ def restore_warp_copper(layout, packages, layers, grid, stop):
     return eligible
 
 
-def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop, via_layers=()):
+def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop, via_layers=(),
+            *, return_layout=False):
     import os
     from pathlib import Path
     layout = gdstk.read_oas(source)
@@ -649,15 +670,30 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         res = optimize_ring(rel, opt_tol_dbu, opt_cfg)
         if not res.changed:
             return None
-        if not shapely.Polygon(rel).is_valid or not shapely.Polygon(res.pts).is_valid:
-            return None
-        return res.pts
+        before = shapely.Polygon(rel)
+        after = shapely.Polygon(res.pts)
+        if before.is_valid and after.is_valid:
+            return res.pts
+        if not before.is_valid:
+            # Support valid GDSII keyhole (hole-bridge) polygons when topology and Hausdorff bound hold.
+            try:
+                fb = before.buffer(0)
+                fa = after.buffer(0)
+                if (fb.is_valid and fa.is_valid and not fb.is_empty and not fa.is_empty
+                        and fb.geom_type == fa.geom_type == 'Polygon'
+                        and len(fb.interiors) == len(fa.interiors)
+                        and shapely.hausdorff_distance(fb, fa) <= opt_tol_dbu + 1.5):
+                    return res.pts
+            except shapely.GEOSException:
+                return None
+        return None
 
     from collections import OrderedDict
     from hashlib import sha256
 
     package_cache = OrderedDict()
     package_signatures = {}
+    pkg_own_boxes = {}
     if do_simplify:
         for cell in packages:
             if stop.is_set():
@@ -666,7 +702,8 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             refs = cell.references
             if any(item.repetition.size for item in (*shapes, *refs)):
                 simplify(cell, grid, options, protected, stop,
-                         ring_cache=simplify_ring, rel_cache=optimize_rel_ring if opt_drawing else None)
+                         ring_cache=simplify_ring, rel_cache=optimize_rel_ring if opt_drawing else None,
+                         own_boxes_out=pkg_own_boxes)
                 continue
             signature = sha256()
             for polygon in shapes:
@@ -680,7 +717,8 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             if key not in package_cache:
                 package_cache[key] = simplify(cell, grid, options, protected, stop,
                                               ring_cache=simplify_ring,
-                                              rel_cache=optimize_rel_ring if opt_drawing else None)
+                                              rel_cache=optimize_rel_ring if opt_drawing else None,
+                                              own_boxes_out=pkg_own_boxes)
                 if len(package_cache) > 64:
                     package_cache.popitem(last=False)
                 continue
@@ -718,26 +756,41 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             if opt_drawing and contexts:
                 ctx_cache = {}
                 flat_index = [None]
+                cell_bb = cell.bounding_box()
+                margin_um = (opt_cfg.tolerance_um if opt_cfg is not None else 0.05) + grid
 
                 def _ctx_data(package, ref):
                     entry = ctx_cache.get(ref)
                     if entry is None:
-                        nbrs = list(package.polygons)
+                        own = list(package.polygons)
+                        own_b = pkg_own_boxes.get(package)
+                        if own_b is None:
+                            own_b = _poly_bboxes(own) if own else np.empty((0, 4), dtype=np.float64)
+                            pkg_own_boxes[package] = own_b
+                        nbrs = list(own)
+                        parts = [own_b] if len(own_b) else []
                         for neighbor in package.references:
                             if neighbor is not ref:
-                                nbrs.extend(neighbor.get_polygons())
-                        boxes = _poly_bboxes(nbrs) if nbrs else np.empty((0, 4), dtype=np.float64)
+                                npolys = neighbor.get_polygons()
+                                if npolys:
+                                    nbrs.extend(npolys)
+                                    parts.append(_poly_bboxes(npolys))
+                        boxes = np.vstack(parts) if len(parts) > 1 else (parts[0] if parts else np.empty((0, 4), dtype=np.float64))
                         entry = (nbrs, boxes, {})
                         ctx_cache[ref] = entry
                     return entry
 
                 def _build_flat_index():
                     # For unrotated placements (e.g. G_COMMON across 256 packages),
-                    # transform all neighbor boxes into cell-local coordinates once so
-                    # touches_bbox performs a single vectorized NumPy comparison.
+                    # transform neighbor boxes into cell-local coordinates once and
+                    # discard boxes outside cell's envelope.
                     local_parts = []
                     meta = []
                     rotated_ctxs = []
+                    c_minx = cell_bb[0][0] - margin_um if cell_bb is not None else -math.inf
+                    c_miny = cell_bb[0][1] - margin_um if cell_bb is not None else -math.inf
+                    c_maxx = cell_bb[1][0] + margin_um if cell_bb is not None else math.inf
+                    c_maxy = cell_bb[1][1] + margin_um if cell_bb is not None else math.inf
                     for package, ref in contexts:
                         if stop.is_set():
                             raise InterruptedError('已停止公共边界精简')
@@ -753,8 +806,14 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                             if oy:
                                 shifted[:, 1] -= oy
                                 shifted[:, 3] -= oy
-                            local_parts.append(shifted)
-                            meta.extend((package, ref, j) for j in range(len(boxes)))
+                            keep = (
+                                (shifted[:, 0] <= c_maxx) & (shifted[:, 2] >= c_minx) &
+                                (shifted[:, 1] <= c_maxy) & (shifted[:, 3] >= c_miny)
+                            )
+                            kept_idx = np.flatnonzero(keep)
+                            if len(kept_idx):
+                                local_parts.append(shifted[kept_idx])
+                                meta.extend((package, ref, int(j)) for j in kept_idx)
                         else:
                             rotated_ctxs.append((package, ref))
                     stacked = np.vstack(local_parts) if local_parts else np.empty((0, 4), dtype=np.float64)
@@ -898,6 +957,9 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     simplify_ring.cache_clear()
     optimize_rel_ring.cache_clear()
     package_cache.clear()
+    pkg_own_boxes.clear()
+    if return_layout:
+        return layout
     del layout, packages
     gc.collect()
 

@@ -14,7 +14,7 @@ from . import __version__
 from .excel import DEFAULT_PROFILE, HEADERS, import_files
 from . import quadrants
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
-from .projects import load_folder, save_folder, inside, copy_excel, copy_inputs, template_file
+from .projects import load_folder, reload_folder_files, save_folder, inside, copy_excel, copy_inputs, template_file
 from .runner import Runner, nominal_limits
 from .storage import Ledger, configure_logging, read_task_metadata
 from .transport import BACKENDS, BACKEND_DIE_SHIFT, Transport, default_endpoint, installation, normalize_backend, resolve_app
@@ -278,7 +278,9 @@ class Window(W.QMainWindow):
         batch_scroll.setWidget(batch)
         tabs.addTab(batch_scroll, '信息读取')
         batch_layout = W.QVBoxLayout(batch)
-        self.excel_section, excel_files = self.input_section(batch_layout, 'Excel文件', True)
+        self.reload_excel_button = W.QPushButton('重新读取')
+        self.reload_excel_button.setToolTip('重新扫描并刷新当前选中项目文件夹下的 Excel / 测量表文件列表')
+        self.excel_section, excel_files = self.input_section(batch_layout, 'Excel文件', True, (self.reload_excel_button,))
         row = W.QHBoxLayout()
         self.add_files = W.QPushButton('添加Excel行')
         self.remove_files = W.QPushButton('删除选中行')
@@ -343,13 +345,16 @@ class Window(W.QMainWindow):
         self.compress_output.setChecked(True)
         self.compress_output.setToolTip('G_COMMON 仅存放固定过孔和封装静止图形，不在公共 Cell 中拆分固定 RDL；所有过孔层中完全相同形状的过孔会自动归类嵌套为共享 Cell。')
         self.optimize_drawing = W.QCheckBox('图纸优化')
-        self.optimize_drawing.setChecked(False)
-        self.optimize_drawing.setToolTip('勾选后按边界关键点保真与圆弧/曲线均匀化算法优化多边形边界，减小最终图纸体积。')
+        self.optimize_drawing.setChecked(True)
+        self.optimize_drawing.setToolTip('勾选后按边界关键点保真、斜线两点化与圆弧/曲线均匀化算法优化多边形边界，减小最终图纸体积。')
         task_options = W.QHBoxLayout()
         task_options.addWidget(self.ignore_measurement_failure)
         task_options.addWidget(self.create_cells)
         task_options.addWidget(self.compress_output)
+        self.native_output_label = W.QLabel('按封装 / 物理层建立 Cell · 引用保存偏移与旋转 · 整板一次输出')
+        task_options.addWidget(self.native_output_label)
         self.encoding = W.QCheckBox('紧凑编码')
+        self.encoding.setChecked(True)
         self.level = W.QSpinBox()
         self.level.setRange(1,9)
         self.level.setValue(9)
@@ -393,7 +398,7 @@ class Window(W.QMainWindow):
         task_layout.addWidget(self.optimize_params_row)
         self.optimize_param_widgets = (self.opt_tolerance, self.opt_corner_angle, self.opt_arc_uniform, self.opt_curve_uniform)
         def show_options():
-            enabled = self.compress_output.isChecked()
+            enabled = self.compress_output.isChecked() and self.current_backend() != 'LayerCompensation'
             for widget in self.geometry_widgets:
                 widget.setVisible(enabled)
             for widget in (level_label, self.level):
@@ -401,6 +406,7 @@ class Window(W.QMainWindow):
             self.optimize_params_row.setVisible(enabled and self.optimize_drawing.isChecked())
         for toggle in (self.compress_output, self.encoding, self.optimize_drawing):
             toggle.toggled.connect(show_options)
+        self.show_geometry_options = show_options
         show_options()
         controls = W.QHBoxLayout()
         self.import_button = W.QPushButton('创建任务')
@@ -496,6 +502,7 @@ class Window(W.QMainWindow):
         self.folder_button.clicked.connect(self.select_folder)
         self.connect_button.clicked.connect(self.connect_server)
         self.start_button.clicked.connect(self.start_server)
+        self.reload_excel_button.clicked.connect(self.reload_excel_files)
         self.add_files.clicked.connect(self.select_files)
         self.remove_files.clicked.connect(self.delete_files)
         self.import_button.clicked.connect(self.do_import)
@@ -518,14 +525,23 @@ class Window(W.QMainWindow):
         self.timer.start()
 
     @staticmethod
-    def input_section(parent, label, visible):
+    def input_section(parent, label, visible, header_widgets=()):
         check = W.QCheckBox(label)
         content = W.QWidget()
         layout = W.QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
         check.setChecked(visible)
         check.toggled.connect(content.setVisible)
-        parent.addWidget(check)
+        if header_widgets:
+            header = W.QHBoxLayout()
+            header.setContentsMargins(0, 0, 0, 0)
+            header.addWidget(check)
+            for widget in header_widgets:
+                header.addWidget(widget)
+            header.addStretch()
+            parent.addLayout(header)
+        else:
+            parent.addWidget(check)
         parent.addWidget(content)
         content.setVisible(visible)
         return check, layout
@@ -549,6 +565,9 @@ class Window(W.QMainWindow):
             fields.append(field)
         enabled.toggled.connect(self.sync_bypass_fields)
         form.addRow(label, row)
+        self.backend_threshold_widgets = getattr(self, 'backend_threshold_widgets', []) + [
+            form.labelForField(row), *[row.itemAt(i).widget() for i in range(row.count())]
+        ]
         return enabled, fields
 
     def path_row(self, form, label, default, pattern, key, save=False, readonly=False, on_pick=None):
@@ -618,7 +637,7 @@ class Window(W.QMainWindow):
                 field.setEnabled(check.isEnabled() and check.isChecked())
 
     def busy(self, on):
-        for widget in (self.backend_combo, self.backend_dir_button, self.layer_settings_button, self.connect_button, self.start_button, self.add_files, self.remove_files,
+        for widget in (self.backend_combo, self.backend_dir_button, self.layer_settings_button, self.connect_button, self.start_button, self.reload_excel_button, self.add_files, self.remove_files,
                        self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
@@ -744,6 +763,13 @@ class Window(W.QMainWindow):
         self.backend_dir_button.setVisible(not local)
         for widget in (self.bypass_enabled,self.skip_drc_enabled,self.create_cells,self.compress_output):
             widget.setEnabled(not local and self.worker is None)
+        native = backend == 'LayerCompensation'
+        for widget in (self.create_cells, self.compress_output, *getattr(self, 'backend_threshold_widgets', ())):
+            if widget is not None:
+                widget.setVisible(not native)
+        self.native_output_label.setVisible(native)
+        self.run_button.setText('运行 / 重新计算整板' if native else '运行 / 继续补算')
+        self.show_geometry_options()
         saved_dir = self.current_backend_dir(backend)
         try:
             app = resolve_app(backend, saved_dir or None)
@@ -928,13 +954,14 @@ class Window(W.QMainWindow):
                                                      config['controls'].get('create_cells') is True))
             self.compress_output.setChecked(config.get('resume_compress_output',
                                                         config['controls'].get('compress_output',True) is True))
-            options = config.get('resume_options') or config['controls'].get('result_options', {})
-            self.optimize_drawing.setChecked(options.get('optimize_drawing', False))
+            resuming = config.get('resume_options') is not None
+            options = config.get('resume_options') if resuming else config['controls'].get('result_options', {})
+            self.optimize_drawing.setChecked(options.get('optimize_drawing', False if resuming else True))
             self.opt_tolerance.setValue(float(options.get('tolerance_um', 0.05)))
             self.opt_corner_angle.setValue(float(options.get('corner_angle_deg', 20.0)))
             self.opt_arc_uniform.setChecked(options.get('enable_arc_uniform', True))
             self.opt_curve_uniform.setChecked(options.get('enable_curve_uniform', True))
-            self.encoding.setChecked(options.get('compact', False))
+            self.encoding.setChecked(options.get('compact', False if resuming else True))
             self.level.setValue(options.get('level', 9))
             self.logger = configure_logging(config['workspace'])
             self.page = 0
@@ -1085,6 +1112,42 @@ class Window(W.QMainWindow):
             return str(template_file(root,target))
         self.execute(copy,self.template.setText,operation='复制项目模板图纸')
 
+    def reload_excel_files(self):
+        if self.worker:
+            return
+        if self.project_root is None:
+            self.log('请先选择项目文件夹')
+            return
+        root = self.project_root
+        previous_files = self.file_entries()
+        previous_measurement = copy.deepcopy(self.measurement)
+
+        def scan(stop, progress):
+            progress(dict(text='重新读取项目文件夹中的 Excel 文件…', current=0, total=1))
+            return reload_folder_files(root, previous_files=previous_files, previous_measurement=previous_measurement)
+
+        def done(refreshed):
+            old_measurement = bool(self.measurement)
+            self.measurement = refreshed['measurement']
+            self.excluded_excel = set()
+            self.file_profiles = {entry['path']: copy.deepcopy(entry['profile'])
+                                  for entry in refreshed['files'] if 'profile' in entry}
+            if bool(self.measurement) != old_measurement:
+                self.shared_profile = copy.deepcopy(refreshed['default_profile'])
+                self.set_profile(self.shared_profile)
+            if self.measurement and refreshed['die_count']:
+                self.dies.setValue(int(refreshed['die_count']))
+            self.dies.setEnabled(not self.measurement)
+            self.ignore_measurement_failure.setEnabled(bool(self.measurement))
+            self.set_files(refreshed['files'])
+            try:
+                self.persist()
+            except (OSError, ValueError) as exc:
+                self.log(exc)
+            self.log(f'已重新读取项目 Excel 文件：共 {len(refreshed["files"])} 个')
+
+        self.execute(scan, done, operation='重新读取Excel文件')
+
     def select_files(self):
         if self.project_root is None:
             self.log('请先选择项目文件夹')
@@ -1181,6 +1244,9 @@ class Window(W.QMainWindow):
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
+        if self.current_backend() == 'LayerCompensation':
+            kwargs.update(create_cells=True, compress_output=None, result_options=None,
+                          bypass_limits=(0, 0, 0), skip_drc_limits=(0, 0, 0))
         entries = self.file_entries()
         selected = sorted(p['path'] for p in entries if p['enabled'])
         profile = copy.deepcopy(self.shared_profile)
