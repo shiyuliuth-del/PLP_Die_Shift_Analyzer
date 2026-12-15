@@ -164,11 +164,12 @@ def _max_distance_to_polyline2(points: np.ndarray, polyline: np.ndarray) -> floa
     return float(_segment_distances2(pts, a, b).max())
 
 
-def _chain_max_deviation2(original: np.ndarray, optimized: np.ndarray) -> float:
-    return max(
-        _max_distance_to_polyline2(original, optimized),
-        _max_distance_to_polyline2(optimized, original),
-    )
+def _chain_max_deviation2(original: np.ndarray, optimized: np.ndarray, limit2: Optional[float] = None) -> float:
+    d1 = _max_distance_to_polyline2(original, optimized)
+    if limit2 is not None and d1 > limit2:
+        return d1
+    d2 = _max_distance_to_polyline2(optimized, original)
+    return d1 if d1 >= d2 else d2
 
 
 def _wide_turn_at(points: np.ndarray, indices: np.ndarray, steps: int) -> np.ndarray:
@@ -198,7 +199,7 @@ def _rdp_indices(points: np.ndarray, tolerance: float) -> np.ndarray:
         i, j = stack.pop()
         if j <= i + 1:
             continue
-        dist2 = _segment_distances2(p[i + 1 : j], p[i], p[j])
+        dist2 = _point_to_seg_dist2(p[i + 1 : j], p[i, 0], p[i, 1], p[j, 0], p[j, 1])
         k = int(np.argmax(dist2))
         if dist2[k] > tolerance2:
             mid = i + 1 + k
@@ -385,32 +386,38 @@ def _uniform_resample(chain: np.ndarray, segments: int) -> np.ndarray:
 
 def _fit_circle(points: np.ndarray) -> Optional[Tuple[np.ndarray, float, np.ndarray]]:
     p = np.asarray(points, dtype=np.float64)
-    if len(p) < 3:
+    n = len(p)
+    if n < 3:
         return None
     centre_shift = p.mean(axis=0)
     q = p - centre_shift
     x, y = q[:, 0], q[:, 1]
-    design = np.column_stack([x, y, np.ones_like(x)])
-    rhs = -(x * x + y * y)
-    try:
-        normal = design.T @ design
-        scale = float(np.abs(normal).max())
-        if not np.isfinite(scale) or scale <= 0.0:
-            return None
-        det = float(np.linalg.det(normal))
-        if not np.isfinite(det) or abs(det) <= 1e-12 * scale ** 3:
-            return None
-        sol = np.linalg.solve(normal, design.T @ rhs)
-    except np.linalg.LinAlgError:
+    # Because q is mean-centered (sum(x) == sum(y) == 0), the 3x3 algebraic
+    # circle normal matrix decouples into a 2x2 block for (d, e) and f = -mean(r^2).
+    x2 = x * x
+    y2 = y * y
+    r2_vec = x2 + y2
+    sxx = float(x2.sum())
+    syy = float(y2.sum())
+    sxy = float((x * y).sum())
+    scale = max(sxx, syy, abs(sxy), float(n))
+    if not np.isfinite(scale) or scale <= 0.0:
         return None
-    d, e, f = float(sol[0]), float(sol[1]), float(sol[2])
+    det = sxx * syy - sxy * sxy
+    if not np.isfinite(det) or abs(det) <= 1e-12 * scale * scale:
+        return None
+    sxr = float((x * r2_vec).sum())
+    syr = float((y * r2_vec).sum())
+    f = -float(r2_vec.sum()) / float(n)
+    d = (-sxr * syy + syr * sxy) / det
+    e = (-sxx * syr + sxy * sxr) / det
     cx, cy = -d / 2.0, -e / 2.0
     r2 = cx * cx + cy * cy - f
     if not np.isfinite(r2) or r2 <= 0.0:
         return None
     radius = math.sqrt(r2)
     centre = np.array([cx, cy], dtype=np.float64) + centre_shift
-    radial = np.abs(np.linalg.norm(p - centre, axis=1) - radius)
+    radial = np.abs(np.hypot(p[:, 0] - centre[0], p[:, 1] - centre[1]) - radius)
     if not np.isfinite(radial).all():
         return None
     return centre, radius, radial
@@ -451,6 +458,7 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
         return None
 
     start_angle = math.atan2(chain[0, 1] - centre[1], chain[0, 0] - centre[0])
+    limit2 = (tol_dbu + 1e-9) ** 2
     for _ in range(3):
         if segments + 1 > len(chain):
             break
@@ -463,8 +471,8 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
         candidate[1:-1, 1] = np.rint(centre[1] + radius * np.sin(angles)).astype(np.int64)
         candidate = _dedupe_open(candidate)
         if len(candidate) >= 2:
-            dev2 = _chain_max_deviation2(chain, candidate)
-            if dev2 <= (tol_dbu + 1e-9) ** 2:
+            dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
+            if dev2 <= limit2:
                 return ChainResult(candidate, True, math.sqrt(dev2), 'arc')
         segments = max(segments + 1, int(math.ceil(segments * 1.3)))
     return None
@@ -474,28 +482,30 @@ def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool) -
     n = len(chain)
     if n <= 2:
         return None
-    keep = _rdp_indices(chain, 0.85 * tol_dbu)
-    segments = len(keep) - 1
-    if segments < 1:
-        return None
-    if enable_uniform and segments >= 2 and segments + 1 < n:
-        seen = set()
-        for cand_seg in (segments, segments + 1, int(math.ceil(segments * 1.25)),
-                         int(math.ceil(segments * 1.5)), 2 * segments, int(math.ceil(segments * 2.5))):
-            if cand_seg in seen or not (1 <= cand_seg < n - 1):
-                continue
-            seen.add(cand_seg)
-            candidate = _uniform_resample(chain, cand_seg)
-            if len(candidate) < 3:
-                continue
-            dev2 = _chain_max_deviation2(chain, candidate)
-            if dev2 <= (tol_dbu + 1e-9) ** 2:
-                return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform')
+    limit2 = (tol_dbu + 1e-9) ** 2
+    if enable_uniform:
+        keep = _rdp_indices(chain, 0.85 * tol_dbu)
+        segments = len(keep) - 1
+        if segments < 1:
+            return None
+        if segments >= 2 and segments + 1 < n:
+            seen = set()
+            for cand_seg in (segments, segments + 1, int(math.ceil(segments * 1.25)),
+                             int(math.ceil(segments * 1.5)), 2 * segments, int(math.ceil(segments * 2.5))):
+                if cand_seg in seen or not (1 <= cand_seg < n - 1):
+                    continue
+                seen.add(cand_seg)
+                candidate = _uniform_resample(chain, cand_seg)
+                if len(candidate) < 3:
+                    continue
+                dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
+                if dev2 <= limit2:
+                    return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform')
     keep = _rdp_indices(chain, tol_dbu)
     simplified = chain[keep]
     if 2 <= len(simplified) < n:
-        dev2 = _chain_max_deviation2(chain, simplified)
-        if dev2 <= (tol_dbu + 1e-9) ** 2:
+        dev2 = _chain_max_deviation2(chain, simplified, limit2=limit2)
+        if dev2 <= limit2:
             return ChainResult(simplified, True, math.sqrt(dev2), 'rdp')
     return None
 
@@ -504,7 +514,8 @@ def optimize_chain(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig) ->
     p = np.asarray(chain, dtype=np.int64)
     if len(p) <= 2 or tol_dbu <= 0:
         return ChainResult(p.copy(), False, 0.0, 'kept')
-    dmax2 = float(_segment_distances2(p[1:-1], p[0], p[-1]).max(initial=0.0))
+    pf = p.astype(np.float64)
+    dmax2 = float(_point_to_seg_dist2(pf[1:-1], pf[0, 0], pf[0, 1], pf[-1, 0], pf[-1, 1]).max(initial=0.0))
     if dmax2 <= tol_dbu * tol_dbu:
         return ChainResult(np.array([p[0], p[-1]], dtype=np.int64), True, math.sqrt(dmax2), 'straight')
     if config.enable_arc_uniform:
@@ -543,7 +554,6 @@ def optimize_ring(pts: np.ndarray, tol_dbu: float, config: Optional[OptimizeConf
     try:
         base = original[0].copy()
         work = original - base
-        original_area = _signed_area2(work)
         cleaned = clean_ring(work)
         cleanup_changed = not (len(cleaned) == n0 and np.array_equal(cleaned, work))
         if len(cleaned) <= 4:
@@ -571,6 +581,7 @@ def optimize_ring(pts: np.ndarray, tol_dbu: float, config: Optional[OptimizeConf
         if len(ring) < 3:
             return RingResult(original.copy(), False, n0, n0, 0.0, 'rejected:degenerate')
 
+        original_area = _signed_area2(work)
         new_area = _signed_area2(ring)
         if new_area == 0.0 or (new_area > 0.0) != (original_area > 0.0):
             return RingResult(original.copy(), False, n0, n0, 0.0, 'rejected:area')

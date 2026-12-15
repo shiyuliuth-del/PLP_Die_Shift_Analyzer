@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V136 过孔同形嵌套 Cell、图纸优化参数与加速、DieShiftAnalyze 管道修复
+
+在 V135（`87d4eea`）基础上迭代发布。`RealDataAnalyse` 新增全过孔层（`固定过孔`、`运动过孔`，含历史角色别名）同形多边形归类嵌套 `G_VIA_*` 共享 Cell（按整格平移/绕向/起点规范化，兼容规则与不规则任意多边形，跨段按内容哈希确定性命名去重），随「结果图纸压缩」同步启停，并在 `sealed_oas.py` 全部三条合图引擎（`compose` / `compose_streamed` / `IncrementalOasWriter`）中打通嵌套 `G_*` 拓扑排序与去重。GUI 在「图纸优化」复选框下一行新增可自动显隐的参数行（容差、拐角阈值、圆弧均匀化、曲线均匀化）。优化 `boundary_optimizer.py` 与 `result_geometry.py` 输出热路径（平移无关缓存、精确并集包围盒预筛跳过无邻接 `symmetric_difference`、2×2 闭式圆拟合与扁平化公共 Cell 邻域索引）。已删除 GitHub 远端多余已合并分支 `v1214`，仅保留唯一 `main` 主分支。同步修复 `die_shift_studio/reconstruction_workers.py` 在 Windows 下后台良率完成后关闭管道导致 `BrokenPipeError: [WinError 109]` 的问题。
+
 ## V135 共点边线和内置 KLayout
 
 本版保留 V134 及其打包白名单修正。共点处由同一组端点生成切口、三角区和选中轮廓。内置 KLayout 开关保存在本机 klayout.json，开启时不得调用桌面后端。Windows 打包环境必须有 klayout.db。

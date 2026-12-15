@@ -775,6 +775,12 @@ class Runner:
         self._remember_digest(stage, digest)
         part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
         if self.result_options:
+            from die_shift_studio.layer_roles import canonical_roles
+            project = json.loads(Path(self.project).read_bytes())
+            roles = canonical_roles(project.get('roles', {}), project.get('layer_motions'))
+            layers = [tuple(map(int, key.split('/'))) for key, role in roles.items() if role == '固定RDL']
+            via_layers = [tuple(map(int, key.split('/'))) for key, role in roles.items()
+                          if role in ('固定过孔', '运动过孔')]
             needs_rewrite = (
                 is_diewarp or not self.create_cells
                 or bool(self.result_options.get('optimize_drawing'))
@@ -782,12 +788,11 @@ class Runner:
                 or self.result_options.get('angle', 0) > 0
                 or bool(self.result_options.get('edge'))
                 or self.result_options.get('share_fixed_rdl', True)
+                or bool(via_layers)
             )
             if needs_rewrite:
-                project = json.loads(Path(self.project).read_bytes())
-                layers = [tuple(map(int, key.split('/'))) for key, role in project.get('roles', {}).items()
-                          if role == '固定RDL']
-                part['optimize'] = dict(warp=is_diewarp, layers=layers, bounds=locked.get('board_bounds_um'))
+                part['optimize'] = dict(warp=is_diewarp, layers=layers, via_layers=via_layers,
+                                        bounds=locked.get('board_bounds_um'))
         segments.append(part)
         ledger.seal_segment(segments, sealed_count + completed, prior['failed_packages'] + counts['failed_packages'])
         recovery = ledger.get('recovery_limits')
@@ -845,7 +850,7 @@ class Runner:
         stage = Path(segment['stage'])
         target = stage.with_name(stage.stem + '_result.oas')
         return (stage, target, self.result_options, geometry['warp'], geometry['layers'],
-                geometry['bounds'], self.create_cells, segment['receipt'])
+                geometry['bounds'], self.create_cells, segment['receipt'], geometry.get('via_layers', ()))
 
     def _polish_worker_count(self, job_count, largest_bytes):
         from die_shift_studio.resources import resource_profile
@@ -948,7 +953,7 @@ class Runner:
             for index, args in jobs:
                 self.check_publication_stop()
                 self.phase(f'OAS 边界与公共图形整理 · {finished + 1}/{len(segments)} 段（单路整理）')
-                rewrite(*args, self.stop)
+                rewrite(*args[:8], self.stop, via_layers=args[8] if len(args) > 8 else ())
                 verified(index, args[1])
                 finished += 1
         gc.collect()

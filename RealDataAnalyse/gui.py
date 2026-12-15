@@ -341,7 +341,7 @@ class Window(W.QMainWindow):
         self.create_cells.setToolTip('勾选时每个封装建一个 Cell，并在其中引用已压缩的公共图形。关闭时直接输出到结果顶层。')
         self.compress_output = W.QCheckBox('结果图纸压缩')
         self.compress_output.setChecked(True)
-        self.compress_output.setToolTip('G_COMMON 仅存放固定过孔和封装静止图形，不在公共 Cell 中拆分固定 RDL。')
+        self.compress_output.setToolTip('G_COMMON 仅存放固定过孔和封装静止图形，不在公共 Cell 中拆分固定 RDL；所有过孔层中完全相同形状的过孔会自动归类嵌套为共享 Cell。')
         self.optimize_drawing = W.QCheckBox('图纸优化')
         self.optimize_drawing.setChecked(False)
         self.optimize_drawing.setToolTip('勾选后按边界关键点保真与圆弧/曲线均匀化算法优化多边形边界，减小最终图纸体积。')
@@ -357,17 +357,51 @@ class Window(W.QMainWindow):
         self.geometry_widgets = (self.optimize_drawing, self.encoding, level_label, self.level)
         for widget in self.geometry_widgets:
             task_options.addWidget(widget)
+        task_options.addStretch()
+        task_layout.addLayout(task_options)
+        self.optimize_params_row = W.QWidget()
+        opt_params = W.QHBoxLayout(self.optimize_params_row)
+        opt_params.setContentsMargins(0, 0, 0, 0)
+        opt_params.addWidget(W.QLabel('图纸优化参数：'))
+        opt_params.addWidget(W.QLabel('容差'))
+        self.opt_tolerance = W.QDoubleSpinBox()
+        self.opt_tolerance.setRange(0.001, 10.0)
+        self.opt_tolerance.setDecimals(3)
+        self.opt_tolerance.setSingleStep(0.01)
+        self.opt_tolerance.setSuffix(' μm')
+        self.opt_tolerance.setValue(0.05)
+        self.opt_tolerance.setToolTip('优化前后边界最大允许偏移容差（μm）')
+        opt_params.addWidget(self.opt_tolerance)
+        opt_params.addWidget(W.QLabel('拐角阈值'))
+        self.opt_corner_angle = W.QDoubleSpinBox()
+        self.opt_corner_angle.setRange(1.0, 179.0)
+        self.opt_corner_angle.setDecimals(1)
+        self.opt_corner_angle.setSingleStep(1.0)
+        self.opt_corner_angle.setSuffix(' °')
+        self.opt_corner_angle.setValue(20.0)
+        self.opt_corner_angle.setToolTip('转角大于等于此阈值的拐角将被精确保留')
+        opt_params.addWidget(self.opt_corner_angle)
+        self.opt_arc_uniform = W.QCheckBox('圆弧均匀化')
+        self.opt_arc_uniform.setChecked(True)
+        self.opt_arc_uniform.setToolTip('对识别出的圆弧段拟合后均匀重采样，减少顶点数')
+        opt_params.addWidget(self.opt_arc_uniform)
+        self.opt_curve_uniform = W.QCheckBox('曲线均匀化')
+        self.opt_curve_uniform.setChecked(True)
+        self.opt_curve_uniform.setToolTip('对一般平滑曲线段尝试按等弧长均匀重采样')
+        opt_params.addWidget(self.opt_curve_uniform)
+        opt_params.addStretch()
+        task_layout.addWidget(self.optimize_params_row)
+        self.optimize_param_widgets = (self.opt_tolerance, self.opt_corner_angle, self.opt_arc_uniform, self.opt_curve_uniform)
         def show_options():
             enabled = self.compress_output.isChecked()
             for widget in self.geometry_widgets:
                 widget.setVisible(enabled)
             for widget in (level_label, self.level):
                 widget.setVisible(enabled and self.encoding.isChecked())
-        for toggle in (self.compress_output, self.encoding):
+            self.optimize_params_row.setVisible(enabled and self.optimize_drawing.isChecked())
+        for toggle in (self.compress_output, self.encoding, self.optimize_drawing):
             toggle.toggled.connect(show_options)
         show_options()
-        task_options.addStretch()
-        task_layout.addLayout(task_options)
         controls = W.QHBoxLayout()
         self.import_button = W.QPushButton('创建任务')
         self.create_plan_button = W.QPushButton('创建计划任务')
@@ -588,7 +622,7 @@ class Window(W.QMainWindow):
                        self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
-                       *self.path_buttons, *self.geometry_widgets, self.bypass_enabled, self.skip_drc_enabled, self.create_cells, self.compress_output):
+                       *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets, self.bypass_enabled, self.skip_drc_enabled, self.create_cells, self.compress_output):
             widget.setEnabled(not on)
         self.sync_bypass_fields()
         self.dies.setEnabled(not on and not self.measurement)
@@ -896,6 +930,10 @@ class Window(W.QMainWindow):
                                                         config['controls'].get('compress_output',True) is True))
             options = config.get('resume_options') or config['controls'].get('result_options', {})
             self.optimize_drawing.setChecked(options.get('optimize_drawing', False))
+            self.opt_tolerance.setValue(float(options.get('tolerance_um', 0.05)))
+            self.opt_corner_angle.setValue(float(options.get('corner_angle_deg', 20.0)))
+            self.opt_arc_uniform.setChecked(options.get('enable_arc_uniform', True))
+            self.opt_curve_uniform.setChecked(options.get('enable_curve_uniform', True))
             self.encoding.setChecked(options.get('compact', False))
             self.level.setValue(options.get('level', 9))
             self.logger = configure_logging(config['workspace'])
@@ -1008,7 +1046,11 @@ class Window(W.QMainWindow):
     def geometry_options(self):
         return dict(angle=0, area=0, edge=False, compact=self.encoding.isChecked(),
                     level=self.level.value(), share_fixed_rdl=False,
-                    optimize_drawing=self.optimize_drawing.isChecked())
+                    optimize_drawing=self.optimize_drawing.isChecked(),
+                    tolerance_um=self.opt_tolerance.value(),
+                    corner_angle_deg=self.opt_corner_angle.value(),
+                    enable_arc_uniform=self.opt_arc_uniform.isChecked(),
+                    enable_curve_uniform=self.opt_curve_uniform.isChecked())
 
     def controls(self):
         return {**{key:getattr(self,key).value() for key in ('dies','workers','memory','retries','timeout')},

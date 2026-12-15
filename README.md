@@ -1,4 +1,6 @@
-# Die Shift Analyze V135
+# Die Shift Analyze V136
+
+[V136 使用说明](docs/V136_使用说明.md) · RealDataAnalyse 全过孔层同形归类嵌套共享 Cell（与结果图纸压缩同步开关）、图纸优化参数独立行自动显隐、图纸优化输出速度深度提速、清理远端多余合并分支，并修复 DieShiftAnalyze Windows 后台良率管道 `WinError 109` 崩溃。
 
 [V135 使用说明](docs/V135_使用说明.md) · 小圆点边线独立约束，支持强制使用内置 KLayout Python 包。
 
