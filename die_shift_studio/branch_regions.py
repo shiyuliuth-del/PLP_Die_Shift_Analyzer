@@ -326,7 +326,7 @@ def _nominal_graph(r,source,rows):
                        for g in rigid)
     from .hinge_edges import contour_runs,controls
     hinged=[(q,part) for q,part in zip(rows,sections) if part is not None and part.get('hinge') is not None]
-    contours=contour_runs(source,sections) if hinged else None
+    contours=contour_runs(source,sections,r.tol) if hinged else None
     edge_defs={q['route_identity']:controls(q['route_plan'],part,r._rule_width,contours) for q,part in hinged}
     edge_owner={};face_cells={}
     if edge_defs and physical_count:
@@ -434,12 +434,15 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             if nominal_key is not None:r.branch_nominal.put(mask_key,changed_mask)
     else:changed_mask=shapely.Polygon()
     shifted=shifted or bool(changes)
-    # Compute shared vertices once. Adjacent cells do not share a
-    # displacement field: a nearby moving run must never bend a static one.
-    runs={}
+    # Build rigid cells around hinges directly from distortion-free rigidly
+    # translated boundary runs with endpoint-only bridging. Explicit boundary
+    # edge policies always take precedence over center-shape motion.
+    runs={};built_cells={};built_faces={};built_edges={};built_ok=True
     if edge_defs and shifted:
-        from .hinge_edges import run_constraints
-        runs=run_constraints(edge_defs,edge_owner,policies,motions,center,reference,edge_scale,r.tol)
+        from .hinge_edges import build_hinged_cells
+        built_cells,built_faces,built_edges,runs,built_ok=build_hinged_cells(
+            rigid,physical_count,edge_defs,edge_owner,face_cells,policies,motions,center,reference,edge_scale,r.tol,
+            nominal_cache=r.branch_nominal,nominal_key=nominal_key)
 
     def local_edges(xy,out,index=None):
         if not runs or not len(xy):return out
@@ -463,7 +466,10 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         for face,cell in face_cells.items():
             if face not in hinged:continue
             xy=np.asarray(face.coords)[[0,-1]]
-            out=cell_coordinates(xy,cell,cell in runs)
+            if face in built_faces:
+                out=np.asarray(built_faces[face].coords)[[0,-1]]
+            else:
+                out=cell_coordinates(xy,cell,cell in runs)
             direction=xy[1]-xy[0];length2=float(direction@direction)
             if length2>r.tol**2:straight.append((face,cell,xy,out,direction,length2))
 
@@ -494,11 +500,11 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 if nominal_key is not None:r.branch_nominal.put(dense_key,dense)
             g=dense
         return shapely.transform(g,lambda xy:keep_straight(xy,cell_coordinates(xy,index,local),index))
-    posed_rigid=[clean_overlay(moved_cell(g,i,mesh=True),r.tol) if shifted else g for i,g in enumerate(rigid[:physical_count])]
+    posed_rigid=[(built_cells[i] if i in built_cells else clean_overlay(moved_cell(g,i,mesh=True),r.tol)) if shifted else g for i,g in enumerate(rigid[:physical_count])]
     def less_motion():
         return assemble(r,source,rows,states,reference,full_states,nominal_key=nominal_key,
                         edge_scale=.5*edge_scale if edge_scale>.125 else 0.)
-    if runs and edge_scale and any(not g.is_valid or g.is_empty for g in posed_rigid):
+    if runs and edge_scale and (not built_ok or any(not g.is_valid or g.is_empty for g in posed_rigid)):
         return less_motion()
     cposed=_fast_union([posed_rigid[i] for i in mobile])
     bposed=_fast_union([posed_rigid[i] for i in static])
@@ -552,90 +558,105 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
             # still belongs to the feature when another domain is emitted.
             static_domains.append(group)
             continue
-        guides=[_fast_union([part[name] for _,part in contributors if part is not None]) for name in ('near','far')]
-        physical_boundaries={i:rigid[i].boundary for i in touching}
+        explicit_faces=bool(floating or complex_motion or hinge_parts or any(m.get('independent_cut') for m in members))
+        val_sig=tuple((i,round(values[i],10)) for i in ids)
+        dface_key=('domain-faces-v137',nominal_key,domain_index,val_sig,explicit_faces) if nominal_key is not None else None
+        cached_faces=r.branch_nominal.get(dface_key) if dface_key is not None else None
+        if cached_faces is None:
+            guides=[_fast_union([part[name] for _,part in contributors if part is not None]) for name in ('near','far')]
+            physical_boundaries={i:rigid[i].boundary for i in touching}
 
-        def adjacent_cell(cut):
-            if cut in face_cells and face_cells[cut] in physical_boundaries:return face_cells[cut]
-            if not physical_boundaries or cut.is_empty or cut.geom_type!='LineString':return None
-            ribbon=cut.buffer(r.tol*3,cap_style='flat')
-            lengths=[(g.intersection(ribbon).length,i) for i,g in physical_boundaries.items()]
-            overlap,i=max(lengths)
-            return i if overlap>r.tol*4 else None
+            def adjacent_cell(cut):
+                if cut in face_cells and face_cells[cut] in physical_boundaries:return face_cells[cut]
+                if not physical_boundaries or cut.is_empty or cut.geom_type!='LineString':return None
+                ribbon=cut.buffer(r.tol*3,cap_style='flat')
+                lengths=[(g.intersection(ribbon).length,i) for i,g in physical_boundaries.items()]
+                overlap,i=max(lengths)
+                return i if overlap>r.tol*4 else None
 
-        def face(weight,side):
-            # Difference/union can leave ulp-different seam coordinates. A
-            # display-only sub-DBU neighbourhood recovers the real line; isolated
-            # touch points are NOT whole-pad controls.
-            if hinge_parts:
-                return hinge_parts[0]['far' if side else 'near']
-            seam=interior_interfaces(source,group,[rigid[i] for i in ids if i<physical_count and abs(values[i]-weight)<1e-10],r.tol,exterior=source_exterior)
-            if len(contributors)==1 and contributors[0][1] is not None and (floating or members[0].get('independent_cut')):
-                requested=contributors[0][1]['far' if side else 'near']
-                if adjacent_cell(requested) is not None:
-                    # The exact drawn cut is usable only where it actually
-                    # borders the posed transition and its own rigid cell.
-                    if requested.difference(group.boundary.buffer(r.tol*3)).length<=r.tol*8:return requested
-                all_seams=interior_interfaces(source,group,[rigid[i] for i in touching],r.tol,exterior=source_exterior)
-                if not all_seams.is_empty:
-                    other=contributors[0][1]['near' if side else 'far']
-                    return representative(all_seams,other,r.tol,focus=requested)
-            if any(m.get('strict_box') is not None for m in members):
-                name='near' if side==0 else 'far'
-                chosen=[p[name] for m,p in contributors if m.get('strict_box') is not None and p is not None
-                        and p[name].geom_type=='LineString' and p[name].length>r.tol
-                        and p[name].intersection(group.buffer(r.tol*4)).length>=p[name].length-r.tol*8]
-                if chosen:seam=_fast_union(chosen)
-            terminals=[]
-            for member in members:
-                plan=member['route_plan'];s=member['interval'][side]
-                endpoint=plan.route.coords[0 if side==0 else -1]
-                landing=plan.land if side==0 else shapely.union_all(plan.anchors)
-                whole=(s==0 if side==0 else abs(s-plan.length)<=r.tol)
-                if side==0 and plan.allows_pad_point and (whole or landing.difference(group).area<=r.tol*r.tol):
-                    actual=getattr(plan,'terminal_vias',((),()))[side]
-                    terminal=min(actual,key=lambda g:g.distance(shapely.Point(endpoint))).centroid if actual else shapely.Point(endpoint)
-                    terminals.append(terminal)
-            return shapely.union_all([seam,*terminals])
-        nearcut,farcut=face(high,0),face(low,1)
+            def face(weight,side):
+                if hinge_parts:
+                    return hinge_parts[0]['far' if side else 'near']
+                seam=interior_interfaces(source,group,[rigid[i] for i in ids if i<physical_count and abs(values[i]-weight)<1e-10],r.tol,exterior=source_exterior)
+                if len(contributors)==1 and contributors[0][1] is not None and (floating or members[0].get('independent_cut')):
+                    requested=contributors[0][1]['far' if side else 'near']
+                    if adjacent_cell(requested) is not None:
+                        if requested.difference(group.boundary.buffer(r.tol*3)).length<=r.tol*8:return requested
+                    all_seams=interior_interfaces(source,group,[rigid[i] for i in touching],r.tol,exterior=source_exterior)
+                    if not all_seams.is_empty:
+                        other=contributors[0][1]['near' if side else 'far']
+                        return representative(all_seams,other,r.tol,focus=requested)
+                if any(m.get('strict_box') is not None for m in members):
+                    name='near' if side==0 else 'far'
+                    chosen=[p[name] for m,p in contributors if m.get('strict_box') is not None and p is not None
+                            and p[name].geom_type=='LineString' and p[name].length>r.tol
+                            and p[name].intersection(group.buffer(r.tol*4)).length>=p[name].length-r.tol*8]
+                    if chosen:seam=_fast_union(chosen)
+                terminals=[]
+                for member in members:
+                    plan=member['route_plan'];s=member['interval'][side]
+                    endpoint=plan.route.coords[0 if side==0 else -1]
+                    landing=plan.land if side==0 else shapely.union_all(plan.anchors)
+                    whole=(s==0 if side==0 else abs(s-plan.length)<=r.tol)
+                    if side==0 and plan.allows_pad_point and (whole or landing.difference(group).area<=r.tol*r.tol):
+                        actual=getattr(plan,'terminal_vias',((),()))[side]
+                        terminal=min(actual,key=lambda g:g.distance(shapely.Point(endpoint))).centroid if actual else shapely.Point(endpoint)
+                        terminals.append(terminal)
+                return shapely.union_all([seam,*terminals])
+
+            def full_blade(cut,side):
+                blades=[part[side] for _,part in contributors if part is not None and part[side].geom_type=='LineString']
+                if not blades:return cut
+                blade=min(blades,key=lambda g:g.hausdorff_distance(cut))
+                return blade if blade.hausdorff_distance(cut)<=r.tol*12 else cut
+
+            near_orig,far_orig=face(high,0),face(low,1)
+            is_hinge_tri=False
+            if hinge_parts and near_orig.geom_type=='LineString' and far_orig.geom_type=='LineString':
+                tip=np.asarray(hinge_parts[0]['hinge'].coords[0])
+                is_hinge_tri=(group.symmetric_difference(shapely.Polygon([tip,*[max(blade.coords,key=lambda xy:math.dist(xy,tip)) for blade in (near_orig,far_orig)]])).area<=r.tol*group.length)
+            float_cells=(adjacent_cell(near_orig),adjacent_cell(far_orig)) if (floating and not hinge_parts) else (None,None)
+            full_near,full_far=full_blade(near_orig,'near'),full_blade(far_orig,'far')
+            near_disp=representative(near_orig,far_orig,r.tol,focus=guides[0] if not guides[0].is_empty else None)
+            remaining=[g for g in leaves(far_orig,r.tol) if near_disp.is_empty or g.hausdorff_distance(near_disp)>r.tol*8]
+            far_disp=representative(shapely.GeometryCollection(remaining),near_disp,r.tol,focus=guides[1] if not guides[1].is_empty else None)
+            near_disp=display_blade(near_disp,near_orig,[p['near'] for _,p in contributors if p is not None],r.tol)
+            far_disp=display_blade(far_disp,shapely.union_all(remaining),[p['far'] for _,p in contributors if p is not None],r.tol)
+            near_cell=adjacent_cell(near_disp) if explicit_faces else None
+            far_cell=adjacent_cell(far_disp) if explicit_faces else None
+            cached_faces=(near_orig,far_orig,is_hinge_tri,float_cells,full_near,full_far,near_disp,far_disp,near_cell,far_cell)
+            if dface_key is not None:r.branch_nominal.put(dface_key,cached_faces)
+        near_original,far_original,is_hinge_tri,float_cells,full_near,full_far,nearcut,farcut,near_cell,far_cell=cached_faces
         posed_faces={blade:shapely.LineString(xy) for blade,_,_,xy,_,_ in straight
-                    if blade in (nearcut,farcut)}
-        if hinge_parts and shifted and len(posed_faces)==2:
+                    if blade in (near_original,far_original)}
+        if hinge_parts and shifted and len(posed_faces)==2 and is_hinge_tri:
             pin=hinge_parts[0]['hinge'];tip=np.asarray(pin.coords[0]);far_ends=[];posed_pin=None
-            for blade in (nearcut,farcut):
+            for blade in (near_original,far_original):
                 ends=np.asarray(blade.coords)[[0,-1]]
                 endpoint=int(np.argmax(np.linalg.norm(ends-tip,axis=1)))
                 far_ends.append(posed_faces[blade].coords[endpoint])
                 if posed_pin is None:posed_pin=posed_faces[blade].coords[1-endpoint]
-            if group.symmetric_difference(shapely.Polygon([tip,*[max(blade.coords,key=lambda xy:math.dist(xy,tip)) for blade in (nearcut,farcut)]])).area<=r.tol*group.length:
-                from .hinge_edges import triangle_patch
-                triangle=triangle_patch(posed_pin,far_ends,style,edge_defs.get(q['route_identity'],()),runs,r.tol)
-                if triangle.is_valid and triangle.area>r.tol**2:posed=triangle
-        def full_blade(cut,side):
-            # The trimmed selection artwork must never shorten the copper
-            # connector. Reuse the original complete material cross-section.
-            blades=[part[side] for _,part in contributors if part is not None and part[side].geom_type=='LineString']
-            if not blades:return cut
-            blade=min(blades,key=lambda g:g.hausdorff_distance(cut))
-            return blade if blade.hausdorff_distance(cut)<=r.tol*12 else cut
+            from .hinge_edges import triangle_patch
+            triangle=triangle_patch(posed_pin,far_ends,style,edge_defs.get(q['route_identity'],()),runs,r.tol)
+            if triangle.is_valid and triangle.area>r.tol**2:posed=triangle
         # A common trunk with exactly two material seams is a normal strip,
         # even if several terminal paths share it. Use endpoint-matched curves
         # instead of a distance field which can pinch its two sides inward.
         if floating and not hinge_parts and shifted and style=='linear':
-            moving_cell,fixed_cell=adjacent_cell(nearcut),adjacent_cell(farcut)
+            moving_cell,fixed_cell=float_cells
             if moving_cell is not None and fixed_cell is not None and moving_cell!=fixed_cell:
-                shape_key=(nominal_key,domain_index,'floating-linear',nearcut,farcut)
+                shape_key=(nominal_key,domain_index,'floating-linear',near_original,far_original)
                 outline=r.branch_nominal.get(shape_key) if nominal_key is not None else None
                 if outline is None:
-                    outline=(_straight_link_outline(group,nearcut,farcut,r.tol),)
+                    outline=(_straight_link_outline(group,near_original,far_original,r.tol),)
                     if nominal_key is not None:r.branch_nominal.put(shape_key,outline)
                 if outline[0] is not None:
                     xy=tuple(rigid_transform(face,center,motions[cell]) for face,cell in zip(outline[0],(moving_cell,fixed_cell)))
                     candidate=shapely.Polygon(np.vstack(xy))
                     if candidate.is_valid and candidate.area>r.tol**2:posed=candidate
-        if posed is None and not floating and not hinge_parts and not complex_motion and shifted and style in ('linear','arc') and nearcut.geom_type=='LineString' and farcut.geom_type=='LineString' and high>1-1e-10 and low<1e-10 and not any(m.get('strict_box') is not None for m in members):
+        if posed is None and not floating and not hinge_parts and not complex_motion and shifted and style in ('linear','arc') and near_original.geom_type=='LineString' and far_original.geom_type=='LineString' and high>1-1e-10 and low<1e-10 and not any(m.get('strict_box') is not None for m in members):
             from .connection_curves import endpoint_active
-            plan=q['route_plan'];part=dict(A=group,B=b,C=c,near=full_blade(nearcut,'near'),far=full_blade(farcut,'far'),a=q['interval'][0],b=q['interval'][1],angles=q.get('boundary_angles',(0.,0.)))
+            plan=q['route_plan'];part=dict(A=group,B=b,C=c,near=full_near,far=full_far,a=q['interval'][0],b=q['interval'][1],angles=q.get('boundary_angles',(0.,0.)))
             try:
                 candidate=endpoint_active(part,plan,center,pose,style)
                 # Keep only a connected, valid candidate, preserving branch
@@ -659,19 +680,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 if physical:alternative,flow_steps=domain_poses(group,[rigid[i] for i in physical],[motions[i] for i in physical],center,r._rule_width,r.tol)
             if alternative is not None:posed=alternative;valid=True
         invalid_box=any(q.get('box_invalid') for q in members)
-        # Whole-pad controls are physical terminal locations. Floating material
-        # weights apply to interface lines, never to the terminal itself.
-        near_original,far_original=nearcut,farcut
-        nearcut=representative(near_original,far_original,r.tol,focus=guides[0] if not guides[0].is_empty else None)
-        # Each side follows its material section and its own source route.
-        remaining=[g for g in leaves(far_original,r.tol) if nearcut.is_empty or g.hausdorff_distance(nearcut)>r.tol*8]
-        farcut=representative(shapely.GeometryCollection(remaining),nearcut,r.tol,focus=guides[1] if not guides[1].is_empty else None)
-        nearcut=display_blade(nearcut,near_original,[p['near'] for _,p in contributors if p is not None],r.tol)
-        farcut=display_blade(farcut,shapely.union_all(remaining),[p['far'] for _,p in contributors if p is not None],r.tol)
         if nearcut.geom_type in ('Point','MultiPoint'):high=1.
-        explicit_faces=floating or complex_motion or hinge_parts or any(m.get('independent_cut') for m in members)
-        near_cell=adjacent_cell(nearcut) if explicit_faces else None
-        far_cell=adjacent_cell(farcut) if explicit_faces else None
         if near_cell is not None:high=values[near_cell]
         if far_cell is not None:low=values[far_cell]
         left=motions[near_cell] if near_cell is not None else pose*high
@@ -705,12 +714,13 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 tip=int(np.argmin(shapely.distance(shapely.points(tips),pin)))
                 q['posed_hinge']=shapely.Point(posed_faces[nominal_face].coords[tip])
             q['hinge_edges']=tuple(dict(edge,mode=edge_policy.get(edge['id']),moves=edge_moves.get(edge['id']),
-                                       geometry=moved_cell(edge['nominal'],edge_owner[edge['id']],mesh=bool(changes)))
+                                       geometry=built_edges.get(edge['id']) if shifted and edge['id'] in built_edges
+                                                else (moved_cell(edge['nominal'],edge_owner[edge['id']],mesh=bool(changes)) if shifted else edge['nominal']))
                                   for member in members for edge in edge_defs.get(member['route_identity'],())
                                   if edge['id'] in edge_owner)
         for name,cut in (('moved_cut',nearcut),('extra_cut',farcut)):
             if cut in posed_faces:q[name]=posed_faces[cut]
-        if changes or (runs and edge_scale<1.):q.update(hinge_moved=True,hinge_edit_mask=changed_mask)
+        if changes or built_cells or (runs and edge_scale<1.):q.update(hinge_moved=True,hinge_edit_mask=changed_mask)
         result.append(q)
         if explicit_faces:q['local_boundary_states']=(left,right)
     if runs and edge_scale:
@@ -720,6 +730,7 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
         tree=shapely.STRtree(copper)
         for i,j in zip(*tree.query(copper,predicate='intersects')):
             if i>=j:continue
+            if not shapely.relate_pattern(copper[i],copper[j],'2********'):continue
             if copper[i].intersection(copper[j]).area>max(r.tol**2,r.tol*min(copper[i].length,copper[j].length)*.01):
                 return less_motion()
     if result:
@@ -783,7 +794,7 @@ def consolidate(r,pieces,states,local_states=None,owner_frames=None,*,shared=Non
                           for k in ('moving_nominal','fixed_nominal','ownership_seam','strict_box')),
                     tuple(section[k].wkb for k in ('near','far')) if section else ())
         nominal_key=(ref,rows[0]['die'],source.wkb,tuple(map(geometry_key,rows)))
-        cache_key=('branch-assembly-edges-v135',r.rules.identity,r.settings.reconstruction_style,
+        cache_key=('branch-assembly-edges-v137',r.rules.identity,r.settings.reconstruction_style,
                    getattr(r.settings,'reconstruction_between_motion','max'),ref_overrides,ref_ep_overrides,ref_edge_overrides,
                    tuple(getattr(q['route_plan'],'via_crossing_overrides',(None,None)) for q in rows),
                    tuple(r.model.bound.centers[rows[0]['die']]),posed[rows[0]['die']].tobytes(),die_override_states,

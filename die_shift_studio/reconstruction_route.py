@@ -8,14 +8,49 @@ from dataclasses import dataclass,field
 from functools import lru_cache
 import hashlib
 from collections import OrderedDict
+from contextlib import contextmanager
 import heapq
 import math
+import threading
 import numpy as np
 import shapely
 from shapely.ops import split
 from scipy.spatial import Voronoi,cKDTree,QhullError
 
 from .resources import cancel_check
+
+_FAST_WARP = threading.local()
+_FULL_UNION_LOCK = threading.Lock()
+_FULL_UNION_CACHE = OrderedDict()
+
+
+@contextmanager
+def fast_warp_scope(enabled=True):
+    prev = getattr(_FAST_WARP, 'active', False)
+    _FAST_WARP.active = bool(enabled)
+    try:
+        yield
+    finally:
+        _FAST_WARP.active = prev
+
+
+def register_full_union(fixed, active, rigid, tolerance, full):
+    key = (id(fixed), id(active), id(rigid), float(tolerance))
+    with _FULL_UNION_LOCK:
+        _FULL_UNION_CACHE[key] = (fixed, active, rigid, full)
+        _FULL_UNION_CACHE.move_to_end(key)
+        while len(_FULL_UNION_CACHE) > 512:
+            _FULL_UNION_CACHE.popitem(last=False)
+
+
+def lookup_full_union(fixed, active, rigid, tolerance):
+    key = (id(fixed), id(active), id(rigid), float(tolerance))
+    with _FULL_UNION_LOCK:
+        entry = _FULL_UNION_CACHE.get(key)
+        if entry is not None and entry[0] is fixed and entry[1] is active and entry[2] is rigid:
+            _FULL_UNION_CACHE.move_to_end(key)
+            return entry[3]
+    return None
 
 EMPTY=shapely.Polygon()
 
@@ -335,7 +370,8 @@ class RoutePlan:
     def _source_info(self):
         meta=getattr(self,'_source_meta',None)
         if meta is not None and meta[0] is self.source:return meta
-        rings=[np.asarray(r.coords,float) for p in parts(self.source) for r in (p.exterior,*p.interiors)]
+        shapely.prepare(self.source)
+        rings=[shapely.get_coordinates(r) for p in parts(self.source) for r in (p.exterior,*p.interiors)]
         if rings:
             starts=np.concatenate([r[:-1] for r in rings])
             ends=np.concatenate([r[1:] for r in rings])
@@ -348,6 +384,7 @@ class RoutePlan:
     def _land_info(self):
         info=getattr(self,'_land_cache',None)
         if info is not None and info[0] is self.land:return info[1],info[2]
+        shapely.prepare(self.land)
         area=float(self.land.area);bounds=self.land.bounds
         self._land_cache=(self.land,area,bounds)
         return area,bounds
@@ -512,16 +549,18 @@ class RoutePlan:
         return s
 
     def section(self,s,angle=0.):
-        key=('section',round(float(s),8),round(float(angle),10))
+        s_key=round(float(s),8);a_key=round(float(angle),10)
+        key=('section',s_key,a_key)
         if key in self.cache:return self.cache[key]
         point=self._point_at(float(s));normal=self.tangent(s);u=np.array([-normal[1],normal[0]])
         if angle:
             co,si=np.cos(angle),np.sin(angle);u=np.array([co*u[0]-si*u[1],si*u[0]+co*u[1]])
         _,bounds,_,starts,ends=self._source_info()
-        result=None;exact=True
+        result=None;exact=True;single_chord=False
         if len(starts):
             perp=np.array([-u[1],u[0]])
-            d0=(starts-point)@perp;d1=(ends-point)@perp
+            p_dot=float(point@perp)
+            d0=starts@perp-p_dot;d1=ends@perp-p_dot
             eps=max(self.tolerance*1e-4,1e-9)
             if not np.any((np.abs(d0)<=eps)|(np.abs(d1)<=eps)):
                 cross=np.flatnonzero((d0<0)!=(d1<0))
@@ -537,27 +576,40 @@ class RoutePlan:
                         dist=0. if lo<=0.<=hi else (lo if lo>0. else -hi)
                         if best is None or dist<best[0]:best=(dist,float(lo),float(hi))
                     exact=False
+                    single_chord=(len(cross)==2 and best is not None)
                     result=shapely.LineString([point+best[1]*u,point+best[2]*u]) if best is not None else None
         if exact:
             size=np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1])+1
             chord=shapely.intersection(self.source,shapely.LineString([point-u*size,point+u*size]))
             lines=[q for q in shapely.get_parts(chord) if q.geom_type=='LineString' and q.length>self.tolerance]
             result=min(lines,key=lambda g:float(g.distance(shapely.Point(point)))) if lines else None
-        if len(self.cache)>4096:
-            for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+        if len(self.cache)>8192:
+            for old_key in list(self.cache)[:2048]:del self.cache[old_key]
         self.cache[key]=result
+        if single_chord:self.cache[('section-single',s_key,a_key)]=True
         return result
 
     def prefix(self,s,angle=0.,*,tight=None):
         """Connected source portion on the moving-terminal side of a local cut."""
         if tight is None:tight=getattr(self,'cut_mode','auto')=='manual'
-        key=('prefix',round(float(s),8),round(float(angle),10),bool(tight))
+        s_key=round(float(s),8);a_key=round(float(angle),10)
+        key=('prefix',s_key,a_key,bool(tight))
         if key in self.cache:return self.cache[key]
         face=self.section(s,angle)
         if face is None:return None
-        xy=np.asarray(face.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
-        blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
-        try:pieces=parts(split(self.source,blade))
+        xy=shapely.get_coordinates(face);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
+        try:
+            if self.cache.get(('section-single',s_key,a_key)):
+                _,bounds,_,_,_=self._source_info()
+                pad=float(np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]))+max(self.tolerance*64,10.)
+                n=np.array([-v[1],v[0]])
+                a0=xy[0]-v*pad;a1=xy[-1]+v*pad
+                h1=shapely.Polygon([a0,a1,a1+n*pad,a0+n*pad])
+                h2=shapely.Polygon([a0,a1,a1-n*pad,a0-n*pad])
+                pieces=[*parts(shapely.intersection(self.source,h1)),*parts(shapely.intersection(self.source,h2))]
+            else:
+                blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
+                pieces=parts(split(self.source,blade))
         except (ValueError,shapely.errors.GEOSException):return None
         if tight:candidates=self._upstream(pieces,s)
         else:
@@ -741,13 +793,45 @@ class RoutePlan:
         if length<self.tolerance:return shapely.Point(origin)
         return shapely.Point(origin+toward/length*min(radius*.45,length*.2,20.))
 
+    def _section_width(self,s):
+        s_key=round(float(s),8)
+        key=('section',s_key,0.0)
+        if key in self.cache:
+            g=self.cache[key]
+            return None if g is None else g.length
+        point=self._point_at(float(s));normal=self.tangent(s);u=np.array([-normal[1],normal[0]])
+        _,_,_,starts,ends=self._source_info()
+        if len(starts):
+            perp=np.array([-u[1],u[0]])
+            p_dot=float(point@perp)
+            d0=starts@perp-p_dot;d1=ends@perp-p_dot
+            eps=max(self.tolerance*1e-4,1e-9)
+            if not np.any((np.abs(d0)<=eps)|(np.abs(d1)<=eps)):
+                cross=np.flatnonzero((d0<0)!=(d1<0))
+                if not len(cross):return None
+                if (len(cross)&1)==0:
+                    alpha=d0[cross]/(d0[cross]-d1[cross])
+                    hits=starts[cross]+alpha[:,None]*(ends[cross]-starts[cross])
+                    ts=np.sort((hits-point)@u)
+                    best=None
+                    for lo,hi in zip(ts[0::2],ts[1::2]):
+                        if hi-lo<=self.tolerance:continue
+                        dist=0. if lo<=0.<=hi else (lo if lo>0. else -hi)
+                        if best is None or dist<best[0]:best=(dist,float(hi-lo))
+                    return None if best is None else best[1]
+        g=self.section(float(s))
+        return None if g is None else g.length
+
     def width_variation(self,a,b):
         key=('width-profile',float(a),float(b))
         if key in self.cache:return self.cache[key]
-        sections=[self.section(float(t)) for t in np.linspace(a,b,9)]
-        widths=[g.length for g in sections if g is not None]
-        if len(widths)!=9:return float('inf')
-        value=(max(widths)-min(widths))/max(min(widths),self.tolerance)
+        widths=[]
+        for t in np.linspace(a,b,9):
+            w=self._section_width(float(t))
+            if w is None:return float('inf')
+            widths.append(w)
+        lo_w=min(widths)
+        value=(max(widths)-lo_w)/max(lo_w,self.tolerance)
         self.cache[key]=value;return value
 
     def node_stations(self,angle=0.,*,min_turn_deg=5.):
@@ -814,12 +898,15 @@ class RoutePlan:
         preferred=getattr(self,'preferred_land',None)
         if preferred is not None and preferred.difference(self.land).area>self.tolerance**2:
             original_land=self.land;original_end=self.land_end
+            def _drop_land_cache():
+                for k in [k for k in self.cache if isinstance(k,tuple) and k[0] in ('prefix','partition','moving-line','loop-partition')]:
+                    del self.cache[k]
             self.land=preferred
             marks=terminal_marks(self.route,preferred);self.land_end=float(marks.max()) if len(marks) else original_end
-            self.preferred_land=None;self.cache.clear()
+            self.preferred_land=None;_drop_land_cache()
             try:chosen=self.choose(max_travel,cross_corner=cross_corner)
             finally:
-                self.land=original_land;self.land_end=original_end;self.cache.clear();self.preferred_land=preferred
+                self.land=original_land;self.land_end=original_end;_drop_land_cache();self.preferred_land=preferred
             if chosen is not None:return chosen
         eps=max(self.tolerance*16,.01)
         auto_end=min(self.fixed_start,getattr(self,'default_fixed_start',self.fixed_start))
@@ -860,7 +947,7 @@ class RoutePlan:
                 if part is not None:
                     self.tight_auto=True
                     candidates.append((b-a,a,b,part));break
-        if not candidates:
+        if not candidates and not cross_corner:
             # Last resort if a trace has no node-free span at all.
             for b in np.linspace(auto_end-eps,self.land_end+eps,24):
                 part=self.partition(0.,float(b),tight=False)
@@ -993,7 +1080,8 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
     cancel_check()
     from .preview import rigid_transform
     if not np.any(state) and variant==0 and style in ('c1','c2'):return dict(A=part['A'],B=part['B'],C=part['C']),None
-    memo_key=(style,variant,part_key(part),np.asarray(center,float).tobytes(),np.asarray(state,float).tobytes())
+    fast_stats=bool(getattr(_FAST_WARP,'active',False))
+    memo_key=(style,variant,fast_stats,part_key(part),np.asarray(center,float).tobytes(),np.asarray(state,float).tobytes())
     if memo_key in plan.pose_memo:
         saved=plan.pose_memo[memo_key];plan.pose_memo.move_to_end(memo_key)
         return dict(saved[0]),saved[1]
@@ -1049,7 +1137,8 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
     rigid=plan.cache.get(rigid_key)
     if rigid is None:
         rigid=part['C'];plan.cache[rigid_key]=rigid
-    translated=clean_overlay(shapely.transform(rigid,lambda xy:rigid_transform(xy,center,state)),plan.tolerance)
+    translated=shapely.transform(rigid,lambda xy:rigid_transform(xy,center,state))
+    if not translated.is_valid:translated=clean_overlay(translated,plan.tolerance)
     # Floating-point seam slivers are repaired only within one source DBU.
     if not active.is_valid:
         repaired=shapely.make_valid(active)
@@ -1079,6 +1168,28 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
                 local_join=shapely.MultiPoint(np.vstack((first,last))).convex_hull.buffer(plan.tolerance*2+margin)
     if active.is_empty and local_join is None:return None,'动区退化为空图形'
     allowance=max(plan.tolerance**2,plan.source.area*1e-10)
+    seam_lines=None
+    def _within_seams(geom,tol_sq):
+        nonlocal seam_lines
+        if seam_lines is None:
+            near_g=part['near'] if a==0 else shapely.transform(part['near'],lambda xy:rigid_transform(xy,center,state))
+            if near_g.geom_type=='LineString' and part['far'].geom_type=='LineString':
+                nxy=shapely.get_coordinates(near_g);fxy=shapely.get_coordinates(part['far'])
+                seam_lines=[(nxy[0],nxy[-1]-nxy[0]),(fxy[0],fxy[-1]-fxy[0])]
+            else:
+                seam_lines=()
+        if not seam_lines:return False
+        pts=shapely.get_coordinates(geom)
+        if not len(pts):return True
+        best_d2=np.full(len(pts),np.inf)
+        for p0,dv in seam_lines:
+            l2=float(dv@dv)
+            if l2<=1e-24:continue
+            t=np.clip(((pts-p0)@dv)/l2,0.,1.)
+            d2=np.sum((pts-(p0+t[:,None]*dv))**2,axis=1)
+            best_d2=np.minimum(best_d2,d2)
+        return bool(np.all(best_d2<=tol_sq))
+    seam_tol_sq=(plan.tolerance*2)**2
     for x,y in (('A','B'),('A','C'),('B','C')):
         gx,gy=raw[x],raw[y]
         if gx.is_empty or gy.is_empty:continue
@@ -1087,6 +1198,7 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
         if not gx.intersects(gy):continue
         overlap=gx.intersection(gy)
         if overlap.is_empty or (overlap.area<=allowance and overlap.length<=plan.tolerance*4):continue
+        if overlap.area<=allowance and _within_seams(overlap,seam_tol_sq):continue
         if seam is None:
             near=part['near'] if a==0 else shapely.transform(part['near'],lambda xy:rigid_transform(xy,center,state))
             seams=[near,part['far']]
@@ -1114,47 +1226,70 @@ def _warp_geometry(part,plan,center,state,style="c2",variant=0):
     _,expected_parts,expected_holes=topology
     full_parts=parts(full)
     hole_count=sum(len(q.interiors) for q in full_parts)
+    hole_repaired=False
     if hole_count>expected_holes:
         holes=[shapely.Polygon(r) for q in full_parts for r in q.interiors]
         if seam is None:
             near=part['near'] if a==0 else shapely.transform(part['near'],lambda xy:rigid_transform(xy,center,state))
             seam=shapely.union_all([near,part['far']]).buffer(plan.tolerance*2)
         repairs=[g for g in holes if g.area<=plan.tolerance*g.length and g.difference(seam).area<=plan.tolerance**2*.01]
-        if repairs:full=shapely.union_all([full,*repairs]);full_parts=parts(full);hole_count=sum(len(q.interiors) for q in full_parts)
+        if repairs:
+            full=shapely.union_all([full,*repairs]);full_parts=parts(full);hole_count=sum(len(q.interiors) for q in full_parts)
+            hole_repaired=True
     if len(full_parts)!=expected_parts or not full.is_valid or hole_count!=expected_holes:
         return None,'重构连接不能闭合'
     def _polygonal(g):
         ps=parts(g)
         return ps[0] if len(ps)==1 else shapely.union_all(ps) if ps else EMPTY
     if raw['B'].is_empty:
-        fixed=EMPTY
+        fixed_source=EMPTY
     else:
         fixed_key=('quantized-static',part_key(part))
-        fixed_source=plan.cache.get(fixed_key)
-        if fixed_source is None or fixed_source[0] is not raw['B']:
-            fixed_source=(raw['B'],shapely.set_precision(raw['B'],plan.tolerance));plan.cache[fixed_key]=fixed_source
-        fixed=_polygonal(shapely.intersection(full,fixed_source[1]))
-    if raw['C'].is_empty:
-        rigid=EMPTY
+        cached_fixed=plan.cache.get(fixed_key)
+        if cached_fixed is None or cached_fixed[0] is not raw['B']:
+            cached_fixed=(raw['B'],shapely.set_precision(raw['B'],plan.tolerance));plan.cache[fixed_key]=cached_fixed
+        fixed_source=cached_fixed[1]
+    if fast_stats and local_join is None and not hole_repaired:
+        fixed=fixed_source
+        rigid=EMPTY if raw['C'].is_empty else shapely.set_precision(raw['C'],plan.tolerance)
+        active_final=EMPTY if raw['A'].is_empty else shapely.set_precision(raw['A'],plan.tolerance)
+        if active_final.is_empty:return None,'动区退化为空图形'
+        register_full_union(fixed,active_final,rigid,plan.tolerance,full)
+        result={'A':active_final,'B':fixed,'C':rigid}
     else:
-        rigid_raw=_polygonal(shapely.intersection(full,shapely.set_precision(raw['C'],plan.tolerance)))
-        rigid=rigid_raw if fixed.is_empty else _polygonal(rigid_raw.difference(fixed))
-    if fixed.is_empty and rigid.is_empty:
-        active_final=full
-    elif fixed.is_empty:
-        active_final=_polygonal(full.difference(rigid))
-    elif rigid.is_empty:
-        active_final=_polygonal(full.difference(fixed))
-    else:
-        active_final=_polygonal(full.difference(shapely.union_all([fixed,rigid])))
-    if active_final.is_empty and local_join is None:return None,'动区退化为空图形'
-    if local_join is not None and not active.is_empty:
-        # Keep a disjoint A/B/C partition when the moving face has passed
-        # the stationary one. Only reassign material within the posed strip.
-        active_final=_polygonal(full.intersection(shapely.set_precision(active,plan.tolerance)))
-        fixed=_polygonal(fixed.difference(active_final))
-        rigid=_polygonal(rigid.difference(active_final))
-    result={'A':active_final,'B':fixed,'C':rigid}
+        fixed=EMPTY if fixed_source.is_empty else _polygonal(shapely.intersection(full,fixed_source))
+        if raw['C'].is_empty:
+            rigid=EMPTY
+        else:
+            rigid_raw=_polygonal(shapely.intersection(full,shapely.set_precision(raw['C'],plan.tolerance)))
+            if fixed.is_empty or rigid_raw.is_empty:
+                rigid=rigid_raw
+            else:
+                fb,rb=fixed.bounds,rigid_raw.bounds
+                rigid=rigid_raw if (fb[0]>rb[2] or fb[2]<rb[0] or fb[1]>rb[3] or fb[3]<rb[1]) else _polygonal(rigid_raw.difference(fixed))
+        if fixed.is_empty and rigid.is_empty:
+            active_final=full
+        elif fixed.is_empty:
+            active_final=_polygonal(full.difference(rigid))
+        elif rigid.is_empty:
+            active_final=_polygonal(full.difference(fixed))
+        else:
+            fb,rb=fixed.bounds,rigid.bounds
+            if (fixed.geom_type=='Polygon' and rigid.geom_type=='Polygon' and
+                    (fb[0]>rb[2] or fb[2]<rb[0] or fb[1]>rb[3] or fb[3]<rb[1])):
+                combined=shapely.MultiPolygon([fixed,rigid])
+            else:
+                combined=shapely.union_all([fixed,rigid])
+            active_final=_polygonal(full.difference(combined))
+        if active_final.is_empty and local_join is None:return None,'动区退化为空图形'
+        if local_join is not None and not active.is_empty:
+            # Keep a disjoint A/B/C partition when the moving face has passed
+            # the stationary one. Only reassign material within the posed strip.
+            active_final=_polygonal(full.intersection(shapely.set_precision(active,plan.tolerance)))
+            fixed=_polygonal(fixed.difference(active_final))
+            rigid=_polygonal(rigid.difference(active_final))
+        register_full_union(fixed,active_final,rigid,plan.tolerance,full)
+        result={'A':active_final,'B':fixed,'C':rigid}
     size=int(sum(shapely.get_num_coordinates(g) for g in result.values()))*24+512
     if size<=plan.memo_budget:
         plan.pose_memo[memo_key]=(dict(result),None,size);plan.memo_bytes+=size
@@ -1172,7 +1307,8 @@ def _warp_variant(part,plan,center,state,style="c2",variant=0):
 def warp(part,plan,center,state,style="c2",variant=None):
     """Use the selected style; curved styles may make a verified return bend."""
     if variant is not None:return _warp_variant(part,plan,center,state,style,variant)
-    key=('resolved-v41',style,part_key(part),np.asarray(center,float).tobytes(),np.asarray(state,float).tobytes())
+    fast_stats=bool(getattr(_FAST_WARP,'active',False))
+    key=('resolved-v41',style,fast_stats,part_key(part),np.asarray(center,float).tobytes(),np.asarray(state,float).tobytes())
     if key in plan.pose_memo:
         result,error,_=plan.pose_memo[key];plan.pose_memo.move_to_end(key)
         return None if result is None else dict(result),error

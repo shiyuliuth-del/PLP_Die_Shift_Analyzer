@@ -22,7 +22,7 @@ def corner_angles(poly,dbu):
     """Interior angle at each vertex of the finished exterior copper contour."""
     ring=poly.simplify(max(0.,dbu)*.5,preserve_topology=True).exterior
     if ring.is_empty:return
-    xy=np.asarray(ring.coords)[:-1]
+    xy=shapely.get_coordinates(ring)[:-1]
     if not ring.is_ccw:xy=xy[::-1]
     # Canonical order preserves identical witness geometry on reversed input.
     left=np.flatnonzero(xy[:,0]==xy[:,0].min())
@@ -45,11 +45,15 @@ def corner_violations(geometry,minimum,dbu):
                 yield polygon,xy[bad],radii
 
 
+_EMPTY_POLY=shapely.Polygon()
+
 def angle_regions(geometry,minimum,dbu):
-    if minimum<=0:return shapely.Polygon()
-    return shapely.union_all([Point(point).buffer(radius).intersection(polygon)
-                              for polygon,points,radii in corner_violations(geometry,minimum,dbu)
-                              for point,radius in zip(points,radii)])
+    if minimum<=0:return _EMPTY_POLY
+    hits=[Point(point).buffer(radius).intersection(polygon)
+          for polygon,points,radii in corner_violations(geometry,minimum,dbu)
+          for point,radius in zip(points,radii)]
+    if not hits:return _EMPTY_POLY
+    return hits[0] if len(hits)==1 else shapely.union_all(hits)
 
 
 def has_angle_violation(geometry,minimum,dbu,region=None):

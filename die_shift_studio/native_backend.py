@@ -282,45 +282,49 @@ def close():
 atexit.register(close)
 
 def _encode(geometry,dbu):
-    out=[];pending=list(shapely.get_parts(geometry))
+    out=[];pending=list(shapely.get_parts(geometry));inv=1./dbu
     while pending:
         p=pending.pop()
         if p.geom_type in ('MultiPolygon','GeometryCollection'):pending.extend(shapely.get_parts(p));continue
         if p.geom_type!='Polygon':continue
         rings=[]
-        for ring in [p.exterior,*p.interiors]:
-            xy=np.rint(np.asarray(ring.coords)[:-1]/dbu).astype(np.int64)
+        for ring in (p.exterior,*p.interiors):
+            xy=np.rint(shapely.get_coordinates(ring)[:-1]*inv).astype(np.int64)
             if len(xy)>3:
                 xy=xy[np.any(xy!=np.roll(xy,1,axis=0),axis=1)]
-                a=xy-np.roll(xy,1,axis=0);b=np.roll(xy,-1,axis=0)-xy
-                if np.max(abs(np.r_[a,b]),initial=0)<2e9:
-                    keep=(a[:,0]*b[:,1]-a[:,1]*b[:,0]!=0)|(np.sum(a*b,axis=1)<0)
-                    if keep.sum()>=3:xy=xy[keep]
+                if len(xy)>3:
+                    a=xy-np.roll(xy,1,axis=0);b=np.roll(xy,-1,axis=0)-xy
+                    if np.max(abs(np.r_[a,b]),initial=0)<2e9:
+                        keep=(a[:,0]*b[:,1]-a[:,1]*b[:,0]!=0)|(np.sum(a*b,axis=1)<0)
+                        if keep.sum()>=3:xy=xy[keep]
             rings.append(xy.tolist())
         out.append(rings)
     return out
 
-def packed(wkb,dbu):
+def packed(wkb,dbu,geometry=None):
     """Reuse the immutable DBU conversion and its native Region identity."""
     key=wkb,dbu
     hit=_packed_cache.get(key)
     if hit is not None:return hit
-    value=_encode(shapely.from_wkb(wkb),dbu)
+    value=_encode(shapely.from_wkb(wkb) if geometry is None else geometry,dbu)
     identity=float(dbu).hex()+':'+hashlib.sha256(wkb).hexdigest()
     if len(wkb)>256000:return value,identity
-    immutable=tuple(tuple(tuple(tuple(point) for point in ring) for ring in poly) for poly in value)
-    result=immutable,identity
-    # Each encoded coordinate consists of two Python integers and a tuple.
+    result=value,identity
+    # Each encoded coordinate consists of two Python integers and a list.
     # Include the WKB retained by the key and any small ring containers.
     _packed_cache.put(key,result,size=len(wkb)*9+512)
     return result
 
+_EMPTY_POLY=Polygon()
+
 def _decode_result(result,dbu):
+    raw_polys=result['polygons']
+    if not raw_polys:return _EMPTY_POLY,result['area']*dbu*dbu
     polygons=[]
-    for rings in result['polygons']:
+    for rings in raw_polys:
         p=Polygon(np.asarray(rings[0])*dbu,[np.asarray(r)*dbu for r in rings[1:]])
         polygons.append(p if p.is_valid else shapely.make_valid(p))
-    return shapely.union_all(polygons),result['area']*dbu*dbu
+    return (polygons[0] if len(polygons)==1 else shapely.union_all(polygons)),result['area']*dbu*dbu
 
 @lru_cache(maxsize=4096)
 def compute(op,wkb,dbu,distance=0.,other=None):
@@ -343,7 +347,13 @@ def compute_width_space(wkb,dbu,width,space):
     )
 
 def geometry(op,poly,dbu,distance=0.,other=None):
-    return compute(op,poly.wkb,float(dbu),float(distance),other.wkb if other is not None else None)[0]
+    wkb=poly.wkb;f_dbu=float(dbu)
+    packed(wkb,f_dbu,poly)
+    owkb=None
+    if other is not None:
+        owkb=other.wkb
+        packed(owkb,f_dbu,other)
+    return compute(op,wkb,f_dbu,float(distance),owkb)[0]
 
 
 @lru_cache(maxsize=2048)

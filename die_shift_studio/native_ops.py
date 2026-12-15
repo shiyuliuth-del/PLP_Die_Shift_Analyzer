@@ -14,18 +14,21 @@ def clear_regions():
     global _REGION_POINTS
     _REGIONS.clear();_REGION_POINTS=0
 
-def region(kdb,polygons,identity=None,*,cached=True):
+def region(kdb,polygons,identity=None,*,cached=True,readonly=False):
     global _REGION_POINTS
     if not cached:
         key=None
     else:
         key=identity or json.dumps(polygons,separators=(',',':'))
     if key in _REGIONS:
-        _REGIONS.move_to_end(key);return _REGIONS[key][0].dup()
+        _REGIONS.move_to_end(key)
+        r=_REGIONS[key][0]
+        return r if readonly else r.dup()
     r=kdb.Region()
+    Point=kdb.Point;Polygon=kdb.Polygon
     for rings in polygons:
-        q=kdb.Polygon([kdb.Point(*point) for point in rings[0]])
-        for ring in rings[1:]:q.insert_hole([kdb.Point(*point) for point in ring])
+        q=Polygon([Point(x,y) for x,y in rings[0]])
+        for ring in rings[1:]:q.insert_hole([Point(x,y) for x,y in ring])
         r.insert(q)
     r.merge()
     if key is None:return r
@@ -34,7 +37,7 @@ def region(kdb,polygons,identity=None,*,cached=True):
     _REGIONS[key]=r,points;_REGION_POINTS+=points
     while len(_REGIONS)>1024 or _REGION_POINTS>_REGION_POINT_LIMIT:
         _,(_,old_points)=_REGIONS.popitem(last=False);_REGION_POINTS-=old_points
-    return r.dup()
+    return r if readonly else r.dup()
 
 def encode(r):
     return [[[ [v.x,v.y] for v in p.each_point_hull()]]+
@@ -119,44 +122,56 @@ def execute(kdb,request):
         return [encode(region(kdb,polys,cached=False).sized(request['distance'],2).merged())
                 for polys in request['groups']]
     if op=='subtract_areas':
-        other=region(kdb,request['b'],request.get('bkey'))
-        return [float((region(kdb,polys,key)-other).area()) for polys,key in request['pads']]
-    a=region(kdb,request['a'],request.get('akey'))
+        other=region(kdb,request['b'],request.get('bkey'),readonly=True)
+        return [float((region(kdb,polys,key,readonly=True)-other).area()) for polys,key in request['pads']]
+    a=region(kdb,request['a'],request.get('akey'),readonly=True)
     if op=='width_space':
         options=dict(whole_edges=False,ignore_angle=5.+1e-8,metrics=kdb.Region.Projection,shielded=False)
         out={}
         for kind,dist_key in (('width','width_distance'),('space','space_distance')):
             dist=request.get(dist_key,0)
             if not dist:continue
-            pairs=getattr(a,kind+'_check')(dist,**options);kept=kdb.EdgePairs()
+            pairs=getattr(a,kind+'_check')(dist,**options)
+            if pairs.is_empty():
+                out[kind]=dict(polygons=[],area=0.)
+                continue
+            kept=kdb.EdgePairs()
             for pair in pairs.each():
                 x,y=pair.first,pair.second
                 if x.p1==y.p1 or x.p1==y.p2 or x.p2==y.p1 or x.p2==y.p2:continue
                 kept.insert(pair)
+            if kept.is_empty():
+                out[kind]=dict(polygons=[],area=0.)
+                continue
             res=kept.polygons(1)
             area=float(res.area());res.merge()
             out[kind]=dict(polygons=encode(res),area=area)
         return out
     if op in ('width','space','notch','separation'):
         options=dict(whole_edges=False,ignore_angle=5.+1e-8,metrics=kdb.Region.Projection,shielded=False)
-        if op=='separation':pairs=a.separation_check(region(kdb,request['b'],request.get('bkey')),request['distance'],**options)
+        if op=='separation':pairs=a.separation_check(region(kdb,request['b'],request.get('bkey'),readonly=True),request['distance'],**options)
         else:
-            pairs=getattr(a,op+'_check')(request['distance'],**options);kept=kdb.EdgePairs()
+            pairs=getattr(a,op+'_check')(request['distance'],**options)
+            if pairs.is_empty():
+                return dict(polygons=[],area=0.)
+            kept=kdb.EdgePairs()
             for pair in pairs.each():
                 x,y=pair.first,pair.second
                 if x.p1==y.p1 or x.p1==y.p2 or x.p2==y.p1 or x.p2==y.p2:continue
                 if any_only:return dict(polygons=[],area=1)
                 kept.insert(pair)
             pairs=kept
-        if any_only:return dict(polygons=[],area=0 if pairs.is_empty() else 1)
+        if pairs.is_empty():return dict(polygons=[],area=0.)
+        if any_only:return dict(polygons=[],area=1)
         a=pairs.polygons(1)
     elif op=='round':
         r=kdb.Region()
         for part in a.each():r.insert(part.round_corners(request['radius'],request['radius'],128))
         a=r
     elif op in ('subtract','subtract_area'):
-        a=a-region(kdb,request['b'],request.get('bkey'))
+        a=a-region(kdb,request['b'],request.get('bkey'),readonly=True)
         if op=='subtract_area':return dict(polygons=[],area=float(a.area()))
     elif op!='normalize':raise ValueError('Unknown native operation: '+op)
-    area=float(a.area());a.merge()
+    area=float(a.area())
+    if op!='normalize':a.merge()
     return dict(polygons=encode(a),area=area)

@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V137 小圆点边界线刚性平移优先级、显示完整性修复、重构良率提速与 EXE WinError 5 修复
+
+在 V136（`32f55eb`）基础上针对 DieShiftAnalyze 迭代发布（未改动 `RealDataAnalyse/`）。小圆点（共点）模式新增 `hinge_edges.build_hinged_cells`：显式边界线随动严格优先于中心图形随动及相邻共点未设置控件，静止边线在大偏移/大旋转和折叠限幅下始终保持零位移；随动边线按刚体整体变换保持原形状与夹角不变，仅在两端做直线延长/裁剪/补线适配，以最终围合轮廓作为中心刚性图形边界；改进 `actual_runs` 双向距离评分与精确边界追踪，修复窄走线及大偏移下边线显示不完整或异常跨连。重构预演与良率全流程引入单弦半平面切分、NumPy 截面宽度与接缝预筛、全铜并集缓存、`fast_warp_scope` 统计免冗余回抽、KLayout 只读区域免 `.dup()`、刚性网常驻 DRC 缓存及 `pad_loss` 精确预筛。修复 Windows PyInstaller EXE 下 `main.py` 启动与后台进程池关闭触发 `PermissionError: [WinError 5]`：空闲进程池正常 `shutdown(wait=True)`、`--multiprocessing-fork` 异常安静退出、`run_background` 受阻自动进程内回退。见 [V137 使用说明](docs/V137_使用说明.md)。
+
 ## V136 过孔同形嵌套 Cell、图纸优化参数与加速、DieShiftAnalyze 管道修复
 
 在 V135（`87d4eea`）基础上迭代发布。`RealDataAnalyse` 新增全过孔层（`固定过孔`、`运动过孔`，含历史角色别名）同形多边形归类嵌套 `G_VIA_*` 共享 Cell（按整格平移/绕向/起点规范化，兼容规则与不规则任意多边形，跨段按内容哈希确定性命名去重），随「结果图纸压缩」同步启停，并在 `sealed_oas.py` 全部三条合图引擎（`compose` / `compose_streamed` / `IncrementalOasWriter`）中打通嵌套 `G_*` 拓扑排序与去重。GUI 在「图纸优化」复选框下一行新增可自动显隐的参数行（容差、拐角阈值、圆弧均匀化、曲线均匀化）。优化 `boundary_optimizer.py` 与 `result_geometry.py` 输出热路径（平移无关缓存、精确并集包围盒预筛跳过无邻接 `symmetric_difference`、2×2 闭式圆拟合与扁平化公共 Cell 邻域索引）。已删除 GitHub 远端多余已合并分支 `v1214`，仅保留唯一 `main` 主分支。同步修复 `die_shift_studio/reconstruction_workers.py` 在 Windows 下后台良率完成后关闭管道导致 `BrokenPipeError: [WinError 109]` 的问题。

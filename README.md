@@ -1,4 +1,6 @@
-# Die Shift Analyze V136
+# Die Shift Analyze V137
+
+[V137 使用说明](docs/V137_使用说明.md) · 小圆点边界线随动优先于中心图形且保持刚性整体平移与两端补线适配、静止边线严格保静、修复边界线显示不完整与异常连接、重构预演及良率全流程提速，并修复 Windows 打包 EXE `multiprocessing` `PermissionError: [WinError 5]` 报错。
 
 [V136 使用说明](docs/V136_使用说明.md) · RealDataAnalyse 全过孔层同形归类嵌套共享 Cell（与结果图纸压缩同步开关）、图纸优化参数独立行自动显隐、图纸优化输出速度深度提速、清理远端多余合并分支，并修复 DieShiftAnalyze Windows 后台良率管道 `WinError 109` 崩溃。
 
