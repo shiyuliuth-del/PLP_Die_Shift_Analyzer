@@ -190,22 +190,77 @@ def _rdp_indices(points: np.ndarray, tolerance: float) -> np.ndarray:
     n = len(p)
     if n <= 2:
         return np.arange(n, dtype=np.int64)
-    keep = np.zeros(n, dtype=bool)
+    xs = p[:, 0].tolist()
+    ys = p[:, 1].tolist()
+    px_arr = p[:, 0]
+    py_arr = p[:, 1]
+    keep = [False] * n
     keep[0] = True
     keep[-1] = True
     tolerance2 = float(tolerance) * float(tolerance)
     stack = [(0, n - 1)]
     while stack:
         i, j = stack.pop()
-        if j <= i + 1:
+        span = j - i
+        if span <= 1:
             continue
-        dist2 = _point_to_seg_dist2(p[i + 1 : j], p[i, 0], p[i, 1], p[j, 0], p[j, 1])
-        k = int(np.argmax(dist2))
-        if dist2[k] > tolerance2:
-            mid = i + 1 + k
-            keep[mid] = True
-            stack.append((i, mid))
-            stack.append((mid, j))
+        ax = xs[i]
+        ay = ys[i]
+        dx = xs[j] - ax
+        dy = ys[j] - ay
+        denom = dx * dx + dy * dy
+        if span <= 24:
+            # Fast pure-Python scalar path avoids NumPy dispatch overhead on small slices.
+            best_d2 = -1.0
+            best_idx = i + 1
+            if denom <= 0.0:
+                for m in range(i + 1, j):
+                    qx = xs[m] - ax
+                    qy = ys[m] - ay
+                    d2 = qx * qx + qy * qy
+                    if d2 > best_d2:
+                        best_d2 = d2
+                        best_idx = m
+            else:
+                inv_denom = 1.0 / denom
+                for m in range(i + 1, j):
+                    qx = xs[m] - ax
+                    qy = ys[m] - ay
+                    t = (qx * dx + qy * dy) * inv_denom
+                    if t <= 0.0:
+                        d2 = qx * qx + qy * qy
+                    elif t >= 1.0:
+                        rx = qx - dx
+                        ry = qy - dy
+                        d2 = rx * rx + ry * ry
+                    else:
+                        rx = qx - t * dx
+                        ry = qy - t * dy
+                        d2 = rx * rx + ry * ry
+                    if d2 > best_d2:
+                        best_d2 = d2
+                        best_idx = m
+            if best_d2 > tolerance2:
+                keep[best_idx] = True
+                stack.append((i, best_idx))
+                stack.append((best_idx, j))
+        else:
+            qx = px_arr[i + 1 : j] - ax
+            qy = py_arr[i + 1 : j] - ay
+            if denom <= 0.0:
+                dist2 = qx * qx + qy * qy
+            else:
+                t = (qx * dx + qy * dy) * (1.0 / denom)
+                np.clip(t, 0.0, 1.0, out=t)
+                rx = qx - t * dx
+                ry = qy - t * dy
+                dist2 = rx * rx + ry * ry
+            k = int(np.argmax(dist2))
+            if float(dist2[k]) > tolerance2:
+                mid = i + 1 + k
+                keep[mid] = True
+                stack.append((i, mid))
+                stack.append((mid, j))
     return np.flatnonzero(keep).astype(np.int64)
 
 
@@ -603,12 +658,13 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
     return None
 
 
-def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig) -> Optional[ChainResult]:
+def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig,
+                                    rdp_keep: Optional[np.ndarray] = None) -> Optional[ChainResult]:
     """Separate straight/diagonal spans from curved spans so uniform resampling never dots straight diagonals."""
     n = len(chain)
     if n < 5:
         return None
-    keep = _rdp_indices(chain, tol_dbu)
+    keep = rdp_keep if rdp_keep is not None else _rdp_indices(chain, tol_dbu)
     if len(keep) <= 2 or len(keep) >= n:
         return None
     pf = chain.astype(np.float64)
@@ -687,21 +743,22 @@ def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: O
     return None
 
 
-def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool) -> Optional[ChainResult]:
+def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool,
+                      rdp_keep: Optional[np.ndarray] = None) -> Optional[ChainResult]:
     n = len(chain)
     if n <= 2:
         return None
     limit2 = (tol_dbu + 1e-9) ** 2
-    rdp_keep = _rdp_indices(chain, tol_dbu)
+    if rdp_keep is None:
+        rdp_keep = _rdp_indices(chain, tol_dbu)
     rdp_count = len(rdp_keep)
     if enable_uniform:
-        keep = _rdp_indices(chain, 0.85 * tol_dbu)
-        segments = len(keep) - 1
+        segments = rdp_count - 1
         if segments >= 2 and segments + 1 < n:
             seen = set()
             max_allowed = min(n - 1, max(rdp_count + 2, int(math.ceil(rdp_count * 1.35))))
             for cand_seg in (segments, segments + 1, int(math.ceil(segments * 1.25)),
-                             int(math.ceil(segments * 1.5)), 2 * segments, int(math.ceil(segments * 2.5))):
+                             int(math.ceil(segments * 1.5)), 2 * segments):
                 if cand_seg in seen or not (1 <= cand_seg < max_allowed):
                     continue
                 seen.add(cand_seg)
@@ -731,10 +788,11 @@ def optimize_chain(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig) ->
         arc = _optimize_arc(p, tol_dbu)
         if arc is not None:
             return arc
-    mixed = _optimize_mixed_straight_curved(p, tol_dbu, config)
+    rdp_keep = _rdp_indices(p, tol_dbu)
+    mixed = _optimize_mixed_straight_curved(p, tol_dbu, config, rdp_keep=rdp_keep)
     if mixed is not None:
         return mixed
-    general = _optimize_general(p, tol_dbu, config.enable_curve_uniform)
+    general = _optimize_general(p, tol_dbu, config.enable_curve_uniform, rdp_keep=rdp_keep)
     if general is not None:
         return general
     return ChainResult(p.copy(), False, 0.0, 'kept')

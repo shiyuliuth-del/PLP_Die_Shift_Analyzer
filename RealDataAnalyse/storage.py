@@ -90,19 +90,39 @@ class Lease:
         self.close()
 
 
-def default_queue_lock_path():
+def default_queue_lock_path(role='compute'):
     base = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state'))
     folder = base / 'RealDataAnalyse' / 'locks'
     folder.mkdir(parents=True, exist_ok=True)
-    return folder / 'global-compute'
+    name = 'global-finalize' if role == 'finalize' else 'global-compute'
+    return folder / name
+
+
+def is_lock_held(path):
+    """Non-blocking probe indicating whether another process currently holds a Lease on path."""
+    target = Path(path)
+    lock_file = Path(str(target) + '.lock')
+    if not lock_file.exists():
+        return False
+    try:
+        with Lease(target):
+            return False
+    except RuntimeError:
+        return True
+    except OSError:
+        return False
 
 
 class GlobalRunQueue:
-    """Machine-wide cooperative OS file lock so multiple RealDataAnalyse instances auto-queue."""
-    def __init__(self, path=None, *, stop=None, progress=None, label='其他 RealDataAnalyse 实例正在计算或保存图纸'):
-        self.path = Path(path) if path is not None else default_queue_lock_path()
+    """Machine-wide staged cooperative OS file lock so compute and finalize phases can overlap safely."""
+    def __init__(self, path=None, *, role='compute', stop=None, progress=None, label=None):
+        self.role = role
+        self.path = Path(path) if path is not None else default_queue_lock_path(role)
         self.stop = stop
         self.progress = progress
+        if label is None:
+            label = ('其他 RealDataAnalyse 实例正在整理或保存最终图纸'
+                     if role == 'finalize' else '其他 RealDataAnalyse 实例正在批量计算封装')
         self.label = label
         self._lease = None
 
@@ -115,7 +135,9 @@ class GlobalRunQueue:
             try:
                 self._lease = Lease(self.path)
                 if notified and self.progress:
-                    self.progress('排队结束 · 已获取计算资源，开始继续运行')
+                    ready_text = ('排队结束 · 已获取保存资源，开始整理与输出图纸'
+                                  if self.role == 'finalize' else '排队结束 · 已获取计算资源，开始继续运行')
+                    self.progress(ready_text)
                 return self
             except RuntimeError:
                 if not notified:
