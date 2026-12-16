@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V146 DieShiftAnalyze DXF 导入去重防丢孔、实测输出与界面流畅度优化及代码审计闭环
+
+基于 `origin/main`（V145 `6749c1d`）完成全部 3 项用户需求（仅改动 `die_shift_studio/` 与 `tests/test_v146.py`，未触碰 `RealDataAnalyse/`）：根因定位并普世修复 DXF 导入过孔缺失（`P0BJ87PQ0001.dxf` 14/14 过孔及 12/12 动区全流程恢复，覆盖 `polyline_mode=0/3/4`、镜像 OCS、NURBS 权重/节点及纯重复 `LINE`/`ARC` 连通分量 `gcd` 去重）；针对 SH22/A12 实测剖析并落地 DRC-W/S 复用与 `kdb.Region` 共享、`oas_fixed_copper` 整数校验与多线程切分、`IssueWriter` 批次 WAL 连接、`session_cache` 有界体积估算、`SceneRenderer` 零重绘悬停 blit 与透明离屏图例缓存及 `ReconstructionOverlay` 有界 LRU 缓存。调用独立代码审计子代理审查全部修改并闭环修复 17 项缺陷（4 严重/6 高/4 中/3 低），通过 `tools/check_contribution.py`、SH22/A12 100% W/S 一致性核验、`P0BJ87PQ0001.dxf` 端到端验证及 131 项单元/稳定/集成回归测试（含新增 `tests/test_v146.py` 12 项测试）。
+
 ## V145 RealDataAnalyse 阶段 7 最终保存死锁根治、Windows 原子替换加固与全链路审计修复
 
 基于 `origin/main`（V144 `62e19b5`）针对用户实测阶段 7 报错「目标文件被其他程序修改，保留新旧输出等待人工处理」进行根因定位与全链路加固：重构 `runner.py` 与 `layer_runner.py` 发布阶段自动安全归档旧目标策略（消除续算永久死锁，新旧结果零丢失），引入 `storage.atomic_replace()` 处理 Windows 瞬态占用重试与 `EXDEV` 跨卷原子替换，同步修复 `CBlockJoin` 退出码 0 竞态、`compose_cblock`/`rpool` 异常回收与超时续写、末段后台整理误投、无优化多段 W/S 并行回退及 `G_*` 邻域去重等性能与稳定性问题。调用独立代码审计子代理审查并全部修复其指出的 12 项缺陷（4 高/6 中/2 低），通过 `tools/check_contribution.py` 及 129 项单元/稳定/集成回归测试（含新增 `tests/test_v145.py` 8 项专项测试）。

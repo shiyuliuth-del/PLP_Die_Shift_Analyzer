@@ -1076,7 +1076,8 @@ class Reconstructor:
                                             statistics_only,None if targets is None else tuple(sorted(targets)))
         hit=self.cache.get(key) if diagnostics else None
         if hit is not None:return hit
-        raw=self._raw_frame(states,deformation,progress_slice(progress,0,.35),quick,diagnostics=False,
+        raw_targets=targets if (targets is not None and not diagnostics and getattr(self,'measured_only',False)) else None
+        raw=self._raw_frame(states,deformation,progress_slice(progress,0,.35),quick,targets=raw_targets,diagnostics=False,
                             render_cache=render_cache,statistics_only=statistics_only)
         raw,out,pieces,changed,blocked=self.complete_copper(raw,states,progress,quick=quick,deformation=deformation,
                                                          statistics_only=statistics_only)
@@ -1094,7 +1095,8 @@ class Reconstructor:
                                conflicts=sum(bool(q['conflict']) for q in pieces),warnings=sum(bool(q['warning']) for q in pieces),
                                electrical_repairs=len(changed),unroutable=len(blocked))
         if targets is not None:
-            include=set(map(tuple,targets))|set(changed)
+            linked_vias={(layer,i) for layer,rows in out.items() if self.model.roles.get(layer)=='固定过孔' for row in rows for i in row['indices']}
+            include=set(map(tuple,targets))|set(changed)|linked_vias
             result['pieces']=[q for q in pieces if (q['layer'],q['index']) in include]
             result['between_blocks']=tuple(b for b in result.get('between_blocks',()) if b['ref'] in include)
             result['endpoint_blocks']=tuple(b for b in result.get('endpoint_blocks',()) if b['ref'] in include)

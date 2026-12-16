@@ -1,5 +1,6 @@
 """Native KLayout API, or a persistent installed-desktop batch process. Offline."""
 import atexit,importlib,json,logging,math,os,secrets,shutil,socket,struct,subprocess,sys,tempfile,threading,hashlib,time
+from collections import OrderedDict
 from pathlib import Path
 from functools import lru_cache
 import numpy as np
@@ -10,6 +11,9 @@ from .session_cache import EphemeralCache
 
 _log=logging.getLogger(__name__)
 _packed_cache=EphemeralCache(budget=24*1024**2,max_entries=2048)
+_ws_bounds_lock=threading.Lock()
+_ws_bounds_cache=OrderedDict()
+_WS_BOUNDS_LIMIT=4096
 _EXECUTABLES=('klayout_app.exe','klayout.exe','klayout')
 _INSTALL_VARIABLES=('DIE_SHIFT_KLAYOUT','KLAYOUT_EXE','KLAYOUT_BIN','KLAYOUT_INSTALL_DIR',
                     'KLAYOUT_ROOT','KLAYOUT_PATH','KLAYOUT_HOME')
@@ -143,21 +147,51 @@ class DesktopBackend:
         if n>256*1024*1024:raise RuntimeError('KLayout response too large')
         return json.loads(self._read(n))
     def execute(self,request):
+        temp_dxf=None
+        if request.get('op')=='dxf_to_oas':
+            opts=request.get('options') or {}
+            if not opts.get('_deduped',False) and int(opts.get('polyline_mode',0) or 0) in (0,3,4):
+                try:
+                    from .drawing_input import deduplicate_dxf
+                    fd,temp_name=tempfile.mkstemp(prefix='.dsa-dedup-',suffix='.dxf')
+                    os.close(fd)
+                    temp_dxf=temp_name
+                    dedup_path,removed,recovered=deduplicate_dxf(
+                        request['path'],temp_name,
+                        unit=opts.get('unit',1.),
+                        dbu=opts.get('dbu',.001),
+                        polyline_mode=opts.get('polyline_mode',0),
+                    )
+                    if removed>0 or recovered:
+                        request=dict(request,path=str(dedup_path),options=dict(opts,_deduped=True))
+                    else:
+                        os.unlink(temp_name);temp_dxf=None
+                        request=dict(request,options=dict(opts,_deduped=True))
+                except Exception:
+                    if temp_dxf and os.path.exists(temp_dxf):
+                        try:os.unlink(temp_dxf)
+                        except OSError:pass
+                    temp_dxf=None
         data=json.dumps(request,separators=(',',':')).encode('utf-8')
         payload=struct.pack('!I',len(data))+data
-        with self.lock:
-            for attempt in range(2):
-                if self.sock is None:self._start()
-                try:
-                    self.sock.sendall(payload)
-                    response=self._receive()
-                    break
-                except (OSError,EOFError) as exc:
-                    self.close()
-                    if attempt:raise RuntimeError(f'KLayout 批处理重新连接后仍失败：{self.executable}') from exc
-                    _log.warning('KLayout 批处理连接中断，重新启动：%s',self.executable)
-            if not response['ok']:raise RuntimeError('KLayout 后端计算失败：\n'+response['error'])
-            return response['result']
+        try:
+            with self.lock:
+                for attempt in range(2):
+                    if self.sock is None:self._start()
+                    try:
+                        self.sock.sendall(payload)
+                        response=self._receive()
+                        break
+                    except (OSError,EOFError) as exc:
+                        self.close()
+                        if attempt:raise RuntimeError(f'KLayout 批处理重新连接后仍失败：{self.executable}') from exc
+                        _log.warning('KLayout 批处理连接中断，重新启动：%s',self.executable)
+                if not response['ok']:raise RuntimeError('KLayout 后端计算失败：\n'+response['error'])
+                return response['result']
+        finally:
+            if temp_dxf and os.path.exists(temp_dxf):
+                try:os.unlink(temp_dxf)
+                except OSError:pass
     def close(self):
         with self.lock:
             if self.sock is not None:
@@ -276,9 +310,17 @@ def backend():
 def close():
     global _backend
     with _lock:
-        if _backend is not None:_backend.close();_backend=None
+        old=_backend
+        _backend=None
+        if old is not None:
+            if isinstance(old,ModuleBackend):
+                with old.lock:native_ops.clear_regions()
+            old.close()
+        else:
+            native_ops.clear_regions()
     compute.cache_clear();compute_width_space.cache_clear();subtract_areas.cache_clear();any_violation.cache_clear()
-    _packed_cache.clear();native_ops.clear_regions()
+    _packed_cache.clear()
+    with _ws_bounds_lock:_ws_bounds_cache.clear()
 atexit.register(close)
 
 def _encode(geometry,dbu):
@@ -334,16 +376,63 @@ def compute(op,wkb,dbu,distance=0.,other=None):
     if other is not None:request['b'],request['bkey']=packed(other,dbu)
     return _decode_result(backend().execute(request),dbu)
 
+def _record_ws_bounds(wkb,dbu,w_min,s_min,w_chk,s_chk):
+    key=(wkb,float(dbu))
+    with _ws_bounds_lock:
+        old=_ws_bounds_cache.get(key)
+        if old is not None:
+            ow,os_,owc,osc=old
+            if ow is not None and (w_min is None or ow<w_min):w_min=ow
+            if os_ is not None and (s_min is None or os_<s_min):s_min=os_
+            w_chk=max(owc,w_chk);s_chk=max(osc,s_chk)
+            _ws_bounds_cache.move_to_end(key)
+        _ws_bounds_cache[key]=(w_min,s_min,w_chk,s_chk)
+        while len(_ws_bounds_cache)>_WS_BOUNDS_LIMIT:
+            _ws_bounds_cache.popitem(last=False)
+
+
+def cached_ws_bounds(wkb,dbu):
+    """Return (w_min_um, s_min_um, w_checked_dbu, s_checked_dbu) from recent DRC width_space checks."""
+    key=(wkb,float(dbu))
+    with _ws_bounds_lock:
+        val=_ws_bounds_cache.get(key)
+        if val is not None:_ws_bounds_cache.move_to_end(key)
+        return val
+
+
+def cached_kdb_region(wkb,dbu):
+    """Reuse an already-merged in-process KLayout Region for `(wkb, dbu)` when present."""
+    hit=_packed_cache.get((wkb,float(dbu)))
+    if hit is None:return None
+    akey=hit[1]
+    b=_backend
+    if not isinstance(b,ModuleBackend):return None
+    with b.lock:
+        entry=native_ops._REGIONS.get(akey)
+        if entry is None:return None
+        native_ops._REGIONS.move_to_end(akey)
+        return entry[0].dup()
+
+
 @lru_cache(maxsize=4096)
 def compute_width_space(wkb,dbu,width,space):
     a,akey=packed(wkb,dbu)
+    w_dist=max(1,math.ceil(width/dbu-1e-9)) if width>0 else 0
+    s_dist=max(1,math.ceil(space/dbu-1e-9)) if space>0 else 0
     request=dict(op='width_space',a=a,akey=akey,
-                 width_distance=max(1,math.ceil(width/dbu-1e-9)) if width>0 else 0,
-                 space_distance=max(1,math.ceil(space/dbu-1e-9)) if space>0 else 0)
+                 width_distance=w_dist,
+                 space_distance=s_dist)
     raw=backend().execute(request)
+    w_raw=raw.get('width');s_raw=raw.get('space')
+    if w_raw is not None or s_raw is not None:
+        w_min=None if (w_raw is None or w_raw.get('min_dbu') is None) else float(w_raw['min_dbu'])*dbu
+        s_min=None if (s_raw is None or s_raw.get('min_dbu') is None) else float(s_raw['min_dbu'])*dbu
+        w_chk=int(w_raw.get('checked_dbu',w_dist)) if w_raw is not None else 0
+        s_chk=int(s_raw.get('checked_dbu',s_dist)) if s_raw is not None else 0
+        _record_ws_bounds(wkb,dbu,w_min,s_min,w_chk,s_chk)
     return (
-        _decode_result(raw['width'],dbu)[0] if 'width' in raw else shapely.Polygon(),
-        _decode_result(raw['space'],dbu)[0] if 'space' in raw else shapely.Polygon(),
+        _decode_result(w_raw,dbu)[0] if w_raw is not None else shapely.Polygon(),
+        _decode_result(s_raw,dbu)[0] if s_raw is not None else shapely.Polygon(),
     )
 
 def geometry(op,poly,dbu,distance=0.,other=None):

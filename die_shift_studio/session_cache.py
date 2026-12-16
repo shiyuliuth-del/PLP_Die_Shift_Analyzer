@@ -167,30 +167,59 @@ class ProjectCacheRegistry:
         self.groups.clear();self.retired.clear()
 
 
+_PRIMITIVE_TYPES = (type(None), bool, int, float)
+
+
 def _estimate_size(value, depth=0):
-    """Fast bounded memory estimate for EphemeralCache without pickle.dumps."""
-    if value is None or isinstance(value, (bool, int, float)):
+    """Fast O(1)-bounded memory estimate for EphemeralCache without pickle.dumps."""
+    t = type(value)
+    if t in _PRIMITIVE_TYPES:
         return 32
-    if isinstance(value, (bytes, bytearray)):
+    if t is bytes or t is bytearray:
         return len(value) + 48
-    if isinstance(value, str):
+    if t is str:
         return len(value) + 56
-    if isinstance(value, np.ndarray):
+    if t is np.ndarray or isinstance(value, np.ndarray):
         return int(value.nbytes) + 128
     if isinstance(value, shapely.Geometry):
+        if depth > 3:
+            return 1024
         return int(shapely.get_num_coordinates(value)) * 16 + 160
-    if depth >= 4:
+    if depth >= 3:
+        if isinstance(value, (dict, list, tuple, set, frozenset)):
+            return 128 + len(value) * 64
         return 256
-    if isinstance(value, dict):
-        return 240 + sum(_estimate_size(k, depth + 1) + _estimate_size(v, depth + 1) for k, v in value.items())
-    if isinstance(value, (tuple, list, set, frozenset)):
+    if t is dict or isinstance(value, dict):
         n = len(value)
-        if n <= 32:
+        if not n:
+            return 240
+        if n <= 8:
+            return 240 + sum(_estimate_size(k, depth + 1) + _estimate_size(v, depth + 1) for k, v in value.items())
+        items = tuple(value.items())
+        step = max(1, n // 8)
+        sample = items[::step]
+        return 240 + int(sum(_estimate_size(k, depth + 1) + _estimate_size(v, depth + 1) for k, v in sample) * (n / len(sample)))
+    if t is tuple or t is list or isinstance(value, (tuple, list)):
+        n = len(value)
+        if not n:
+            return 80
+        if n <= 8:
             return 80 + sum(_estimate_size(v, depth + 1) for v in value)
-        # Sample evenly for very large collections to keep put() O(1).
-        step = max(1, n // 16)
-        sample = list(value)[::step] if not isinstance(value, (tuple, list)) else value[::step]
-        return 80 + int(sum(_estimate_size(v, depth + 1) for v in sample) * (n / max(1, len(sample))))
+        step = max(1, n // 8)
+        sample = value[::step]
+        return 80 + int(sum(_estimate_size(v, depth + 1) for v in sample) * (n / len(sample)))
+    if t is set or t is frozenset or isinstance(value, (set, frozenset)):
+        n = len(value)
+        if not n:
+            return 80
+        total = 0
+        count = 0
+        for v in value:
+            total += _estimate_size(v, depth + 1)
+            count += 1
+            if count >= 8:
+                break
+        return 80 + int(total * (n / count))
     return 256
 
 

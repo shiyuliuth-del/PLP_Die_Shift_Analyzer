@@ -354,12 +354,16 @@ class Session:
             by_ref={}
             for entry in catalogue:
                 by_ref.setdefault((entry['layer'],entry['index']),[]).append(entry)
+            from .between_motion import parse_die_mode
             ref_owners={};always_active=set()
             for ref,entries in by_ref.items():
                 owners=set()
                 for entry in entries:
                     owners.add(entry['owner'])
                     owners.update(entry.get('follow_owners',()))
+                    for mode in entry.get('serial_modes',()):
+                        die_idx=parse_die_mode(mode)
+                        if die_idx is not None:owners.add(die_idx)
                     part,_=r.interval(entry)
                     if part is not None and part.get('box_invalid'):always_active.add(ref)
                 for v in r.vias_by_target.get(ref,()):
@@ -410,17 +414,22 @@ class Session:
                     skipped=set(ref_owners)-active_refs
                     if skipped:
                         touched_refs=set(result.get('repair_refs',()))|{tuple(ref) for ref,_ in result.get('hard_failures',())}
-                        pad=r.rule_space+r.tol*32
                         need_full=False
                         for tref in touched_refs:
                             if tref in skipped:need_full=True;break
-                            g=next((row['geometry'] for row in result['replacements'].get(tref[0],()) if tref[1] in row['indices']),None)
-                            if g is None and tref in model.ids:g=model.nodes[model.ids[tref]]['poly']
-                            if g is None:continue
-                            b=g.bounds;box=shapely.box(b[0]-pad,b[1]-pad,b[2]+pad,b[3]+pad)
+                            net_space=r.construction(tref)[1] if tref in model.ids else r.rule_space
+                            pad=max(r.rule_space,net_space)+r.tol*32
+                            probes=[]
+                            g_rep=next((row['geometry'] for row in result['replacements'].get(tref[0],()) if tref[1] in row['indices']),None)
+                            if g_rep is not None and not g_rep.is_empty:probes.append(g_rep)
+                            if tref in model.ids:probes.append(model.nodes[model.ids[tref]]['poly'])
+                            if not probes:continue
+                            boxes=[shapely.box(g.bounds[0]-pad,g.bounds[1]-pad,g.bounds[2]+pad,g.bounds[3]+pad) for g in probes]
                             for sref in skipped:
-                                if sref[0].split('/')[0]==tref[0].split('/')[0] and sref in model.ids and model.nodes[model.ids[sref]]['poly'].intersects(box):
-                                    need_full=True;break
+                                if sref[0].split('/')[0]==tref[0].split('/')[0] and sref in model.ids:
+                                    spoly=model.nodes[model.ids[sref]]['poly']
+                                    if any(spoly.intersects(box) for box in boxes):
+                                        need_full=True;break
                             if need_full:break
                         if need_full:
                             result=r.frame(states,progress=progress_slice(progress,20,.5),diagnostics=False)
@@ -448,14 +457,17 @@ class Session:
         from .measured_issues import catalogue
         from .reconstruction_diagnostic import markers
         if not hasattr(r,'display_drc'):r.display_drc=GlobalDRC(model,p)
+        original_failures=tuple(result.get('hard_failures',()));omissions=[]
+        will_omit=bool(original_failures and output_policy=='omit_failed_regions')
         ws_out = {} if not preview else None
-        frame['drc']=r.display_drc.frame(states,result['replacements'],checks,progress_slice(progress,70,.15),electrical=True,pieces=result.get('pieces',()),ws_out=ws_out)
+        # When omit_failed_regions will immediately replace failed copper and run a
+        # second DRC pass, defer full-face min W/S measurement until the final copper.
+        frame['drc']=r.display_drc.frame(states,result['replacements'],checks,progress_slice(progress,70,.15),electrical=True,pieces=result.get('pieces',()),ws_out=None if will_omit else ws_out)
         if skip_drc:
             from .drc_policy import category
             frame['drc']=[dict(q,serious=True) if category(q['kind'])=='keepout' else q for q in frame['drc']]
         frame['drc'].extend(markers(result,self.data.dbu_um));frame['measure_drc']=bool(preview)
-        original_failures=tuple(result.get('hard_failures',()));omissions=[]
-        if original_failures and output_policy=='omit_failed_regions':
+        if will_omit:
             from .partial_output import omit
             frame,omissions=omit(model,frame)
             # The original frame already records every unchanged feature and

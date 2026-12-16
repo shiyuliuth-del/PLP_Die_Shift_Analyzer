@@ -5,7 +5,7 @@ entire metal plane of a package (both rigid and deformed copper, both same-net
 and inter-net gaps). Rigid nets and same-owner rigid net pairs are cached once
 per session/checker so per-package overhead stays a few milliseconds.
 """
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import math
 import numpy as np
 import shapely
@@ -14,11 +14,9 @@ from .resources import cancel_check
 
 def _edge_pair_dist_dbu(x, y):
     """Exact unsigned Euclidean distance between two KLayout edges in DBU."""
-    if not x.is_degenerate() and not y.is_degenerate():
-        d = x.distance_abs(y) if hasattr(x, 'distance_abs') else None
-        if d is not None and d > 0:
-            return float(d)
-    # Fallback exact segment-to-segment distance in integer DBU coordinates.
+    if not x.is_degenerate() and not y.is_degenerate() and x.intersects(y):
+        return 0.0
+    # Exact segment-to-segment distance in integer DBU coordinates.
     def pt_seg(px, py, ax, ay, bx, by):
         dx, dy = bx - ax, by - ay
         dd = dx * dx + dy * dy
@@ -83,14 +81,14 @@ def _geom_to_kdb_region(kdb, geom, dbu):
     return reg
 
 
-def _klayout_region_min_ws(kdb, reg, dbu, *, w_ceiling_um=None, s_ceiling_um=None, start_um=20.0):
+def _klayout_region_min_ws(kdb, reg, dbu, *, w_ceiling_um=None, s_ceiling_um=None, start_um=20.0, return_caps=False):
     """Find exact minimum internal width and same-polygon space/notch on a KLayout Region.
 
     When w_ceiling_um / s_ceiling_um is given, only checks below that ceiling (returns None
     if the region has no feature narrower than the ceiling, guaranteeing fast O(N) early exit).
     """
     if reg.is_empty():
-        return None, None
+        return (None, None, math.inf, math.inf) if return_caps else (None, None)
     box = reg.bbox()
     diag_dbu = max(1, int(math.ceil(math.hypot(box.width(), box.height()))) + 2)
     opts = dict(whole_edges=False, ignore_angle=5.0 + 1e-8, metrics=kdb.Region.Projection, shielded=False)
@@ -98,12 +96,13 @@ def _klayout_region_min_ws(kdb, reg, dbu, *, w_ceiling_um=None, s_ceiling_um=Non
     def probe(kind, ceiling_um):
         if ceiling_um is not None:
             if ceiling_um <= 0.0:
-                return None
+                return None, 0.0
             d_dbu = max(1, int(math.ceil(ceiling_um / dbu - 1e-6)))
             pairs = getattr(reg, kind + '_check')(d_dbu, **opts)
+            verified = math.inf if d_dbu >= diag_dbu else d_dbu * dbu
             if pairs.is_empty():
-                return None
-            return _min_edge_pair_um(pairs, dbu, filter_staircase=True)
+                return None, verified
+            return _min_edge_pair_um(pairs, dbu, filter_staircase=True), verified
         # No ceiling yet: start near rule width/space and double gently (capped to avoid O(N^2) blowups
         # on single-polygon nets that genuinely have zero internal notches!).
         d_dbu = max(4, int(math.ceil(max(start_um, 5.0) / dbu)))
@@ -112,15 +111,18 @@ def _klayout_region_min_ws(kdb, reg, dbu, *, w_ceiling_um=None, s_ceiling_um=Non
             cancel_check()
             cap = min(d_dbu, max_cap)
             pairs = getattr(reg, kind + '_check')(cap, **opts)
+            verified = math.inf if cap >= diag_dbu else cap * dbu
             if not pairs.is_empty():
                 found = _min_edge_pair_um(pairs, dbu, filter_staircase=True)
                 if found is not None:
-                    return found
+                    return found, verified
             if cap >= max_cap:
-                return None
+                return None, verified
             d_dbu *= 2
 
-    return probe('width', w_ceiling_um), probe('space', s_ceiling_um)
+    wv, wc = probe('width', w_ceiling_um)
+    sv, sc = probe('space', s_ceiling_um)
+    return (wv, sv, wc, sc) if return_caps else (wv, sv)
 
 
 def _shapely_geom_min_ws(geom, dbu, *, w_ceiling_um=None, s_ceiling_um=None):
@@ -173,12 +175,53 @@ def _try_kdb():
         return None
 
 
-def _net_min_ws(geom, dbu, *, w_ceiling_um=None, s_ceiling_um=None, start_um=20.0):
+def _net_min_ws(geom, dbu, *, w_ceiling_um=None, s_ceiling_um=None, start_um=20.0, wkb=None, return_caps=False):
+    if geom is None or geom.is_empty:
+        return (None, None, math.inf, math.inf) if return_caps else (None, None)
     kdb = _try_kdb()
     if kdb is not None:
-        reg = _geom_to_kdb_region(kdb, geom, dbu)
-        return _klayout_region_min_ws(kdb, reg, dbu, w_ceiling_um=w_ceiling_um, s_ceiling_um=s_ceiling_um, start_um=start_um)
-    return _shapely_geom_min_ws(geom, dbu, w_ceiling_um=w_ceiling_um, s_ceiling_um=s_ceiling_um)
+        reg = None
+        if wkb is not None:
+            from .native_backend import cached_kdb_region
+            reg = cached_kdb_region(wkb, dbu)
+        if reg is None:
+            reg = _geom_to_kdb_region(kdb, geom, dbu)
+        return _klayout_region_min_ws(kdb, reg, dbu, w_ceiling_um=w_ceiling_um, s_ceiling_um=s_ceiling_um,
+                                      start_um=start_um, return_caps=return_caps)
+    wv, sv = _shapely_geom_min_ws(geom, dbu, w_ceiling_um=w_ceiling_um, s_ceiling_um=s_ceiling_um)
+    if return_caps:
+        return (wv, sv,
+                math.inf if w_ceiling_um is None else max(0.0, float(w_ceiling_um)),
+                math.inf if s_ceiling_um is None else max(0.0, float(s_ceiling_um)))
+    return wv, sv
+
+
+def _apply_native_ws_bounds(wkb, dbu, min_w, min_s):
+    """Consult recent native DRC width_space results to avoid redundant KLayout checks."""
+    from .native_backend import cached_ws_bounds
+    hit = cached_ws_bounds(wkb, dbu)
+    if hit is None:
+        return min_w, min_s, True, True, None, None, 0.0, 0.0
+    w_known, s_known, w_chk_dbu, s_chk_dbu = hit
+    w_chk_um = w_chk_dbu * dbu if w_chk_dbu > 0 else 0.0
+    s_chk_um = s_chk_dbu * dbu if s_chk_dbu > 0 else 0.0
+    if w_known is not None:
+        if min_w is None or w_known < min_w:
+            min_w = w_known
+        need_w = False
+    elif min_w is not None and (min_w <= 0.0 or (w_chk_dbu > 0 and max(1, int(math.ceil(min_w / dbu - 1e-6))) <= w_chk_dbu)):
+        need_w = False
+    else:
+        need_w = True
+    if s_known is not None:
+        if min_s is None or s_known < min_s:
+            min_s = s_known
+        need_s = False
+    elif min_s is not None and (min_s <= 0.0 or (s_chk_dbu > 0 and max(1, int(math.ceil(min_s / dbu - 1e-6))) <= s_chk_dbu)):
+        need_s = False
+    else:
+        need_s = True
+    return min_w, min_s, need_w, need_s, w_known, s_known, w_chk_um, s_chk_um
 
 
 def measure_nets_min_ws(checker, nets, dbu, start_um=20.0):
@@ -198,12 +241,19 @@ def measure_nets_min_ws(checker, nets, dbu, start_um=20.0):
     if rigid_pair_cache is None:
         rigid_pair_cache = {}
         checker._ws_rigid_pairs = rigid_pair_cache
+    deformed_cache = getattr(checker, '_ws_deformed_nets', None)
+    if deformed_cache is None:
+        deformed_cache = OrderedDict()
+        checker._ws_deformed_nets = deformed_cache
 
     min_w = None
     min_s = None
     deformed_nets = []
     planes = defaultdict(list)
     for idx, net in enumerate(nets):
+        g = net.get('geometry')
+        if g is None or g.is_empty:
+            continue
         planes[net['key'][0]].append(idx)
 
     # Pass 1: Fast inter-net spacing via STRtree (immediately gives a tight min_s bound ~10-20 um
@@ -224,8 +274,12 @@ def measure_nets_min_ws(checker, nets, dbu, start_um=20.0):
             continue
         d_probe = min_s + dbu if min_s is not None else max(start_um * 1.5, 25.0)
         b_all = shapely.bounds(geoms)
+        if not np.all(np.isfinite(b_all)):
+            continue
         span = float(math.hypot(float(b_all[:, 2].max() - b_all[:, 0].min()),
                                 float(b_all[:, 3].max() - b_all[:, 1].min()))) + 1.0
+        if not math.isfinite(span) or span <= 0.0:
+            continue
         while True:
             cancel_check()
             cap = min(d_probe, span)
@@ -236,6 +290,12 @@ def measure_nets_min_ws(checker, nets, dbu, start_um=20.0):
                 if b_i <= a_i:
                     continue
                 found_any = True
+                if min_s is not None:
+                    # Exact bounding-box lower bound skips distant pairs as min_s tightens.
+                    dx_b = max(0.0, float(b_all[b_i, 0] - b_all[a_i, 2]), float(b_all[a_i, 0] - b_all[b_i, 2]))
+                    dy_b = max(0.0, float(b_all[b_i, 1] - b_all[a_i, 3]), float(b_all[a_i, 1] - b_all[b_i, 3]))
+                    if dx_b * dx_b + dy_b * dy_b >= min_s * min_s:
+                        continue
                 na, nb = nets[plane_indices[a_i]], nets[plane_indices[b_i]]
                 same_rigid = (na['rigid'] and nb['rigid']
                               and (na['owner'] == nb['owner']
@@ -253,46 +313,67 @@ def measure_nets_min_ws(checker, nets, dbu, start_um=20.0):
                     min_s = d
                     if min_s == 0.0:
                         break
-            if min_s is not None or found_any or cap >= span:
+            if min_s is not None or found_any or cap >= span or d_probe >= span:
                 break
             d_probe *= 2.0
 
     # Pass 2: Rigid nets (cached once per checker; check strictly below tight running bounds!).
     # First pre-seed (min_w, min_s) from already-cached rigid nets so Pose 2..N starts with
     # tight bounds immediately and skips 100% of previously verified rigid nets!
+    rigid_wkbs = []
     for net in nets:
+        g = net.get('geometry')
+        if g is None or g.is_empty:
+            continue
         if not net['rigid']:
             deformed_nets.append(net)
             continue
-        cached = rigid_net_cache.get((net['original'].wkb, dbu))
+        if net['original'] is None or net['original'].is_empty:
+            continue
+        wkb = net['original'].wkb
+        rigid_wkbs.append((net, wkb))
+        cached = rigid_net_cache.get((wkb, dbu))
         if cached is not None:
             if cached[0] is not None and (min_w is None or cached[0] < min_w):
                 min_w = cached[0]
             if cached[1] is not None and (min_s is None or cached[1] < min_s):
                 min_s = cached[1]
 
-    for net in nets:
-        if not net['rigid']:
-            continue
-        rkey = (net['original'].wkb, dbu)
+    for net, wkb in rigid_wkbs:
+        rkey = (wkb, dbu)
         cached = rigid_net_cache.get(rkey)
         need_w = cached is None or (cached[0] is None and (min_w is None or min_w > cached[2]))
         need_s = cached is None or (cached[1] is None and (min_s is None or min_s > cached[3]))
+        old_w, old_s, old_wc, old_sc = cached if cached is not None else (None, None, 0.0, 0.0)
+        if need_w or need_s:
+            min_w, min_s, nat_nw, nat_ns, hit_w, hit_s, w_chk_um, s_chk_um = _apply_native_ws_bounds(wkb, dbu, min_w, min_s)
+            if hit_w is not None and (old_w is None or hit_w < old_w):
+                old_w = hit_w
+            if hit_s is not None and (old_s is None or hit_s < old_s):
+                old_s = hit_s
+            old_wc = max(old_wc, w_chk_um)
+            old_sc = max(old_sc, s_chk_um)
+            need_w = need_w and nat_nw
+            need_s = need_s and nat_ns
+            if not need_w and not need_s:
+                cached = (old_w, old_s, old_wc, old_sc)
+                rigid_net_cache[rkey] = cached
         if need_w or need_s:
             cancel_check()
             w_cap = min_w if need_w else 0.0
             s_cap = min_s if need_s else 0.0
-            w_val, s_val = _net_min_ws(
+            w_val, s_val, w_ver, s_ver = _net_min_ws(
                 net['original'], dbu,
                 w_ceiling_um=w_cap if need_w else 0.0,
                 s_ceiling_um=s_cap if need_s else 0.0,
                 start_um=start_um,
+                wkb=wkb,
+                return_caps=True,
             )
-            old_w, old_s, old_wc, old_sc = cached if cached is not None else (None, None, 0.0, 0.0)
             new_w = w_val if (need_w and w_val is not None) else old_w
             new_s = s_val if (need_s and s_val is not None) else old_s
-            new_wc = max(old_wc, w_cap if (need_w and w_cap is not None) else (math.inf if need_w else 0.0))
-            new_sc = max(old_sc, s_cap if (need_s and s_cap is not None) else (math.inf if need_s else 0.0))
+            new_wc = max(old_wc, w_ver if need_w else 0.0)
+            new_sc = max(old_sc, s_ver if need_s else 0.0)
             cached = (new_w, new_s, new_wc, new_sc)
             rigid_net_cache[rkey] = cached
         w_val, s_val = cached[0], cached[1]
@@ -304,7 +385,47 @@ def measure_nets_min_ws(checker, nets, dbu, start_um=20.0):
     # Pass 3: Deformed nets checked strictly below tight running (min_w, min_s) ceilings!
     for net in deformed_nets:
         cancel_check()
-        w_val, s_val = _net_min_ws(net['geometry'], dbu, w_ceiling_um=min_w, s_ceiling_um=min_s, start_um=start_um)
+        geom = net['geometry']
+        wkb = geom.wkb
+        min_w, min_s, need_w, need_s, hit_w, hit_s, w_chk_um, s_chk_um = _apply_native_ws_bounds(wkb, dbu, min_w, min_s)
+        dkey = (wkb, dbu)
+        cached = deformed_cache.get(dkey)
+        old_w, old_s, old_wc, old_sc = cached if cached is not None else (None, None, 0.0, 0.0)
+        if hit_w is not None and (old_w is None or hit_w < old_w):
+            old_w = hit_w
+        if hit_s is not None and (old_s is None or hit_s < old_s):
+            old_s = hit_s
+        old_wc = max(old_wc, w_chk_um)
+        old_sc = max(old_sc, s_chk_um)
+        if cached is not None:
+            deformed_cache.move_to_end(dkey)
+            if old_w is not None and (min_w is None or old_w < min_w):
+                min_w = old_w
+            if old_s is not None and (min_s is None or old_s < min_s):
+                min_s = old_s
+            if old_w is not None or (min_w is not None and min_w <= old_wc):
+                need_w = False
+            if old_s is not None or (min_s is not None and min_s <= old_sc):
+                need_s = False
+        if not need_w and not need_s:
+            continue
+        w_cap = min_w if need_w else 0.0
+        s_cap = min_s if need_s else 0.0
+        w_val, s_val, w_ver, s_ver = _net_min_ws(
+            geom, dbu,
+            w_ceiling_um=w_cap,
+            s_ceiling_um=s_cap,
+            start_um=start_um,
+            wkb=wkb,
+            return_caps=True,
+        )
+        new_w = w_val if (need_w and w_val is not None) else old_w
+        new_s = s_val if (need_s and s_val is not None) else old_s
+        new_wc = max(old_wc, w_ver if need_w else 0.0)
+        new_sc = max(old_sc, s_ver if need_s else 0.0)
+        deformed_cache[dkey] = (new_w, new_s, new_wc, new_sc)
+        if len(deformed_cache) > 2048:
+            deformed_cache.popitem(last=False)
         if w_val is not None and (min_w is None or w_val < min_w):
             min_w = w_val
         if s_val is not None and (min_s is None or s_val < min_s):

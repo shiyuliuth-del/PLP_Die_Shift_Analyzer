@@ -118,7 +118,117 @@ def summarize_dies(details, rows):
                 unknown_failed=unknown_failed)
 
 
-def write(path,task_id,details):
+class IssueWriter:
+    """Batch-scoped WAL SQLite connection eliminating per-package open/checkpoint fsyncs.
+
+    Must be explicitly closed at batch completion so no file handle remains open.
+    """
+    def __init__(self, path):
+        self.path = Path(path)
+        self._gate = _gate(self.path)
+        self._db = None
+        self._closed = False
+
+    def _ensure_open(self, timeout):
+        if self._db is not None:
+            self._db.execute(f'pragma busy_timeout={max(1, int(timeout * 1000))}')
+            return self._db
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=timeout, check_same_thread=False)
+        try:
+            if db.execute('pragma journal_mode').fetchone()[0].lower() != 'wal':
+                if db.execute('pragma journal_mode=WAL').fetchone()[0].lower() != 'wal':
+                    raise sqlite3.OperationalError('问题目录无法启用WAL日志模式')
+            db.execute('pragma synchronous=NORMAL')
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('create table if not exists issues(task_id text, ordinal integer, payload text, primary key(task_id,ordinal))')
+                db.execute('create table if not exists catalogs(task_id text primary key, total integer, metadata text)')
+            self._db = db
+            return db
+        except Exception:
+            db.close()
+            raise
+
+    def commit(self, task_id, payloads, metadata, total, deadline):
+        from .resources import cancel_check
+        while not self._gate.lock.acquire(timeout=.1):
+            cancel_check()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('等待问题目录写入队列超时；本次事务未提交')
+        try:
+            if self._closed:
+                _write_once(self.path, task_id, payloads, metadata, total, deadline)
+                return
+            def transaction(timeout):
+                db = None
+                try:
+                    db = self._ensure_open(timeout)
+                    with db:
+                        db.execute('BEGIN IMMEDIATE')
+                        db.execute('delete from issues where task_id=?', (task_id,))
+                        db.executemany('insert into issues values(?,?,?)', ((task_id, i, payload) for i, payload in enumerate(payloads)))
+                        db.execute('insert or replace into catalogs values(?,?,?)', (task_id, total, metadata))
+                        cancel_check()
+                except sqlite3.OperationalError:
+                    # Drop possibly-wedged handle on transient error; caller will retry cleanly.
+                    stale = self._db
+                    if stale is not None and (db is None or stale is db):
+                        self._db = None
+                        try:
+                            stale.close()
+                        except Exception:
+                            pass
+                    raise
+            _retry_locked(transaction, deadline)
+        finally:
+            self._gate.lock.release()
+
+    def close(self):
+        with self._gate.lock:
+            self._closed = True
+            db = self._db
+            self._db = None
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _write_once(path, task_id, payloads, metadata, total, deadline):
+    from .resources import cancel_check
+    def transaction(timeout):
+        with closing(sqlite3.connect(path, timeout=timeout)) as db, db:
+            # Changing journal mode can fail immediately despite SQLite's
+            # busy_timeout. Existing WAL databases need no mode transition.
+            if db.execute('pragma journal_mode').fetchone()[0].lower() != 'wal':
+                if db.execute('pragma journal_mode=WAL').fetchone()[0].lower() != 'wal':
+                    raise sqlite3.OperationalError('问题目录无法启用WAL日志模式')
+            db.execute('pragma synchronous=NORMAL')
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('create table if not exists issues(task_id text, ordinal integer, payload text, primary key(task_id,ordinal))')
+            db.execute('create table if not exists catalogs(task_id text primary key, total integer, metadata text)')
+            db.execute('delete from issues where task_id=?', (task_id,))
+            db.executemany('insert into issues values(?,?,?)', ((task_id, i, payload) for i, payload in enumerate(payloads)))
+            db.execute('insert or replace into catalogs values(?,?,?)', (task_id, total, metadata))
+            cancel_check()
+    _retry_locked(transaction, deadline)
+
+
+def write(path,task_id,details,*,writer=None):
     from .core import clean_json
     details=clean_json(details)
     rows=details.get('drc_issues')
@@ -138,28 +248,18 @@ def write(path,task_id,details):
     # writers; geometry workers remain fully independent of this short commit.
     payloads=[json.dumps(row,ensure_ascii=False,allow_nan=False,separators=(',',':')) for row in rows]
     metadata=json.dumps({k:v for k,v in details.items() if k!='drc_issues'},ensure_ascii=False,allow_nan=False)
-    deadline=time.monotonic()+_LOCK_WAIT_SECONDS;gate=_gate(path)
-    from .resources import cancel_check
-    while not gate.lock.acquire(timeout=.1):
-        cancel_check()
-        if time.monotonic()>=deadline:raise TimeoutError('等待问题目录写入队列超时；本次事务未提交')
-    try:
-        def transaction(timeout):
-            with closing(sqlite3.connect(path,timeout=timeout)) as db, db:
-                # Changing journal mode can fail immediately despite SQLite's
-                # busy_timeout. Existing WAL databases need no mode transition.
-                if db.execute('pragma journal_mode').fetchone()[0].lower()!='wal':
-                    if db.execute('pragma journal_mode=WAL').fetchone()[0].lower()!='wal':
-                        raise sqlite3.OperationalError('问题目录无法启用WAL日志模式')
-                db.execute('BEGIN IMMEDIATE')
-                db.execute('create table if not exists issues(task_id text, ordinal integer, payload text, primary key(task_id,ordinal))')
-                db.execute('create table if not exists catalogs(task_id text primary key, total integer, metadata text)')
-                db.execute('delete from issues where task_id=?',(task_id,))
-                db.executemany('insert into issues values(?,?,?)',((task_id,i,payload) for i,payload in enumerate(payloads)))
-                db.execute('insert or replace into catalogs values(?,?,?)',(task_id,len(rows),metadata))
-                cancel_check()
-        _retry_locked(transaction,deadline)
-    finally:gate.lock.release()
+    deadline=time.monotonic()+_LOCK_WAIT_SECONDS
+    if writer is not None and os.path.normcase(str(writer.path.resolve())) == os.path.normcase(str(path.resolve())):
+        writer.commit(task_id, payloads, metadata, len(rows), deadline)
+    else:
+        gate=_gate(path)
+        from .resources import cancel_check
+        while not gate.lock.acquire(timeout=.1):
+            cancel_check()
+            if time.monotonic()>=deadline:raise TimeoutError('等待问题目录写入队列超时；本次事务未提交')
+        try:
+            _write_once(path, task_id, payloads, metadata, len(rows), deadline)
+        finally:gate.lock.release()
     return dict(details,drc_issues=rows[:PAGE_SIZE],issues_complete=len(rows)<=PAGE_SIZE,
                 issue_catalog=dict(schema=1,path=str(path.resolve()),task_id=task_id,total=len(rows),page_size=PAGE_SIZE,command='task.issues'))
 

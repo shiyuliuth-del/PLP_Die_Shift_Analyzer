@@ -1,4 +1,5 @@
 """Find unchanged fixed RDL by source identity and exact OAS material."""
+import os
 import zlib
 
 import numpy as np
@@ -42,7 +43,7 @@ def clean_simple(geometry):
     """Reject self-intersecting, pinched, or non-integer split boundaries."""
     if geometry.is_empty or not geometry.is_valid or not integral(geometry):
         return False
-    parts = shapely.get_parts(geometry)
+    parts = (geometry,) if geometry.geom_type == 'Polygon' else shapely.get_parts(geometry)
     if not len(parts):
         return False
     for poly in parts:
@@ -51,11 +52,8 @@ def clean_simple(geometry):
         for ring in (poly.exterior, *poly.interiors):
             if not ring.is_simple:
                 return False
-            coords = np.asarray(ring.coords)[:-1]
-            if len(coords) < 3:
-                return False
-            # Pinched / figure-8 rings repeat a vertex and look self-intersecting in CAD.
-            if len(np.unique(coords, axis=0)) != len(coords):
+            coords = ring.coords[:-1]
+            if len(coords) < 3 or len(set(coords)) != len(coords):
                 return False
     return True
 
@@ -86,12 +84,13 @@ def lattice_outline(poly):
     return None
 
 
-def grid_bytes(layer, geometry, dx=0, dy=0):
-    if not clean_simple(geometry):
+def grid_bytes(layer, geometry, dx=0, dy=0, *, validated=False):
+    if not validated and not clean_simple(geometry):
         raise ValueError('Fixed copper split is not a clean simple grid polygon')
     layer_id, datatype = map(int, layer.split('/'))
     result = bytearray()
-    for poly in shapely.get_parts(geometry):
+    parts = (geometry,) if geometry.geom_type == 'Polygon' else shapely.get_parts(geometry)
+    for poly in parts:
         if poly.is_empty:
             continue
         cancel_check()
@@ -153,32 +152,104 @@ def boundary_blocks(overlap):
     yield from lattice_chains(overlap)
 
 
-def boundary_remainder(actual, common):
+def _ring_area2(ring):
+    """Exact arbitrary-precision integer 2*area of a verified-integral LinearRing."""
+    coords = ring.coords[:-1]
+    n = len(coords)
+    if n < 3:
+        return 0
+    x0 = int(round(coords[0][0]))
+    y0 = int(round(coords[0][1]))
+    pts = [(int(round(px)) - x0, int(round(py)) - y0) for px, py in coords]
+    total = 0
+    for i in range(n):
+        ax, ay = pts[i]
+        bx, by = pts[(i + 1) % n]
+        total += ax * by - ay * bx
+    return abs(total)
+
+
+def _exact_area2(geometry):
+    """Exact arbitrary-precision integer 2*area of a valid integral Polygon/MultiPolygon."""
+    parts = (geometry,) if geometry.geom_type == 'Polygon' else shapely.get_parts(geometry)
+    total = 0
+    for poly in parts:
+        if poly.is_empty or poly.geom_type != 'Polygon':
+            continue
+        a = _ring_area2(poly.exterior)
+        for hole in poly.interiors:
+            a -= _ring_area2(hole)
+        total += a
+    return total
+
+
+def boundary_remainder(actual, common, *, common_boundary=None):
     """Require a substantial outer-edge split and exact grid reassembly."""
-    if actual.equals(common):
+    actual_area = actual.area
+    common_area = common.area
+    if abs(actual_area - common_area) <= max(1.0, actual_area * 1e-12) and actual.equals(common):
         return shapely.Polygon()
-    if common.area < actual.area / 4 or not actual.covers(common):
+    if common_area < actual_area / 4:
         raise ValueError('Public copper is too small or outside the original')
-    outline = shapely.union_all([part.exterior for part in shapely.get_parts(actual)])
-    if not shapely.intersection(outline, common.boundary).length:
+    shapely.prepare(actual)
+    if not actual.covers(common):
+        raise ValueError('Public copper is too small or outside the original')
+    original_parts = (actual,) if actual.geom_type == 'Polygon' else shapely.get_parts(actual)
+    outline = original_parts[0].exterior if len(original_parts) == 1 else shapely.union_all([part.exterior for part in original_parts])
+    cb = common.boundary if common_boundary is None else common_boundary
+    if not shapely.intersection(outline, cb).length:
         raise ValueError('Public copper must share an original boundary edge')
     residual = polygonal(actual.difference(common))
     if not clean_simple(residual):
         raise ValueError('Common copper split produced non-simple or non-grid residual')
-    original_parts = shapely.get_parts(actual)
-    remainder_parts = shapely.get_parts(residual)
+    remainder_parts = (residual,) if residual.geom_type == 'Polygon' else shapely.get_parts(residual)
     if (len(remainder_parts) > len(original_parts)
             or sum(len(part.interiors) for part in remainder_parts) >
                sum(len(part.interiors) for part in original_parts)):
         raise ValueError('Public copper would add a cutout or fragment')
-    if not residual.union(common).equals(actual) or residual.intersection(common).area:
+    # For valid regular integer-grid polygons with common ⊆ actual, verifying
+    # residual ⊆ actual, disjoint interiors ('F********'), and exact integer
+    # 2*area sum (immune to float64 ULP loss on >=2^53 DBU^2 planes) is
+    # mathematically equivalent to union(common)==actual & intersection.area==0.
+    if (not actual.covers(residual)
+            or not shapely.relate_pattern(residual, common, 'F********')
+            or _exact_area2(residual) + _exact_area2(common) != _exact_area2(actual)):
         raise ValueError('Common copper split changed the original shape')
     return residual
 
 
-def remainder(layer, actual, common, dx, dy):
-    residual = boundary_remainder(actual, common)
-    return b'' if residual.is_empty else grid_bytes(layer, residual, dx, dy)
+def remainder(layer, actual, common, dx, dy, *, common_boundary=None):
+    residual = boundary_remainder(actual, common, common_boundary=common_boundary)
+    return b'' if residual.is_empty else grid_bytes(layer, residual, dx, dy, validated=True)
+
+
+def _evaluate_candidate_split(layer, common, body, rows, offset):
+    """Pure GEOS + zlib split evaluation for one fixed-RDL source (thread-safe)."""
+    gain = -len(zlib.compress(body, 1))
+    shapely.prepare(common)
+    common_boundary = common.boundary
+    previous = None
+    residual = b''
+    saving = 0
+    results = []
+    try:
+        for package, x, y, blob, original in rows:
+            cancel_check()
+            dx, dy = offset(x, y)
+            key = blob, original, dx, dy
+            if key != previous:
+                actual = shapely.from_wkb(zlib.decompress(blob))
+                residual = remainder(layer, actual, common, dx, dy, common_boundary=common_boundary)
+                raw = zlib.decompress(original)
+                saving = len(zlib.compress(raw, 1)) - (len(zlib.compress(residual, 1)) if residual else 0)
+                previous = key
+            if saving <= 0:
+                return None
+            gain += saving
+            results.append((package, residual))
+        return results if gain > 0 else None
+    except (ValueError, shapely.GEOSException):
+        return None
 
 
 class FixedCopper:
@@ -187,6 +258,7 @@ class FixedCopper:
         self.db = db
         self.common = None
         self.previous = {}
+        self.seen = {}
         self.has_rows = False
         db.execute('create table fixed_copper(package text, layer text, source text, grid blob, original blob, '
                    'primary key(package,layer,source)) without rowid')
@@ -212,6 +284,7 @@ class FixedCopper:
                 if not geom.is_empty:
                     self.common[ref] = geom
                     self.previous[ref] = blob
+                    self.seen[ref] = {blob}
             return
         for ref, common in list(self.common.items()):
             cancel_check()
@@ -223,8 +296,14 @@ class FixedCopper:
                     del self.common[ref]
                 elif blob == self.previous[ref]:
                     continue
+                elif blob in self.seen.get(ref, ()):
+                    self.previous[ref] = blob
+                    continue
                 else:
                     self.previous[ref] = blob
+                    seen_set = self.seen.get(ref)
+                    if seen_set is not None and len(seen_set) < 64:
+                        seen_set.add(blob)
                     actual = shapely.from_wkb(blob)
                     if actual.is_empty:
                         del self.common[ref]
@@ -238,26 +317,29 @@ class FixedCopper:
                 del self.common[ref]
             if ref not in self.common:
                 self.previous.pop(ref, None)
+                self.seen.pop(ref, None)
 
     def try_split(self, ref, geometry, body, offset):
         """Store the checked residuals once, and roll back an unsafe candidate."""
         layer, source = ref
         self.db.execute('savepoint fixed_split')
         accepted = False
-        gain = -len(zlib.compress(body,3))
+        gain = -len(zlib.compress(body,1))
+        shapely.prepare(geometry)
+        common_boundary = geometry.boundary
         previous = None
         try:
             rows = self.db.execute('select p.name,p.x,p.y,c.grid,c.original from packages p join fixed_copper c '
-                                   'on p.name=c.package where c.layer=? and c.source=? order by p.name', ref)
+                                   'on p.name=c.package where c.layer=? and c.source=? order by c.grid,p.name', ref)
             for package, x, y, blob, original in rows:
                 cancel_check()
                 dx, dy = offset(x, y)
                 key = blob, original, dx, dy
                 if key != previous:
                     actual = shapely.from_wkb(zlib.decompress(blob))
-                    residual = remainder(layer, actual, geometry, dx, dy)
+                    residual = remainder(layer, actual, geometry, dx, dy, common_boundary=common_boundary)
                     raw = zlib.decompress(original)
-                    saving = len(zlib.compress(raw,3)) - (len(zlib.compress(residual,3)) if residual else 0)
+                    saving = len(zlib.compress(raw,1)) - (len(zlib.compress(residual,1)) if residual else 0)
 
                     previous = key
                 if saving <= 0:
@@ -275,17 +357,65 @@ class FixedCopper:
 
     def shared(self, offset, dx=0, dy=0):
         self.db.execute('delete from fixed_residual')
+        items = sorted((self.common or {}).items())
+        if not items:
+            return b''
+        workers = min(4, max(1, (os.cpu_count() or 1) // 2))
+        pkg_count = self.db.execute('select count(*) from packages').fetchone()[0]
+        if workers < 2 or len(items) < 6 or pkg_count > 2000:
+            records = bytearray()
+            for ref, common in items:
+                cancel_check()
+                for geometry in boundary_blocks(common):
+                    try:
+                        body = grid_bytes(ref[0], geometry, dx, dy)
+                    except (ValueError, shapely.GEOSException):
+                        continue
+                    if self.try_split(ref, geometry, body, offset):
+                        records.extend(body)
+                        break
+            return bytes(records)
+        # Parallelize independent per-source GEOS/zlib split checks in bounded waves
+        # while keeping all SQLite reads and writes strictly on the owning thread.
+        from concurrent.futures import ThreadPoolExecutor
+        from .resources import _local, budget_scope, cancellation_scope
+        cancel_event = getattr(_local, 'cancel', None)
+        budget_fn = getattr(_local, 'budget_check', None)
+
+        def eval_source(ref, common, rows):
+            with cancellation_scope(cancel_event), budget_scope(budget_fn):
+                for geometry in boundary_blocks(common):
+                    try:
+                        body = grid_bytes(ref[0], geometry, dx, dy)
+                    except (ValueError, shapely.GEOSException):
+                        continue
+                    res = _evaluate_candidate_split(ref[0], geometry, body, rows, offset)
+                    if res is not None:
+                        return body, res
+                return None
+
         records = bytearray()
-        for ref, common in sorted((self.common or {}).items()):
-            cancel_check()
-            for geometry in boundary_blocks(common):
-                try:
-                    body = grid_bytes(ref[0], geometry, dx, dy)
-                except (ValueError, shapely.GEOSException):
-                    continue
-                if self.try_split(ref, geometry, body, offset):
-                    records.extend(body)
-                    break
+        wave = workers * 2
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='oas-fixed') as pool:
+            for start in range(0, len(items), wave):
+                cancel_check()
+                batch = items[start:start + wave]
+                futures = []
+                for ref, common in batch:
+                    rows = self.db.execute(
+                        'select p.name,p.x,p.y,c.grid,c.original from packages p join fixed_copper c '
+                        'on p.name=c.package where c.layer=? and c.source=? order by c.grid,p.name', ref
+                    ).fetchall()
+                    futures.append((ref, pool.submit(eval_source, ref, common, rows)))
+                for (layer, source), fut in futures:
+                    outcome = fut.result()
+                    if outcome is not None:
+                        body, residuals = outcome
+                        records.extend(body)
+                        self.db.executemany(
+                            'insert into fixed_residual values(?,?,?,?)',
+                            ((package, layer, source, res) for package, res in residuals),
+                        )
         return bytes(records)
 
     def private(self, name):
