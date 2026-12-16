@@ -1,5 +1,5 @@
 """Bounded local IPC deadlines and installation-local process recovery."""
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 import json
 import os
 from pathlib import Path
@@ -111,7 +111,7 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
                 app = folder / name
                 if app.is_file():
                     return app
-        return root / 'RealDataAnalyze_RUN.bat'
+        raise FileNotFoundError('未找到 LayerCompensation。请点击「选择程序目录」指定分层服务所在文件夹')
     if backend == BACKEND_DIE_WARP:
         roots = (root, root / 'DieWarpStudio', root.parent / 'DieWarpStudio')
         for folder in roots:
@@ -145,7 +145,11 @@ class RemoteError(RuntimeError):
     def __init__(self, response):
         self.response = response
         self.kind = (response.get('error') or {}).get('type', 'RemoteError')
-        super().__init__(json.dumps(response, ensure_ascii=False))
+        error = response.get('error') or {}
+        detail = error.get('message') or response.get('message') or response.get('status') or '服务没有返回详细原因'
+        identity = response.get('task_id') or response.get('id')
+        suffix = f'（任务 {identity}）' if identity else ''
+        super().__init__(f'{self.kind} · {detail}{suffix}')
 
 
 class BackendMismatch(RuntimeError):
@@ -365,7 +369,8 @@ class Transport:
         return False
 
     def wait_ready(self, stop, timeout=0, progress=None):
-        until = time.monotonic() + timeout if timeout else float('inf')
+        from die_shift_studio.worker_health import STALL_SECONDS
+        until = time.monotonic() + (timeout or STALL_SECONDS)
         last = None
         while time.monotonic() < until:
             if stop.is_set():
@@ -396,9 +401,17 @@ class Transport:
         # A faster bounded cadence is useful for the external backend's
         # package path. Interactive and long-running control commands keep
         # their existing cadence.
+        from die_shift_studio.worker_health import STALL_SECONDS
+        changed = time.monotonic()
+        previous = None
         delay, max_delay = (.025, .12) if batch_poll else (.05, .25)
         while time.monotonic() < until:
             task = self.request('task.get', {'task_id': task_id}, stop=stop)['result']
+            signature = (task['status'], task.get('progress'), task.get('message'))
+            if signature != previous:
+                previous, changed = signature, time.monotonic()
+            elif time.monotonic() - changed >= STALL_SECONDS:
+                raise TimeoutError(f'后端任务 {task_id} 已 {STALL_SECONDS} 秒无进展，请检查后端资源和进程状态')
             if progress:
                 progress(dict(text=str(task.get('message') or task['status']), current=task.get('progress', 0), total=100))
             if task['status'] == 'completed':
@@ -441,7 +454,16 @@ class BatchPoller:
             self.pending[task_id] = receipt
             self.condition.notify()
         try:
-            task = receipt.result(timeout or None)
+            from die_shift_studio.worker_health import STALL_SECONDS
+            deadline = time.monotonic() + (timeout or STALL_SECONDS)
+            while not receipt.done():
+                if self.stop.is_set():
+                    raise InterruptedError(stop_reason(self.stop))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                wait([receipt], timeout=min(.25, left))
+            task = receipt.result()
             if task['status'] != 'completed':
                 raise RemoteError(task)
             return task['result']

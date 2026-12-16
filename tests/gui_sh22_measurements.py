@@ -91,10 +91,15 @@ def run_case(root):
                 assert end['sha256'] == sha256(output)
                 if batch_size > 256:
                     segments = json.loads(db.execute("select value from meta where key='sealed_segments'").fetchone()[0])
-                    assert len(segments) > 1 and all(seg.get('optimized_sha256') for seg in segments)
+                    assert len(segments) > 1
+                    assert all(seg.get('optimized_sha256') for seg in segments if 'optimize' in seg)
                     events = [message for message, in db.execute("select message from events order by seq")]
-                    first_polish = next(i for i, message in enumerate(events) if '边界与公共图形整理' in message)
-                    assert sum(message.startswith('OAS 封存第') for message in events[:first_polish]) == len(segments)
+                    # V141 overlaps polishing with calculation. Final publication
+                    # still requires a verified receipt for every sealed segment.
+                    assert sum(seg['receipt']['cells'] for seg in segments) == batch_size
+                    final = next(i for i, message in enumerate(events) if '[6/8]' in message)
+                    assert sum('[4/8] OAS 分段封存校验 · 封存第' in m for m in events[:final]) == len(segments)
+                    assert any('[8/8]' in m for m in events[final:])
 
                 if stopping:
                     assert all(db.execute('select task from packages where seq=?', (seq,)).fetchone()[0] == task

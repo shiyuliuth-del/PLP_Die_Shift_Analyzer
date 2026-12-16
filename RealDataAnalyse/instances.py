@@ -19,7 +19,8 @@ def project_matches(info, project):
 
 
 def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
-    until = time.monotonic() + timeout if timeout else float('inf')
+    from die_shift_studio.worker_health import STALL_SECONDS
+    until = time.monotonic() + (timeout or STALL_SECONDS)
     requested = False
     opened = False
     empty_since = None

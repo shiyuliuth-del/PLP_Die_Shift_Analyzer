@@ -38,7 +38,7 @@ def _nearby_pairs(nets, distance):
                 yield nets[indices[a]],nets[indices[b]]
 
 
-def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,*,electrical=False,pieces=(),changed_refs=None):
+def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,*,electrical=False,pieces=(),changed_refs=None,ws_out=None):
     from .drc_policy import enabled,ALL
     if not electrical and not getattr(settings,'drc_checks',ALL):
         if progress:progress(100,'所有尺寸DRC类别均未启用')
@@ -138,6 +138,16 @@ def frame(checker,states,replacements,settings,progress,owners=None,scopes=None,
             for kind,g in checker.cached(checked,width if enabled(settings,'width') else 0.,space if enabled(settings,'space') else 0.,0. if mixed else angle,rigid=rigid):
                 if kind=='最小内角不足':add_rule(kind,g,angle,angular=True)
                 elif region is None or g.intersects(region):add_rule(kind,g,width if kind=='线宽不足' else space)
+    if ws_out is not None and nets:
+        from .drc_ws import measure_nets_min_ws
+        start_um = max(
+            float(getattr(p, 'line_width_um', 15.0) or 15.0),
+            float(getattr(p, 'line_space_um', 15.0) or 15.0),
+            15.0,
+        )
+        mw, ms = measure_nets_min_ws(checker, nets, dbu, start_um=start_um)
+        ws_out['min_width_um'] = mw
+        ws_out['min_spacing_um'] = ms
     spacing=enabled(settings,'space')
     maximum=max((n['space'] for n in nets),default=0.) if spacing else 0.
     pairs=_nearby_pairs(nets,maximum) if spacing or electrical else ()

@@ -95,6 +95,8 @@ class BatchWorkers:
     def solve(self, rows, policy, skip_drc=False, compress_output=False):
         pool = self.executor()
         try:
+            from .worker_health import STALL_SECONDS, stop_pool
+            deadline = time.monotonic() + STALL_SECONDS
             future = pool.submit(_compute,rows,policy,skip_drc,compress_output)
             while True:
                 try:
@@ -110,6 +112,13 @@ class BatchWorkers:
                             from .reconstruction_diagnostic import DiagnosticFailure
                             raise DiagnosticFailure(payload, None, details)
                         return payload, details
+                    if time.monotonic() >= deadline:
+                        with self.init_lock:
+                            if self.pool is pool:
+                                self.stop.set()
+                                stop_pool(pool)
+                                self.pool = None
+                        raise TimeoutError('重构子进程长时间无回执，已回收当前批次进程池，请降低并发后补算')
                     cancel_check()
                     self.monitor_memory()
         except InterruptedError:
@@ -122,4 +131,13 @@ class BatchWorkers:
     def close(self):
         self.stop.set()
         if self.pool is not None:
-            self.pool.shutdown(wait=True,cancel_futures=True)
+            pool = self.pool
+            shutdown = threading.Thread(target=pool.shutdown, kwargs=dict(wait=True, cancel_futures=True), daemon=True)
+            children = list((getattr(pool, '_processes', None) or {}).copy().values())
+            shutdown.start()
+            shutdown.join(5)
+            if shutdown.is_alive():
+                for child in children:
+                    if child.is_alive():
+                        child.kill()
+                shutdown.join(2)

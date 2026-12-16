@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V142 RealDataAnalyse 零重压缩并行合图、整理提速、卡死自恢复、分层阈值与实时整面 W/S
+
+在 V141（`8d38bec`）及 `codex/v142-output-recovery`（`4f796ea`）基础上发布。性能方面：`sealed_oas.py` 新增 `CBlockJoin` 与 `compose_cblock`，在计算与整理期间即以 C++ `gdstk` 预压缩各段多边形 CBLOCK 并以 `O(1)` 内存流式拼接写入最终 OAS（8 段 512 封装 GD55 收尾由 1.29s 降至 0.19s，提速 **6.7×**，零内存暴涨）；`result_geometry.py` 将相对环优化缓存升级为跨段进程级有界 LRU 并加入 NumPy 包围盒预滤 + 过孔平移缓存，`boundary_optimizer.py` 去 `np.roll` 与 1D 孔桥查重（真实 GD55 多段整理热段由 6.03s 降至 1.51s，提速 **4.0×**）。稳定性方面：`worker_health.py`、`runner.py`、`layer_runner.py`、`transport.py` 与 `measured_workers.py` 完善低内存自动等待与子进程卡死强制回收重启重试（含多进程整理自动降级重启与无响应自启后端强杀重启）。交互方面：`user_errors.py` 统一输出「阶段 / 问题 / 后果 / 解决建议」四要素错误，进度条支持 `[1/8]..[8/8]`（分层 `[1/6]..[6/6]`）子阶段连续插值；`LayerCompensation` 开放并执行「忽略重构」「忽略DRC」（含旧服务客户端内置兜底）；新增 `die_shift_studio/drc_ws.py` 计算全部金属平面真实整面最窄线宽与线距（刚性缓存 + 变形上界裁剪），在进度条实时显示 `W/S:xx.xx/yy.yy` 并持久化断点续算。见 [V142 使用说明](docs/V142_使用说明.md)。
+
 ## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
 
 在 V140（`5631503`）基础上针对 RealDataAnalyse 迭代发布。彻底消除全开「图纸优化 + 过孔同形嵌套 + 紧凑编码」时 OAS 收尾单核卡顿：`boundary_optimizer.py` 对小切片 RDP 走纯 Python 标量快路径并复用 RDP 结果（`optimize_ring` 提速 6×）；`result_geometry.py` 缓存平移无关相对差集 `rel_delta` 及分片小包围盒，改为按同层 `(layer, datatype)` 单次批量 C++ `STRtree.query`（真实 GD55 64 封装实测整理耗时从 **54.58s 降至 3.33s，提速 16.4×**，且消除跨层误拦截使体积压缩量提升 **2.8×**）；多段批中由 `_BackgroundPolisher`（1–2 路并行）以快速中间压缩档并行整理，批后由多路 `optimized_segments()` 补齐并优先调用原生 C++ `compose()`（带 `detect_trapezoids`）高速合图，合图全过程通过 `on_progress` 实时汇报逐段进度。自动排队拆分为 `global-compute` 与 `global-finalize` 两级错峰锁：前任务进入整理/合图/保存阶段立即释放计算锁让后任务并行开算，并通过 `is_lock_held()` 自动预留 CPU/RAM 裕量避免资源冲突。全流程统一编号阶段 `[1/8]..[8/8]`（`LayerRunner` 为 `[1/6]..[6/6]`），所有日志、阶段与进度条均归属明确阶段，到达末阶段即代表本轮任务完成。见 [V141 使用说明](docs/V141_使用说明.md)。

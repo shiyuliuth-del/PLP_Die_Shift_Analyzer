@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from die_shift_studio.worker_health import PoolWatch, is_memory_low, wait_memory, stop_pool
 from .storage import (
     GlobalRunQueue, Ledger, Lease, completion_text, copy_and_sha256,
     default_queue_lock_path, dumps, is_lock_held, sha256,
@@ -27,6 +28,30 @@ def nominal_limits(values):
                    for value,limit in zip(values,(1e9,1e9,360)))):
         raise ValueError('原图直出阈值须为非负的X/Y偏移量和旋转角度')
     return list(values)
+
+
+def apply_thresholds(payload, bypass_limits, skip_drc_limits, production):
+    payload.pop('use_nominal', None)
+    payload.pop('skip_drc', None)
+    measured_max = payload.pop('measured_max', None)
+    use_nominal = skip_drc = False
+    if bypass_limits or skip_drc_limits:
+        if measured_max is None:
+            if production:
+                raise ValueError('实测偏移摘要缺失，请重新创建任务')
+            measured_max = [max(abs(pose[key]) for pose in payload['dies'])
+                            for key in ('dx_um', 'dy_um', 'angle_deg')]
+        if (not isinstance(measured_max,list) or len(measured_max)!=3
+                or any(type(v) not in (int,float) or v<0 or not math.isfinite(v) for v in measured_max)):
+            raise ValueError('实测偏移摘要无效，请重新创建任务')
+        use_nominal = bool(bypass_limits) and all(value < limit for value, limit in zip(measured_max, bypass_limits))
+        skip_drc = not use_nominal and bool(skip_drc_limits) and all(
+            value < limit for value, limit in zip(measured_max, skip_drc_limits))
+        if use_nominal:
+            payload['use_nominal'] = True
+        elif skip_drc:
+            payload['skip_drc'] = True
+    return use_nominal, skip_drc
 
 
 COUNT_FIELDS = ('issue_packages', 'error_rectangles', 'error2_rectangles',
@@ -56,6 +81,7 @@ class _BackgroundPolisher:
         self.pool = None
         self.lanes = 1
         self.pending = {}
+        self.watch = PoolWatch(label='后台图纸整理进程')
         self.submitted = set()
         self.disabled = False
 
@@ -93,6 +119,9 @@ class _BackgroundPolisher:
         if (self.disabled or not self.runner.result_options or 'optimize' not in segment
                 or index in self.submitted or segment.get('optimized_sha256')):
             return
+        if is_memory_low(768):
+            # Preserve RAM headroom for active compute; Stage 5 will polish once RAM frees up.
+            return
         from .result_geometry import rewrite_shard
         args = self.runner._polish_args(segment, multi_segment=multi_segment)
         try:
@@ -108,6 +137,8 @@ class _BackgroundPolisher:
             self.runner.note(f'后台图纸整理提交失败，将在计算完成后统一整理：{exc}', 'WARNING')
             self.close(cancel=True)
             return
+        if not self.pending:
+            self.watch.reset()
         self.pending[future] = (index, args[1])
         self.submitted.add(index)
 
@@ -115,6 +146,7 @@ class _BackgroundPolisher:
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         index, target = self.pending.pop(future)
         future.result()
+        self.watch.reset()
         digest = verify_crc_and_sha256(target, stop=self.runner.stop)
         if digest is None:
             raise ValueError('后台整理后 OAS 校验失败')
@@ -133,14 +165,23 @@ class _BackgroundPolisher:
                 while self.pending:
                     self.runner.check_publication_stop()
                     done = wait(self.pending, timeout=.25, return_when=FIRST_COMPLETED).done
+                    if not done:
+                        self.watch.check(self.pool, self.runner.phase)
                     for future in done:
                         self._finish_future(future, segments)
+                        self.runner._advance_join(segments)
                         if report_phase:
                             done_cnt = sum(1 for seg in segments if seg.get('optimized_sha256'))
-                            self.runner.phase(f'等待批中后台整理 · 已完成 {done_cnt}/{len(segments)} 段')
+                            self.runner.phase(
+                                f'等待批中后台整理 · 已完成 {done_cnt}/{len(segments)} 段',
+                                stage_fraction=done_cnt / max(1, len(segments)),
+                            )
             else:
+                if not any(f.done() for f in self.pending):
+                    self.watch.check(self.pool, self.runner.phase)
                 for future in [f for f in list(self.pending) if f.done()]:
                     self._finish_future(future, segments)
+                    self.runner._advance_join(segments)
         except InterruptedError:
             self.close(cancel=True)
             raise
@@ -154,7 +195,10 @@ class _BackgroundPolisher:
             self.cancel.set()
         if self.pool is not None:
             try:
-                self.pool.shutdown(wait=True, cancel_futures=cancel)
+                if cancel and self.pending:
+                    stop_pool(self.pool)
+                else:
+                    self.pool.shutdown(wait=True, cancel_futures=cancel)
             except Exception:
                 pass
             self.pool = None
@@ -227,6 +271,8 @@ class Runner:
         self.completed_count = 0
         self.failed_count = 0
         self.error_count = 0
+        self.min_width_um = None
+        self.min_spacing_um = None
         self._verified_digests = {}
         self._elapsed_base = 0.0
         self._run_started = None
@@ -234,13 +280,72 @@ class Runner:
 
     TOTAL_STAGES = 8
 
-    def set_stage(self, index, title, detail=None):
+    def _stage_impact(self):
+        idx = self._stage[0]
+        if idx <= 2:
+            return '当前尚未提交任何新输出，旧输出图纸与已封存进度均保持原样未受影响。'
+        if idx <= 4:
+            return '当前批次未提交；此前已封存分段与旧输出图纸均已完整保留，排查后可直接继续续算。'
+        if idx <= 6:
+            return '全部封装已封存未丢失，旧输出图纸未覆盖；修复问题后可直接继续完成整理与合图保存。'
+        if idx == 7:
+            return '已校验的暂存最终图纸与旧输出图纸均已保护；解除文件占用后可直接继续完成最终发布。'
+        return '任务未全部完成，旧输出图纸已保护。'
+
+    def _update_ws(self, width_um, spacing_um):
+        changed = False
+        if isinstance(width_um, (int, float)) and not isinstance(width_um, bool) and math.isfinite(width_um) and width_um >= 0:
+            val = float(width_um)
+            if self.min_width_um is None or val < self.min_width_um:
+                self.min_width_um = val
+                changed = True
+        if isinstance(spacing_um, (int, float)) and not isinstance(spacing_um, bool) and math.isfinite(spacing_um) and spacing_um >= 0:
+            val = float(spacing_um)
+            if self.min_spacing_um is None or val < self.min_spacing_um:
+                self.min_spacing_um = val
+                changed = True
+        return changed
+
+    def _measure_segment_ws_fallback(self, stage_path):
+        """Fallback full-face RDL min width/spacing for external backends that omit W/S in receipts."""
+        try:
+            import gdstk
+            from die_shift_studio.drc_ws import measure_polygons_min_ws
+            from die_shift_studio.layer_roles import canonical_roles
+            project_data = json.loads(Path(self.project).read_bytes())
+            roles = canonical_roles(project_data.get('roles', {}), project_data.get('layer_motions'))
+            rdl_layers = {tuple(map(int, k.split('/'))) for k, r in roles.items() if r in ('固定RDL', '运动RDL')}
+            if not rdl_layers:
+                return
+            lib = gdstk.read_oas(stage_path)
+            dbu = lib.precision / lib.unit
+            pkgs = [c for c in lib.cells if c.name.startswith('Package_')]
+            if not pkgs:
+                return
+            for pkg in pkgs:
+                if self.stop.is_set():
+                    return
+                by_plane = {}
+                for poly in pkg.get_polygons():
+                    if (poly.layer, poly.datatype) in rdl_layers:
+                        by_plane.setdefault(poly.layer, []).append(poly.points)
+                if by_plane:
+                    mw, ms = measure_polygons_min_ws(by_plane, dbu)
+                    self._update_ws(mw, ms)
+        except Exception:
+            pass
+
+    def set_stage(self, index, title, detail=None, *, stage_fraction=0.0):
         self._stage = (index, self.TOTAL_STAGES, title)
         label = f'[{index}/{self.TOTAL_STAGES}] {title}'
         text = f'{label} · {detail}' if detail else label
         if self.ledger is not None:
             self.ledger.event(text)
-        self.progress(dict(phase=True, stage_index=index, stage_total=self.TOTAL_STAGES, text=text))
+        self.progress(dict(
+            phase=True, stage_index=index, stage_total=self.TOTAL_STAGES,
+            stage_fraction=float(stage_fraction), text=text,
+            min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
+        ))
 
     def _stage_prefix(self):
         idx, total, title = self._stage
@@ -285,11 +390,17 @@ class Runner:
             self.ledger.event(tagged, level)
         self.progress(tagged)
 
-    def phase(self, message):
+    def phase(self, message, *, stage_fraction=None):
         tagged = self._with_stage(message)
         if self.ledger is not None:
             self.ledger.event(tagged)
-        self.progress(dict(phase=True, stage_index=self._stage[0], stage_total=self._stage[1], text=tagged))
+        payload = dict(
+            phase=True, stage_index=self._stage[0], stage_total=self._stage[1], text=tagged,
+            min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
+        )
+        if stage_fraction is not None:
+            payload['stage_fraction'] = max(0.0, min(1.0, float(stage_fraction)))
+        self.progress(payload)
 
     def report_packages(self, completed, failed_packages, error_packages=None, *, published=False):
         # A replay replaces the failed temporary OAS. Its work catches up to
@@ -303,6 +414,7 @@ class Runner:
                            current=self.completed_count, total=self.total,
                            package_count=True, published=published,
                            failed_packages=self.failed_count, error_packages=self.error_count,
+                           min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                            elapsed_seconds=self._current_elapsed()))
 
     def prepare(self):
@@ -411,6 +523,8 @@ class Runner:
 
     @staticmethod
     def _is_memory_error(exc):
+        if isinstance(exc, OSError) and (exc.errno in (11, 12) or getattr(exc, 'winerror', None) in (8, 14, 1450, 1455)):
+            return True
         if isinstance(exc, (ConnectionError, EOFError, MemoryError)):
             return True
         if isinstance(exc, RemoteError):
@@ -440,6 +554,23 @@ class Runner:
                     info = t.request('info', stop=self.stop, retries=0)['result']
                 except (OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError):
                     self._configured_server = None
+                    proc = getattr(t, 'process', None)
+                    if proc is not None and proc.poll() is None and t.owns_descriptor():
+                        self.note(f'自启后端进程无响应（{reason}），正在强制结束以便重启恢复', 'WARNING')
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=3)
+                            except Exception:
+                                pass
+                        try:
+                            t.endpoint.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        return True
                     return not t.alive()
                 run_id = self.ledger.get('run_id') if self.ledger else None
                 if info.get('batch'):
@@ -465,24 +596,7 @@ class Runner:
             raise InterruptedError(stop_reason(abort, '批次已中止，停止提交'))
         key = uuid.uuid5(uuid.UUID(self.run_id), f'{attempt}:{seq}').hex
         stop = abort
-        measured_max = payload.pop('measured_max', None)
-        use_nominal = skip_drc = False
-        if self.bypass_limits or self.skip_drc_limits:
-            if measured_max is None:
-                if self.production:
-                    raise ValueError('实测偏移摘要缺失，请重新创建任务')
-                measured_max = [max(abs(pose[key]) for pose in payload['dies'])
-                                for key in ('dx_um', 'dy_um', 'angle_deg')]
-            if (not isinstance(measured_max,list) or len(measured_max)!=3
-                    or any(type(v) not in (int,float) or v<0 or not math.isfinite(v) for v in measured_max)):
-                raise ValueError('实测偏移摘要无效，请重新创建任务')
-            use_nominal = bool(self.bypass_limits) and all(value < limit for value, limit in zip(measured_max, self.bypass_limits))
-            skip_drc = not use_nominal and bool(self.skip_drc_limits) and all(
-                value < limit for value, limit in zip(measured_max, self.skip_drc_limits))
-            if use_nominal:
-                payload['use_nominal'] = True
-            elif skip_drc:
-                payload['skip_drc'] = True
+        use_nominal, skip_drc = apply_thresholds(payload, self.bypass_limits, self.skip_drc_limits, self.production)
         if getattr(self, '_center_translation', False):
             payload['translation_at_die_center'] = True
             payload['dies'] = [{key: value for key, value in pose.items() if key != 'rotation_center_um'}
@@ -714,28 +828,57 @@ class Runner:
             last_flush = time.monotonic()
             flush_batch = max(8, min(32, window))
             flush_interval = .25
+            last_reported_ws = [self.min_width_um, self.min_spacing_um]
             def flush_receipts():
                 nonlocal last_flush
                 if not pending_receipts:
                     return
                 current = sealed_count + completed
                 totals = {key: prior[key] + counts[key] for key in COUNT_FIELDS}
+                ws_meta = dict(min_ws=[self.min_width_um, self.min_spacing_um])
                 if current >= self.completed_count:
                     failed = totals['failed_packages']
                     errors = max(failed, totals['issue_packages'])
                     ledger.store_receipts(pending_receipts, dict(totals, display_progress=[current, failed],
-                                                                 elapsed_seconds=self._current_elapsed()))
-                    if (current, failed, errors) != (self.completed_count, self.failed_count, self.error_count):
+                                                                 elapsed_seconds=self._current_elapsed(), **ws_meta))
+                    ws_changed = [self.min_width_um, self.min_spacing_um] != last_reported_ws
+                    if (current, failed, errors) != (self.completed_count, self.failed_count, self.error_count) or ws_changed:
+                        last_reported_ws[:] = [self.min_width_um, self.min_spacing_um]
                         self.report_packages(current, failed, errors)
                 else:
-                    ledger.store_receipts(pending_receipts, totals)
+                    ledger.store_receipts(pending_receipts, dict(totals, **ws_meta))
                 pending_receipts.clear()
                 last_flush = time.monotonic()
+            last_feedback = time.monotonic()
+            last_polish = last_feedback
+            last_mem_check = last_feedback
+            receipt_had_ws = False
             while pending or not exhausted:
+                polisher = getattr(self, '_polisher', None)
+                if polisher and polisher.pending and time.monotonic() - last_polish >= .5:
+                    last_polish = time.monotonic()
+                    before = len(polisher.pending)
+                    polisher.collect_ready(segments)
+                    if len(polisher.pending) < before:
+                        self._advance_join(segments)
+                if pending and time.monotonic() - last_feedback >= 15:
+                    self.phase(f'正在等待 {len(pending)} 个封装回执，最早在途序号 {min(pending.values())}（超时将自动回收并补算）')
+                    last_feedback = time.monotonic()
                 if self.stop.is_set():
                     if not exhausted:
                         self.note('安全停止 · 等待在途封装完成并封存图纸')
                     exhausted = True
+                # Pause dispatching new packages when system RAM drops below safety threshold.
+                if not exhausted and not abort.is_set() and time.monotonic() - last_mem_check >= 2.0:
+                    last_mem_check = time.monotonic()
+                    if is_memory_low(512):
+                        if not pending:
+                            wait_memory(self.stop, self.phase, 512, label='批量计算')
+                        else:
+                            # Drain active inflight tasks first so RAM can drop before dispatching more.
+                            self.phase('系统可用内存偏低，等待当前在途封装释放内存后再继续派发')
+                            wait(pending, timeout=.5, return_when=FIRST_COMPLETED)
+                            continue
                 ready = []
                 while not exhausted and not abort.is_set() and len(pending) + len(ready) < window:
                     row = cursor.fetchone()
@@ -759,6 +902,7 @@ class Runner:
                 wait_for = max(0., flush_interval - (time.monotonic() - last_flush)) if pending_receipts else .25
                 done, _ = wait(pending, timeout=wait_for, return_when=FIRST_COMPLETED)
                 for future in done:
+                    last_feedback = time.monotonic()
                     seq = pending.pop(future)
                     try:
                         task, result = future.result()
@@ -781,6 +925,9 @@ class Runner:
                         exhausted = True
                     else:
                         completed += 1
+                        if 'min_width_um' in result or 'min_spacing_um' in result:
+                            receipt_had_ws = True
+                            self._update_ws(result.get('min_width_um'), result.get('min_spacing_um'))
                         has_issues=bool(result.get('drc_count',0) or result.get('connection_failure_count',0))
                         pending_receipts.append(('computed_with_issues' if has_issues else 'computed', task, dumps(result), seq))
                         counts['failed_packages'] += result.get('failed_packages',0)
@@ -847,6 +994,12 @@ class Runner:
             if needs_rewrite:
                 part['optimize'] = dict(warp=is_diewarp, layers=layers, via_layers=via_layers,
                                         bounds=locked.get('board_bounds_um'))
+        if not receipt_had_ws and getattr(self, '_is_diewarp', False):
+            self._measure_segment_ws_fallback(stage)
+            ledger.set('min_ws', [self.min_width_um, self.min_spacing_um])
+            self.report_packages(sealed_count + completed, prior['failed_packages'] + counts['failed_packages'],
+                                 max(prior['failed_packages'] + counts['failed_packages'],
+                                     prior['issue_packages'] + counts['issue_packages']))
         segments.append(part)
         ledger.seal_segment(segments, sealed_count + completed, prior['failed_packages'] + counts['failed_packages'])
         recovery = ledger.get('recovery_limits')
@@ -973,61 +1126,115 @@ class Runner:
                 jobs.append((index, args))
 
         if not jobs:
-            self.phase(f'全部 {len(segments)} 段已整理就绪')
+            self.phase(f'全部 {len(segments)} 段已整理就绪', stage_fraction=1.0)
             return result
 
         largest = max(args[0].stat().st_size for _, args in jobs)
         lanes = self._polish_worker_count(len(jobs), largest)
         finished = len(segments) - len(jobs)
+        total_segs = max(1, len(segments))
 
-        if lanes >= 2:
-            from concurrent.futures import ProcessPoolExecutor
-            from concurrent.futures.process import BrokenProcessPool
-            import multiprocessing
-            from .result_geometry import rewrite_shard, initialize_rewrite
-
-            remaining = iter(jobs)
-            pending = {}
-            ctx = multiprocessing.get_context('spawn')
-            cancel = ctx.Event()
-            try:
-                with ProcessPoolExecutor(lanes, mp_context=ctx, initializer=initialize_rewrite,
-                                         initargs=(cancel,)) as pool:
-                    def submit():
-                        item = next(remaining, None)
-                        if item is not None:
-                            index, args = item
-                            pending[pool.submit(rewrite_shard, *args)] = (index, args[1])
-
-                    try:
-                        self.phase(f'已完成 {finished}/{len(segments)} 段，{lanes} 并发整理中')
-                        for _ in range(lanes):
-                            submit()
-                        while pending:
-                            self.check_publication_stop()
-                            done = wait(pending, timeout=.25, return_when=FIRST_COMPLETED).done
-                            for future in done:
-                                index, target = pending.pop(future)
-                                future.result()
-                                verified(index, target)
-                                finished += 1
-                                self.phase(f'已完成 {finished}/{len(segments)} 段，{lanes} 并发整理中')
-                                submit()
-                    finally:
-                        cancel.set()
-            except BrokenProcessPool as exc:
-                self._polish_lanes = 1
-                raise MemoryError('图纸整理进程意外退出，已保留后端封存图纸，将降级为单路继续整理') from exc
-        else:
-            for index, args in jobs:
+        def run_serial(todo_jobs):
+            nonlocal finished
+            for index, args in todo_jobs:
                 self.check_publication_stop()
-                self.phase(f'正在整理第 {finished + 1}/{len(segments)} 段（单路）')
+                wait_memory(self.stop, self.phase, 384, label='单路图纸整理')
+                self.phase(
+                    f'正在整理第 {finished + 1}/{total_segs} 段（单路）',
+                    stage_fraction=finished / total_segs,
+                )
                 rewrite(*args[:8], self.stop, via_layers=args[8] if len(args) > 8 else (),
                         write_level=args[9] if len(args) > 9 else None,
                         write_trapezoids=args[10] if len(args) > 10 else None)
                 verified(index, args[1])
                 finished += 1
-                self.phase(f'已完成 {finished}/{len(segments)} 段')
+                self._advance_join(segments)
+                self.phase(f'已完成 {finished}/{total_segs} 段', stage_fraction=finished / total_segs)
+
+        if lanes >= 2 or (isinstance(self.transport, Transport) and self.total > 256):
+            from concurrent.futures import ProcessPoolExecutor
+            from concurrent.futures.process import BrokenProcessPool
+            import multiprocessing
+            from .result_geometry import rewrite_shard, initialize_rewrite
+
+            todo = list(jobs)
+            max_pool_restarts = max(2, self.retries + 1)
+            for restart_idx in range(max_pool_restarts):
+                if not todo:
+                    break
+                if lanes <= 1 and restart_idx > 0:
+                    run_serial(todo)
+                    todo.clear()
+                    break
+                wait_memory(self.stop, self.phase, 512, label='图纸整理')
+                remaining = iter(todo)
+                pending = {}
+                completed_indices = set()
+                ctx = multiprocessing.get_context('spawn')
+                cancel = ctx.Event()
+                try:
+                    with ProcessPoolExecutor(lanes, mp_context=ctx, initializer=initialize_rewrite,
+                                             initargs=(cancel,)) as pool:
+                        def submit():
+                            item = next(remaining, None)
+                            if item is not None:
+                                index, args = item
+                                pending[pool.submit(rewrite_shard, *args)] = (index, args[1])
+
+                        try:
+                            self.phase(
+                                f'已完成 {finished}/{total_segs} 段，{lanes} 并发整理中',
+                                stage_fraction=finished / total_segs,
+                            )
+                            for _ in range(lanes):
+                                submit()
+                            watch = PoolWatch(label='图纸整理子进程')
+                            while pending:
+                                if self.stop.is_set():
+                                    stop_pool(pool)
+                                self.check_publication_stop()
+                                done = wait(pending, timeout=.25, return_when=FIRST_COMPLETED).done
+                                if done:
+                                    watch.reset()
+                                else:
+                                    watch.check(pool, self.phase)
+                                for future in done:
+                                    index, target = pending.pop(future)
+                                    future.result()
+                                    verified(index, target)
+                                    completed_indices.add(index)
+                                    finished += 1
+                                    self._advance_join(segments)
+                                    self.phase(
+                                        f'已完成 {finished}/{total_segs} 段，{lanes} 并发整理中',
+                                        stage_fraction=finished / total_segs,
+                                    )
+                                    submit()
+                        finally:
+                            cancel.set()
+                    todo = [item for item in todo if item[0] not in completed_indices]
+                except InterruptedError:
+                    raise
+                except (BrokenProcessPool, TimeoutError, MemoryError, OSError) as exc:
+                    todo = [item for item in todo if item[0] not in completed_indices]
+                    lanes = max(1, lanes // 2)
+                    self._polish_lanes = lanes
+                    gc.collect()
+                    if restart_idx + 1 >= max_pool_restarts:
+                        self.note(
+                            f'多进程整理子进程反复异常（{self._error_brief(exc)}），已回收子进程并切换单路继续完成剩余 {len(todo)} 段',
+                            'WARNING',
+                        )
+                        run_serial(todo)
+                        todo.clear()
+                    else:
+                        self.note(
+                            f'整理子进程卡死或中断（{self._error_brief(exc)}），已强制回收并降级为 {lanes} 路重启续算剩余 {len(todo)} 段',
+                            'WARNING',
+                        )
+                        wait_memory(self.stop, self.phase, 512, label='整理子进程重启')
+        else:
+            run_serial(jobs)
         gc.collect()
         return result
 
@@ -1042,6 +1249,68 @@ class Runner:
         elif sha256(self.template, self.stop) != self.template_sha256:
             raise ValueError('模板图纸已改变，请重新创建任务')
         return self._warp_template
+
+    def _close_join(self):
+        join = getattr(self, '_join', None)
+        if join is not None:
+            join.close()
+            self._join = None
+
+    def _advance_join(self, segments, *, final=False):
+        """Stream verified ready segments into a background O(1)-RAM C++ CBLOCK assembler."""
+        from die_shift_studio.resources import resource_profile
+        from .sealed_oas import CBlockJoin
+
+        if not segments or getattr(self, '_join_disabled', False) or not isinstance(self.transport, Transport):
+            return None
+        join = getattr(self, '_join', None)
+        if not join and final and len(segments) < 2:
+            return None
+        profile = resource_profile()
+        available = profile['available_memory_mb']
+        if self.memory_mb:
+            available = min(available, self.memory_mb)
+        count = sum(s['receipt']['cells'] for s in segments)
+        # CBlockJoin streams segments straight to disk in O(1) RAM (only 1 segment in memory at a time).
+        if available < 384:
+            if join:
+                self._close_join()
+                self._join_disabled = True
+                self.phase('系统可用内存过低，已暂停后台流式合图并保留全部封存分段，将在内存释放后合并')
+            return None
+        try:
+            if join is None:
+                if not final and (self.workers == 1 or profile['cpu'] < 2 or self.total <= count):
+                    return None
+                path = Path(segments[0]['stage']).with_name('Joined.oas')
+                template = self.warp_template()[2] if self._is_diewarp and self.template else {}
+                join = self._join = CBlockJoin(path, self.result_options or {}, template)
+            join.poll()
+            for index, segment in enumerate(segments):
+                if index < len(join.submitted) and not final:
+                    continue
+                path, digest = Path(segment['stage']), segment['sha256']
+                if not final and 'optimize' in segment:
+                    digest = segment.get('optimized_sha256')
+                    if not digest:
+                        break
+                    path = self._polish_args(segment, multi_segment=True)[1]
+                if index < len(join.submitted):
+                    if join.submitted[index] != (str(path), digest):
+                        raise ValueError('后台合图所用分段已更新')
+                else:
+                    join.append(path, digest)
+            if final:
+                return join.finish(self.stop, self.phase)
+            if join.submitted:
+                self.phase(f'后台流式合图已写入 {join.loaded}/{len(join.submitted)} 段（{join.size / 1024**2:.1f} MB）')
+        except InterruptedError:
+            raise
+        except (RuntimeError, OSError, EOFError, MemoryError, ValueError, TimeoutError) as exc:
+            self._join_disabled = True
+            self._close_join()
+            self.note(f'后台流式合图中断（{self._error_brief(exc)}），将改用已校验分段重新合并；封存封装无损失', 'WARNING')
+        return None
 
     def publish_segments(self, *, premerged_stage=None):
         from die_shift_studio.oas_validation import verify_crc_and_sha256
@@ -1080,7 +1349,7 @@ class Runner:
         self.set_stage(6, '合并最终 OAS 图纸', f'共 {len(segments)} 段')
         if len(segments) > 1 or template_text:
             from die_shift_studio.resources import resource_profile
-            from .sealed_oas import compose, compose_streamed
+            from .sealed_oas import _CBlockUnsupported, compose, compose_cblock, compose_streamed
             stage = stage.with_name('Joined.oas')
             for field in ('error_layer', 'error2_layer', 'failure_layer', 'template_sha256'):
                 if any(segment['receipt'].get(field) != receipt.get(field) for segment in segments):
@@ -1090,26 +1359,43 @@ class Runner:
             level = options.get('level', 6) if compact else 3
             seg_bytes = sum(Path(segment['stage']).stat().st_size for segment in segments)
             avail_bytes = resource_profile()['available_memory_mb'] * 1024**2
-            # Native C++ gdstk compose is 8x-20x faster than Python streaming and supports
-            # trapezoid detection. Use it whenever expanded geometry fits in RAM (with tighter
-            # headroom if another instance is concurrently computing), falling back to streaming.
             ram_ratio = .35 if is_lock_held(default_queue_lock_path('compute')) else .45
             use_fast_compose = (self.total <= 256) or (seg_bytes * 48 <= avail_bytes * ram_ratio)
-            if use_fast_compose:
-                try:
-                    compose(segments, stage, self.stop, level=level, compact=compact,
-                            template_text=template_text, on_progress=self.phase)
-                except (MemoryError, RuntimeError) as exc:
-                    if isinstance(exc, RuntimeError) and not self._is_memory_error(exc):
-                        raise
-                    gc.collect()
-                    self.note(f'内存受限，自动切换流式低内存模式合并图纸：{exc}', 'WARNING')
-                    compose_streamed(segments, stage, self.stop, level,
-                                     template_text=template_text, on_progress=self.phase)
+            early = self._advance_join(segments, final=True)
+            if early is not None:
+                stage = early
             else:
-                compose_streamed(segments, stage, self.stop, level,
-                                 template_text=template_text, on_progress=self.phase)
-            self.phase('最终校验 · CRC32 与 SHA-256')
+                self._close_join()
+                merged_ok = False
+                if len(segments) >= 2:
+                    try:
+                        compose_cblock(
+                            segments, stage, self.stop, level=level, compact=compact,
+                            template_text=template_text,
+                            on_progress=lambda text: self.phase(text, stage_fraction=0.5),
+                        )
+                        merged_ok = True
+                    except InterruptedError:
+                        raise
+                    except (_CBlockUnsupported, MemoryError, TimeoutError, RuntimeError, OSError) as exc:
+                        gc.collect()
+                        self.note(f'并行 CBLOCK 合图已切换至原生合图（{self._error_brief(exc)}）', 'WARNING')
+                if not merged_ok:
+                    if use_fast_compose:
+                        try:
+                            compose(segments, stage, self.stop, level=level, compact=compact,
+                                    template_text=template_text, on_progress=self.phase)
+                        except (MemoryError, RuntimeError) as exc:
+                            if isinstance(exc, RuntimeError) and not self._is_memory_error(exc):
+                                raise
+                            gc.collect()
+                            self.note(f'内存受限，自动切换流式低内存模式合并图纸：{exc}', 'WARNING')
+                            compose_streamed(segments, stage, self.stop, level,
+                                             template_text=template_text, on_progress=self.phase)
+                    else:
+                        compose_streamed(segments, stage, self.stop, level,
+                                         template_text=template_text, on_progress=self.phase)
+            self.phase('最终校验 · CRC32 与 SHA-256', stage_fraction=0.92)
             digest = verify_crc_and_sha256(stage, stop=self.stop)
             if digest is None:
                 raise ValueError('整合图纸的CRC校验失败')
@@ -1122,7 +1408,7 @@ class Runner:
                 receipt['template_sha256'] = self.template_sha256
             receipt.pop('unique_geometry_cells', None)
         else:
-            self.phase('单段无需合并 · 已通过校验')
+            self.phase('单段无需合并 · 已通过校验', stage_fraction=1.0)
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
         self.publish()
@@ -1205,7 +1491,9 @@ class Runner:
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}，SHA-256 {digest}')
         serious = ledger.get('error2_rectangles', 0)
         ordinary = ledger.get('error_rectangles', 0) - serious
-        self.note(f'含问题{ledger.get("issue_packages",0)}封装 · ERROR {ordinary} · ERROR2 {serious} · FAIL {ledger.get("failed_packages",0)}封装')
+        ws_note = (f' · 整面最窄 W/S:{self.min_width_um:.2f}/{self.min_spacing_um:.2f} μm'
+                   if self.min_width_um is not None and self.min_spacing_um is not None else '')
+        self.note(f'含问题{ledger.get("issue_packages",0)}封装 · ERROR {ordinary} · ERROR2 {serious} · FAIL {ledger.get("failed_packages",0)}封装{ws_note}')
         self.report_packages(self.total, ledger.get('failed_packages',0), ledger.get('issue_packages',0), published=True)
         return True
 
@@ -1214,6 +1502,7 @@ class Runner:
         stats = ledger.completion_counts()
         self.note('完成报告\n' + completion_text(stats))
         return {'state': 'completed', 'output': str(self.output), 'chip_summary': stats,
+                'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
                 **{key: ledger.get(key, 0) for key in (
                     'issue_packages', 'error_rectangles', 'error2_rectangles', 'failed_packages')}}
 
@@ -1240,6 +1529,9 @@ class Runner:
                 self.completed_count = 0
                 self.failed_count = 0
                 self.error_count = 0
+                saved_ws = ledger.get('min_ws')
+                if isinstance(saved_ws, list) and len(saved_ws) == 2:
+                    self._update_ws(saved_ws[0], saved_ws[1])
                 self._elapsed_base = float(ledger.get('elapsed_seconds', 0.0) or 0.0)
                 self._run_started = time.monotonic()
                 self.report_packages(*ledger.get('display_progress',[0,0]), ledger.get('issue_packages',0))
@@ -1327,9 +1619,11 @@ class Runner:
                         raise InterruptedError('用户停止')
                     attempt = ledger.get('attempt', 0) + 1
                     ledger.set('attempt', attempt)
-                    bg_polisher = _BackgroundPolisher(self)
+                    self._polisher = bg_polisher = _BackgroundPolisher(self)
                     try:
+                        wait_memory(self.stop, self.phase)
                         saved = self.sealed_segments()
+                        self._join_disabled = False
                         if saved < self.total:
                             self.set_stage(2, '排队与连接后端', '等待计算队列并连接预演服务')
                             compute_queue = (GlobalRunQueue(role='compute', stop=self.stop, progress=self.progress)
@@ -1344,12 +1638,14 @@ class Runner:
                                                                       progress=self.progress, label='同一后端入口已有其他任务运行')
                                     with backend_lock:
                                         self.set_stage(2, '排队与连接后端', '核对后端工程与任务身份')
+                                        wait_memory(self.stop, self.phase)
                                         self.prepare()
                                         self.batch(attempt)
                                     segments = ledger.get('sealed_segments', [])
                                     saved = sum(part['receipt']['cells'] for part in segments)
                                     bg_polisher.collect_ready(segments, block=False)
                                     if saved < self.total:
+                                        self._advance_join(segments)
                                         if self.result_options and segments:
                                             bg_polisher.submit(len(segments) - 1, segments[-1], multi_segment=True)
                                         attempt += 1
@@ -1362,10 +1658,17 @@ class Runner:
                         finalize_queue = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
                                           if isinstance(self.transport, Transport) else nullcontext())
                         with finalize_queue:
+                            if segments:
+                                self._advance_join(segments)
+                            if bg_polisher.pending and segments and 'optimize' in segments[-1]:
+                                bg_polisher.submit(len(segments) - 1, segments[-1], multi_segment=True)
                             if bg_polisher.pending:
                                 self.set_stage(5, '图形优化与过孔整理', f'回收批中后台整理任务（{len(bg_polisher.pending)} 段在途）')
                                 bg_polisher.collect_ready(segments, block=True, report_phase=True)
                             bg_polisher.close(cancel=False)
+                            if segments:
+                                self._advance_join(segments)
+                            wait_memory(self.stop, self.phase, 512, label='合图与保存')
                             self.publish_segments()
                         return self.completed_result()
                     except InterruptedError:
@@ -1374,7 +1677,9 @@ class Runner:
                         is_memory = self._is_memory_error(exc)
                         if isinstance(exc, RuntimeError) and not isinstance(exc, RemoteError) and not is_memory:
                             raise
-                        self.note(f'第{attempt}批次未提交：{exc}', 'WARNING')
+                        self._close_join()
+                        bg_polisher.close(cancel=True)
+                        self.note(f'本次处理未完成（{self._error_brief(exc)}），已封存分段可复用', 'WARNING')
                         if ledger.get('publish'):
                             raise  # never overwrite a pending publication record
                         # Deterministic input/geometry failures need correction.
@@ -1397,19 +1702,27 @@ class Runner:
                             ))
                         if retry >= self.retries:
                             raise
-                        if is_memory:
+                        if is_memory or isinstance(exc, TimeoutError) or getattr(exc, 'kind', '') == 'TimeoutError':
                             self._recycle_backend_if_safe(self._error_brief(exc))
+                        wait_memory(self.stop, self.phase, 512, label='自动重试前内存检查')
                         self.note(f'等待后补算未封存封装（剩余自动重试{self.retries - retry}次）', 'WARNING')
                         if self.stop.wait(min(5, retry + 1)):
                             raise InterruptedError('用户停止')
                     finally:
+                        self._polisher = None
+                        self._close_join()
                         bg_polisher.close(cancel=True)
                 raise RuntimeError('自动恢复耗尽')
             except Exception as exc:
                 user_stopped = isinstance(exc, InterruptedError) and self.stop.is_set()
                 ledger.set('elapsed_seconds', self._current_elapsed())
                 ledger.set('state', 'paused' if user_stopped else 'blocked')
-                self.note(f'已保留任务，可修复后继续：{exc}', 'ERROR')
+                if user_stopped:
+                    self.note(f'已安全暂停：{exc}', 'INFO')
+                else:
+                    from die_shift_studio.user_errors import describe
+                    message = describe(self._stage_prefix(), exc, self._stage_impact())
+                    self.note(message, 'ERROR')
                 try:
                     self.cancel_owned()
                 except Exception as cleanup:

@@ -56,8 +56,36 @@ def _as_int_points(pts: Sequence) -> np.ndarray:
 def _signed_area2(pts: np.ndarray) -> float:
     if len(pts) < 3:
         return 0.0
-    p = pts.astype(np.float64)
-    return float(np.sum(p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1]))
+    p = np.asarray(pts, dtype=np.float64)
+    x = p[:, 0]
+    y = p[:, 1]
+    return float(np.dot(x[:-1], y[1:]) - np.dot(x[1:], y[:-1]) + x[-1] * y[0] - x[0] * y[-1])
+
+
+def _prev_next_diffs(p: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute (p - prev) and (next - p) without slow np.roll allocations."""
+    n = len(p)
+    nxt = np.empty_like(p)
+    nxt[:-1] = p[1:] - p[:-1]
+    nxt[-1] = p[0] - p[-1]
+    prev = np.empty_like(p)
+    prev[1:] = nxt[:-1]
+    prev[0] = nxt[-1]
+    return prev, nxt
+
+
+def _shift_right_1d(arr: np.ndarray) -> np.ndarray:
+    out = np.empty_like(arr)
+    out[0] = arr[-1]
+    out[1:] = arr[:-1]
+    return out
+
+
+def _shift_left_1d(arr: np.ndarray) -> np.ndarray:
+    out = np.empty_like(arr)
+    out[:-1] = arr[1:]
+    out[-1] = arr[0]
+    return out
 
 
 def clean_ring(pts: np.ndarray) -> np.ndarray:
@@ -66,14 +94,16 @@ def clean_ring(pts: np.ndarray) -> np.ndarray:
     n = len(p)
     if n <= 2:
         return p.copy()
-    keep = np.ones(n, dtype=bool)
-    keep[1:] = np.any(p[1:] != p[:-1], axis=1)
-    q = p[keep]
-    if len(q) > 1 and np.array_equal(q[0], q[-1]):
+    if np.any(np.all(p[1:] == p[:-1], axis=1)):
+        keep = np.ones(n, dtype=bool)
+        keep[1:] = np.any(p[1:] != p[:-1], axis=1)
+        q = p[keep]
+    else:
+        q = p
+    if len(q) > 1 and q[0, 0] == q[-1, 0] and q[0, 1] == q[-1, 1]:
         q = q[:-1]
     while len(q) > 3:
-        prev = q - np.roll(q, 1, axis=0)
-        nxt = np.roll(q, -1, axis=0) - q
+        prev, nxt = _prev_next_diffs(q)
         cross = prev[:, 0] * nxt[:, 1] - prev[:, 1] * nxt[:, 0]
         dot = prev[:, 0] * nxt[:, 0] + prev[:, 1] * nxt[:, 1]
         remove = (cross == 0) & (dot > 0)
@@ -82,18 +112,17 @@ def clean_ring(pts: np.ndarray) -> np.ndarray:
         q = q[~remove]
         if len(q) <= 2:
             break
-    return q
+    return q if q is not p else p.copy()
 
 
 def turn_metrics(pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     p = np.asarray(pts, dtype=np.float64)
-    prev = p - np.roll(p, 1, axis=0)
-    nxt = np.roll(p, -1, axis=0) - p
+    prev, nxt = _prev_next_diffs(p)
     cross = prev[:, 0] * nxt[:, 1] - prev[:, 1] * nxt[:, 0]
     dot = prev[:, 0] * nxt[:, 0] + prev[:, 1] * nxt[:, 1]
     theta = np.arctan2(np.abs(cross), dot)
     phi = np.arctan2(cross, dot)
-    lengths = np.linalg.norm(nxt, axis=1)
+    lengths = np.hypot(nxt[:, 0], nxt[:, 1])
     return theta, phi, lengths
 
 
@@ -316,22 +345,37 @@ def _point_to_seg_scalar_dist2(px: float, py: float, ax: float, ay: float, bx: f
 def _duplicate_vertex_mask(pts: np.ndarray) -> np.ndarray:
     """Identify repeated vertices (e.g. hole-bridge touch points) that must stay locked."""
     n = len(pts)
-    mask = np.zeros(n, dtype=bool)
     if n <= 3:
+        return np.zeros(n, dtype=bool)
+    arr = np.ascontiguousarray(pts, dtype=np.int64)
+    # 1D structured void view avoids NumPy's slow generic axis=0 unique path (8x-10x faster).
+    packed = arr.view(np.dtype((np.void, arr.dtype.itemsize * 2))).ravel()
+    if n <= 64:
+        order = np.argsort(packed)
+        sp = packed[order]
+        dups = sp[1:] == sp[:-1]
+        if not dups.any():
+            return np.zeros(n, dtype=bool)
+        mask = np.zeros(n, dtype=bool)
+        idx = np.flatnonzero(dups)
+        mask[order[idx]] = True
+        mask[order[idx + 1]] = True
         return mask
-    _, inv, counts = np.unique(pts, axis=0, return_inverse=True, return_counts=True)
+    _, inv, counts = np.unique(packed, return_inverse=True, return_counts=True)
     if len(counts) < n:
-        mask = counts[inv] > 1
-    return mask
+        return counts[inv] > 1
+    return np.zeros(n, dtype=bool)
 
 
-def _corner_mask(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float) -> np.ndarray:
+def _corner_mask(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float,
+                 *, theta: Optional[np.ndarray] = None, lengths: Optional[np.ndarray] = None) -> np.ndarray:
     n = len(pts)
     if n <= 3:
         return np.ones(n, dtype=bool)
-    theta, _, lengths = turn_metrics(pts)
+    if theta is None or lengths is None:
+        theta, _, lengths = turn_metrics(pts)
     corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
-    min_adjacent = np.minimum(np.roll(lengths, 1), lengths)
+    min_adjacent = np.minimum(_shift_right_1d(lengths), lengths)
     short_corner = max(3.0, 1.5 * tol_dbu)
     mask = _duplicate_vertex_mask(pts)
     candidates = np.flatnonzero(theta >= corner_rad)
@@ -352,13 +396,15 @@ def _corner_mask(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float) -> np
     return mask
 
 
-def _prune_straight_keys(pts: np.ndarray, keys: np.ndarray, tol_dbu: float, corner_angle_deg: float) -> np.ndarray:
+def _prune_straight_keys(pts: np.ndarray, keys: np.ndarray, tol_dbu: float, corner_angle_deg: float,
+                         *, corners: Optional[np.ndarray] = None) -> np.ndarray:
     """Drop false interior key points that lie within tol_dbu of a straight/diagonal edge."""
     if len(keys) <= 2 or tol_dbu <= 0:
         return keys
     n = len(pts)
     pf = pts.astype(np.float64)
-    corners = _corner_mask(pts, tol_dbu, corner_angle_deg)
+    if corners is None:
+        corners = _corner_mask(pts, tol_dbu, corner_angle_deg)
     corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
     tol2 = float(tol_dbu) * float(tol_dbu)
     cur = [int(k) for k in keys]
@@ -416,7 +462,8 @@ def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float =
     theta, phi, lengths = turn_metrics(p)
     corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
     tiny_edge = 2.0
-    min_adjacent = np.minimum(np.roll(lengths, 1), lengths)
+    prev_lengths = _shift_right_1d(lengths)
+    min_adjacent = np.minimum(prev_lengths, lengths)
     short_corner = max(3.0, 1.5 * tol_dbu)
 
     # Fast exit: every vertex is already a genuine sharp corner (e.g., Manhattan / 45-deg traces).
@@ -464,15 +511,18 @@ def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float =
             keys.add(int(reduced_map[local]))
 
     curved = theta > math.radians(0.5)
-    curved_near = curved | np.roll(curved, 1) | np.roll(curved, -1) | np.roll(curved, 2)
+    c_r1 = _shift_right_1d(curved)
+    c_l1 = _shift_left_1d(curved)
+    c_r2 = _shift_right_1d(c_r1)
+    curved_near = curved | c_r1 | c_l1 | c_r2
     six_tol = 6.0 * tol_dbu
-    neighbour = np.minimum(np.roll(lengths, 1), np.roll(lengths, -1))
-    next_theta = np.roll(theta, -1)
+    neighbour = np.minimum(prev_lengths, _shift_left_1d(lengths))
+    next_theta = _shift_left_1d(theta)
     long_edge_mask = (
         (lengths > six_tol)
         & (neighbour > tiny_edge)
         & (lengths > 3.5 * neighbour)
-        & (curved_near | np.roll(curved_near, -1))
+        & (curved_near | _shift_left_1d(curved_near))
         & ((lengths / np.maximum(neighbour, 1e-12) > 10.0) | (np.minimum(theta, next_theta) < math.radians(0.25)))
     )
     for i in np.flatnonzero(long_edge_mask):
@@ -484,8 +534,9 @@ def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float =
         if noise_free:
             red_min_adjacent = min_adjacent
         else:
-            red_lengths = np.linalg.norm(np.roll(reduced, -1, axis=0) - reduced, axis=1)
-            red_min_adjacent = np.minimum(np.roll(red_lengths, 1), red_lengths)
+            _, red_nxt = _prev_next_diffs(reduced.astype(np.float64))
+            red_lengths = np.hypot(red_nxt[:, 0], red_nxt[:, 1])
+            red_min_adjacent = np.minimum(_shift_right_1d(red_lengths), red_lengths)
         significant = np.flatnonzero((np.abs(red_phi) >= math.radians(1.0)) & (red_min_adjacent > tiny_edge))
         if len(significant) > 1:
             signs = np.sign(red_phi[significant])
@@ -494,7 +545,9 @@ def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float =
                 keys.add(int(reduced_map[significant[k]]))
 
     if len(keys) >= 3:
-        pruned = _prune_straight_keys(p, np.array(sorted(keys), dtype=np.int64), tol_dbu, corner_angle_deg)
+        full_corners = corner_mask | _duplicate_vertex_mask(p)
+        pruned = _prune_straight_keys(p, np.array(sorted(keys), dtype=np.int64), tol_dbu, corner_angle_deg,
+                                      corners=full_corners)
         keys = {int(k) for k in pruned.tolist()}
 
     if len(keys) < 2:
@@ -812,20 +865,23 @@ def _assemble_ring_with_origins(chains: List[np.ndarray], chain_results: List[Ch
         end_k = int(key_indices[(j + 1) % m_keys]) % n_orig
         n_c = len(orig_chain)
         m_a = len(arr)
-        local_pos = np.empty(m_a, dtype=np.int64)
-        local_pos[0] = start_k
-        local_pos[-1] = end_k
-        if m_a > 2:
-            oc_f = orig_chain.astype(np.float64)
-            ar_f = arr.astype(np.float64)
-            cursor = 0
-            for q in range(1, m_a - 1):
-                sub = oc_f[cursor:n_c]
-                dx = sub[:, 0] - ar_f[q, 0]
-                dy = sub[:, 1] - ar_f[q, 1]
-                best = cursor + int(np.argmin(dx * dx + dy * dy))
-                cursor = min(best, n_c - 1)
-                local_pos[q] = (start_k + cursor) % n_orig
+        if not result.changed and m_a == n_c:
+            local_pos = (start_k + np.arange(n_c, dtype=np.int64)) % n_orig
+        else:
+            local_pos = np.empty(m_a, dtype=np.int64)
+            local_pos[0] = start_k
+            local_pos[-1] = end_k
+            if m_a > 2:
+                oc_f = orig_chain.astype(np.float64)
+                ar_f = arr.astype(np.float64)
+                cursor = 0
+                for q in range(1, m_a - 1):
+                    sub = oc_f[cursor:n_c]
+                    dx = sub[:, 0] - ar_f[q, 0]
+                    dy = sub[:, 1] - ar_f[q, 1]
+                    best = cursor + int(np.argmin(dx * dx + dy * dy))
+                    cursor = min(best, n_c - 1)
+                    local_pos[q] = (start_k + cursor) % n_orig
         if j > 0:
             arr = arr[1:]
             local_pos = local_pos[1:]
@@ -855,8 +911,7 @@ def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned
     changed = False
     # Step 1: exact collinear cleanup keeping orig_pos aligned
     while len(ring) > 3:
-        prev = ring - np.roll(ring, 1, axis=0)
-        nxt = np.roll(ring, -1, axis=0) - ring
+        prev, nxt = _prev_next_diffs(ring)
         cross = prev[:, 0] * nxt[:, 1] - prev[:, 1] * nxt[:, 0]
         dot = prev[:, 0] * nxt[:, 0] + prev[:, 1] * nxt[:, 1]
         remove = (cross == 0) & (dot > 0)
@@ -871,7 +926,7 @@ def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned
     # Step 2: rotate to sharpest corner so straight/diagonal spans never split across index 0
     theta, _, lengths = turn_metrics(ring)
     corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
-    min_adjacent = np.minimum(np.roll(lengths, 1), lengths)
+    min_adjacent = np.minimum(_shift_right_1d(lengths), lengths)
     short_corner = max(3.0, 1.5 * tol_dbu)
     if np.all((theta >= corner_rad) & (min_adjacent >= short_corner)):
         return ring, changed, 0.0
@@ -880,8 +935,10 @@ def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned
     if anchor:
         ring = np.concatenate((ring[anchor:], ring[:anchor]), axis=0)
         orig_pos = np.concatenate((orig_pos[anchor:], orig_pos[:anchor]), axis=0)
+        theta = np.concatenate((theta[anchor:], theta[:anchor]))
+        lengths = np.concatenate((lengths[anchor:], lengths[:anchor]))
 
-    corners = _corner_mask(ring, tol_dbu, corner_angle_deg)
+    corners = _corner_mask(ring, tol_dbu, corner_angle_deg, theta=theta, lengths=lengths)
     orig_f = orig_cleaned.astype(np.float64)
     ring_f = ring.astype(np.float64)
     n_orig = len(orig_cleaned)

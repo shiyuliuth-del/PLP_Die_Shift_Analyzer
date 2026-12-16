@@ -537,8 +537,14 @@ class MeasuredOutput(QtCore.QObject):
                         name,position,origin,lambda:session.nominal_snapshot().layers,labels=session.labels,
                         load_snapshot=lambda:session.nominal_snapshot(compress_output=True)))
                     self.check_batch_memory(batch)
+                    min_w, min_s = session.nominal_width_spacing()
+                    extra_ws = {}
+                    if min_w is not None:
+                        extra_ws['min_width_um'] = min_w
+                    if min_s is not None:
+                        extra_ws['min_spacing_um'] = min_s
                     return dict(receipt,use_nominal=True,fixed_rdl_drc_checked=False,drc_passed=None,
-                                position_um=position.tolist(),output_policy=batch['output_policy'])
+                                position_um=position.tolist(),output_policy=batch['output_policy'],**extra_ws)
                 while not batch['semaphore'].acquire(timeout=.1):cancel_check()
                 try:
                     from .resources import serial_scope

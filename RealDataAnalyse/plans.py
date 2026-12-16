@@ -312,6 +312,7 @@ class PlanRunner:
         last_number = [0.]
         live_failures = 0
         live_errors = 0
+        live_ws = [None, None]
         def report(value, base=25, span=60):
             nonlocal live_failures, live_errors
             if isinstance(value, dict):
@@ -323,9 +324,19 @@ class PlanRunner:
                 if self.queue_progress and value.get('package_count'):
                     nf = value.get('failed_packages', 0)
                     ne = max(nf, value.get('error_packages', nf))
-                    if (nf, ne) != (live_failures, live_errors):
+                    mw = value.get('min_width_um')
+                    ms = value.get('min_spacing_um')
+                    ws_changed = (mw is not None and mw != live_ws[0]) or (ms is not None and ms != live_ws[1])
+                    if (nf, ne) != (live_failures, live_errors) or ws_changed:
                         live_failures, live_errors = nf, ne
-                        self.queue_progress(live_failures=live_failures, live_errors=live_errors)
+                        if mw is not None:
+                            live_ws[0] = mw
+                        if ms is not None:
+                            live_ws[1] = ms
+                        self.queue_progress(
+                            live_failures=live_failures, live_errors=live_errors,
+                            min_width_um=live_ws[0], min_spacing_um=live_ws[1],
+                        )
             else: text, fraction = str(value), None
             if text.startswith(('OAS', '最终提交')): base, span = 85, 14
             number = last_number[0] if fraction is None else max(last_number[0], min(99., base + span*max(0., min(1.,fraction))))
@@ -459,11 +470,19 @@ class PlanRunner:
                 db.execute("update plans set status='paused',severity='warning',message='上次执行中断，可继续' where status='running'")
                 last_seq = db.execute('select coalesce(max(seq),0) from plans').fetchone()[0]
                 total = db.execute("select count(*) from plans where status!='completed' and seq<=?",(last_seq,)).fetchone()[0]
-            def report_queue(published=False, *, live_failures=0, live_errors=0):
+            completed_min_w = [None]
+            completed_min_s = [None]
+            def report_queue(published=False, *, live_failures=0, live_errors=0, min_width_um=None, min_spacing_um=None):
+                if min_width_um is not None and (completed_min_w[0] is None or min_width_um < completed_min_w[0]):
+                    completed_min_w[0] = float(min_width_um)
+                if min_spacing_um is not None and (completed_min_s[0] is None or min_spacing_um < completed_min_s[0]):
+                    completed_min_s[0] = float(min_spacing_um)
                 self.progress(dict(current=totals['completed'], total=total,
                                    package_count=True, published=published,
                                    failed_packages=completed_failures+live_failures,
-                                   error_packages=completed_errors+live_errors))
+                                   error_packages=completed_errors+live_errors,
+                                   min_width_um=completed_min_w[0],
+                                   min_spacing_um=completed_min_s[0]))
             self.queue_progress = report_queue
             report_queue(published=total==0)
             self.plans.recheck(owned=True)
