@@ -488,7 +488,9 @@ class MeasuredOutput(QtCore.QObject):
             import sys
             frozen=bool(getattr(sys,'frozen',False))
             process_memory=max(224,per_lane+128)
-            process_cap=(min(6,max(2,cpu//2)) if frozen else (61 if os.name=='nt' else cpu))
+            # BatchWorkers is now reused across all segments (V143+), so frozen EXEs pay the spawn
+            # cost only once per run; allow up to 16 cores (still strictly bounded by memory).
+            process_cap=(min(16,max(2,cpu-2 if cpu>=6 else cpu)) if frozen else (61 if os.name=='nt' else cpu))
             min_batch_for_spawn=16 if frozen else 4
             max_mem_lanes=max(0,int(memory*.85)//process_memory)
             process_lanes=min(lanes,process_cap,max_mem_lanes,max(1,requested_count//2) if requested_count else 0)
@@ -515,6 +517,9 @@ class MeasuredOutput(QtCore.QObject):
             write_partial = args.get('write_partial_oas', True)
             if type(write_partial) is not bool:
                 raise ValueError('write_partial_oas须为布尔值')
+            skip_crc = args.get('skip_crc', False)
+            if type(skip_crc) is not bool:
+                raise ValueError('skip_crc须为布尔值')
             checkpoint = destination.with_name(destination.stem+'.'+uuid.uuid4().hex[:12]+'.partial.oas') if write_partial else None
             store=Store(destination.parent,self.session.data.dbu_um,max(1024**2,memory*1024**2//5),
                         checkpoint_destination=checkpoint,
@@ -525,7 +530,8 @@ class MeasuredOutput(QtCore.QObject):
                         static_layers=self.session.static_output_layers() if compress_output else (),
                         load_nominal=self.session._nominal_wkbs if compress_output else None,
                         die_cells=self.session.die_cell_bodies() if compress_output else None,
-                        package_center=self.session.case['board'].centroid.coords[0])
+                        package_center=self.session.case['board'].centroid.coords[0],
+                        write_crc=not skip_crc)
             self.batch=dict(id=uuid.uuid4().hex,client_id=client_id,store=store,lock=threading.Lock(),path=destination,baseline=baseline,budget_lock=threading.Lock(),budget_sample=0.,over_budget=False,
                             executor=ThreadPoolExecutor(max_workers=lanes*2 if use_processes else lanes,thread_name_prefix='dsa-batch'),processes=reusable_pool,pool_key=(id(self.session),pool_budget),pending=set(),inflight=set(),completed=0,failed=0,failures=[],ending=False,lanes=lanes,memory_mb=memory,template_sha256=template_sha256,semaphore=threading.Semaphore(lanes),output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip)
             if use_processes and reusable_pool is None:

@@ -176,7 +176,9 @@ class RealDataStabilityTests(unittest.TestCase):
             with patch('die_shift_studio.resources.resource_profile', return_value=big_profile):
                 lanes = runner._polish_worker_count(job_count=10, largest_bytes=2 * 1024**2)
                 self.assertGreaterEqual(lanes, 4)
-                self.assertLessEqual(lanes, 8)
+                self.assertLessEqual(lanes, 16)
+                lanes_capped = runner._polish_worker_count(job_count=32, largest_bytes=2 * 1024**2)
+                self.assertLessEqual(lanes_capped, 16)
                 runner._polish_lanes = 1
                 self.assertEqual(runner._polish_worker_count(job_count=10, largest_bytes=2 * 1024**2), 1)
 

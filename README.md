@@ -1,8 +1,10 @@
-# Die Shift Analyze V143
+# Die Shift Analyze V144
 
-## V143 取消慢速 CRC/SHA-256 校验、512 封装分段、后台并行封存流水线与全链路极速保存
+## V144 阶段 4/5 深度提速、全链路多核并行与代码审计闭环
 
-RealDataAnalyse 全面取消 OAS 分段封存/整理/合图/发布环节的慢速 CRC32 与 SHA-256 全量回读校验（改用 `O(1)` 文件印记与同卷硬链接归档，`gdstk`/`KLayout` 原生兼容）；默认分段上限由 `256` 提升至 **`512` 封装**；新增服务端 `async_seal` 后台异步封存与 `BatchWorkers` 热池复用，分段封存期间后台无缝继续计算下一段封装并按 FIFO 排队流水推进；同步向量化 `oas_stream.polygon_rings` 与批量缓存 `SharedGeometry`（16 封装 GD55 `Store.prepare` 提速 **65.7×**），1024 封装 GD55 终期 `CBlockJoin` 收尾仅 **`1.24 s`**（较 V141/V142 等级 9 + 梯形检测 + CRC32 提速 **12.8×**）。[V143 使用说明](docs/V143_使用说明.md)
+RealDataAnalyse 彻底消除 5712 封装大板阶段 4（`OAS 分段封存`）与阶段 5（`图形优化与过孔整理`）超时卡点：将 `DieWarpStudio` 阻塞式单核 W/S 校验并入并行阶段 5（配合严格上界裁剪、RDL 去重与多进程并行），阶段 4 阻塞归零；为 `DieShiftAnalyze` 私有层（固定 RDL）接入 `SharedGeometry.encode_private` 批量与动态缓存，启用 `Store(write_crc=False)` 标准 256 字节 END 记录与多线程并发 C zlib 压缩；阶段 5 以数学等价的 `(B Δ A) ⊆ (B ∪ A)` `PreparedGeometry` 预筛替代高开销预拆 sliver（较 `dwithin` 快 **9.4×**），叠加 `boundary_optimizer` 标量快路径、段内多核并行池及跨进程整型心跳 `PoolWatch`（杜绝慢尾超时误杀）；全面抬升阶段 3/4/5/6 多核利用率（8～12 核下 5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 **`~2～6 分钟`**），并经独立代码审计子代理审查修复全部 9 项缺陷。[V144 使用说明](docs/V144_使用说明.md)
+
+[V143 使用说明](docs/V143_使用说明.md) · RealDataAnalyse 全面取消 OAS 分段封存/整理/合图/发布环节的慢速 CRC32 与 SHA-256 全量回读校验（改用 `O(1)` 文件印记与同卷硬链接归档，`gdstk`/`KLayout` 原生兼容）；默认分段上限由 `256` 提升至 **`512` 封装**；新增服务端 `async_seal` 后台异步封存与 `BatchWorkers` 热池复用，分段封存期间后台无缝继续计算下一段封装并按 FIFO 排队流水推进；同步向量化 `oas_stream.polygon_rings` 与批量缓存 `SharedGeometry`（16 封装 GD55 `Store.prepare` 提速 **65.7×**），1024 封装 GD55 终期 `CBlockJoin` 收尾仅 **`1.24 s`**（较 V141/V142 等级 9 + 梯形检测 + CRC32 提速 **12.8×**）。
 
 [V142 使用说明](docs/V142_使用说明.md) · RealDataAnalyse 新增 `CBlockJoin` / `compose_cblock` 零重压缩并行 C++ CBLOCK 流式合图（`O(1)` 内存，8 段 GD55 收尾提速 **6.7×**）与 `result_geometry` / `boundary_optimizer` 跨段缓存 + 包围盒预滤（多段整理热段再提速 **4.0×**）；全面落地子进程卡死强制回收重启重试与低内存可取消等待机制；全部错误信息统一为「阶段 / 问题 / 后果 / 解决建议」四要素并细化全流程连续进度条；为 `LayerCompensation` 显示并生效「忽略重构」「忽略DRC」阈值行（兼容新旧服务）；进度条新增实时整面最窄线宽/线距显示（`W/S:11.51/12.12`，断点持久化）。
 

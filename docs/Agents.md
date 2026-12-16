@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V144 RealDataAnalyse 阶段 4/5 深度提速、全链路多核并行与代码审计闭环
+
+基于 `origin/main`（V143 `dc071a4`）完成全部 3 项用户需求：定位并消除 5712 封装大板卡在阶段 4（`DieWarpStudio` 单核无界 W/S 阻塞 + `DieShiftAnalyze` 私有固定 RDL 未进缓存 + 单线程 C zlib/CRC32）与阶段 5（预算 `symmetric_difference` 及数万 sliver 建树 + 尾段单核超时触发 300s 误杀回退串行）的核心瓶颈；分析全阶段 CPU/RAM 占用并全面提升阶段 3/4/5/6 多核并行度（32 封装唯一变形快速基准：`PGD181` 6 核含 W/S `3.62 s`、`sh22V33` `11.33 s`、`GD55` `9.34 s`，推算 5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 `~2～6 分钟`）；调用独立代码审计子代理快速全量 diff 审查并全部修复其指出的 9 项缺陷（3 高/3 中/3 低）。通过 `tools/check_contribution.py`、121 项单元/稳定/集成回归测试（含新增 `tests/test_v144.py`）及全部 OAS 写出路径的 `gdstk` 与 `KLayout` 双引擎无损读回校验。
+
 ## V143 RealDataAnalyse 取消慢速 CRC/SHA-256、512 分段、后台并行封存流水线与全链路提速
 
 基于 `origin/main`（V142 `4b765b1`）完成 4 项用户需求：取消 OAS 保存/封存/发布全链路慢速 CRC32 与 SHA-256 校验改用 `O(1)` 文件印记与硬链接归档；默认分段容量提升至 `512` 封装；实现服务端 `async_seal` + `BatchWorkers` 热池复用与客户端流水线后台封存（分段封存期间无缝并行计算下一段封装并 FIFO 排队推进）；向量化 `oas_stream.polygon_rings` 与 `SharedGeometry` 批量/LRU 编码（真实 GD55 16 封装 `Store.prepare` 由 14.00s 降至 0.21s 提速 65.7×，1024 封装 `CBlockJoin` 收尾 1.24s、`gdstk` 与 `KLayout` 双重无损读回验证通过）。通过 `tools/check_contribution.py` 及 117 项单元/集成回归测试（含新增 `tests/test_v143.py` 5 项专项测试）。
