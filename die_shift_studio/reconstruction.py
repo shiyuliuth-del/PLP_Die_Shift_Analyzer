@@ -656,16 +656,17 @@ class Reconstructor:
                 mu,bounds=mean_and_bounds(self.p.for_die(owner),len(self.model.bound.centers))
                 radius=float(np.linalg.norm(shapely.get_coordinates(source)-self.model.bound.centers[owner],axis=1).max())
                 travel=float(np.linalg.norm(np.abs(mu[:2])+bounds[:2])+2*radius*np.sin(min(np.pi,abs(mu[2])+bounds[2])/2))
-                found_anchored=False
-                for start,endpoint in pairs:
-                    if found_anchored and not with_manual and all(not g.dwithin(shapely.Point(endpoint),self.tol*8) for g in fixed):continue
+                opposite_owner=any(v['owner']!=owner and stop.intersects(v['poly']) for v in all_vias)
+                has_stays=any(v['net']==net and source.intersects(v['poly']) for v in self.stays)
+                terminal_fixed=tuple(cluster_vias[1]) if cluster_vias is not None else real_fixed
+                cross_corner=getattr(self.settings,'reconstruction_cross_corner',True)
+                traced_slots={}
+                def _build_plan(pair_idx,start,endpoint):
                     line=trace(source,start,endpoint,width)
-                    if line is not None and line.wkb in seen:continue
-                    if line is not None:seen.add(line.wkb)
-                    if line is None:continue
-                    traced.append(line)
+                    if line is None or line.wkb in seen:return None,None
+                    seen.add(line.wkb)
+                    traced_slots[pair_idx]=line
                     plan=RoutePlan(layer,index,owner,local_base['refs'],source,line,land,tuple(fixed),self.tol,0.,memo_budget=memo_budget)
-                    terminal_fixed=tuple(cluster_vias[1]) if cluster_vias is not None else real_fixed
                     plan.terminal_vias=(tuple(v['poly'] for v in full_moving),terminal_fixed)
                     if cluster_moving is not None:plan.cluster_moving=cluster_moving
                     if cluster_fixed is not None:plan.cluster_fixed=cluster_fixed
@@ -682,8 +683,7 @@ class Reconstructor:
                         plan.ownership_domain=ownership_domain
                     # Opposite moving terminals share a nominal middle seam. Neither
                     # owner's transition may consume the other owner's half-route.
-                    opposite_owner=any(v['owner']!=owner and stop.intersects(v['poly']) for v in all_vias)
-                    if not allocated and (opposite_owner or not any(v['net']==net and source.intersects(v['poly']) for v in self.stays)):
+                    if not allocated and (opposite_owner or not has_stays):
                         plan.fixed_start=(plan.land_end+plan.fixed_start)*.5
                     if pair_route:plan.preferred_land=land_all
                     # A source-bound, explicitly placed blade pair is not an
@@ -698,34 +698,84 @@ class Reconstructor:
                             angles,_=blade_angles(self.settings,probe,a,probe.fixed_side(b))
                             if probe.partition(a,b,angles,tight=True) is not None:
                                 probe.nominal_first=a;probe.nominal_second=b
-                                return dict(local_base,plan=probe,orphan=False,warning='',
-                                            extreme_checks=0,extreme_invalid=0,all_die_space_certified=False,priority_failure_mass=None)
-                    partition=plan.choose(travel,cross_corner=getattr(self.settings,'reconstruction_cross_corner',True))
-                    if partition is not None:
-                        candidates.append((not bool(plan.warning),partition['b']-partition['a'],plan))
-                        found_anchored|=plan.anchored_bent
+                                return None,dict(local_base,plan=probe,orphan=False,warning='',
+                                                 extreme_checks=0,extreme_invalid=0,all_die_space_certified=False,priority_failure_mass=None)
+                    return plan,None
+                tried=set()
+                def _eval_tier(plan_list):
+                    out=[]
+                    for plan in plan_list:
+                        pid=id(plan)
+                        if pid in tried:continue
+                        tried.add(pid)
+                        partition=plan.choose(travel,cross_corner=cross_corner)
+                        if partition is not None:
+                            out.append((not bool(plan.warning),partition['b']-partition['a'],plan))
+                    return out
+                def _select_post_anchored(plan_list):
+                    # After anchored_bent, remaining reaches_anchor plans are 2-point straight lines
+                    # whose tangent is constant, so alignment(p) is exact before choose().
+                    for tier in (
+                        [p for p in plan_list if p.reaches_anchor and len(p.xy)<=2 and alignment(p)>=cos5],
+                        [p for p in plan_list if p.reaches_anchor],
+                    ):
+                        if not tier:continue
+                        found=_eval_tier(tier)
+                        if found:return found
+                    # Remaining non-anchored plans may be multi-segment bent routes whose alignment()
+                    # depends on nominal_first/nominal_second set by choose(); filter post-choose.
+                    rest_cands=_eval_tier(plan_list)
+                    if not rest_cands:return []
+                    aligned_rest=[row for row in rest_cands if alignment(row[2])>=cos5]
+                    return aligned_rest or rest_cands
+                from .parallel_zones import alignment
+                cos5=float(np.cos(np.deg2rad(5)))
+                if not with_manual:
+                    anchor_pairs=[];inward_pairs=[]
+                    for pair_idx,item_pair in enumerate(pairs):
+                        if any(g.dwithin(shapely.Point(item_pair[1]),self.tol*8) for g in fixed):
+                            anchor_pairs.append((pair_idx,item_pair))
+                        else:
+                            inward_pairs.append((pair_idx,item_pair))
+                    anchor_plans=[]
+                    for pair_idx,(start,endpoint) in anchor_pairs:
+                        plan,early=_build_plan(pair_idx,start,endpoint)
+                        if early is not None:return early
+                        if plan is not None:anchor_plans.append(plan)
+                    candidates=_eval_tier([p for p in anchor_plans if p.anchored_bent])
+                    if not candidates:
+                        inward_plans=[]
+                        for pair_idx,(start,endpoint) in inward_pairs:
+                            plan,early=_build_plan(pair_idx,start,endpoint)
+                            if early is not None:return early
+                            if plan is not None:inward_plans.append(plan)
+                        all_plans=[*anchor_plans,*inward_plans]
+                        if all_plans:
+                            candidates=_eval_tier([p for p in inward_plans if p.anchored_bent])
+                            if not candidates:
+                                candidates=_select_post_anchored(all_plans)
+                else:
+                    all_plans=[]
+                    for pair_idx,(start,endpoint) in enumerate(pairs):
+                        plan,early=_build_plan(pair_idx,start,endpoint)
+                        if early is not None:return early
+                        if plan is not None:all_plans.append(plan)
+                    if all_plans:
+                        # A saved cut/angle belongs to its exact source route. The fast
+                        # IPC ranking must not silently choose another valid trace and
+                        # thereby drop the user's interval on a different route identity.
+                        roots=manual_roots[all_plans[0].key] | added_roots[layer,index]
+                        candidates=_eval_tier([p for p in all_plans if p.identity in roots])
+                        if not candidates:
+                            candidates=_eval_tier([p for p in all_plans if p.anchored_bent])
+                        if not candidates:
+                            candidates=_select_post_anchored(all_plans)
                 if not candidates:
                     from .plane_route import candidate
+                    traced=[traced_slots[i] for i in sorted(traced_slots)]
                     alternative=candidate(local_base,traced,self)
                     if alternative is not None:return alternative
                     return dict(local_base,plan=None,orphan=False,warning='拓扑无法分出相连的动/静/平移区；保留原图')
-                # A saved cut/angle belongs to its exact source route. The fast
-                # IPC ranking must not silently choose another valid trace and
-                # thereby drop the user's interval on a different route identity.
-                roots=manual_roots[candidates[0][2].key] | added_roots[layer,index]
-                saved=[q for q in candidates if q[2].identity in roots]
-                if saved:candidates=saved
-                else:
-                    # Inward chords are useful for wide straight bars, but on bent
-                    # traces they stop before a corner and create an uneditable stub.
-                    from .parallel_zones import alignment
-                    anchored=[row for row in candidates if getattr(row[2],'anchored_bent',False)]
-                    if anchored:candidates=anchored
-                    else:
-                        physical=[row for row in candidates if row[2].reaches_anchor]
-                        if physical:candidates=physical
-                        aligned=[row for row in candidates if alignment(row[2])>=np.cos(np.deg2rad(5))]
-                        if aligned:candidates=aligned
                 if pair_route or getattr(self,'measured_only',False):
                     # Individual pair copper is discarded by branch assembly.
                     # Native DRC on every pair checked a fictitious full net and

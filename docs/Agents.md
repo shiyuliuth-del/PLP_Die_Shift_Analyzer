@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V148 DieShiftAnalyze 修复 DXF 自动建动静区、取消缺边框弹窗并全面提速重构与交互
+
+基于最新 `origin/main`（V147 `9fdf5ba`，完整合入并行 RealDataAnalyse 窗口发布的 V147 改动）完成全部用户需求（仅改动 `die_shift_studio/` 与 `tests/test_v148.py`）：定位并修复 `P0BJ87PQ0001.dxf` 因 `$INSUNITS=4` 与零宽闭合线默认模式导致被放大至 2.48 m 且无法自动建立动静区的根因，同时修通勾选「重构预演」与手动点击「重置划分」触发自动动静区划分的全路径（含 `update_connector_segments` 防 `KeyError` 与失败回滚防死锁）；落地未设置封装边框或芯片边框零模态弹窗提示；深度优化重构路由（`RoutePlan` 失败缓存/半平面单切快路径、`build_source` 分层惰性规划）、`spacing()` 批量向量化及 UI 交互（中键平移实时 RGBA blit、`ReconstructionOverlay` 8 槽场景缓存、`DistanceMinorLocator` 缓存与空轴标签优化，SH22 冷启动 1.95×、`spacing` 4.87×、切姿态 1.74×、中键平移 8.71×；A12 冷启动 2.05×、中键平移 8.82×；`dxf_input.load` 39.7×）。调用独立只读代码审计子代理审查全部修改并闭环修复全部 16 项问题（1 P0 / 9 P1 / 6 P2），通过 `tools/check_contribution.py`、`P0BJ87PQ0001.dxf` 端到端实测、SH22/A12 一致性校验及 34 模块 179 项回归测试（含新增 `tests/test_v148.py` 11 项专项测试）。
+
 ## V147 RealDataAnalyse 根治阶段 5 卡死、`Failed to remove temporary directory` 与进程/文件并发冲突
 
 基于 `origin/main`（V146 `12b7363`）完成全部 3 项用户需求：定位到 Windows 打包版 `RealDataAnalyse.exe` 排除 `klayout` 后阶段 5 落入 `_shapely_geom_min_ws()` 整封装对角线千万级边对遍历的根因并彻底重写（禁用 KLayout 单核 16 封装唯一变形基准：`PGD181` **`2.88 s`**、`sh22V33` **`4.74 s`**，误差 `< 0.003 μm`，并接入实时细分进度与心跳保活）；针对 `Failed to remove temporary directory` 与后台重任务并发冲突落地 PyInstaller `--onefile` 进程树级批量清理、`_clean_child_env()` 与加锁 `SetDllDirectoryW` 重置、全链路 `SafeTemporaryDirectory`/`safe_rmtree`/`resilient_replace`、`atexit` LIFO 优先清理、唯一 `.writing.oas` 写入路径及跨实例锁退让调度；调用独立代码审计子代理重点审查进程管理与文件保存路径并闭环修复全部 12 项范围内缺陷（3 严重 / 4 高 / 4 中 / 1 低）。通过 `tools/check_contribution.py` 及 149 项单元/稳定/集成回归测试（含新增 `tests/test_v147.py` 8 项专项测试）。

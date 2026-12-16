@@ -53,6 +53,7 @@ def lookup_full_union(fixed, active, rigid, tolerance):
     return None
 
 EMPTY=shapely.Polygon()
+_PARTITION_MISS=object()
 
 
 def clean_overlay(g,tolerance):
@@ -364,7 +365,7 @@ class RoutePlan:
 
     def __getstate__(self):
         state=dict(self.__dict__);state['cache']={};state['pose_memo']=OrderedDict();state['memo_bytes']=0
-        for name in ('_ring_cache','_land_cache','_anchor_cache','_source_meta','_side_meta','_via_limits_cache'):state.pop(name,None)
+        for name in ('_ring_cache','_land_cache','_anchor_cache','_source_meta','_side_meta','_via_limits_cache','_cached_side_coords'):state.pop(name,None)
         return state
 
     def _source_info(self):
@@ -609,6 +610,19 @@ class RoutePlan:
         if single_chord:self.cache[('section-single',s_key,a_key)]=True
         return result
 
+    def _side_coords(self):
+        saved=getattr(self,'_cached_side_coords',None)
+        if saved is not None and saved[0] is self.land:
+            return saved[1],saved[2],saved[3]
+        land_coords=shapely.get_coordinates(self.land) if not self.land.is_empty else np.empty((0,2),float)
+        land_in_source=bool(not self.land.is_empty and self.source.covers(self.land))
+        anchor_entries=[]
+        for a in self.anchors:
+            if not a.is_empty:
+                anchor_entries.append((shapely.get_coordinates(a),float(a.area)))
+        self._cached_side_coords=(self.land,land_coords,tuple(anchor_entries),land_in_source)
+        return land_coords,self._cached_side_coords[2],land_in_source
+
     def prefix(self,s,angle=0.,*,tight=None):
         """Connected source portion on the moving-terminal side of a local cut."""
         if tight is None:tight=getattr(self,'cut_mode','auto')=='manual'
@@ -618,15 +632,71 @@ class RoutePlan:
         face=self.section(s,angle)
         if face is None:return None
         xy=shapely.get_coordinates(face);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
+        single=bool(self.cache.get(('section-single',s_key,a_key)))
+        fast_side=0;same_side_reject=0
+        if (not tight and single and self.source.geom_type=='Polygon'
+                and getattr(self,'cluster_fixed',None) is None and getattr(self,'cluster_moving',None) is None):
+            n=np.array([-v[1],v[0]]);p0=xy[0]
+            land_coords,anchor_entries,land_in_source=self._side_coords()
+            if land_in_source and len(land_coords):
+                land_area,_=self._land_info()
+                eps=max(self.tolerance**2,land_area*1e-7)
+                if land_area>eps:
+                    d_land=(land_coords-p0)@n
+                    tol_side=max(self.tolerance*2.,1e-6)
+                    land_pos=float(d_land.min())>=tol_side
+                    land_neg=float(d_land.max())<=-tol_side
+                    if land_pos or land_neg:
+                        all_opposite=True
+                        for ac,a_area in anchor_entries:
+                            if a_area<=eps:continue
+                            da=(ac-p0)@n
+                            if land_pos:
+                                if float(da.min())>=tol_side:
+                                    same_side_reject=1;all_opposite=False;break
+                                if float(da.max())>-tol_side:all_opposite=False
+                            else:
+                                if float(da.max())<=-tol_side:
+                                    same_side_reject=-1;all_opposite=False;break
+                                if float(da.min())<tol_side:all_opposite=False
+                        if all_opposite:
+                            fast_side=1 if land_pos else -1
         try:
-            if self.cache.get(('section-single',s_key,a_key)):
+            if single:
                 _,bounds,_,_,_=self._source_info()
                 pad=float(np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]))+max(self.tolerance*64,10.)
                 n=np.array([-v[1],v[0]])
                 a0=xy[0]-v*pad;a1=xy[-1]+v*pad
                 h1=shapely.Polygon([a0,a1,a1+n*pad,a0+n*pad])
                 h2=shapely.Polygon([a0,a1,a1-n*pad,a0-n*pad])
-                pieces=[*parts(shapely.intersection(self.source,h1)),*parts(shapely.intersection(self.source,h2))]
+                if same_side_reject==1:
+                    p1=parts(shapely.intersection(self.source,h1))
+                    if len(p1)==1:
+                        if len(self.cache)>4096:
+                            for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+                        self.cache[key]=None;return None
+                    p2=parts(shapely.intersection(self.source,h2))
+                elif same_side_reject==-1:
+                    p2=parts(shapely.intersection(self.source,h2))
+                    if len(p2)==1:
+                        if len(self.cache)>4096:
+                            for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+                        self.cache[key]=None;return None
+                    p1=parts(shapely.intersection(self.source,h1))
+                else:
+                    p1=parts(shapely.intersection(self.source,h1))
+                    p2=parts(shapely.intersection(self.source,h2))
+                if fast_side==1 and len(p1)==1 and len(p2)>=1:
+                    result=(p1[0],face,p2[0] if len(p2)==1 else shapely.union_all(p2))
+                    if len(self.cache)>4096:
+                        for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+                    self.cache[key]=result;return result
+                if fast_side==-1 and len(p2)==1 and len(p1)>=1:
+                    result=(p2[0],face,p1[0] if len(p1)==1 else shapely.union_all(p1))
+                    if len(self.cache)>4096:
+                        for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+                    self.cache[key]=result;return result
+                pieces=[*p1,*p2]
             else:
                 blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
                 pieces=parts(split(self.source,blade))
@@ -648,7 +718,9 @@ class RoutePlan:
                 meps=max(self.tolerance**2,1e-8)
                 candidates=[g for g in candidates if extra_moving.difference(g).area<=meps]
         if len(pieces)<2 or len(candidates)!=1:result=None
-        else:result=candidates[0],face,shapely.union_all([g for g in pieces if g is not candidates[0]])
+        else:
+            rest=[g for g in pieces if g is not candidates[0]]
+            result=candidates[0],face,(rest[0] if len(rest)==1 else shapely.union_all(rest))
         if len(self.cache)>4096:
             for old_key in list(self.cache)[:1024]:del self.cache[old_key]
         self.cache[key]=result
@@ -742,17 +814,23 @@ class RoutePlan:
         if a==0 and not self.allows_pad_point:return self.moving_line_partition(b,angles,tight=tight)
         angles=tuple(map(float,angles))
         key=('partition',float(a),b,angles,bool(tight))
-        cached=self.cache.get(key)
-        if cached is not None:return dict(cached)
+        cached=self.cache.get(key,_PARTITION_MISS)
+        if cached is not _PARTITION_MISS:
+            return None if cached is None else dict(cached)
+        def _cache_none():
+            if len(self.cache)>4096:
+                for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+            self.cache[key]=None
+            return None
         hinge=None
         if a!=0. and (angles!=(0.,0.) or (len(self.marks)>2 and abs(float(self.tangent(a)@self.tangent(b)))<1.-1.e-10)):
             crossing,hinge=blade_contact(self.section(a,angles[0]),self.section(b,angles[1]),self.tolerance)
-            if crossing:return None
+            if crossing:return _cache_none()
         loop_cut=False
         outer=self.prefix(b,angles[1],tight=tight)
         if outer is None:
             loop=self._loop_partition(a,b,angles) if tight else None
-            if loop is None:return None
+            if loop is None:return _cache_none()
             a_shape,b_shape,c,near,far,loop_cut=loop
         else:
             moving_plus,far,b_shape=outer
@@ -760,40 +838,69 @@ class RoutePlan:
                 c=EMPTY;near=shapely.Point(self.route.coords[0]);a_shape=moving_plus
             else:
                 near=self.section(a,angles[0])
-                if near is None:return None
-                xy=np.asarray(near.coords);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
-                blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
-                try:pieces=parts(split(moving_plus,blade))
-                except (ValueError,shapely.errors.GEOSException):return None
-                movable=self._upstream(pieces,a)
-                if not tight:
-                    land_area,land_bounds=self._land_info()
-                    eps=max(self.tolerance**2,land_area*1.e-7)
-                    extra=getattr(self,'cluster_moving',None)
-                    movable=[g for g in pieces if self._bounds_overlap(g.bounds,land_bounds)
-                             and (g.covers(self.land) or g.intersection(self.land).area>=land_area-eps)
-                             and (extra is None or extra.difference(g).area<=max(self.tolerance**2,1.e-8))]
+                if near is None:return _cache_none()
+                xy=shapely.get_coordinates(near);v=xy[-1]-xy[0];v/=max(np.linalg.norm(v),1e-12)
+                a_key=round(float(a),8);ang0_key=round(float(angles[0]),10)
+                single_near=bool(self.cache.get(('section-single',a_key,ang0_key)))
+                movable=None;pieces=None
+                try:
+                    if single_near:
+                        _,bounds,_,_,_=self._source_info()
+                        pad=float(np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]))+max(self.tolerance*64,10.)
+                        n=np.array([-v[1],v[0]])
+                        a0=xy[0]-v*pad;a1=xy[-1]+v*pad
+                        h1=shapely.Polygon([a0,a1,a1+n*pad,a0+n*pad])
+                        h2=shapely.Polygon([a0,a1,a1-n*pad,a0-n*pad])
+                        p1=parts(shapely.intersection(moving_plus,h1))
+                        p2=parts(shapely.intersection(moving_plus,h2))
+                        pieces=[*p1,*p2]
+                        if (not tight and moving_plus.geom_type=='Polygon'
+                                and getattr(self,'cluster_moving',None) is None):
+                            land_coords,_,land_in_source=self._side_coords()
+                            if land_in_source and len(land_coords):
+                                d_land=(land_coords-xy[0])@n
+                                tol_side=max(self.tolerance*2.,1e-6)
+                                if float(d_land.min())>=tol_side and len(p1)==1 and len(p2)>=1:
+                                    movable=p1
+                                elif float(d_land.max())<=-tol_side and len(p2)==1 and len(p1)>=1:
+                                    movable=p2
+                    else:
+                        blade=shapely.LineString([xy[0]-v*self.tolerance*16,xy[-1]+v*self.tolerance*16])
+                        pieces=parts(split(moving_plus,blade))
+                except (ValueError,shapely.errors.GEOSException):return _cache_none()
+                if movable is None:
+                    if tight:
+                        movable=self._upstream(pieces,a)
+                    else:
+                        land_area,land_bounds=self._land_info()
+                        eps=max(self.tolerance**2,land_area*1.e-7)
+                        extra=getattr(self,'cluster_moving',None)
+                        movable=[g for g in pieces if self._bounds_overlap(g.bounds,land_bounds)
+                                 and (g.covers(self.land) or g.intersection(self.land).area>=land_area-eps)
+                                 and (extra is None or extra.difference(g).area<=max(self.tolerance**2,1.e-8))]
                 if len(movable)!=1 or len(pieces)<2:
                     loop=self._loop_partition(a,b,angles) if tight else None
-                    if loop is None:return None
+                    if loop is None:return _cache_none()
                     a_shape,b_shape,c,near,far,loop_cut=loop
                 else:
-                    c=movable[0];a_shape=shapely.union_all([g for g in pieces if g is not c])
-        if a_shape.is_empty:return None
+                    c=movable[0]
+                    rest=[g for g in pieces if g is not c]
+                    a_shape=rest[0] if len(rest)==1 else shapely.union_all(rest)
+        if a_shape.is_empty:return _cache_none()
         _,_,source_area,_,_=self._source_info()
         area_eps=max(self.tolerance**2,source_area*1e-8)
         diff=abs((a_shape.area+b_shape.area+c.area)-source_area)
-        if diff>area_eps:return None
+        if diff>area_eps:return _cache_none()
         if diff>area_eps*.1 or not (a_shape.is_valid and b_shape.is_valid and (c.is_empty or c.is_valid)):
             union=shapely.union_all([a_shape,b_shape,c])
-            if union.symmetric_difference(self.source).area>area_eps:return None
+            if union.symmetric_difference(self.source).area>area_eps:return _cache_none()
         a_shape,b_shape,c=(clean_overlay(g,self.tolerance) for g in (a_shape,b_shape,c))
         result={'A':a_shape,'B':b_shape,'C':c,'near':near,'far':far,'a':a,'b':b,'angles':angles}
         if hinge is not None:
             eps=max(self.tolerance*.011,1e-8)
             for name in ('A','B','C','near','far'):
                 result[name]=shapely.snap(result[name],hinge,eps)
-            if not all(g.is_valid for g in (result['A'],result['B'],result['C'])):return None
+            if not all(g.is_valid for g in (result['A'],result['B'],result['C'])):return _cache_none()
             result['hinge']=hinge
         if loop_cut:result['loop_cut']=True
         if len(self.cache)>4096:
@@ -934,11 +1041,14 @@ class RoutePlan:
         node_breaks=[(self.land_end+eps,0.),*((float(s),0.) for s in nodes if self.land_end+eps<s<auto_end-eps),(auto_end-eps,0.)]
         corner_breaks=[(self.land_end+eps,0.),*(c for c in self.corners if self.land_end+eps<c[0]<auto_end-eps),(auto_end-eps,0.)]
         break_sets=(node_breaks,) if not cross_corner else (node_breaks,corner_breaks)
-        candidates=[];seen_intervals=set()
+        candidates=[];seen_intervals=set();seen_spans=set()
         for breaks in break_sets:
             for (left,g0),(right,g1) in zip(breaks,breaks[1:]):
                 lo=max(self.land_end+eps,left+g0);hi=min(auto_end-eps,right-g1)
                 if hi<=lo:continue
+                span_key=(round(float(lo),6),round(float(hi),6))
+                if span_key in seen_spans:continue
+                seen_spans.add(span_key)
                 # Width changes at pads may occupy the beginning/end of a segment.
                 # Search inward only until a genuine separating section is found.
                 for a in np.linspace(lo,min(hi,lo+max(2*self.guard,(hi-lo)*.15)),5):
