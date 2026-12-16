@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from .storage import GlobalRunQueue, Ledger, Lease, dumps, sha256
+from .storage import GlobalRunQueue, Ledger, Lease, dumps, file_matches, file_stamp, sha256
 from .instances import connect
 
 
@@ -249,7 +249,7 @@ class LayerRunner:
                     raise ValueError('输出不能覆盖源图纸')
                 if info.get('batch'):
                     raise ValueError('外部服务已有活动任务')
-                previous = sha256(self.output, self.stop) if self.output.exists() else None
+                previous = file_stamp(self.output) if self.output.exists() else None
                 ledger.set('layer_native', dict(run_id=owner, session_identity=info['session_identity'],
                                                 output=str(self.output), output_mode='per_layer_cells'))
                 ledger.set('state', 'running')
@@ -421,8 +421,10 @@ class LayerRunner:
                     self.set_stage(5, '原子替换与报告发布', '核对目标图纸并发布结果与补偿报告')
                     if self.stop.is_set():
                         raise InterruptedError('已停止发布，旧图纸未替换')
-                    current = sha256(self.output, self.stop) if self.output.exists() else None
-                    if current != previous:
+                    if self.output.exists():
+                        if previous is None or not file_matches(self.output, previous, self.stop):
+                            raise ValueError('目标图纸在计算期间被修改，未覆盖')
+                    elif previous is not None:
                         raise ValueError('目标图纸在计算期间被修改，未覆盖')
                     report = publish_panel(stage, self.output, report_source, self.stop)
                     finished = True
@@ -510,7 +512,6 @@ class LocalThresholds:
         from .rigid_engine.core import center
         from .rigid_engine.dual import origins
         from .rigid_backend import _pose_config
-        from die_shift_studio.oas_validation import verify_crc_and_sha256
 
         cfg = self.base
         if receipt:
@@ -605,9 +606,9 @@ class LocalThresholds:
                                   panel_x_um=result['position_um'][0],panel_y_um=result['position_um'][1])
                     writer.writerow([values.get(key,'') for key in header])
         target = self.directory/'combined.oas'
-        lib.write_oas(target, validation='crc32')
-        if not verify_crc_and_sha256(target,stop=self.stop):
-            raise ValueError('合并后的分层 OAS 校验失败，旧图纸保留，请检查磁盘')
+        lib.write_oas(target, compression_level=3, detect_rectangles=True, detect_trapezoids=False, validation=None)
+        if not target.is_file() or target.stat().st_size <= 0:
+            raise ValueError('合并后的分层 OAS 文件缺失或为空，旧图纸保留，请检查磁盘')
         if sha256(self.doc.path,self.stop)!=self.source_hash or sha256(self.project,self.stop)!=self.project_hash:
             raise ValueError('分层工程或原图已改变，请重新创建任务')
         return target, report

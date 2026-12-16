@@ -39,6 +39,55 @@ def copy_and_sha256(source, destination, stop=None):
     return h.hexdigest()
 
 
+def file_stamp(path):
+    """Fast O(1) file metadata stamp (size + mtime_ns) without reading file contents."""
+    st = Path(path).stat()
+    return f'file:{st.st_size}:{st.st_mtime_ns}'
+
+
+def file_matches(path, token, stop=None):
+    """Verify a path matches either a fast file_stamp or legacy SHA-256 token."""
+    p = Path(path)
+    if not p.is_file():
+        return False
+    if not token:
+        return p.stat().st_size > 0
+    if isinstance(token, str) and token.startswith('file:'):
+        try:
+            return file_stamp(p) == token
+        except OSError:
+            return False
+    return sha256(p, stop) == token
+
+
+def archive_file(source, destination, stop=None):
+    """Fast archive without hashing: O(1) hardlink when on same volume, else 8 MB chunk copy."""
+    src = Path(source)
+    dst = Path(destination)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    st = src.stat()
+    stamp = f'file:{st.st_size}:{st.st_mtime_ns}'
+    tmp = dst.with_suffix(dst.suffix + '.copying')
+    tmp.unlink(missing_ok=True)
+    try:
+        try:
+            os.link(src, tmp)
+        except OSError:
+            with src.open('rb') as fin, tmp.open('wb', buffering=4 * 1024 * 1024) as fout:
+                for chunk in iter(lambda: fin.read(8 * 1024 * 1024), b''):
+                    if stop is not None and stop.is_set():
+                        raise InterruptedError('已停止归档旧结果')
+                    fout.write(chunk)
+            try:
+                os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except OSError:
+                pass
+        os.replace(tmp, dst)
+        return stamp
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def read_task_metadata(path):
     uri = Path(path).resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -199,17 +248,38 @@ class Ledger:
         with self.db:
             self.db.execute('insert or replace into meta values(?,?)', (key, dumps(value)))
 
-    def store_receipts(self, rows, counts, *, reset=False):
+    def store_receipts(self, rows, counts, *, reset=False, keep_sealing=False):
         with self.db:
             if reset:
-                self.db.execute("update packages set state='pending',task=null,result=null where state not in ('pending','saved','saved_with_issues')")
+                if keep_sealing:
+                    self.db.execute("update packages set state='pending',task=null,result=null where state not in ('pending','saved','saved_with_issues','sealing','sealing_with_issues')")
+                else:
+                    self.db.execute("update packages set state='pending',task=null,result=null where state not in ('pending','saved','saved_with_issues')")
             self.db.executemany('update packages set state=?,task=?,result=? where seq=?', rows)
             self.db.executemany('insert or replace into meta values(?,?)',
                                 ((key, dumps(value)) for key, value in counts.items()))
 
-    def seal_segment(self, segments, completed, failed):
+    def mark_sealing(self, seqs):
+        if not seqs:
+            return
         with self.db:
-            self.db.execute("update packages set state=case when state='computed_with_issues' then 'saved_with_issues' else 'saved' end where state in ('computed','computed_with_issues')")
+            self.db.executemany(
+                "update packages set state=case when state='computed_with_issues' then 'sealing_with_issues' else 'sealing' end "
+                "where seq=? and state in ('computed','computed_with_issues')",
+                ((seq,) for seq in seqs),
+            )
+
+    def seal_segment(self, segments, completed, failed, *, seqs=None):
+        with self.db:
+            if seqs is not None:
+                self.db.executemany(
+                    "update packages set state=case when state in ('computed_with_issues','sealing_with_issues') "
+                    "then 'saved_with_issues' else 'saved' end "
+                    "where seq=? and state in ('computed','computed_with_issues','sealing','sealing_with_issues')",
+                    ((seq,) for seq in seqs),
+                )
+            else:
+                self.db.execute("update packages set state=case when state='computed_with_issues' then 'saved_with_issues' else 'saved' end where state in ('computed','computed_with_issues')")
             self.db.executemany('insert or replace into meta values(?,?)',
                                 [('sealed_segments', dumps(segments)),
                                  ('display_progress', dumps([completed, failed]))])

@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V143 RealDataAnalyse 取消慢速 CRC/SHA-256、512 分段、后台并行封存流水线与全链路提速
+
+基于 `origin/main`（V142 `4b765b1`）完成 4 项用户需求：取消 OAS 保存/封存/发布全链路慢速 CRC32 与 SHA-256 校验改用 `O(1)` 文件印记与硬链接归档；默认分段容量提升至 `512` 封装；实现服务端 `async_seal` + `BatchWorkers` 热池复用与客户端流水线后台封存（分段封存期间无缝并行计算下一段封装并 FIFO 排队推进）；向量化 `oas_stream.polygon_rings` 与 `SharedGeometry` 批量/LRU 编码（真实 GD55 16 封装 `Store.prepare` 由 14.00s 降至 0.21s 提速 65.7×，1024 封装 `CBlockJoin` 收尾 1.24s、`gdstk` 与 `KLayout` 双重无损读回验证通过）。通过 `tools/check_contribution.py` 及 117 项单元/集成回归测试（含新增 `tests/test_v143.py` 5 项专项测试）。
+
 ## V142 RealDataAnalyse 零重压缩并行合图、整理提速、卡死自恢复、分层阈值与实时整面 W/S
 
 基于 `origin/main`（V141 `8d38bec`）合入 `origin/codex/v142-output-recovery`（`4f796ea`）并完成全部 5 项升级：C++ CBLOCK 零重压缩并行流式合图（`CBlockJoin`/`compose_cblock`，8 段 512 封装 GD55 收尾提速 6.7×）、`result_geometry`/`boundary_optimizer` 跨段缓存与包围盒预滤（GD55 多段整理热段提速 4.0×）、子进程卡死强制回收重启与低内存可取消等待、四要素结构化报错与连续细化进度条、`LayerCompensation` 「忽略重构」「忽略DRC」显隐与执行（含旧服务内置兜底），以及进度条实时整面最窄线宽/线距 `W/S:xx.xx/yy.yy`（`drc_ws.py` 刚性缓存 + 变形上界裁剪，经真实 GD55 与 SH22 实测验证）。通过 `tools/check_contribution.py` 及 83 项单元/GUI/集成专项回归测试。

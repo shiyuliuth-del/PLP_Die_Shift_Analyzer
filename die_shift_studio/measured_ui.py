@@ -14,7 +14,7 @@ class MeasuredOutput(QtCore.QObject):
     incoming=Signal(object,object,object);finished=Signal(str,object,object)
     def __init__(self,w,layout):
         super().__init__(w);self.w=w;self.server=None;self.session=None;self.options=Options();self.jobs=OrderedDict();self._jobs_lock=threading.Lock()
-        self.pending_enable=False;self.pool=None;self.generation=0;self.batch=None;self.current=None;self.render_engine=None;self.ready=False;self.last_error=None;self.transition=None;self.running={};self.stopping=False;self.requests=OrderedDict();self._lock_signature=None
+        self.pending_enable=False;self.pool=None;self.generation=0;self.batch=None;self.current=None;self.render_engine=None;self.ready=False;self.last_error=None;self.transition=None;self.running={};self.stopping=False;self.requests=OrderedDict();self._lock_signature=None;self._sealing={};self._worker_pool=None;self._worker_pool_key=None
         self.incoming.connect(self.dispatch);self.finished.connect(self.complete)
         self.toggle=W.QCheckBox('实测输出');self.toggle.setStyleSheet('font-weight:bold; padding:4px 2px;');layout.addWidget(self.toggle)
         self.settings_header,self.settings_body,form=w.collapsible(layout,'实测输出参数',w.setting_sections);self.toggle.toggled.connect(self.toggled)
@@ -211,9 +211,12 @@ class MeasuredOutput(QtCore.QObject):
             if job['status']!='completed':
                 self.batch['failed']+=1
                 if len(self.batch['failures'])<100:self.batch['failures'].append(key)
+        if kind=='batch.seal':
+            self._sealing.pop(key,None)
         if kind=='batch.end' and self.batch and not any(v[2]=='batch.pose' for v in self.running.values()):
             self.close_batch()
-            if self.session:self.session.close() # release per-thread clones, keep shared nominal plans
+            self._close_worker_pool()
+            if self.session and not self._sealing:self.session.close() # release per-thread clones, keep shared nominal plans
         self.apply_lock()
     def show_diagnostic(self,frame):
         w=self.w;self.current=None;w.current_frame=frame;w.shown_states=frame['states'];w.manual_states=frame['states'];w.active_preview=None
@@ -244,6 +247,16 @@ class MeasuredOutput(QtCore.QObject):
         with batch['lock']:batch['store'].flush()
         raise MemoryError(message)
 
+    def _close_worker_pool(self):
+        pool=self._worker_pool
+        self._worker_pool=None
+        self._worker_pool_key=None
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:
+                pass
+
     def close_batch(self):
         batch=self.batch
         self.batch=None
@@ -264,6 +277,8 @@ class MeasuredOutput(QtCore.QObject):
             if self.batch:
                 self.close_batch()
                 if self.session:self.session.close()
+            self._close_worker_pool()
+            self._sealing.clear()
             if self.session and not self.active():self.session.close();self.session=None
             self.stopping=False
             self.ready=self.session is not None
@@ -311,6 +326,8 @@ class MeasuredOutput(QtCore.QObject):
         self.pending_enable=False;self.generation+=1;self.ready=False;self.current=None
         if self.batch and self.batch.get('processes'):
             self.batch['processes'].stop.set()
+        if self._worker_pool is not None:
+            self._worker_pool.stop.set()
         for event,_,_ in self.running.values():event.set()
         if self.transition:
             with self._jobs_lock:self.jobs[self.transition['job']]['status']='cancelled'
@@ -354,6 +371,8 @@ class MeasuredOutput(QtCore.QObject):
                 dies=[dict(die=i+1,center_um=list(d.centroid.coords[0]),bounds_um=list(d.bounds)) for i,d in enumerate(w.case['dies'])] if w.case else [],
                 options=asdict(self.options),running=list(self.running),batch=self.batch['id'] if self.batch else None,
                 batch_owner=self.batch.get('client_id') if self.batch else None,
+                sealing_tasks=list(self._sealing.keys()),
+                sealing_owner=next(iter(self._sealing.values()),None),
                 instance_id=self.server.instance_id if self.server else None,
                 session_identity=self.session.identity if self.ready and self.session else None))
         if not self.active():raise RuntimeError('实测输出已关闭，不接受新的遥控命令')
@@ -363,6 +382,7 @@ class MeasuredOutput(QtCore.QObject):
         if self.stopping:raise RuntimeError('取消尚未完成，请等待running清空')
         if command in ('project.open','project.close'):
             if self.running or self.batch or self.transition:raise RuntimeError('请先取消或结束当前任务')
+            self._close_worker_pool()
             if w.data and w.project_path:w.write_project(w.project_path)
             self.ready=False;self.last_error=None;self.current=None
             if self.render_engine:self.render_engine.close();self.render_engine=None
@@ -376,7 +396,7 @@ class MeasuredOutput(QtCore.QObject):
             key=self.new_job(command);self.transition=dict(job=key,phase='load',previous_data=w.data,previous_overlays=dict(self.saved_overlays));w.load_project(path)
             return dict(status='accepted',task_id=key)
         if command=='output.configure':
-            if self.running or self.batch:raise RuntimeError('任务执行期间不能修改输出配置')
+            if self.batch or any(v[2]!='batch.seal' for v in self.running.values()):raise RuntimeError('任务执行期间不能修改输出配置')
             if set(args)-Options.__dataclass_fields__.keys():raise ValueError('未知输出选项')
             options=Options.from_dict({**asdict(self.options),**args})
             if options.output_directory and not Path(options.output_directory).is_dir():raise ValueError('输出目录不存在')
@@ -410,9 +430,15 @@ class MeasuredOutput(QtCore.QObject):
             destination=self.destination(args.get('filename','measured.gds'),'.gds')
             return self.submit(command,lambda:dict(write_gds(snapshot,destination,self.session.data.dbu_um),**details),'export')
         if command=='batch.begin':
-            if self.running or self.batch:raise RuntimeError('已有任务或批次')
+            non_seal=[k for k,v in self.running.items() if v[2]!='batch.seal']
+            if non_seal or self.batch:raise RuntimeError('已有任务或批次')
             client_id=args.get('client_id')
             if client_id is not None and (not isinstance(client_id,str) or len(client_id)!=32 or any(c not in '0123456789abcdef' for c in client_id)):raise ValueError('client_id须为32位小写十六进制')
+            if self._sealing:
+                if any(owner!=client_id for owner in self._sealing.values()):
+                    raise RuntimeError('已有其他客户端的后台封存任务')
+                if len(self._sealing)>=2:
+                    return dict(status='error',error=dict(type='Busy',message='后台封存队列已满',retry_after_ms=200))
             from .oas_stream import Store
             from .oas_errors import choose_error_layer
             policy=args.get('output_policy','strict')
@@ -464,10 +490,28 @@ class MeasuredOutput(QtCore.QObject):
             process_memory=max(224,per_lane+128)
             process_cap=(min(6,max(2,cpu//2)) if frozen else (61 if os.name=='nt' else cpu))
             min_batch_for_spawn=16 if frozen else 4
-            process_lanes=min(lanes,process_cap,int(memory*.85)//process_memory,max(1,requested_count//2) if requested_count else 0)
-            use_processes=(process_lanes>=2 and requested_count>=min_batch_for_spawn)
-            if use_processes:
-                lanes=process_lanes
+            max_mem_lanes=max(0,int(memory*.85)//process_memory)
+            process_lanes=min(lanes,process_cap,max_mem_lanes,max(1,requested_count//2) if requested_count else 0)
+            pool_budget=int(memory*.85)
+            reusable_pool=None
+            if (self._worker_pool is not None
+                    and self._worker_pool_key==(id(self.session),pool_budget)
+                    and self._worker_pool.pool is not None
+                    and not self._worker_pool.stop.is_set()
+                    and not self._worker_pool.over_budget.is_set()
+                    and not getattr(self._worker_pool.pool,'_broken',False)
+                    and requested_count>=2
+                    and 2<=self._worker_pool.count<=min(cpu_target,process_cap,max_mem_lanes)):
+                reusable_pool=self._worker_pool
+                self._worker_pool=None
+                self._worker_pool_key=None
+                lanes=reusable_pool.count
+                use_processes=True
+            else:
+                self._close_worker_pool()
+                use_processes=(process_lanes>=2 and requested_count>=min_batch_for_spawn)
+                if use_processes:
+                    lanes=process_lanes
             write_partial = args.get('write_partial_oas', True)
             if type(write_partial) is not bool:
                 raise ValueError('write_partial_oas须为布尔值')
@@ -483,15 +527,15 @@ class MeasuredOutput(QtCore.QObject):
                         die_cells=self.session.die_cell_bodies() if compress_output else None,
                         package_center=self.session.case['board'].centroid.coords[0])
             self.batch=dict(id=uuid.uuid4().hex,client_id=client_id,store=store,lock=threading.Lock(),path=destination,baseline=baseline,budget_lock=threading.Lock(),budget_sample=0.,over_budget=False,
-                            executor=ThreadPoolExecutor(max_workers=lanes*2 if use_processes else lanes,thread_name_prefix='dsa-batch'),processes=None,pending=set(),inflight=set(),completed=0,failed=0,failures=[],ending=False,lanes=lanes,memory_mb=memory,template_sha256=template_sha256,semaphore=threading.Semaphore(lanes),output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip)
-            if use_processes:
+                            executor=ThreadPoolExecutor(max_workers=lanes*2 if use_processes else lanes,thread_name_prefix='dsa-batch'),processes=reusable_pool,pool_key=(id(self.session),pool_budget),pending=set(),inflight=set(),completed=0,failed=0,failures=[],ending=False,lanes=lanes,memory_mb=memory,template_sha256=template_sha256,semaphore=threading.Semaphore(lanes),output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip)
+            if use_processes and reusable_pool is None:
                 from .measured_workers import BatchWorkers
                 try:
-                    self.batch['processes']=BatchWorkers(self.session,lanes,int(memory*.85))
+                    self.batch['processes']=BatchWorkers(self.session,lanes,pool_budget)
                 except Exception:
                     self.close_batch()
                     raise
-            return dict(status='completed',result=dict(batch_id=self.batch['id'],threads=lanes,execution='processes' if use_processes else 'threads',max_memory_mb=memory,queue_limit=lanes*4,template_sha256=template_sha256,output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip,create_cells=create_cells,compress_output=compress_output,translation_at_die_center=True,task_get_many=True,error_layer=dict(layer=error_layer[0],datatype=error_layer[1],name='ERROR'),error2_layer=self.batch['store'].serious_layer_receipt(),failure_layer=dict(layer=failure_layer[0],datatype=failure_layer[1],name='FAIL')))
+            return dict(status='completed',result=dict(batch_id=self.batch['id'],threads=lanes,execution='processes' if use_processes else 'threads',max_memory_mb=memory,queue_limit=lanes*4,template_sha256=template_sha256,output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip,create_cells=create_cells,compress_output=compress_output,translation_at_die_center=True,task_get_many=True,async_seal=True,error_layer=dict(layer=error_layer[0],datatype=error_layer[1],name='ERROR'),error2_layer=self.batch['store'].serious_layer_receipt(),failure_layer=dict(layer=failure_layer[0],datatype=failure_layer[1],name='FAIL')))
         if command=='batch.submit':
             batch=self.batch
             if batch is None or batch['ending']:raise RuntimeError('批次未开始或已结束接收')
@@ -581,7 +625,37 @@ class MeasuredOutput(QtCore.QObject):
             batch=self.batch
             if batch is None or batch['ending']:raise RuntimeError('没有可结束的批次')
             if args.get('batch_id')!=batch['id']:raise ValueError('批次标识不匹配')
+            async_seal=bool(args.get('async_seal',False))
             batch['ending']=True
+            if async_seal and not batch['inflight'] and not batch['failed']:
+                # Hand off OAS writing to a background seal task and immediately release self.batch
+                # while keeping the warm BatchWorkers pool so the next segment can compute in parallel.
+                store=batch['store']
+                path=batch['path']
+                lock=batch['lock']
+                template_sha256=batch['template_sha256']
+                owner=batch['client_id']
+                processes=batch['processes']
+                pool_key=batch.get('pool_key')
+                self.batch=None
+                batch['executor'].shutdown(wait=False,cancel_futures=True)
+                if (processes is not None and processes.pool is not None
+                        and not processes.stop.is_set() and not processes.over_budget.is_set()
+                        and not batch['over_budget']):
+                    self._worker_pool=processes
+                    self._worker_pool_key=pool_key
+                elif processes is not None:
+                    processes.close()
+                def seal_work():
+                    try:
+                        with lock:
+                            receipt=store.write(path)
+                        return dict(receipt,template_sha256=template_sha256)
+                    finally:
+                        store.close()
+                reply=self.submit(command,seal_work,'batch.seal')
+                self._sealing[reply['task_id']]=owner
+                return reply
             def finish():
                 while batch['inflight']:cancel_check();time.sleep(.05)
                 if batch['failed']:raise ValueError(f"批次有{batch['failed']}项失败/取消任务，保留旧输出文件。前100任务："+','.join(batch['failures']))

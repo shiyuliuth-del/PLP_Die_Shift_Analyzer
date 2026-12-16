@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V143 RealDataAnalyse 取消慢速 CRC/SHA-256、512 分段、后台并行封存流水线与全链路提速
+
+在 V142（`4b765b1`）基础上发布。取消 OAS 分段封存、整理、合图与发布全链路的慢速 CRC32 与 SHA-256 磁盘回读校验（改用 `storage.file_stamp`/`file_matches` `O(1)` 元数据印记与 `archive_file` 同卷硬链接归档，`sealed_oas`/`result_geometry`/`layer_runner` 写出标准 `validation_scheme=0` 256 字节 END 记录并移除 `os.fsync` 与无收益的 `detect_trapezoids`，默认压缩等级调整为 `6`，多段中间 `_result.oas` 改用等级 `1`）。默认分段封存数量 `DEFAULT_SHARD_LIMIT` 由 `256` 提升至 `512` 封装。服务端 `measured_ui.py` 新增 `batch.end(async_seal=True)` 后台异步封存与 `BatchWorkers` 跨段热池复用，客户端 `runner.py` + `storage.Ledger`（`sealing` 状态 + `keep_sealing` 崩溃安全重置）在分段封存期间立即继续计算下一段封装并 FIFO 排队送入整理与流式合图。同步优化 `oas_stream.py` 向量化 `polygon_rings` / 查表 `uint`/`sint` / zlib level 1 与 `oas_compression.py` 批量编码及有界动态缓存（真实 GD55 16 封装 `Store.prepare` 提速 **65.7×**，1024 封装 `CBlockJoin` 收尾仅 **`1.24 s`**）。见 [V143 使用说明](docs/V143_使用说明.md)。
+
 ## V142 RealDataAnalyse 零重压缩并行合图、整理提速、卡死自恢复、分层阈值与实时整面 W/S
 
 在 V141（`8d38bec`）及 `codex/v142-output-recovery`（`4f796ea`）基础上发布。性能方面：`sealed_oas.py` 新增 `CBlockJoin` 与 `compose_cblock`，在计算与整理期间即以 C++ `gdstk` 预压缩各段多边形 CBLOCK 并以 `O(1)` 内存流式拼接写入最终 OAS（8 段 512 封装 GD55 收尾由 1.29s 降至 0.19s，提速 **6.7×**，零内存暴涨）；`result_geometry.py` 将相对环优化缓存升级为跨段进程级有界 LRU 并加入 NumPy 包围盒预滤 + 过孔平移缓存，`boundary_optimizer.py` 去 `np.roll` 与 1D 孔桥查重（真实 GD55 多段整理热段由 6.03s 降至 1.51s，提速 **4.0×**）。稳定性方面：`worker_health.py`、`runner.py`、`layer_runner.py`、`transport.py` 与 `measured_workers.py` 完善低内存自动等待与子进程卡死强制回收重启重试（含多进程整理自动降级重启与无响应自启后端强杀重启）。交互方面：`user_errors.py` 统一输出「阶段 / 问题 / 后果 / 解决建议」四要素错误，进度条支持 `[1/8]..[8/8]`（分层 `[1/6]..[6/6]`）子阶段连续插值；`LayerCompensation` 开放并执行「忽略重构」「忽略DRC」（含旧服务客户端内置兜底）；新增 `die_shift_studio/drc_ws.py` 计算全部金属平面真实整面最窄线宽与线距（刚性缓存 + 变形上界裁剪），在进度条实时显示 `W/S:xx.xx/yy.yy` 并持久化断点续算。见 [V142 使用说明](docs/V142_使用说明.md)。

@@ -14,11 +14,16 @@ COMMON_CELL = 'G_COMMON'
 
 
 class SharedGeometry:
-    """Encode exact package-local records, reusing nominal encodings."""
+    """Encode exact package-local records, reusing nominal and repeated blob encodings."""
+    _DYNAMIC_CACHE_LIMIT = 16384
+
     def __init__(self, nominal, static_layers, dbu):
+        import threading
         self.dbu = dbu
         self.static = {}
         self.nominal = {}
+        self._dyn_cache = {}
+        self._dyn_lock = threading.Lock()
         for key, values in nominal.items():
             blobs = tuple(blob for blob in values if blob is not None)
             if key in static_layers:
@@ -37,6 +42,7 @@ class SharedGeometry:
         copper = []
         discarded = 0
         sources = Counter((key, source) for (key, _), source in fixed_sources.items())
+        dyn = self._dyn_cache
         for key, blobs in sorted(layers.items()):
             cancel_check()
             static = self.static.get(key)
@@ -45,10 +51,44 @@ class SharedGeometry:
                 discarded += static[2]
                 continue
             nominal = self.nominal.get(key, {})
+            # Batch contiguous uncached blobs so polygon_rings vectorizes shapely C++ checks!
+            pending_uncached = []
+
+            def flush_uncached():
+                nonlocal discarded
+                if not pending_uncached:
+                    return
+                if len(pending_uncached) == 1:
+                    blob_single = pending_uncached[0]
+                    st_local = {}
+                    recs_single = tuple(polygon_records({key: [blob_single]}, self.dbu, canonical=True, stats=st_local))
+                    disc_single = st_local.get('discarded_subgrid_fragments', 0)
+                    records.extend(recs_single)
+                    discarded += disc_single
+                    with self._dyn_lock:
+                        if len(dyn) >= self._DYNAMIC_CACHE_LIMIT:
+                            dyn.clear()
+                        dyn[(key, blob_single)] = (recs_single, disc_single)
+                else:
+                    # Check if blobs repeat across packages (only cache if we can map 1-to-1 or batch-encode directly)
+                    st_local = {}
+                    recs_batch = tuple(polygon_records({key: pending_uncached}, self.dbu, canonical=True, stats=st_local))
+                    records.extend(recs_batch)
+                    discarded += st_local.get('discarded_subgrid_fragments', 0)
+                    if len(pending_uncached) <= 512 and len(recs_batch) == len(pending_uncached) and not st_local:
+                        with self._dyn_lock:
+                            if len(dyn) + len(pending_uncached) >= self._DYNAMIC_CACHE_LIMIT:
+                                dyn.clear()
+                            for b_item, r_item in zip(pending_uncached, recs_batch):
+                                dyn[(key, b_item)] = ((r_item,), 0)
+                pending_uncached.clear()
+
             for i, blob in enumerate(blobs):
-                cancel_check()
+                if i % 64 == 0:
+                    cancel_check()
                 source = fixed_sources.get((key, i))
                 if source is not None and sources[key, source] == 1:
+                    flush_uncached()
                     direct, geometry = source_records(key, blob, self.dbu, stats)
                     if geometry is None:
                         records.extend(direct)
@@ -57,10 +97,14 @@ class SharedGeometry:
                     continue
                 cached = nominal.get(blob)
                 if cached is None:
-                    records.extend(polygon_records({key: [blob]}, self.dbu, canonical=True, stats=stats))
+                    cached = dyn.get((key, blob))
+                if cached is None:
+                    pending_uncached.append(blob)
                 else:
+                    flush_uncached()
                     records.extend(cached[0])
                     discarded += cached[1]
+            flush_uncached()
         if discarded:
             stats['discarded_subgrid_fragments'] = stats.get('discarded_subgrid_fragments', 0) + discarded
         records.extend(label_records(labels, self.dbu))
@@ -156,10 +200,25 @@ class BatchGeometry:
     def packages(self):
         rows = self.db.execute('select p.name,p.x,p.y,c.body,c.matches,c.die_placements from packages p '
                                'join compressed_packages c using (name) order by p.name')
+        prev_raw = None
+        prev_expanded = 0
+        inv_common = ~self.common
+        has_fixed_rows = self.fixed.has_rows
         for name, x, y, block, matches, dp_text in rows:
             cancel_check()
-            expanded = (int.from_bytes(zlib.decompress(matches), 'little') & ~self.common) if matches else 0
-            dx, dy = self.offset(x, y)
-            private = b''.join(record_at(self.reference[index], dx, dy) for index in set_indices(expanded))
+            if matches:
+                if matches != prev_raw:
+                    prev_raw = matches
+                    prev_expanded = int.from_bytes(zlib.decompress(matches), 'little') & inv_common
+                expanded = prev_expanded
+            else:
+                expanded = 0
+            if expanded:
+                dx, dy = self.offset(x, y)
+                private = b''.join(record_at(self.reference[index], dx, dy) for index in set_indices(expanded))
+            else:
+                private = b''
+            if has_fixed_rows:
+                private += b''.join(self.fixed.private(name))
             die_placements = tuple(tuple(row) for row in json.loads(dp_text)) if dp_text else ()
-            yield name, x, y, block, private+b''.join(self.fixed.private(name)), die_placements
+            yield name, x, y, block, private, die_placements
