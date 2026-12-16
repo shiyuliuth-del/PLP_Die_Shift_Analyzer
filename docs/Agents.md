@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V147 RealDataAnalyse 根治阶段 5 卡死、`Failed to remove temporary directory` 与进程/文件并发冲突
+
+基于 `origin/main`（V146 `12b7363`）完成全部 3 项用户需求：定位到 Windows 打包版 `RealDataAnalyse.exe` 排除 `klayout` 后阶段 5 落入 `_shapely_geom_min_ws()` 整封装对角线千万级边对遍历的根因并彻底重写（禁用 KLayout 单核 16 封装唯一变形基准：`PGD181` **`2.88 s`**、`sh22V33` **`4.74 s`**，误差 `< 0.003 μm`，并接入实时细分进度与心跳保活）；针对 `Failed to remove temporary directory` 与后台重任务并发冲突落地 PyInstaller `--onefile` 进程树级批量清理、`_clean_child_env()` 与加锁 `SetDllDirectoryW` 重置、全链路 `SafeTemporaryDirectory`/`safe_rmtree`/`resilient_replace`、`atexit` LIFO 优先清理、唯一 `.writing.oas` 写入路径及跨实例锁退让调度；调用独立代码审计子代理重点审查进程管理与文件保存路径并闭环修复全部 12 项范围内缺陷（3 严重 / 4 高 / 4 中 / 1 低）。通过 `tools/check_contribution.py` 及 149 项单元/稳定/集成回归测试（含新增 `tests/test_v147.py` 8 项专项测试）。
+
 ## V146 DieShiftAnalyze DXF 导入去重防丢孔、实测输出与界面流畅度优化及代码审计闭环
 
 基于 `origin/main`（V145 `6749c1d`）完成全部 3 项用户需求（仅改动 `die_shift_studio/` 与 `tests/test_v146.py`，未触碰 `RealDataAnalyse/`）：根因定位并普世修复 DXF 导入过孔缺失（`P0BJ87PQ0001.dxf` 14/14 过孔及 12/12 动区全流程恢复，覆盖 `polyline_mode=0/3/4`、镜像 OCS、NURBS 权重/节点及纯重复 `LINE`/`ARC` 连通分量 `gcd` 去重）；针对 SH22/A12 实测剖析并落地 DRC-W/S 复用与 `kdb.Region` 共享、`oas_fixed_copper` 整数校验与多线程切分、`IssueWriter` 批次 WAL 连接、`session_cache` 有界体积估算、`SceneRenderer` 零重绘悬停 blit 与透明离屏图例缓存及 `ReconstructionOverlay` 有界 LRU 缓存。调用独立代码审计子代理审查全部修改并闭环修复 17 项缺陷（4 严重/6 高/4 中/3 低），通过 `tools/check_contribution.py`、SH22/A12 100% W/S 一致性核验、`P0BJ87PQ0001.dxf` 端到端验证及 131 项单元/稳定/集成回归测试（含新增 `tests/test_v146.py` 12 项测试）。

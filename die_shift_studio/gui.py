@@ -4014,8 +4014,14 @@ class MainWindow(W.QMainWindow):
         paths=self.job_watcher.directories()+self.job_watcher.files()
         if paths:self.job_watcher.removePaths(paths)
         self.cache_registry.close();self.cleanup_retired_sessions()
-        from shutil import rmtree
-        for folder in self._drawing_temp_dirs:rmtree(folder,ignore_errors=True)
+        if measured:
+            for t in list(getattr(measured,'_shutdown_threads',())):
+                try:t.join(timeout=5)
+                except Exception:pass
+            if hasattr(measured,'_shutdown_threads'):measured._shutdown_threads.clear()
+        from .worker_health import cleanup_registered_resources, safe_rmtree
+        cleanup_registered_resources()
+        for folder in self._drawing_temp_dirs:safe_rmtree(folder,ignore_errors=True)
         self._drawing_temp_dirs.clear()
         self.runtime_capture.close();event.accept()
 

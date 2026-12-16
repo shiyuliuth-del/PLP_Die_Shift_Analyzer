@@ -1719,6 +1719,11 @@ class Window(W.QMainWindow):
                 except (OSError, ValueError) as exc:
                     self.logger.error('关闭时项目设置未保存：%s', exc)
             self.conversation.close()
+            try:
+                from die_shift_studio.worker_health import cleanup_registered_resources
+                cleanup_registered_resources()
+            except Exception:
+                pass
             self.logger.info('GUI closed')
             event.accept()
 

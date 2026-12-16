@@ -260,6 +260,7 @@ class MeasuredOutput(QtCore.QObject):
 
     def close_batch(self):
         batch=self.batch
+        if batch is None:return
         self.batch=None
         batch['executor'].shutdown(wait=False,cancel_futures=True)
         try:
@@ -270,7 +271,10 @@ class MeasuredOutput(QtCore.QObject):
                 if batch.get('issue_writer'):
                     batch['issue_writer'].close()
             finally:
-                batch['store'].close()
+                try:
+                    batch['store'].close()
+                except Exception:
+                    pass
 
     def tick(self):
         w=self.w
@@ -340,7 +344,20 @@ class MeasuredOutput(QtCore.QObject):
         self.w.task_control.cancel();self.stopping=True
         if disable:
             if self.server:self.server.close();self.server=None
-            if self.pool:self.pool.shutdown(wait=False);self.pool=None
+            if self.pool:
+                old_pool=self.pool;self.pool=None
+                old_pool.shutdown(wait=False,cancel_futures=True)
+                if getattr(self.w,'_closing',False):
+                    # Reap worker pool & detached thread pool off the Qt UI thread so
+                    # app.shutdown replies immediately and closeEvent never deadlocks.
+                    def _drain(p=old_pool):
+                        try:p.shutdown(wait=True,cancel_futures=True)
+                        except Exception:pass
+                        self._close_worker_pool()
+                    t=threading.Thread(target=_drain,name='dsa-shutdown-drain',daemon=True)
+                    t.start()
+                    getattr(self,'_shutdown_threads',None) or setattr(self,'_shutdown_threads',[])
+                    self._shutdown_threads.append(t)
         self.apply_lock()
     def dispatch(self,request,event,reply):
         try:
@@ -474,7 +491,19 @@ class MeasuredOutput(QtCore.QObject):
             failure_layer=choose_error_layer(occupied,reserved=[error_layer,error2_layer])
             profile=resource_profile();memory=self.options.memory_budget_mb(profile,measured=True)
             cpu=profile['cpu']
-            cpu_target=min(cpu,self.options.max_threads) if self.options.max_threads else max(1,cpu-1 if cpu>=4 else cpu)
+            # If another RealDataAnalyse instance is concurrently finalizing/saving OAS,
+            # reserve CPU/RAM headroom so the two heavy jobs do not starve or OOM each other.
+            finalize_busy=False
+            try:
+                from .worker_health import default_queue_lock_path, is_lock_held
+                finalize_busy=is_lock_held(default_queue_lock_path('finalize'))
+            except Exception:
+                finalize_busy=False
+            if finalize_busy:
+                memory=max(512,int(memory*.65))
+                cpu_target=min(max(2,cpu//2),self.options.max_threads) if self.options.max_threads else max(1,cpu//2)
+            else:
+                cpu_target=min(cpu,self.options.max_threads) if self.options.max_threads else max(1,cpu-1 if cpu>=4 else cpu)
             per_lane=max(96,int(self.session.cache.bytes*24/1024**2))
             lanes=max(1,min(cpu_target,int(memory*.85)//per_lane))
             if per_lane>memory:raise MemoryError(f'此图纸估计单任务需{per_lane} MB，超过批次内存限额{memory} MB')

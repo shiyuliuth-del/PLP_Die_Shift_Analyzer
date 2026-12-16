@@ -1,8 +1,286 @@
-"""Cancellable resource waits and supervision for private compute pools."""
+"""Cancellable resource waits, resilient temp cleanup, and process-tree supervision."""
+import atexit
+from contextlib import contextmanager
+import logging
 import os
+from pathlib import Path
+import shutil
+import signal
+import stat
+import sys
+import tempfile
+import threading
 import time
 
+_log = logging.getLogger(__name__)
 STALL_SECONDS = max(10, int(os.environ.get('REALDATA_STALL_SECONDS', '300') or 300))
+
+_REG_LOCK = threading.Lock()
+_ACTIVE_POOLS = set()
+_ACTIVE_PROCS = set()
+_DLL_DIR_LOCK = threading.Lock()
+
+
+def _refresh_atexit():
+    """Keep cleanup_registered_resources at the top of Python's LIFO atexit stack."""
+    try:
+        atexit.unregister(cleanup_registered_resources)
+    except Exception:
+        pass
+    atexit.register(cleanup_registered_resources)
+
+
+def register_pool(pool):
+    if pool is not None:
+        with _REG_LOCK:
+            _ACTIVE_POOLS.add(pool)
+            _refresh_atexit()
+    return pool
+
+
+def unregister_pool(pool):
+    if pool is not None:
+        with _REG_LOCK:
+            _ACTIVE_POOLS.discard(pool)
+
+
+def register_process(proc):
+    if proc is not None:
+        with _REG_LOCK:
+            _ACTIVE_PROCS.add(proc)
+            _refresh_atexit()
+    return proc
+
+
+def unregister_process(proc):
+    if proc is not None:
+        with _REG_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+
+
+@contextmanager
+def dll_directory_reset_context():
+    """Thread-safely clear Windows SetDllDirectoryW(_MEIPASS) while spawning an external EXE."""
+    meipass = getattr(sys, '_MEIPASS', None) if (sys.platform == 'win32' and getattr(sys, 'frozen', False)) else None
+    if not meipass:
+        yield
+        return
+    import ctypes
+    with _DLL_DIR_LOCK:
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        set_dll = kernel32.SetDllDirectoryW
+        set_dll.argtypes = [ctypes.c_wchar_p]
+        set_dll.restype = ctypes.c_int
+        set_dll(None)
+        try:
+            yield
+        finally:
+            set_dll(str(meipass))
+
+
+def default_queue_lock_path(role='compute'):
+    base = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state'))
+    folder = base / 'RealDataAnalyse' / 'locks'
+    folder.mkdir(parents=True, exist_ok=True)
+    name = 'global-finalize' if role == 'finalize' else 'global-compute'
+    return folder / name
+
+
+def is_lock_held(path):
+    """Non-blocking OS probe indicating whether another process currently holds a Lease on path."""
+    lock_file = Path(str(Path(path)) + '.lock')
+    if not lock_file.exists():
+        return False
+    stream = None
+    try:
+        stream = open(lock_file, 'a+b')
+        stream.seek(0, 2)
+        if stream.tell() == 0:
+            stream.write(b'0')
+            stream.flush()
+        stream.seek(0)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _clear_readonly_and_retry(func, path, exc_info):
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+    # Must NOT swallow failure here: re-running func(path) raises if still locked so
+    # safe_rmtree's retry loop executes instead of silently succeeding on Attempt 0.
+    func(path)
+
+
+def safe_rmtree(path, *, attempts=8, delay=0.05, ignore_errors=True):
+    """Remove a directory tree with Windows sharing-lock retry; never crash completed work."""
+    target = Path(path)
+    if not target.exists():
+        return True
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            try:
+                shutil.rmtree(target, onexc=lambda f, p, e: _clear_readonly_and_retry(f, p, e))
+            except TypeError:
+                shutil.rmtree(target, onerror=_clear_readonly_and_retry)
+            if not target.exists():
+                return True
+            raise PermissionError(13, f'Directory remained after rmtree: {target}')
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            transient = (
+                isinstance(exc, PermissionError)
+                or getattr(exc, 'winerror', None) in (5, 32, 33, 145)
+                or getattr(exc, 'errno', None) in (13, 16, 39, 66)
+            )
+            if not transient or attempt + 1 >= max_attempts:
+                if not ignore_errors:
+                    raise
+                _log.warning('临时目录暂无法清理（%s）：%s', target, exc)
+                return False
+            time.sleep(min(0.4, delay * (attempt + 1)))
+    return not target.exists()
+
+
+class SafeTemporaryDirectory:
+    """Drop-in TemporaryDirectory whose cleanup retries transient Windows locks and never throws on exit."""
+
+    def __init__(self, suffix=None, prefix=None, dir=None):
+        self.name = tempfile.mkdtemp(suffix=suffix, prefix=prefix, dir=dir)
+        self._closed = False
+
+    def __enter__(self):
+        return self.name
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.cleanup()
+        return False
+
+    def cleanup(self):
+        if self._closed:
+            return
+        self._closed = True
+        safe_rmtree(self.name, ignore_errors=True)
+
+    def __del__(self):
+        try:
+            if not getattr(self, '_closed', True):
+                self.cleanup()
+        except Exception:
+            pass
+
+
+def resilient_replace(source, destination, *, attempts=10):
+    """Replace destination with source, retrying transient Windows AV/Explorer locks."""
+    max_attempts = max(1, int(attempts))
+    for attempt in range(max_attempts):
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            transient = isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32, 33)
+            if not transient or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(min(0.4, 0.05 * (attempt + 1)))
+
+
+def terminate_process_trees(pids, *, expected_parent=None, grace_seconds=0.8, wait_seconds=2.5):
+    """Batch-terminate process trees (descendants first) in one wait pass, guarding against self-kill & PID reuse."""
+    self_pid = os.getpid()
+    clean_pids = [int(p) for p in pids if p and int(p) != self_pid]
+    if not clean_pids:
+        return
+    try:
+        import psutil
+    except ImportError:
+        for pid in clean_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        return
+
+    roots = []
+    targets = []
+    seen_pids = {self_pid}
+    for pid in clean_pids:
+        if pid in seen_pids:
+            continue
+        try:
+            root = psutil.Process(pid)
+            if expected_parent is not None and root.ppid() != int(expected_parent):
+                continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            continue
+        roots.append(root)
+        try:
+            descendants = root.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            descendants = []
+        # Terminate leaf descendants BEFORE parent so PyInstaller bootloader children are never orphaned.
+        for proc in list(reversed(descendants)) + [root]:
+            if proc.pid not in seen_pids:
+                seen_pids.add(proc.pid)
+                targets.append(proc)
+
+    live = []
+    for proc in targets:
+        try:
+            if proc.is_running():
+                proc.terminate()
+                live.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if live and grace_seconds > 0:
+        _, live = psutil.wait_procs(live, timeout=grace_seconds)
+
+    # Re-scan surviving roots in case a child spawned during termination.
+    for root in roots:
+        try:
+            if root.is_running():
+                for extra in root.children(recursive=True):
+                    if extra.pid != self_pid and extra not in live:
+                        live.append(extra)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    still_live = []
+    for proc in live:
+        try:
+            if proc.is_running():
+                proc.kill()
+                still_live.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if still_live and wait_seconds > 0:
+        psutil.wait_procs(still_live, timeout=wait_seconds)
+
+
+def terminate_process_tree(pid, *, expected_parent=None, grace_seconds=0.8, wait_seconds=2.5):
+    """Terminate a single process and ALL its descendants (critical for PyInstaller --onefile bootloaders)."""
+    if pid:
+        terminate_process_trees(
+            [pid], expected_parent=expected_parent,
+            grace_seconds=grace_seconds, wait_seconds=wait_seconds,
+        )
 
 
 def memory_threshold_mb(profile, minimum_mb=512):
@@ -42,21 +320,69 @@ def wait_memory(stop, report, minimum_mb=512, *, label=''):
 
 
 def stop_pool(pool):
-    """Only terminate workers owned by this disposable pool."""
+    """Batch-terminate live workers AND their full process trees owned by this disposable pool, then reap."""
+    if pool is None:
+        return
+    unregister_pool(pool)
     if hasattr(pool, 'kill_workers'):
         pool.kill_workers()
         return
     processes = list((getattr(pool, '_processes', None) or {}).copy().values())
-    for child in processes:
-        if child.is_alive():
+    live_children = [child for child in processes if child.is_alive() and getattr(child, 'pid', None)]
+    if live_children:
+        try:
+            terminate_process_trees(
+                [c.pid for c in live_children],
+                expected_parent=os.getpid(), grace_seconds=0.3, wait_seconds=2.0,
+            )
+        except Exception:
+            pass
+        for child in live_children:
+            if child.is_alive():
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+        for child in live_children:
             try:
-                child.kill()
+                child.join(timeout=0.5)
             except Exception:
                 pass
     try:
         pool.shutdown(wait=False, cancel_futures=True)
     except Exception:
         pass
+
+
+def cleanup_registered_resources():
+    """Ensure all registered child pools/processes are terminated before PyInstaller removes _MEI."""
+    with _REG_LOCK:
+        pools = list(_ACTIVE_POOLS)
+        procs = list(_ACTIVE_PROCS)
+        _ACTIVE_POOLS.clear()
+        _ACTIVE_PROCS.clear()
+    for pool in pools:
+        try:
+            stop_pool(pool)
+        except Exception:
+            pass
+    live_procs = [p for p in procs if hasattr(p, 'is_alive') and p.is_alive() and getattr(p, 'pid', None)]
+    if live_procs:
+        try:
+            terminate_process_trees(
+                [p.pid for p in live_procs],
+                expected_parent=os.getpid(), grace_seconds=0.3, wait_seconds=2.0,
+            )
+        except Exception:
+            pass
+        for proc in live_procs:
+            try:
+                proc.join(timeout=0.5)
+            except Exception:
+                pass
+
+
+atexit.register(cleanup_registered_resources)
 
 
 def tick_heartbeat(heartbeat):

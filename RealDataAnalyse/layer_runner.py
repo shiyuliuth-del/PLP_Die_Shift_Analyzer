@@ -20,7 +20,8 @@ def publish_panel(stage, output, source_report, stop):
     folder = output.parent / (output.stem + '_reports')
     folder.mkdir(exist_ok=True)
     report = folder / 'compensation.csv'
-    with tempfile.TemporaryDirectory(prefix='.compensation-', dir=folder) as work:
+    from die_shift_studio.worker_health import SafeTemporaryDirectory
+    with SafeTemporaryDirectory(prefix='.compensation-', dir=folder) as work:
         pending, backup = Path(work)/'new.csv', Path(work)/'old.csv'
         shutil.copy2(source_report, pending)
         if report.exists():
@@ -213,12 +214,13 @@ class LayerRunner:
                         proc = getattr(self.transport, 'process', None)
                         if not recycled and proc is not None and proc.poll() is None:
                             try:
-                                proc.terminate()
-                                proc.wait(timeout=3)
+                                from die_shift_studio.worker_health import terminate_process_tree
+                                terminate_process_tree(proc.pid, grace_seconds=0.8, wait_seconds=2.5)
+                                proc.wait(timeout=2)
                             except Exception:
                                 try:
                                     proc.kill()
-                                    proc.wait(timeout=3)
+                                    proc.wait(timeout=2)
                                 except Exception:
                                     pass
                 self.workers = max(1, (self.workers or 4) // 2)

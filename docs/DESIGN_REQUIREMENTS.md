@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V147 RealDataAnalyse 根治阶段 5 卡死、`Failed to remove temporary directory` 与进程/文件并发冲突
+
+无 KLayout 环境（如 Windows 打包版 `RealDataAnalyse.exe`）下阶段 5 整面最小线宽/线距测量须通过小半径倍增渐进探测与向量化几何核验在秒级/单封装亚秒级完成，同时保持与 KLayout 等价的真实最窄线宽/线距下界、有效处理 GDSII 孔桥多边形、支持随时取消与实时进度/心跳上报，绝不得在阶段 5 无限卡死。PyInstaller `--onefile` 环境下，主进程与所有工作进程池、后端子进程及合图子进程在正常退出、异常中止、超时回收或窗口关闭时均须先批量终止完整后代进程树再释放父进程，并确保自定义清理钩子在 `atexit` LIFO 中先于标准库进程池钩子执行；父进程拉起外部后端 EXE 时须净化 `_MEIPASS*`/`_PYI_*`/`PATH` 与 `SetDllDirectoryW` 避免跨进程共享 `_MEI*` 目录。所有临时目录清理与关键文件替换须经 `SafeTemporaryDirectory`/`safe_rmtree`/`resilient_replace` 对 Windows 瞬态占用退避重试且不得令已完成工作因清理尾声异常失败；多实例并发时流式合图临时路径须实例唯一，`batch.begin`、`compose_cblock` 与后台整理须检测全局锁并主动预留 CPU/内存裕量互不争抢。
+
 ## V146 DieShiftAnalyze DXF 导入去重防丢孔、实测输出与界面流畅度优化及代码审计闭环
 
 DXF 导入在所有 KLayout XOR 合并模式（`polyline_mode in (0, 3, 4)`）下，均须在读取前对临时副本执行按空间、按 DBU 网格的重复闭合轮廓去重（宿主机进程执行，绝不修改用户源图纸；无重复时零拷贝直读），确保完全重合的重复过孔/轮廓不因偶重抵消而丢失，同时严格保护同心孔、非零宽导线、不同 NURBS 权重/节点的样条曲线以及含单重边的正常拼接网格（不得向实心铜打孔）。实测输出 W/S 复用 DRC 边对结果与 `kdb.Region` 时须与无缓存整面测量严格数值一致，并安全跳过省略后为空的网络；`oas_fixed_copper` 切分检验须以任意精度整数面积与拓扑关系确保大面板无损重拼；批次 `IssueWriter` 须在批次结束、异步封存交接、取消及异常退出全路径显式关闭以杜绝 Windows 文件锁；UI 反馈与图例缓存须在脏帧与属性变更时立即失效，避免残影与图层串绘。
