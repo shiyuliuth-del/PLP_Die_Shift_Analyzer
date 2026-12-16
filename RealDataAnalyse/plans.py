@@ -455,7 +455,9 @@ class PlanRunner:
                 continue
             with closing(Ledger(item['database_path'])) as ledger:
                 digest = (ledger.get('publish') or {}).get('sha256')
-            if digest == archived['sha256']:
+            if digest == archived['sha256'] or (
+                digest and Path(archived['path']).is_file() and file_matches(archived['path'], digest, self.stop)
+            ):
                 with closing(self.plans.db()) as db, db:
                     db.execute('update plans set output=?,message=? where id=?', (archived['path'], '历史结果已归档Cache；Output保留最新结果', item['id']))
 

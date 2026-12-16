@@ -16,7 +16,7 @@ import uuid
 
 from die_shift_studio.worker_health import PoolWatch, is_memory_low, wait_memory, stop_pool
 from .storage import (
-    GlobalRunQueue, Ledger, Lease, archive_file, completion_text, copy_and_sha256,
+    GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, completion_text, copy_and_sha256,
     default_queue_lock_path, dumps, file_matches, file_stamp, is_lock_held, sha256,
 )
 from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, stop_reason
@@ -750,7 +750,7 @@ class Runner:
                 or (failed and not result.get('error2_rectangles'))):
             raise ValueError('严重问题的ERROR2回执不完整')
 
-    def _finalize_seal(self, seal, receipt):
+    def _finalize_seal(self, seal, receipt, *, submit_polisher=True):
         ledger = self.ledger
         stage = seal['stage']
         completed = seal['completed']
@@ -818,25 +818,25 @@ class Runner:
         if seal.get('async_mode'):
             self.note(f'后台分段封存完成：第 {len(segments)} 段（{completed} 封装，累计已封存 {new_sealed}/{self.total}）')
         polisher = getattr(self, '_polisher', None)
-        if polisher is not None and not self.stop.is_set() and new_sealed < self.total:
+        if submit_polisher and polisher is not None and not self.stop.is_set() and new_sealed < self.total:
             self._advance_join(segments)
             if self.result_options:
                 polisher.submit(len(segments) - 1, segments[-1], multi_segment=True)
         return segments
 
-    def _poll_pending_seals(self, *, block=False, max_keep=0):
+    def _poll_pending_seals(self, *, block=False, max_keep=0, submit_polisher=True):
         while len(self._pending_seals) > max_keep:
             seal = self._pending_seals[0]
             if block:
                 receipt = self.transport.wait_task(seal['task_id'], threading.Event(), 0)
                 self._pending_seals.pop(0)
-                self._finalize_seal(seal, receipt)
+                self._finalize_seal(seal, receipt, submit_polisher=submit_polisher)
                 continue
             job = self.transport.request('task.get', {'task_id': seal['task_id']}, retries=0)['result']
             status = job.get('status')
             if status == 'completed':
                 self._pending_seals.pop(0)
-                self._finalize_seal(seal, job['result'])
+                self._finalize_seal(seal, job['result'], submit_polisher=submit_polisher)
             elif status == 'cancelled':
                 self._pending_seals.pop(0)
                 raise InterruptedError('后台分段封存已取消')
@@ -1161,7 +1161,7 @@ class Runner:
         self.set_stage(4, 'OAS 分段封存', f'封存第 {seg_no} 段（{completed} 封装）')
         reply = self.batch_request('batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, sealing)
         if self._pending_seals:
-            self._poll_pending_seals(block=True)
+            self._poll_pending_seals(block=True, submit_polisher=False)
         receipt = t.wait_task(reply['task_id'], sealing, 0)
         segments = self._finalize_seal(seal_info, receipt)
         total_sealed = sum(seg['receipt']['cells'] for seg in segments)
@@ -1323,10 +1323,11 @@ class Runner:
                 self._advance_join(segments)
                 self.phase(f'已完成 {finished}/{total_segs} 段', stage_fraction=finished / total_segs)
 
+        has_opt_drawing = bool(self.result_options and self.result_options.get('optimize_drawing'))
+        has_ws_only = (not has_opt_drawing) and len(jobs) == 1 and any(len(args) > 11 and args[11] for _, args in jobs)
         use_intra_parallel = (
             max_lanes >= 2
-            and 1 <= len(jobs) <= max(1, max_lanes // 2)
-            and bool(self.result_options and self.result_options.get('optimize_drawing'))
+            and ((has_opt_drawing and 1 <= len(jobs) <= max(1, max_lanes // 2)) or has_ws_only)
             and any(segments[idx]['receipt'].get('cells', 0) >= 16 for idx, _ in jobs)
         )
         if use_intra_parallel:
@@ -1339,25 +1340,29 @@ class Runner:
             ctx = multiprocessing.get_context('spawn')
             done_set = set()
             rpool = ProcessPoolExecutor(max_workers=rpool_workers, mp_context=ctx)
-            aborted = False
+            completed_ok = False
+            stopped = False
             try:
                 for index, args in jobs:
                     run_serial([(index, args)], ring_workers=rpool_workers, ring_pool=rpool)
                     done_set.add(index)
+                completed_ok = True
             except InterruptedError:
-                aborted = True
+                stopped = True
                 stop_pool(rpool)
                 raise
             except (BrokenProcessPool, TimeoutError, MemoryError, OSError) as exc:
-                aborted = True
+                stopped = True
                 stop_pool(rpool)
                 remaining_jobs = [item for item in jobs if item[0] not in done_set]
                 if remaining_jobs:
                     self.note(f'段内并行整理降级为单路完成剩余 {len(remaining_jobs)} 段（{self._error_brief(exc)}）', 'WARNING')
                     run_serial(remaining_jobs)
             finally:
-                if not aborted:
+                if completed_ok:
                     rpool.shutdown(wait=True, cancel_futures=False)
+                elif not stopped:
+                    stop_pool(rpool)
         elif lanes >= 2 or (isinstance(self.transport, Transport) and self.total > DEFAULT_SHARD_LIMIT):
             from concurrent.futures import ProcessPoolExecutor
             from concurrent.futures.process import BrokenProcessPool
@@ -1570,6 +1575,25 @@ class Runner:
             avail_bytes = resource_profile()['available_memory_mb'] * 1024**2
             ram_ratio = .35 if is_lock_held(default_queue_lock_path('compute')) else .45
             use_fast_compose = (self.total <= DEFAULT_SHARD_LIMIT) or (seg_bytes * 48 <= avail_bytes * ram_ratio)
+            # If 1-core background CBlockJoin still has most segments un-loaded AND multi-core
+            # compose_cblock can actually use >=2 workers, prefer parallel compose_cblock.
+            bg_join = getattr(self, '_join', None)
+            if bg_join is not None and len(segments) >= 4:
+                try:
+                    bg_join.poll()
+                except Exception as exc:
+                    self._close_join()
+                    self._join_disabled = True
+                    self.note(f'后台流式合图状态异常（{self._error_brief(exc)}），改用并行合图合并全部分段', 'WARNING')
+                    bg_join = None
+            if bg_join is not None and len(segments) >= 4:
+                prof = resource_profile()
+                largest_seg = max((Path(s['stage']).stat().st_size for s in segments), default=0)
+                est_per_worker = max(192, math.ceil(largest_seg * 18 / 1024**2))
+                cblock_can_parallel = (prof['cpu'] >= 3 and int(prof['available_memory_mb'] * 0.45) // est_per_worker >= 2)
+                if cblock_can_parallel and len(segments) - bg_join.loaded >= 4 and bg_join.loaded < len(segments) // 2:
+                    self._close_join()
+                    self._join_disabled = True
             early = self._advance_join(segments, final=True)
             if early is not None:
                 stage = early
@@ -1638,53 +1662,116 @@ class Runner:
             pass  # previous rename succeeded before the journal commit
         elif stage.is_file() and file_matches(stage, digest, self.stop):
             previous = ledger.get('previous_output')
-            out_stat = None
             if self.output.is_symlink():
-                raise ValueError('目标文件被其他程序修改，保留新旧输出等待人工处理')
-            if self.output.is_file():
-                st = self.output.stat()
-                out_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-                if previous is None or not file_matches(self.output, previous, self.stop):
-                    raise ValueError('目标文件被其他程序修改，保留新旧输出等待人工处理')
-            elif previous is not None:
-                raise ValueError('目标文件被其他程序修改，保留新旧输出等待人工处理')
+                raise ValueError('目标输出路径为符号链接，已保留新旧输出等待人工处理')
+            if self.output.exists() and not self.output.is_file():
+                raise ValueError('目标输出路径已被同名文件夹占用，已保留暂存结果等待处理')
             if self.stop.is_set():
                 raise InterruptedError('已停止发布；旧输出未替换')
-            if self.managed_output and self.output.exists():
-                archive = self.cache / 'History' / ledger.get('run_id') / self.output.name
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                if not archive.exists():
-                    archive_file(self.output, archive, self.stop)
-                    if not file_matches(archive, previous, self.stop):
-                        raise ValueError('旧结果在归档期间发生变化，未覆盖目标')
-                    self._remember_digest(archive, previous)
-                elif not file_matches(archive, previous, self.stop):
-                    raise ValueError('旧结果归档校验不符，未覆盖目标')
-                record['archived_outputs'] = {str(self.output): dict(path=str(archive), sha256=previous)}
-                ledger.set('publish', record)
+
+            def _archive_existing_output():
+                st = self.output.stat()
+                out_stat = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                out_size = st.st_size
+                current_stamp = f'file:{st.st_size}:{st.st_mtime_ns}'
+                same_as_previous = (previous is not None and file_matches(self.output, previous, self.stop))
+                archived_token = previous if same_as_previous else current_stamp
+                if self.managed_output or not same_as_previous:
+                    history_dir = self.cache / 'History' / ledger.get('run_id')
+                    history_dir.mkdir(parents=True, exist_ok=True)
+                    prev_entry = (record.get('archived_outputs') or {}).get(str(self.output)) or {}
+                    archive = history_dir / self.output.name
+                    need_archive = True
+                    if prev_entry.get('path') and prev_entry.get('sha256') == archived_token:
+                        prev_path = Path(prev_entry['path'])
+                        prev_astamp = prev_entry.get('archive_stamp')
+                        if prev_path.is_file() and (
+                            (prev_astamp and file_matches(prev_path, prev_astamp, self.stop))
+                            or file_matches(prev_path, archived_token, self.stop)
+                            or file_matches(prev_path, current_stamp, self.stop)
+                        ):
+                            archive = prev_path
+                            need_archive = False
+                    if need_archive and archive.exists():
+                        if archive.is_file() and (
+                            file_matches(archive, archived_token, self.stop)
+                            or file_matches(archive, current_stamp, self.stop)
+                        ):
+                            need_archive = False
+                        else:
+                            archive = history_dir / f'{self.output.stem}_{uuid.uuid4().hex[:8]}{self.output.suffix}'
+                    if need_archive:
+                        arch_stamp = archive_file(self.output, archive, self.stop)
+                        if not archive.is_file() or archive.stat().st_size != out_size:
+                            raise ValueError('旧结果归档大小校验不符，未覆盖目标')
+                    else:
+                        arch_stamp = file_stamp(archive)
+                    self._remember_digest(archive, archived_token)
+                    archived_map = dict(record.get('archived_outputs') or {})
+                    archived_map[str(self.output)] = dict(
+                        path=str(archive), sha256=archived_token, archive_stamp=arch_stamp,
+                    )
+                    record['archived_outputs'] = archived_map
+                    ledger.set('publish', record)
+                    if not same_as_previous:
+                        self.note(
+                            f'检测到目标输出与任务启动时不一致，已自动将当前旧目标完整归档至 {archive} 后继续发布新结果',
+                            'WARNING',
+                        )
+                return out_stat
+
+            out_stat = None
+            if self.output.is_file():
+                out_stat = _archive_existing_output()
+            elif previous is not None:
+                self.note('任务启动时的旧目标文件已不存在，直接发布新结果', 'INFO')
+            if self.stop.is_set():
+                raise InterruptedError('已停止发布；旧输出未替换')
+            # Guard against a concurrent write landing on self.output during archive_file().
             if self.output.is_file():
                 st_now = self.output.stat()
                 now_stat = (st_now.st_dev, st_now.st_ino, st_now.st_size, st_now.st_mtime_ns)
-                if now_stat != out_stat and not file_matches(self.output, previous, self.stop):
-                    raise ValueError('目标在提交期间被修改，未覆盖目标')
-            elif previous is not None:
-                raise ValueError('目标在提交期间被修改，未覆盖目标')
-            os.replace(stage, self.output)
+                if out_stat is None or now_stat != out_stat:
+                    _archive_existing_output()
+            if self.stop.is_set():
+                raise InterruptedError('已停止发布；旧输出未替换')
+            atomic_replace(stage, self.output, self.stop, replace_fn=os.replace, unlink_source=False)
+            if self.output.is_file():
+                post_stamp = file_stamp(self.output)
+                if post_stamp != digest:
+                    record['sha256'] = post_stamp
+                    ledger.set('publish', record)
+            # Only unlink stage (when EXDEV copied instead of renaming) after publish receipt is updated.
+            if stage.exists() and stage != self.output:
+                try:
+                    stage.unlink(missing_ok=True)
+                except OSError:
+                    pass
         else:
             raise ValueError('已完成批次文件缺失或校验不符，请保留日志检查磁盘')
         if self.managed_output:
             # Legacy partials and ancillary files are retained in Cache, never
             # deleted. Repeat safely after a crash between rename and receipt.
             archive = self.cache / 'History' / ledger.get('run_id') / 'OtherOutputFiles'
-            for extra in self.output.parent.iterdir():
+            for extra in list(self.output.parent.iterdir()):
                 if extra == self.output:
                     continue
+                if self.stop.is_set():
+                    break
                 archive.mkdir(parents=True, exist_ok=True)
                 destination = archive / extra.name
                 if destination.exists():
                     destination = archive / (uuid.uuid4().hex + '_' + extra.name)
-                os.replace(extra, destination)
-                self.note(f'旧Output附属文件归档：{extra.name} → {destination}')
+                try:
+                    atomic_replace(extra, destination, self.stop, replace_fn=os.replace, attempts=4)
+                    self.note(f'旧Output附属文件归档：{extra.name} → {destination}')
+                except InterruptedError:
+                    break
+                except OSError as exc:
+                    self.note(
+                        f'旧Output附属文件暂无法归档（{extra.name}：{self._error_brief(exc)}），最终 OAS 已成功保存',
+                        'WARNING',
+                    )
         with ledger.db:
             ledger.db.execute("update packages set state=case when state in ('computed_with_issues','saved_with_issues','committed_with_issues') then 'committed_with_issues' else 'committed' end")
         ledger.set('recovery_limits', None)
@@ -1867,7 +1954,7 @@ class Runner:
                                             raise InterruptedError('用户停止')
                                 if self._pending_seals:
                                     self.set_stage(4, 'OAS 分段封存', f'等待剩余 {len(self._pending_seals)} 段后台封存完成')
-                                    self._poll_pending_seals(block=True)
+                                    self._poll_pending_seals(block=True, submit_polisher=False)
                             # Compute queue lock is now RELEASED so the next waiting instance can
                             # start batch computing packages while this instance polishes & saves OAS.
                         segments = ledger.get('sealed_segments', [])

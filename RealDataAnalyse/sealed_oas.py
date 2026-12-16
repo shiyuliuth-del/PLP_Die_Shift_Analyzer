@@ -142,7 +142,8 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
                 on_progress(f'原生高速合图 · 写出最终 OAS（{total_segs} 段，压缩等级 {level}）')
             combined.write_oas(temp, compression_level=level, detect_rectangles=True,
                                detect_trapezoids=False, validation=None)
-            os.replace(temp, destination)
+            from .storage import atomic_replace
+            atomic_replace(temp, destination, stop)
         finally:
             Path(temp).unlink(missing_ok=True)
     finally:
@@ -566,7 +567,8 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
             # START has offset-flag=0, so SEMI P39 END (validation_scheme=0) is 1+2+252+1 = 256 bytes.
             emit(b'\x02' + uint(252) + b'\0' * 252 + b'\x00')
             out.flush()
-        os.replace(tmp, destination)
+        from .storage import atomic_replace
+        atomic_replace(tmp, destination, stop)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -668,7 +670,8 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                 out.flush()
                 out.close()
                 top_body.close()
-                os.replace(tmp, destination)
+                from .storage import atomic_replace
+                atomic_replace(tmp, destination, cancel_ev)
                 finished = True
                 ack_q.put(('finished', str(destination)))
                 return
@@ -917,7 +920,10 @@ class NativeJoin:
         for channel in (self.commands, self.replies):
             channel.cancel_join_thread()
             channel.close()
-        self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)
+        try:
+            self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class _CBlockUnsupported(Exception):
@@ -1256,7 +1262,7 @@ class _CBlockStreamAssembler:
         self.stream.flush()
         self.seg_index += 1
 
-    def finalize(self):
+    def finalize(self, stop=None):
         from die_shift_studio.oas_stream import string, uint
         from .storage import file_stamp
 
@@ -1276,7 +1282,8 @@ class _CBlockStreamAssembler:
         self.stream.flush()
         self.stream.close()
         self.stream = None
-        os.replace(self.temp, self.destination)
+        from .storage import atomic_replace
+        atomic_replace(self.temp, self.destination, stop)
         return self.destination, file_stamp(self.destination)
 
     def close(self):
@@ -1287,12 +1294,15 @@ class _CBlockStreamAssembler:
                 except Exception:
                     pass
         self.stream = self.top_spool = None
-        self.temp.unlink(missing_ok=True)
+        try:
+            self.temp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def compose_cblock(segments, destination, stop, *, level=6, compact=False, template_text=None, on_progress=None):
     """Parallel C++ gdstk CBLOCK compression + zero-recompression streaming splice (O(1) RAM)."""
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import ProcessPoolExecutor, wait as cf_wait, FIRST_COMPLETED
     from concurrent.futures.process import BrokenProcessPool
     import math
     import multiprocessing
@@ -1313,43 +1323,65 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
             next_submit = 0
             next_write = 0
             futures = {}
-            watch = PoolWatch()
+            ready = {}
+            watch = PoolWatch(label='并行 CBLOCK 合图进程')
+            pool = ProcessPoolExecutor(max_workers=lanes, mp_context=ctx)
+            completed_ok = False
+            stopped = False
             try:
-                with ProcessPoolExecutor(max_workers=lanes, mp_context=ctx) as pool:
-                    while next_write < total:
-                        if stop.is_set():
-                            stop_pool(pool)
-                            raise InterruptedError('已停止整合封存图纸')
-                        while next_submit < total and len(futures) < in_flight_limit:
-                            futures[next_submit] = pool.submit(
-                                _pack_segment_cblocks, str(segments[next_submit]['stage']), level, compact, template_text
-                            )
-                            next_submit += 1
-                        fut = futures[next_write]
-                        while not fut.done():
-                            if stop.is_set():
-                                stop_pool(pool)
-                                raise InterruptedError('已停止整合封存图纸')
-                            watch.check(pool, on_progress or (lambda _: None))
-                            try:
-                                fut.result(timeout=.2)
-                            except TimeoutError:
-                                continue
-                        packed = futures.pop(next_write).result()
-                        watch.reset()
-                        assembler.append_packed(packed)
+                while next_write < total:
+                    if stop.is_set():
+                        stopped = True
+                        stop_pool(pool)
+                        raise InterruptedError('已停止整合封存图纸')
+                    while next_submit < total and (len(futures) + len(ready)) < in_flight_limit:
+                        fut = pool.submit(
+                            _pack_segment_cblocks, str(segments[next_submit]['stage']), level, compact, template_text
+                        )
+                        futures[fut] = next_submit
+                        next_submit += 1
+                    while next_write in ready:
+                        assembler.append_packed(ready.pop(next_write))
                         next_write += 1
                         if on_progress is not None:
                             mb = assembler.temp.stat().st_size / 1024**2 if assembler.temp.exists() else 0.0
                             on_progress(f'并行 CBLOCK 零重压缩合图 · 加载并去重第 {next_write}/{total} 段 · 已写 {mb:.1f} MB')
-            except (BrokenProcessPool, MemoryError, OSError):
+                    if next_write >= total:
+                        break
+                    if not futures:
+                        continue
+                    done_futs, _ = cf_wait(list(futures.keys()), timeout=.2, return_when=FIRST_COMPLETED)
+                    if done_futs:
+                        watch.reset()
+                        for fut in done_futs:
+                            idx = futures.pop(fut)
+                            ready[idx] = fut.result()
+                    else:
+                        watch.check(pool, on_progress or (lambda _: None))
+                completed_ok = True
+            except InterruptedError:
+                stopped = True
+                stop_pool(pool)
+                raise
+            except (BrokenProcessPool, TimeoutError, MemoryError, OSError):
+                stopped = True
+                stop_pool(pool)
                 gc.collect()
                 for idx in range(next_write, total):
                     if stop.is_set():
                         raise InterruptedError('已停止整合封存图纸')
-                    if on_progress is not None:
-                        on_progress(f'CBLOCK 零重压缩合图 · 加载并去重第 {idx + 1}/{total} 段')
-                    assembler.append_packed(_pack_segment_cblocks(str(segments[idx]['stage']), level, compact, template_text))
+                    if idx in ready:
+                        assembler.append_packed(ready.pop(idx))
+                    else:
+                        if on_progress is not None:
+                            on_progress(f'CBLOCK 零重压缩合图 · 加载并去重第 {idx + 1}/{total} 段')
+                        assembler.append_packed(_pack_segment_cblocks(str(segments[idx]['stage']), level, compact, template_text))
+            finally:
+                ready.clear()
+                if completed_ok:
+                    pool.shutdown(wait=True, cancel_futures=False)
+                elif not stopped:
+                    stop_pool(pool)
         else:
             for idx, seg in enumerate(segments):
                 if stop.is_set():
@@ -1359,7 +1391,7 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
                 assembler.append_packed(_pack_segment_cblocks(str(seg['stage']), level, compact, template_text))
         if on_progress is not None:
             on_progress(f'CBLOCK 零重压缩合图 · 正在封口写出 TopCell（共 {total} 段）')
-        return assembler.finalize()
+        return assembler.finalize(stop)
     finally:
         assembler.close()
 
@@ -1384,7 +1416,7 @@ def _cblock_join_worker(commands, replies, stop, destination, level, compact, te
         if stop.is_set():
             raise InterruptedError('已停止后台合图')
         replies.put(('phase', f'封口写出 TopCell（共 {assembler.seg_index} 段）'))
-        _, digest = assembler.finalize()
+        _, digest = assembler.finalize(stop)
         replies.put(('done', digest))
     except Exception as exc:
         replies.put(('error', f'{type(exc).__name__} · {exc}'))
@@ -1409,6 +1441,7 @@ class CBlockJoin:
         self.size = 0
         self.phase = ''
         self.digest = None
+        self._error = None
         compact = bool(options.get('compact', False))
         level = options.get('level', 6) if compact else 3
         self.process = ctx.Process(
@@ -1431,6 +1464,10 @@ class CBlockJoin:
         import time
         from die_shift_studio.worker_health import STALL_SECONDS
 
+        if self.digest is not None:
+            return True
+        if self._error is not None:
+            raise RuntimeError(self._error)
         while True:
             try:
                 kind, payload = self.replies.get(timeout=.1 if finishing else 0)
@@ -1449,9 +1486,31 @@ class CBlockJoin:
                 self.digest = payload
                 return True
             elif kind == 'error':
+                self._error = payload
                 raise RuntimeError(payload)
         if not self.process.is_alive():
-            raise RuntimeError(f'后台流式合图进程意外退出，退出码 {self.process.exitcode}')
+            # On fast exit (especially exitcode == 0), multiprocessing.Queue's background
+            # feeder may still be flushing the final ('done', digest) or ('error', ...) item.
+            deadline = time.monotonic() + (1.0 if self.process.exitcode == 0 else 0.25)
+            while time.monotonic() < deadline:
+                try:
+                    kind, payload = self.replies.get(timeout=.05)
+                except queue.Empty:
+                    continue
+                if kind == 'loaded':
+                    self.loaded += 1
+                    if isinstance(payload, tuple) and len(payload) == 2:
+                        self.size = int(payload[1] * 1024**2)
+                elif kind == 'phase':
+                    self.phase = payload
+                elif kind == 'done':
+                    self.digest = payload
+                    return True
+                elif kind == 'error':
+                    self._error = payload
+                    raise RuntimeError(payload)
+            self._error = f'后台流式合图进程意外退出，退出码 {self.process.exitcode}'
+            raise RuntimeError(self._error)
         try:
             size = self.destination.with_suffix('.writing.oas').stat().st_size
         except FileNotFoundError:
@@ -1494,4 +1553,7 @@ class CBlockJoin:
         for channel in (self.commands, self.replies):
             channel.cancel_join_thread()
             channel.close()
-        self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)
+        try:
+            self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)
+        except OSError:
+            pass

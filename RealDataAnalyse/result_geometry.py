@@ -1115,6 +1115,7 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                     entry = layer_trees.get(layer_key)
                     if entry is None:
                         local_rings = []
+                        seen_local = set()
                         rot_trees = []
                         for package, ref in contexts:
                             if stop.is_set():
@@ -1128,11 +1129,18 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                                 continue
                             if not ref.rotation and ref.magnification == 1 and not ref.x_reflection:
                                 ox, oy = float(ref.origin[0]), float(ref.origin[1])
-                                rings = [_ring_boundary(p) for p in nbrs]
-                                if ox or oy:
-                                    arr = np.array(rings, dtype=object)
-                                    rings = shapely.transform(arr, lambda c, _ox=ox, _oy=oy: c - (_ox, _oy)).tolist()
-                                local_rings.extend(rings)
+                                shift = np.array((ox, oy), dtype=np.float64) if (ox or oy) else None
+                                for p in nbrs:
+                                    pts = p.points
+                                    pts_local = (pts - shift) if shift is not None else pts
+                                    key_b = pts_local.tobytes()
+                                    if key_b in seen_local:
+                                        continue
+                                    seen_local.add(key_b)
+                                    local_rings.append(
+                                        shapely.LinearRing(pts_local) if len(pts_local) >= 3
+                                        else shapely.Polygon(pts_local).boundary
+                                    )
                             else:
                                 rot_trees.append((ref, shapely.STRtree([_ring_boundary(p) for p in nbrs])))
                         local_tree = shapely.STRtree(local_rings) if local_rings else None
@@ -1254,11 +1262,26 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
         if packages:
             trial.remove(*packages)
 
+    import uuid
+    from .storage import atomic_replace
+
     def write(trial, path):
         lvl = write_level if write_level is not None else (options['level'] if options['compact'] else 3)
         traps = write_trapezoids if write_trapezoids is not None else False
         trial.write_oas(path, compression_level=lvl,
                         detect_rectangles=True, detect_trapezoids=traps, validation=None)
+
+    def _write_atomic(trial, dst):
+        dst_path = Path(dst)
+        tmp_target = dst_path.with_name(f'.{dst_path.name}.{uuid.uuid4().hex[:8]}.writing.oas')
+        try:
+            write(trial, tmp_target)
+            atomic_replace(tmp_target, dst_path, stop)
+        finally:
+            try:
+                tmp_target.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     if share_fixed and warp and packages and layers and bounds:
         tick_heartbeat(heartbeat)
@@ -1277,21 +1300,21 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                     flatten(layout)
                 write(layout, trial)
             if changed and keep_cells and trial.stat().st_size < baseline.stat().st_size:
-                os.replace(trial,target)
+                atomic_replace(trial, target, stop)
             elif changed and not keep_cells:
                 original = gdstk.read_oas(baseline)
                 flatten(original)
                 write(original,baseline)
-                os.replace(trial if trial.stat().st_size < baseline.stat().st_size else baseline,target)
+                atomic_replace(trial if trial.stat().st_size < baseline.stat().st_size else baseline, target, stop)
             elif keep_cells:
-                os.replace(baseline,target)
+                atomic_replace(baseline, target, stop)
             else:
                 flatten(layout)
-                write(layout,target)
+                _write_atomic(layout, target)
     else:
         if not keep_cells:
             flatten(layout)
-        write(layout,target)
+        _write_atomic(layout, target)
     if stop.is_set():
         raise InterruptedError('已停止图纸整理')
     tick_heartbeat(heartbeat)

@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V145 RealDataAnalyse 阶段 7 最终保存死锁根治、Windows 原子替换加固与全链路审计修复
+
+基于 `origin/main`（V144 `62e19b5`）针对用户实测阶段 7 报错「目标文件被其他程序修改，保留新旧输出等待人工处理」进行根因定位与全链路加固：重构 `runner.py` 与 `layer_runner.py` 发布阶段自动安全归档旧目标策略（消除续算永久死锁，新旧结果零丢失），引入 `storage.atomic_replace()` 处理 Windows 瞬态占用重试与 `EXDEV` 跨卷原子替换，同步修复 `CBlockJoin` 退出码 0 竞态、`compose_cblock`/`rpool` 异常回收与超时续写、末段后台整理误投、无优化多段 W/S 并行回退及 `G_*` 邻域去重等性能与稳定性问题。调用独立代码审计子代理审查并全部修复其指出的 12 项缺陷（4 高/6 中/2 低），通过 `tools/check_contribution.py` 及 129 项单元/稳定/集成回归测试（含新增 `tests/test_v145.py` 8 项专项测试）。
+
 ## V144 RealDataAnalyse 阶段 4/5 深度提速、全链路多核并行与代码审计闭环
 
 基于 `origin/main`（V143 `dc071a4`）完成全部 3 项用户需求：定位并消除 5712 封装大板卡在阶段 4（`DieWarpStudio` 单核无界 W/S 阻塞 + `DieShiftAnalyze` 私有固定 RDL 未进缓存 + 单线程 C zlib/CRC32）与阶段 5（预算 `symmetric_difference` 及数万 sliver 建树 + 尾段单核超时触发 300s 误杀回退串行）的核心瓶颈；分析全阶段 CPU/RAM 占用并全面提升阶段 3/4/5/6 多核并行度（32 封装唯一变形快速基准：`PGD181` 6 核含 W/S `3.62 s`、`sh22V33` `11.33 s`、`GD55` `9.34 s`，推算 5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 `~2～6 分钟`）；调用独立代码审计子代理快速全量 diff 审查并全部修复其指出的 9 项缺陷（3 高/3 中/3 低）。通过 `tools/check_contribution.py`、121 项单元/稳定/集成回归测试（含新增 `tests/test_v144.py`）及全部 OAS 写出路径的 `gdstk` 与 `KLayout` 双引擎无损读回校验。

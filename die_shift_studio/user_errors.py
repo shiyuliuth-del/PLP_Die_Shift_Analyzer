@@ -15,7 +15,7 @@ def describe(operation, details, impact=None, *, action=None):
     )
     resolved_action = action or default_action
     for keys, why, next_step in (
-        (('permissionerror', 'permission denied', 'winerror 32', 'winerror 5]'),
+        (('permissionerror', 'permission denied', 'winerror 32', 'winerror 33', 'winerror 5]', 'winerror 5 ', '拒绝访问', '正在使用此文件', '正被其他程序写入'),
          '文件被其他程序占用或当前目录缺少读写权限',
          '请关闭占用目标图纸或缓存文件的软件（如 KLayout/Excel），确认目录可写后点击继续。'),
         (('filenotfounderror', 'no such file or directory', '不存在', '找不到'),

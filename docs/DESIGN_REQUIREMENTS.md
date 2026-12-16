@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V145 RealDataAnalyse 阶段 7 最终保存死锁根治、Windows 原子替换加固与全链路审计修复
+
+阶段 7 最终保存（及 `LayerRunner` 阶段 5 整板发布）在暂存最终 OAS 已就绪时，不得因 `previous_output` 与当前磁盘文件不一致或旧目标已被删除而永久拒绝发布：若目标路径为普通文件且与启动印记不符，须先完整归档当前旧目标至 `Cache/History/<run_id>/`（不覆盖已有不同历史归档并记录 `archive_stamp` 避免重试重复拷贝），记录明确告警后再原子替换发布新结果；符号链接与同名文件夹仍须拒绝。所有 OAS 最终与中间原子替换须通过 `storage.atomic_replace()` 兼容 Windows 瞬态占用退避重试与 `EXDEV` 跨卷原子落盘，且 `OtherOutputFiles` 中无关附属文件被外部程序锁定时须记录告警而非中止已完成的主 OAS 发布。`CBlockJoin`、`compose_cblock` 与段内整理池须避免退出竞态与异常阻塞，并保证 `InterruptedError` 取消语义不被吞没。
+
 ## V144 RealDataAnalyse 阶段 4/5 深度提速、全链路多核并行与代码审计闭环
 
 阶段 4（`OAS 分段封存`）不得因外部后端补算 W/S 而单核阻塞主流程：启用图纸优化时须将 W/S 统计并入并发阶段 5 复用已加载版图与多核进程池计算，未启用时须通过有界后台执行器异步补算并在最终合图前同步完成。`SharedGeometry` 须在保持 `private_layers` 不入 `G_COMMON` 的前提下对私有层同样启用名义/动态 WKB 缓存。所有采用 `START` `offset-flag=0` 与 `validation_scheme=0` 的 OASIS 输出文件须严格写出 256 字节 SEMI P39 `END` 尾记录（`b'\x02' + uint(252) + b'\x00'*252 + b'\x00'`）并保证 `gdstk` 与 `KLayout` 双引擎无损读回。阶段 5 图纸优化同层防碰检验须严格满足 `(B Δ A) ⊆ (B ∪ A)` 精确无损语义，单段或尾段整理须在系统核数与内存允许时自动启用段内多核并行，且全程由跨进程整型心跳 `PoolWatch` 护航，不得在正常高负载计算中误杀工作池或因取消/异常遗留孤儿进程。
