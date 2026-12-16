@@ -53,7 +53,7 @@ def _ordered_g_cells(layout):
     return order
 
 
-def compose(segments, destination, stop, *, level=3, compact=False, template_text=None, on_progress=None):
+def compose(segments, destination, stop, *, level=3, compact=False, template_text=None, on_progress=None, temp_path=None):
     """Keep each package hierarchy and merge the shard roots at TopCell in native C++ gdstk."""
     import gdstk
 
@@ -132,7 +132,7 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
                 for key, names in combined.layer_names.items()
             }
         if incremental:
-            temp = destination.with_suffix('.writing.oas')
+            temp = Path(temp_path) if temp_path is not None else destination.with_suffix('.writing.oas')
             total_segs = index + 1
         else:
             fd, temp = tempfile.mkstemp(prefix='.resume-', suffix='.oas', dir=destination.parent)
@@ -145,7 +145,10 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
             from .storage import atomic_replace
             atomic_replace(temp, destination, stop)
         finally:
-            Path(temp).unlink(missing_ok=True)
+            try:
+                Path(temp).unlink(missing_ok=True)
+            except OSError:
+                pass
     finally:
         del combined, cells, shared
         gc.collect()
@@ -507,47 +510,63 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
 
             written_idx = 0
             if use_pool:
+                from die_shift_studio.worker_health import PoolWatch, register_pool, stop_pool, unregister_pool
+                from concurrent.futures import wait
+                ctx = multiprocessing.get_context('spawn')
+                window = max_workers * 2
+                pool = register_pool(ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx))
+                pool_ok = False
+                pool_stopped = False
                 try:
-                    ctx = multiprocessing.get_context('spawn')
-                    window = max_workers * 2
-                    with ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as pool:
-                        futures = {}
-                        next_submit = 0
-                        while next_submit < min(window, len(segments)):
+                    futures = {}
+                    next_submit = 0
+                    while next_submit < min(window, len(segments)):
+                        futures[next_submit] = pool.submit(
+                            _encode_segment_worker, segments[next_submit]['stage'], next_submit, level, template_text
+                        )
+                        next_submit += 1
+                    for idx in range(len(segments)):
+                        if stop.is_set():
+                            pool_stopped = True
+                            stop_pool(pool)
+                            raise InterruptedError('已停止整合封存图纸')
+                        future = futures.pop(idx)
+                        watch = PoolWatch(label='流式并行合图进程')
+                        while not wait([future], timeout=.25).done:
+                            if stop.is_set():
+                                pool_stopped = True
+                                stop_pool(pool)
+                                raise InterruptedError('已停止合图')
+                            watch.check(pool, on_progress or (lambda _: None))
+                        preencoded = future.result()
+                        if next_submit < len(segments):
                             futures[next_submit] = pool.submit(
                                 _encode_segment_worker, segments[next_submit]['stage'], next_submit, level, template_text
                             )
                             next_submit += 1
-                        for idx in range(len(segments)):
-                            if stop.is_set():
-                                raise InterruptedError('已停止整合封存图纸')
-                            future = futures.pop(idx)
-                            from die_shift_studio.worker_health import PoolWatch, stop_pool
-                            from concurrent.futures import wait
-                            watch = PoolWatch()
-                            while not wait([future], timeout=.25).done:
-                                if stop.is_set():
-                                    stop_pool(pool)
-                                    raise InterruptedError('已停止合图')
-                                watch.check(pool, on_progress or (lambda _: None))
-                            preencoded = future.result()
-                            if next_submit < len(segments):
-                                futures[next_submit] = pool.submit(
-                                    _encode_segment_worker, segments[next_submit]['stage'], next_submit, level, template_text
-                                )
-                                next_submit += 1
-                            write_segment_data(idx, segments[idx]['stage'], preencoded)
-                            written_idx = idx + 1
-                            if on_progress is not None:
-                                on_progress(f'流式并行合图 · 已写入 {written_idx}/{len(segments)} 段（{max_workers} 并发）')
-                            del preencoded
-                            if written_idx % 8 == 0:
-                                gc.collect()
+                        write_segment_data(idx, segments[idx]['stage'], preencoded)
+                        written_idx = idx + 1
+                        if on_progress is not None:
+                            on_progress(f'流式并行合图 · 已写入 {written_idx}/{len(segments)} 段（{max_workers} 并发）')
+                        del preencoded
+                        if written_idx % 8 == 0:
+                            gc.collect()
+                    pool_ok = True
                 except InterruptedError:
+                    pool_stopped = True
+                    stop_pool(pool)
                     raise
-                except (BrokenProcessPool, MemoryError, OSError) as exc:
+                except (BrokenProcessPool, TimeoutError, MemoryError, OSError) as exc:
+                    pool_stopped = True
+                    stop_pool(pool)
                     if on_progress:
                         on_progress(f'并行编码中断（{exc}），从第 {written_idx+1} 段切换到单路合图')
+                finally:
+                    if pool_ok:
+                        unregister_pool(pool)
+                        pool.shutdown(wait=True, cancel_futures=False)
+                    elif not pool_stopped:
+                        stop_pool(pool)
                     gc.collect()
             for idx in range(written_idx, len(segments)):
                 write_segment_data(idx, segments[idx]['stage'])
@@ -570,7 +589,10 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
         from .storage import atomic_replace
         atomic_replace(tmp, destination, stop)
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, cancel_ev):
@@ -687,7 +709,10 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                 top_body.close()
             except Exception:
                 pass
-            Path(tmp).unlink(missing_ok=True)
+            try:
+                Path(tmp).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class IncrementalOasWriter:
@@ -711,13 +736,14 @@ class IncrementalOasWriter:
         if self._proc is not None or self.failed:
             return not self.failed
         try:
+            from die_shift_studio.worker_health import register_process
             self.destination.parent.mkdir(parents=True, exist_ok=True)
-            self._proc = self._ctx.Process(
+            self._proc = register_process(self._ctx.Process(
                 target=_incremental_writer_main,
                 args=(str(self.destination), self.level, self.template_text, self._cmd_q, self._ack_q, self._cancel),
                 name='rda-oas-writer',
                 daemon=True,
-            )
+            ))
             self._proc.start()
             return True
         except Exception as exc:
@@ -797,6 +823,7 @@ class IncrementalOasWriter:
                 return None
 
     def close(self, *, abort=False):
+        from die_shift_studio.worker_health import terminate_process_tree, unregister_process
         if abort:
             self._cancel.set()
             try:
@@ -804,17 +831,25 @@ class IncrementalOasWriter:
             except Exception:
                 pass
         if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            unregister_process(proc)
             try:
-                self._proc.join(timeout=5 if abort else 15)
-                if self._proc.is_alive() and abort:
-                    self._proc.terminate()
-                    self._proc.join(timeout=2)
+                proc.join(timeout=5 if abort else 15)
+                if proc.is_alive():
+                    terminate_process_tree(proc.pid, grace_seconds=0.5, wait_seconds=2.5)
+                    proc.join(timeout=2)
             except Exception:
                 pass
-            self._proc = None
+        for channel in (self._cmd_q, self._ack_q):
+            try:
+                channel.cancel_join_thread()
+                channel.close()
+            except Exception:
+                pass
 
 
-def _native_join_worker(commands, replies, stop, destination, level, compact, template_text):
+def _native_join_worker(commands, replies, stop, destination, level, compact, template_text, temp_path=None):
     """Read each verified segment once, retaining the native layout until finalization."""
     def segments():
         while True:
@@ -826,7 +861,8 @@ def _native_join_worker(commands, replies, stop, destination, level, compact, te
 
     try:
         compose(segments(), destination, stop, level=level, compact=compact,
-                template_text=template_text, on_progress=lambda text: replies.put(('phase', text)))
+                template_text=template_text, on_progress=lambda text: replies.put(('phase', text)),
+                temp_path=temp_path)
         replies.put(('done', None))
     except Exception as exc:
         replies.put(('error', f'{type(exc).__name__} · {exc}'))
@@ -837,21 +873,25 @@ class NativeJoin:
     def __init__(self, destination, options, template_text):
         import multiprocessing
         import time
+        import uuid
 
+        from die_shift_studio.worker_health import register_process
         ctx = multiprocessing.get_context('spawn')
         self.commands = ctx.Queue()
         self.replies = ctx.Queue()
         self.stop = ctx.Event()
-        self.destination = destination
+        self.destination = Path(destination)
+        self.writing_path = self.destination.with_name(f'.{self.destination.name}.{uuid.uuid4().hex[:8]}.writing.oas')
         self.submitted = []
         self.loaded = 0
         self.changed = time.monotonic()
         self.size = 0
         self.phase = ''
         compact = options.get('compact', False)
-        self.process = ctx.Process(target=_native_join_worker, args=(
-            self.commands, self.replies, self.stop, destination,
-            options.get('level', 6) if compact else 3, compact, template_text))
+        self.process = register_process(ctx.Process(target=_native_join_worker, args=(
+            self.commands, self.replies, self.stop, self.destination,
+            options.get('level', 6) if compact else 3, compact, template_text, str(self.writing_path)),
+            daemon=True))
         self.process.start()
 
     def append(self, path, digest):
@@ -886,7 +926,7 @@ class NativeJoin:
             raise RuntimeError(f'合图进程退出，退出码 {self.process.exitcode}')
         if finishing:
             try:
-                size = self.destination.with_suffix('.writing.oas').stat().st_size
+                size = self.writing_path.stat().st_size
             except FileNotFoundError:
                 size = 0
             if size != self.size:
@@ -911,17 +951,26 @@ class NativeJoin:
         return self.destination
 
     def close(self):
+        from die_shift_studio.worker_health import terminate_process_tree, unregister_process
         self.stop.set()
+        unregister_process(self.process)
         if self.process.is_alive():
-            self.process.join(.3)
+            try:
+                self.commands.put_nowait(None)
+            except Exception:
+                pass
+            self.process.join(1.5)
         if self.process.is_alive():
-            self.process.kill()
+            terminate_process_tree(self.process.pid, grace_seconds=0.5, wait_seconds=2.5)
             self.process.join(3)
         for channel in (self.commands, self.replies):
-            channel.cancel_join_thread()
-            channel.close()
+            try:
+                channel.cancel_join_thread()
+                channel.close()
+            except Exception:
+                pass
         try:
-            self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)
+            self.writing_path.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -1109,7 +1158,10 @@ def _pack_segment_cblocks(stage_path, level, compact, template_text=None):
                              detect_trapezoids=False, validation=None)
             cblocks = _extract_gdstk_cblocks(Path(tmp).read_bytes())
         finally:
-            Path(tmp).unlink(missing_ok=True)
+            try:
+                Path(tmp).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     g_entries = [
         (cell.name, g_defs[cell.name], cblocks.get(cell.name, b''), cell_refs[cell.name], cell_labels[cell.name])
@@ -1167,9 +1219,11 @@ def _encode_refs_labels_bytes(refs, labels, name_map, inv_dbu, *, skip_template=
 
 class _CBlockStreamAssembler:
     """Streaming O(1)-RAM OASIS assembler that splices pre-compressed C++ CBLOCKs directly to disk."""
-    def __init__(self, destination, level, template_text):
+    def __init__(self, destination, level, template_text, temp_path=None):
+        import uuid
         self.destination = Path(destination)
-        self.temp = self.destination.with_suffix('.writing.oas')
+        self.temp = (Path(temp_path) if temp_path is not None
+                     else self.destination.with_name(f'.{self.destination.name}.{uuid.uuid4().hex[:8]}.writing.oas'))
         self.level = level
         self.template_text = template_text or {}
         self.stream = None
@@ -1307,13 +1361,17 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
     import math
     import multiprocessing
     from die_shift_studio.resources import resource_profile
-    from die_shift_studio.worker_health import PoolWatch, stop_pool
+    from die_shift_studio.worker_health import PoolWatch, register_pool, stop_pool, unregister_pool
+    from .storage import default_queue_lock_path, is_lock_held
 
     profile = resource_profile()
     largest = max((Path(s['stage']).stat().st_size for s in segments), default=0)
     per_worker = max(192, math.ceil(largest * 18 / 1024**2))
-    mem_cap = max(1, int(profile['available_memory_mb'] * 0.45) // per_worker)
-    lanes = max(1, min(len(segments), min(8, max(1, profile['cpu'] - 1)), mem_cap))
+    compute_active = is_lock_held(default_queue_lock_path('compute'))
+    mem_ratio = 0.30 if compute_active else 0.45
+    cpu_cap = min(3, max(1, profile['cpu'] // 3)) if compute_active else min(8, max(1, profile['cpu'] - 1))
+    mem_cap = max(1, int(profile['available_memory_mb'] * mem_ratio) // per_worker)
+    lanes = max(1, min(len(segments), cpu_cap, mem_cap))
     total = len(segments)
     assembler = _CBlockStreamAssembler(destination, level, template_text)
     try:
@@ -1325,7 +1383,7 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
             futures = {}
             ready = {}
             watch = PoolWatch(label='并行 CBLOCK 合图进程')
-            pool = ProcessPoolExecutor(max_workers=lanes, mp_context=ctx)
+            pool = register_pool(ProcessPoolExecutor(max_workers=lanes, mp_context=ctx))
             completed_ok = False
             stopped = False
             try:
@@ -1379,6 +1437,7 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
             finally:
                 ready.clear()
                 if completed_ok:
+                    unregister_pool(pool)
                     pool.shutdown(wait=True, cancel_futures=False)
                 elif not stopped:
                     stop_pool(pool)
@@ -1396,9 +1455,9 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
         assembler.close()
 
 
-def _cblock_join_worker(commands, replies, stop, destination, level, compact, template_text):
+def _cblock_join_worker(commands, replies, stop, destination, level, compact, template_text, temp_path=None):
     """Background O(1)-RAM OASIS assembler that compresses and streams each segment as soon as ready."""
-    assembler = _CBlockStreamAssembler(destination, level, template_text)
+    assembler = _CBlockStreamAssembler(destination, level, template_text, temp_path=temp_path)
     try:
         while True:
             path = commands.get()
@@ -1429,12 +1488,15 @@ class CBlockJoin:
     def __init__(self, destination, options, template_text):
         import multiprocessing
         import time
+        import uuid
+        from die_shift_studio.worker_health import register_process
 
         ctx = multiprocessing.get_context('spawn')
         self.commands = ctx.Queue()
         self.replies = ctx.Queue()
         self.stop = ctx.Event()
         self.destination = Path(destination)
+        self.writing_path = self.destination.with_name(f'.{self.destination.name}.{uuid.uuid4().hex[:8]}.writing.oas')
         self.submitted = []
         self.loaded = 0
         self.changed = time.monotonic()
@@ -1444,12 +1506,12 @@ class CBlockJoin:
         self._error = None
         compact = bool(options.get('compact', False))
         level = options.get('level', 6) if compact else 3
-        self.process = ctx.Process(
+        self.process = register_process(ctx.Process(
             target=_cblock_join_worker,
-            args=(self.commands, self.replies, self.stop, str(self.destination), level, compact, template_text),
+            args=(self.commands, self.replies, self.stop, str(self.destination), level, compact, template_text, str(self.writing_path)),
             name='rda-cblock-join',
             daemon=True,
-        )
+        ))
         self.process.start()
 
     def append(self, path, digest):
@@ -1512,7 +1574,7 @@ class CBlockJoin:
             self._error = f'后台流式合图进程意外退出，退出码 {self.process.exitcode}'
             raise RuntimeError(self._error)
         try:
-            size = self.destination.with_suffix('.writing.oas').stat().st_size
+            size = self.writing_path.stat().st_size
         except FileNotFoundError:
             size = self.size
         if size != self.size:
@@ -1544,16 +1606,25 @@ class CBlockJoin:
         return self.destination
 
     def close(self):
+        from die_shift_studio.worker_health import terminate_process_tree, unregister_process
         self.stop.set()
+        unregister_process(self.process)
         if self.process.is_alive():
-            self.process.join(.3)
+            try:
+                self.commands.put_nowait(None)
+            except Exception:
+                pass
+            self.process.join(1.5)
         if self.process.is_alive():
-            self.process.kill()
+            terminate_process_tree(self.process.pid, grace_seconds=0.5, wait_seconds=2.5)
             self.process.join(3)
         for channel in (self.commands, self.replies):
-            channel.cancel_join_thread()
-            channel.close()
+            try:
+                channel.cancel_join_thread()
+                channel.close()
+            except Exception:
+                pass
         try:
-            self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)
+            self.writing_path.unlink(missing_ok=True)
         except OSError:
             pass

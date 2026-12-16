@@ -172,18 +172,26 @@ def parallel_map(fn,items,profile=None,progress=None,process=False):
     options=dict(max_workers=workers)
     if process:options['mp_context']=multiprocessing.get_context('spawn')
     else:options['thread_name_prefix']='die-shift'
-    executor=(ProcessPoolExecutor if process else ThreadPoolExecutor)(**options)
+    from .worker_health import register_pool, stop_pool, unregister_pool
+    executor=(register_pool(ProcessPoolExecutor(**options)) if process else ThreadPoolExecutor(**options))
     futures={};result=[None]*len(items)
+    completed_ok=False
     try:
         futures={executor.submit(fn if process else wrapped,item):i for i,item in enumerate(items)}
         for done,future in enumerate(as_completed(futures),1):
             result[futures[future]]=future.result()
             if progress:progress(done,len(items))
+        completed_ok=True
     except BaseException:
         abort.set()
         for f in futures:f.cancel()
         raise
-    finally:executor.shutdown(wait=True,cancel_futures=True)
+    finally:
+        if process and not completed_ok:
+            stop_pool(executor)
+        else:
+            if process:unregister_pool(executor)
+            executor.shutdown(wait=True,cancel_futures=True)
     return result
 
 

@@ -110,14 +110,9 @@ class DesktopBackend:
             self.log_file=self.log_path.open('wb')
             kwargs=dict(stdin=subprocess.DEVNULL,stdout=self.log_file,stderr=subprocess.STDOUT,env=env,cwd=self.directory)
             if sys.platform=='win32':kwargs['creationflags']=subprocess.CREATE_NO_WINDOW
-            restore_dll=None
-            if sys.platform=='win32' and getattr(sys,'frozen',False):
-                import ctypes
-                restore_dll=ctypes.windll.kernel32.SetDllDirectoryW
-                restore_dll(None)
-            try:self.process=subprocess.Popen([executable,'-b','-r',macro.name,'-rd','dsa_connection='+config.name],**kwargs)
-            finally:
-                if restore_dll is not None:restore_dll(str(sys._MEIPASS))
+            from .worker_health import dll_directory_reset_context
+            with dll_directory_reset_context():
+                self.process=subprocess.Popen([executable,'-b','-r',macro.name,'-rd','dsa_connection='+config.name],**kwargs)
             deadline=time.monotonic()+30
             while self.sock is None:
                 try:self.sock,_=listener.accept()
@@ -208,16 +203,8 @@ class DesktopBackend:
                 self.process=None
             if self.log_file is not None:
                 self.log_file.close();self.log_file=None
-            for attempt in range(5):
-                try:
-                    shutil.rmtree(self.directory)
-                    break
-                except FileNotFoundError:break
-                except PermissionError:
-                    if attempt==4:
-                        _log.warning('KLayout 临时目录暂时无法清理：%s',self.directory)
-                        break
-                    time.sleep(.05*(attempt+1))
+            from .worker_health import safe_rmtree
+            safe_rmtree(self.directory,attempts=6,ignore_errors=True)
 
 class ModuleBackend:
     def __init__(self):

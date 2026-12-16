@@ -265,7 +265,8 @@ class Store:
         if len(set(layer_ids))!=len(layer_ids):raise ValueError('ERROR、ERROR2与FAIL必须使用独立图层')
         self.error_layer=error_layer;self.error2_layer=error2_layer;self.error_rectangles=0;self.error2_rectangles=0;self.error_packages=0;self.discarded_subgrid_fragments=0
         self.checkpoint_count=0;self.checkpoint_destination=Path(checkpoint_destination) if checkpoint_destination else None
-        self.temp=tempfile.TemporaryDirectory(prefix='.dsa-batch-',dir=directory)
+        from .worker_health import SafeTemporaryDirectory
+        self.temp=SafeTemporaryDirectory(prefix='.dsa-batch-',dir=directory)
         self.db=sqlite3.connect(str(Path(self.temp.name)/'cells.sqlite'),check_same_thread=False)
         self.db.execute('pragma journal_mode=OFF');self.db.execute('pragma temp_store=FILE');self.db.execute('pragma cache_size=-4096')
         self.db.execute('create table cells(name text primary key)')
@@ -592,13 +593,14 @@ class Store:
                     # START has offset-flag=0 (table offsets in START), so END is 1+2+252+1 = 256 bytes.
                     out.write(b'\x02'+uint(252)+b'\0'*252+b'\x00')
                 out.flush()
+            from .worker_health import SafeTemporaryDirectory, resilient_replace
             cancel_check()
             if check_fixed_size and self.batch_geometry and self.batch_geometry.fixed_shared:
-                with tempfile.TemporaryDirectory(prefix='.rdl-',dir=target.parent) as folder:
+                with SafeTemporaryDirectory(prefix='.rdl-',dir=target.parent) as folder:
                     baseline = Path(folder)/'baseline.oas'
                     baseline_count = self.export_snapshot(baseline,share_fixed=False)
                     if baseline.stat().st_size <= os.stat(name).st_size:
-                        os.replace(baseline,name)
+                        resilient_replace(baseline,name)
                         common = baseline_count
             if copy_checkpoint:
                 checkpoint=self.checkpoint_destination
@@ -608,13 +610,17 @@ class Store:
                         while chunk:=src.read(4*1024**2):
                             cancel_check();out.write(chunk)
                         out.flush()
-                    os.replace(stage,checkpoint);self.checkpoint_count=self.count
+                    resilient_replace(stage,checkpoint);self.checkpoint_count=self.count
                 finally:
-                    if os.path.exists(stage):os.unlink(stage)
-            cancel_check();os.replace(name,target)
+                    try:
+                        if os.path.exists(stage):os.unlink(stage)
+                    except OSError:pass
+            cancel_check();resilient_replace(name,target)
             return common
         finally:
-            if os.path.exists(name):os.unlink(name)
+            try:
+                if os.path.exists(name):os.unlink(name)
+            except OSError:pass
 
     def checkpoint(self):
         if self.checkpoint_count==self.count:return
@@ -639,10 +645,16 @@ class Store:
                 self.emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');self.stream.write(struct.pack('<I',self.crc))
             else:
                 self.stream.write(b'\x02'+uint(252)+b'\0'*252+b'\x00')
+            from .worker_health import resilient_replace
             self.stream.flush();self.stream.close()
-            cancel_check();os.replace(self.stage,destination)
+            cancel_check();resilient_replace(self.stage,destination)
         self.finished=True
         return dict(path=str(destination.resolve()),cells=self.count,create_cells=self.create_cells,compress_output=self.compress_output,nominal_packages=self.nominal_count,failed_packages=self.failed_packages,failure_layer=(dict(layer=self.failure_layer[0],datatype=self.failure_layer[1],name='FAIL') if self.failure_layer else None),unique_geometry_cells=geometry_cells,bytes=destination.stat().st_size,dbu_um=self.dbu,top_cell='TopCell',error_layer=(dict(layer=self.error_layer[0],datatype=self.error_layer[1],name='ERROR') if self.error_layer else None),error_rectangles=self.error_rectangles,error2_layer=self.serious_layer_receipt(),error2_rectangles=self.error2_rectangles,error_packages=self.error_packages,discarded_subgrid_fragments=self.discarded_subgrid_fragments)
     def close(self):
-        if not self.stream.closed:self.stream.close()
-        self.db.close();self.temp.cleanup()
+        try:
+            if not self.stream.closed:self.stream.close()
+        finally:
+            try:
+                self.db.close()
+            finally:
+                self.temp.cleanup()

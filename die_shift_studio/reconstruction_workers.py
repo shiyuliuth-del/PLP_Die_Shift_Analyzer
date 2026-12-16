@@ -198,10 +198,12 @@ class _ProcessLanes:
     def __enter__(self):return self
     def __exit__(self,*_):self.close()
     def _start(self):
+        from .worker_health import register_pool
         self.stop=self.context.Event()
-        self.executor=ProcessPoolExecutor(self.workers,mp_context=self.context,
-                                          initializer=self.initialize,initargs=(*self.inputs,self.stop))
+        self.executor=register_pool(ProcessPoolExecutor(self.workers,mp_context=self.context,
+                                          initializer=self.initialize,initargs=(*self.inputs,self.stop)))
     def close(self):
+        from .worker_health import stop_pool, unregister_pool
         executor=self.executor
         if executor is None:return
         self.stop.set()
@@ -209,22 +211,11 @@ class _ProcessLanes:
         self.executor=None
         for future in pending:future.cancel()
         still_running=bool(pending and wait(pending,timeout=1.5).not_done)
-        forced=False
-        children=tuple((getattr(executor,'_processes',None) or {}).values())
         if still_running:
-            terminate=getattr(executor,'terminate_workers',None)
-            if terminate is not None:
-                terminate();forced=True
-            else:
-                for child in children:
-                    if child.is_alive():
-                        child.terminate();forced=True
-                for child in children:
-                    child.join(timeout=2.)
-                    if child.is_alive():
-                        try:child.kill()
-                        except OSError:pass
-        executor.shutdown(wait=not forced,cancel_futures=True)
+            stop_pool(executor)
+        else:
+            unregister_pool(executor)
+            executor.shutdown(wait=True,cancel_futures=True)
 
     def run(self,visits,idle=lambda:None):
         queue,retries=iter(visits),deque()

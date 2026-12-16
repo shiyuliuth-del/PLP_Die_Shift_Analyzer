@@ -43,7 +43,8 @@ class ProjectCacheGroup:
             self.disk_root=directory
             for cache in self.caches.values():
                 if cache.closed or cache.root.parent==directory:continue
-                fresh=tempfile.TemporaryDirectory(prefix='session-',dir=directory);root=Path(fresh.name)
+                from .worker_health import SafeTemporaryDirectory
+                fresh=SafeTemporaryDirectory(prefix='session-',dir=directory);root=Path(fresh.name)
                 try:
                     for item in cache.root.iterdir():shutil.move(str(item),root/item.name)
                 except Exception:
@@ -253,7 +254,8 @@ class SessionCache(MutableMapping):
     def __init__(self, budget_bytes=32 * 1024**2, group=None, frame_ram=None):
         self.frame_ram=frame_ram
         self.budget=max(0,budget_bytes);self.memory=OrderedDict();self.sizes={};self.paths={};self.used=0
-        self.directory=tempfile.TemporaryDirectory(prefix='die_shift_cache_',dir=getattr(group,'disk_root',None))
+        from .worker_health import SafeTemporaryDirectory
+        self.directory=SafeTemporaryDirectory(prefix='die_shift_cache_',dir=getattr(group,'disk_root',None))
         self.root=Path(self.directory.name);self.group=group;self.lock=group.lock if group is not None else threading.RLock();self.pinned=set()
         self.hits=0;self.misses=0;self.closed=False;self.inflight={};self.pose_source=None;self.completed=set();self.row_status={}
         if group is not None:group.register(self)

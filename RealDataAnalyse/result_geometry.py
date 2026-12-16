@@ -23,7 +23,7 @@ def _optimize_ring_chunk(grid, opt_tol_dbu, corner_angle_deg, enable_arc_uniform
 def _as_valid_poly(pts, is_simple):
     try:
         poly = shapely.Polygon(pts)
-        if not is_simple or not poly.is_valid:
+        if not is_simple and not poly.is_valid:
             poly = poly.buffer(0)
         return poly
     except shapely.GEOSException:
@@ -495,8 +495,11 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                                     try:
                                         delta = before_polys[q_sub_idx].symmetric_difference(after_polys[q_sub_idx])
                                     except shapely.GEOSException:
-                                        blocked.add(owner_id)
-                                        continue
+                                        try:
+                                            delta = before_polys[q_sub_idx].buffer(0).symmetric_difference(after_polys[q_sub_idx].buffer(0))
+                                        except shapely.GEOSException:
+                                            blocked.add(owner_id)
+                                            continue
                                     if delta.is_empty:
                                         continue
                                     for t_sub_idx in t_set:
@@ -596,10 +599,11 @@ def _canonical_via_shape(points, grid):
     return rel, (min_x, oy)
 
 
-def factor_vias(layout, via_layers, grid, stop, protected=()):
+def factor_vias(layout, via_layers, grid, stop, protected=(), heartbeat=None):
     """Group completely identical-shape polygons across all via layers into shared G_VIA_* sub-cells."""
     from collections import Counter
     from hashlib import sha1
+    from die_shift_studio.worker_health import tick_heartbeat
 
     via_set = set(map(tuple, via_layers)) - set(map(tuple, protected))
     if not via_set:
@@ -610,7 +614,9 @@ def factor_vias(layout, via_layers, grid, stop, protected=()):
     rel_shapes = {}
     canon_cache = {}
     inv_grid = 1.0 / grid
-    for cell in layout.cells:
+    for cell_idx, cell in enumerate(layout.cells):
+        if cell_idx % 32 == 0:
+            tick_heartbeat(heartbeat)
         if cell.name == 'G_TEMPLATE' or cell.name.startswith('G_VIA_'):
             continue
         entries = []
@@ -673,7 +679,9 @@ def factor_vias(layout, via_layers, grid, stop, protected=()):
         via_cell.add(gdstk.Polygon(rel_shapes[key].astype(np.float64) * grid, layer=layer, datatype=datatype))
         via_cells[key] = via_cell
 
-    for cell, entries in cell_entries:
+    for cell_idx, (cell, entries) in enumerate(cell_entries):
+        if cell_idx % 32 == 0:
+            tick_heartbeat(heartbeat)
         if stop.is_set():
             raise InterruptedError('已停止过孔同形归类')
         to_remove = []
@@ -821,10 +829,11 @@ def factor_fixed(layout, cells, layers, center, grid, stop):
     common.add(*additions)
     return True
 
-def restore_warp_copper(layout, packages, layers, grid, stop):
+def restore_warp_copper(layout, packages, layers, grid, stop, heartbeat=None):
     """Restore WarpStudio's inserted RDL cuts before trying local sharing."""
     from die_shift_studio.gds_merge import filled_polygon
     from die_shift_studio.oas_fixed_copper import grid_bytes, lattice_outline
+    from die_shift_studio.worker_health import tick_heartbeat
 
     common = next((cell for cell in layout.cells if cell.name == 'G_COMMON'), None)
     if common is None:
@@ -842,10 +851,24 @@ def restore_warp_copper(layout, packages, layers, grid, stop):
             eligible.append((layer,datatype))
             continue
         restored = True
-        for cell, ref in links:
+        restore_cache = {}
+        for idx, (cell, ref) in enumerate(links):
+            if idx % 16 == 0:
+                tick_heartbeat(heartbeat)
             if stop.is_set():
                 raise InterruptedError('已停止恢复固定 RDL')
             private = [p for p in cell.polygons if (p.layer, p.datatype) == (layer,datatype)]
+            cache_key = (float(ref.origin[0]), float(ref.origin[1]), tuple(p.points.tobytes() for p in private))
+            cached_out = restore_cache.get(cache_key)
+            if cached_out is not None:
+                ok_flag, polys_out = cached_out
+                if ok_flag:
+                    cell.remove(*private)
+                    cell.add(*(p.copy() for p in polys_out))
+                else:
+                    cell.add(*(p.copy() for p in polys_out))
+                    restored = False
+                continue
             copied = [p.copy().translate(*ref.origin) for p in fixed]
             try:
                 shape = shapely.union_all([filled_polygon(np.rint(p.points/grid), allow_winding=True)
@@ -856,9 +879,13 @@ def restore_warp_copper(layout, packages, layers, grid, stop):
             except (ValueError, shapely.GEOSException):
                 cell.add(*copied)
                 restored = False
+                if len(restore_cache) < 512:
+                    restore_cache[cache_key] = (False, copied)
             else:
                 cell.remove(*private)
                 cell.add(*merged)
+                if len(restore_cache) < 512:
+                    restore_cache[cache_key] = (True, merged)
         common.remove(*fixed)
         if restored:
             eligible.append((layer,datatype))
@@ -867,11 +894,12 @@ def restore_warp_copper(layout, packages, layers, grid, stop):
 
 def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop, via_layers=(),
             *, return_layout=False, write_level=None, write_trapezoids=None,
-            ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None):
+            ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None,
+            on_progress=None):
     import os
     from pathlib import Path
     import time
-    from die_shift_studio.worker_health import tick_heartbeat
+    from die_shift_studio.worker_health import register_pool, stop_pool, tick_heartbeat, unregister_pool
     layout = gdstk.read_oas(source)
     tick_heartbeat(heartbeat)
     shared_pool = ring_pool
@@ -882,40 +910,48 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         from concurrent.futures import ProcessPoolExecutor
         import multiprocessing
         try:
-            shared_pool = ProcessPoolExecutor(max_workers=int(ring_workers), mp_context=multiprocessing.get_context('spawn'))
+            shared_pool = register_pool(ProcessPoolExecutor(max_workers=int(ring_workers), mp_context=multiprocessing.get_context('spawn')))
             owns_shared_pool = True
         except Exception:
             shared_pool = None
+    completed_ok = False
     try:
-        return _rewrite_body(
+        res = _rewrite_body(
             layout, packages, target, options, warp, layers, bounds, keep_cells, receipt, stop,
             via_layers=via_layers, return_layout=return_layout, write_level=write_level,
             write_trapezoids=write_trapezoids, ws_rdl_layers=ws_rdl_layers, ws_ceiling=ws_ceiling,
             heartbeat=heartbeat, ring_workers=ring_workers, ring_pool=shared_pool,
+            on_progress=on_progress,
         )
+        completed_ok = True
+        return res
     finally:
         if owns_shared_pool and shared_pool is not None:
-            if stop.is_set():
-                from die_shift_studio.worker_health import stop_pool
-                stop_pool(shared_pool)
-            else:
+            if completed_ok and not stop.is_set():
+                unregister_pool(shared_pool)
                 shared_pool.shutdown(wait=True, cancel_futures=False)
+            else:
+                stop_pool(shared_pool)
 
 
 def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_cells, receipt, stop,
                   *, via_layers=(), return_layout=False, write_level=None, write_trapezoids=None,
-                  ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None):
+                  ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None,
+                  on_progress=None):
     import os
     from pathlib import Path
-    from die_shift_studio.worker_health import PoolWatch, stop_pool, tick_heartbeat
+    from die_shift_studio.worker_health import PoolWatch, SafeTemporaryDirectory, register_pool, stop_pool, tick_heartbeat, unregister_pool
     ws_result = (None, None)
     if ws_rdl_layers:
+        if on_progress is not None:
+            on_progress('线宽线距检测')
         from die_shift_studio.drc_ws import measure_layout_packages_ws
         ws_result = measure_layout_packages_ws(
             layout, ws_rdl_layers, stop=stop,
             w_ceiling_um=ws_ceiling[0] if ws_ceiling else None,
             s_ceiling_um=ws_ceiling[1] if ws_ceiling else None,
             pool=ring_pool, workers=max(1, int(ring_workers)), heartbeat=heartbeat,
+            on_progress=on_progress,
         )
         if stop.is_set():
             raise InterruptedError('已停止图纸整理')
@@ -923,7 +959,7 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
     grid = layout.precision/layout.unit
     share_fixed = options.get('share_fixed_rdl', True)
     if not share_fixed and packages and layers:
-        restore_warp_copper(layout, packages, layers, grid, stop)
+        restore_warp_copper(layout, packages, layers, grid, stop, heartbeat=heartbeat)
         fixed = set(map(tuple, layers))
         if any((p.layer, p.datatype) in fixed for cell in layout.cells
                if cell.name == 'G_COMMON' for p in cell.polygons):
@@ -978,9 +1014,11 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                 try:
                     if owns_pool:
                         ctx = multiprocessing.get_context('spawn')
-                        active_pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx)
+                        active_pool = register_pool(ProcessPoolExecutor(max_workers=workers, mp_context=ctx))
                     else:
                         active_pool = ring_pool
+                    ring_completed_ok = False
+                    ring_stopped = False
                     try:
                         pending_futs = {
                             active_pool.submit(
@@ -991,28 +1029,35 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                             for chunk in chunks
                         }
                         rwatch = PoolWatch(label='段内并发整理进程')
+                        report_ring = on_progress if on_progress is not None else (lambda _: None)
+                        total_rings = len(raw_items)
                         while pending_futs:
                             if stop.is_set():
                                 for fut in pending_futs:
                                     fut.cancel()
                                 if owns_pool:
+                                    ring_stopped = True
                                     stop_pool(active_pool)
                                 raise InterruptedError('已停止图纸精简')
                             done_futs, pending_futs = cf_wait(pending_futs, timeout=.2, return_when=FIRST_COMPLETED)
                             if done_futs:
                                 rwatch.reset()
                             else:
-                                rwatch.check(active_pool, lambda _: None)
+                                rwatch.check(active_pool, report_ring)
                             for fut in done_futs:
                                 for raw_k, res_v in fut.result():
                                     precomputed_rel[raw_k] = res_v
                                 tick_heartbeat(heartbeat)
+                                if on_progress is not None:
+                                    on_progress(f'轮廓优化 {len(precomputed_rel)}/{total_rings}')
+                        ring_completed_ok = True
                     finally:
                         if owns_pool:
-                            if stop.is_set():
-                                stop_pool(active_pool)
-                            else:
+                            if ring_completed_ok and not stop.is_set():
+                                unregister_pool(active_pool)
                                 active_pool.shutdown(wait=True, cancel_futures=False)
+                            elif not ring_stopped:
+                                stop_pool(active_pool)
                 except (InterruptedError, TimeoutError):
                     raise
                 except BrokenProcessPool:
@@ -1045,11 +1090,14 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
     ref_boundary_cache = {}
     if do_simplify:
         pack_hdr = struct.Struct('<III').pack
+        total_pkgs = len(packages)
         for pkg_idx, cell in enumerate(packages):
             if stop.is_set():
                 raise InterruptedError('已停止图纸精简')
             if pkg_idx % 16 == 0:
                 tick_heartbeat(heartbeat)
+                if on_progress is not None and total_pkgs >= 16 and pkg_idx % 64 == 0:
+                    on_progress(f'封装边界整理 {pkg_idx}/{total_pkgs}')
             shapes = cell.polygons
             refs = cell.references
             if any(item.repetition.size for item in (*shapes, *refs)):
@@ -1175,8 +1223,11 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                             try:
                                 delta = before_polys[q_idx].symmetric_difference(after_polys[q_idx])
                             except shapely.GEOSException:
-                                blocked.add(owner_id)
-                                continue
+                                try:
+                                    delta = before_polys[q_idx].buffer(0).symmetric_difference(after_polys[q_idx].buffer(0))
+                                except shapely.GEOSException:
+                                    blocked.add(owner_id)
+                                    continue
                             if delta.is_empty:
                                 continue
                             for t_idx in t_set:
@@ -1203,8 +1254,11 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                             try:
                                 delta = b_poly.symmetric_difference(a_poly)
                             except shapely.GEOSException:
-                                blocked.add(owner_id)
-                                continue
+                                try:
+                                    delta = b_poly.buffer(0).symmetric_difference(a_poly.buffer(0))
+                                except shapely.GEOSException:
+                                    blocked.add(owner_id)
+                                    continue
                             if delta.is_empty:
                                 continue
                             posed = affinity.rotate(delta, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else delta
@@ -1237,8 +1291,10 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                      ring_cache=simplify_ring if contexts else None)
 
     if via_layers:
+        if on_progress is not None:
+            on_progress('过孔同形归类')
         tick_heartbeat(heartbeat)
-        factor_vias(layout, via_layers, grid, stop, protected=protected)
+        factor_vias(layout, via_layers, grid, stop, protected=protected, heartbeat=heartbeat)
         tick_heartbeat(heartbeat)
     def flatten(trial):
         top = trial['TopCell']
@@ -1286,11 +1342,10 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
     if share_fixed and warp and packages and layers and bounds:
         tick_heartbeat(heartbeat)
         center = np.rint((np.asarray(bounds[:2])+bounds[2:])/(2*grid))*grid
-        layers = restore_warp_copper(layout, packages, layers, grid, stop)
+        layers = restore_warp_copper(layout, packages, layers, grid, stop, heartbeat=heartbeat)
         # Compare both exports with the user's encoding and hierarchy. Keep
         # the trial only when moving copper actually reduces the file.
-        from tempfile import TemporaryDirectory
-        with TemporaryDirectory(prefix='.fixed-rdl-',dir=Path(target).parent) as folder:
+        with SafeTemporaryDirectory(prefix='.fixed-rdl-',dir=Path(target).parent) as folder:
             baseline = Path(folder)/'baseline.oas'
             trial = Path(folder)/'common.oas'
             write(layout, baseline)
@@ -1314,6 +1369,8 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
     else:
         if not keep_cells:
             flatten(layout)
+        if on_progress is not None:
+            on_progress('写出整理后 OAS')
         _write_atomic(layout, target)
     if stop.is_set():
         raise InterruptedError('已停止图纸整理')

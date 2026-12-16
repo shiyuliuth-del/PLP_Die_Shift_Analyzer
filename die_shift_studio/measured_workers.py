@@ -67,8 +67,13 @@ class BatchWorkers:
                 s = self.session
                 inputs = (s.data,s.case,s.roles,s.motions,s.p,s.settings,s.cache,s.plan_pool,
                           s.compensation,s.prepare_output(),s.export_layers)
-                self.pool = ProcessPoolExecutor(self.count,mp_context=self.context,initializer=_initialize,
-                                                initargs=(inputs,self.stop,self.over_budget))
+                from .worker_health import register_pool, stop_pool
+                pool = register_pool(ProcessPoolExecutor(self.count,mp_context=self.context,initializer=_initialize,
+                                                initargs=(inputs,self.stop,self.over_budget)))
+                if self.stop.is_set():
+                    stop_pool(pool)
+                    cancel_check()
+                self.pool = pool
             return self.pool
         finally:
             self.init_lock.release()
@@ -129,15 +134,16 @@ class BatchWorkers:
             raise TimeoutError('独立计算进程意外退出，批次未提交') from exc
 
     def close(self):
+        from .worker_health import stop_pool, unregister_pool
         self.stop.set()
-        if self.pool is not None:
+        with self.init_lock:
             pool = self.pool
+            self.pool = None
+        if pool is not None:
             shutdown = threading.Thread(target=pool.shutdown, kwargs=dict(wait=True, cancel_futures=True), daemon=True)
-            children = list((getattr(pool, '_processes', None) or {}).copy().values())
             shutdown.start()
             shutdown.join(5)
             if shutdown.is_alive():
-                for child in children:
-                    if child.is_alive():
-                        child.kill()
+                stop_pool(pool)
                 shutdown.join(2)
+            unregister_pool(pool)

@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V147 RealDataAnalyse 根治阶段 5 卡死、`Failed to remove temporary directory` 与进程/文件并发冲突
+
+纯 Shapely 回退 `_shapely_geom_min_ws()` 采用 50%/5% 内缩中点与小半径倍增探测，对常规及变形走线/焊盘与 KLayout 误差 `< 0.003 μm`；若极端图形出现超出 `max(500 μm, explicit_caps)` 才存在唯一相邻金属平面的孤立大间距情况，其线距上界按该封顶返回（所有真实制造窄距均远小于 `500 μm` 且全覆盖）。`SafeTemporaryDirectory`/`safe_rmtree` 在 Windows 遭遇持续超过退避窗口（约 1 秒）的第三方独占锁时，会安全放行当前已完成任务并仅留下待操作系统下次回收的孤立临时目录，不再弹出 `Failed to remove temporary directory` 中断输出；若用户手动使用系统任务管理器强杀 `RealDataAnalyse.exe`（`TerminateProcess`），操作系统本身无法执行进程内 `atexit` 钩子。本轮全部 149 项回归测试、禁用 KLayout 的 `PGD181`/`sh22V33` 阶段 5 基准与 12 项审计修复均在 Linux 环境完成，Windows 实机 PyInstaller `--onefile` 打包 EXE 与后台并发重任务表现待 CI 及用户侧验证。
+
 ## V146 DieShiftAnalyze DXF 导入去重防丢孔、实测输出与界面流畅度优化及代码审计闭环
 
 DXF 去重按实体类型在同一空间（ModelSpace 或单个 `BLOCK`）内处理，不对跨不同实体类型（如一个 `CIRCLE` 与一个由两段半圆 `ARC` 拼成的同心圆）或跨 `INSERT` 块引用层级做跨类型合并；当 `native_ops.convert_dxf` 遇到极端超大坐标触发 `dxf_dbu *= 10` 溢出重试时，去重沿用原始请求 `dbu` 网格。`FixedCopper.shared` 多线程并发切分在封装数 ≤ 2000 时启用以控制内存峰值，超大封装数批次自动回退低内存流式 `try_split`（仍保留 `c.grid` 聚类、整数校验与 `shapely.prepare` 加速）。历史遗留测试 `tests/test_oas_compression.py` 中 2 项基于 V113 之前非收益门控行为的旧断言在 V145 主线即已被 `tests/test_v113_compression.py` 取代。本轮全部 131 项目标测试、SH22/A12 基准与一致性校验及 17 项审计修复均在 Linux 环境完成，Windows 端实机 UI 帧率、桌面版 KLayout 后端及打包 EXE 表现待 CI 与用户侧验证。

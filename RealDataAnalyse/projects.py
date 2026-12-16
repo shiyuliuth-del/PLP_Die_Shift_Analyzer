@@ -379,7 +379,8 @@ def install_case(destination, cases=EXAMPLE_CASES):
         target = jobs / folder
         if target.exists() or not source.is_dir():
             continue
-        with tempfile.TemporaryDirectory(prefix='.case-', dir=jobs) as temp:
+        from die_shift_studio.worker_health import SafeTemporaryDirectory
+        with SafeTemporaryDirectory(prefix='.case-', dir=jobs) as temp:
             stage = Path(temp) / folder
             provision_project(stage)
             # Only the reviewed case inputs, never copy a developer's task outputs.

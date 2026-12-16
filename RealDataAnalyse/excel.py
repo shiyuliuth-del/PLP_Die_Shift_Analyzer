@@ -191,7 +191,8 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
     task_root = next((parent.parent for parent in database.parents if parent.name == 'Tasks'), database.parent)
     cache = task_root / 'Cache' / 'Imports'
     cache.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.rda-import-', dir=cache) as temp:
+    from die_shift_studio.worker_health import SafeTemporaryDirectory
+    with SafeTemporaryDirectory(prefix='.rda-import-', dir=cache) as temp:
         stage = Path(temp) / 'run.sqlite'
         ledger = Ledger(stage)
         try:

@@ -164,6 +164,36 @@ def stop_reason(stop, default='用户停止'):
     return str(reason) if reason else default
 
 
+def _clean_child_env(backend):
+    """Build an isolated child environment free of parent PyInstaller _MEIPASS leakage."""
+    frozen = bool(getattr(sys, 'frozen', False))
+    if not frozen and backend == BACKEND_DIE_SHIFT:
+        return None
+    env = dict(os.environ)
+    if backend != BACKEND_DIE_SHIFT or frozen:
+        env.pop('PYTHONPATH', None)
+    if frozen:
+        env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+        for key in (
+            '_MEIPASS2', '_PYI_APPLICATION_HOME_DIR', '_PYI_PARENT_PROCESS_LEVEL',
+            '_PYI_ARCHIVE_FILE', '_PYI_SPLASH_IPC', 'PYTHONHOME',
+            'QT_PLUGIN_PATH', 'QT_QPA_PLATFORM_PLUGIN_PATH', 'QML2_IMPORT_PATH',
+            'TCL_LIBRARY', 'TK_LIBRARY',
+        ):
+            env.pop(key, None)
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass and 'PATH' in env:
+            mei_norm = os.path.normcase(os.path.normpath(str(meipass)))
+            parts = [p for p in env['PATH'].split(os.pathsep)
+                     if os.path.normcase(os.path.normpath(p)) != mei_norm]
+            env['PATH'] = os.pathsep.join(parts)
+        if 'LD_LIBRARY_PATH_ORIG' in env:
+            env['LD_LIBRARY_PATH'] = env['LD_LIBRARY_PATH_ORIG']
+        else:
+            env.pop('LD_LIBRARY_PATH', None)
+    return env
+
+
 class Transport:
     def __init__(self, endpoint, timeout=15, capacity=128, trace=None, expected_instance=None,
                  backend=BACKEND_DIE_SHIFT, app_dir=None):
@@ -326,12 +356,12 @@ class Transport:
         command += ['--measured-output', '--ipc-endpoint', str(self.endpoint), '--project', str(project)]
         logs = measured_workspace(project) / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'} if self.backend != BACKEND_DIE_SHIFT else None
-        if getattr(sys, 'frozen', False):
-            env = dict(os.environ if env is None else env, PYINSTALLER_RESET_ENVIRONMENT='1')
-        with (logs / 'RealDataAnalyse-child.log').open('ab') as stream:
-            self.process = subprocess.Popen(command, cwd=app.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        env = _clean_child_env(self.backend)
+        from die_shift_studio.worker_health import dll_directory_reset_context
+        with dll_directory_reset_context():
+            with (logs / 'RealDataAnalyse-child.log').open('ab') as stream:
+                self.process = subprocess.Popen(command, cwd=app.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         if self.trace:
             self.trace.record('lifecycle', self.endpoint, dict(action='launch', pid=self.process.pid, project=str(project), program=str(app), backend=self.backend))
         return self.process.pid
@@ -347,7 +377,12 @@ class Transport:
         if not requested and allow_terminate_idle_child and self.process is not None and self.process.poll() is None:
             if self.owns_descriptor() or not self.endpoint.exists():
                 try:
-                    self.process.terminate()
+                    from die_shift_studio.worker_health import terminate_process_tree
+                    terminate_process_tree(self.process.pid, grace_seconds=0.8, wait_seconds=2.5)
+                    try:
+                        self.process.wait(timeout=2)
+                    except Exception:
+                        pass
                     requested = True
                 except OSError:
                     requested = False

@@ -338,10 +338,12 @@ class RigidRunner:
             jobs=ledger.db.execute('select seq,package,payload from packages order by seq').fetchall()
             if not jobs:raise ValueError('任务没有封装记录')
             self.progress(f'分层刚体补偿 · {len(jobs)} 个封装 · {self.workers} 个计算进程 · 0.05 μm / 0.05° 网格')
-            with tempfile.TemporaryDirectory(prefix='run-',dir=cache) as scratch:
+            from die_shift_studio.worker_health import SafeTemporaryDirectory, register_pool, stop_pool, unregister_pool
+            with SafeTemporaryDirectory(prefix='run-',dir=cache) as scratch:
                 stage=Path(scratch);marker=stage/'cancel';results=[];pending={};index=0
-                pool=ProcessPoolExecutor(max_workers=self.workers,mp_context=multiprocessing.get_context('spawn'),
-                                         initializer=_init_worker,initargs=(self.project,settings,str(marker)))
+                pool=register_pool(ProcessPoolExecutor(max_workers=self.workers,mp_context=multiprocessing.get_context('spawn'),
+                                         initializer=_init_worker,initargs=(self.project,settings,str(marker))))
+                completed_ok=False
                 try:
                     while index<len(jobs) or pending:
                         if self.stop.is_set():marker.touch();raise InterruptedError('已停止；原输出未替换')
@@ -362,10 +364,15 @@ class RigidRunner:
                             self.progress(dict(current=len(results),total=len(jobs),package_count=True,published=False,
                                                failed_packages=failed,error_packages=failed,elapsed_seconds=cur_elapsed,
                                                text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
+                    completed_ok=True
                 finally:
                     ledger.set('elapsed_seconds',round(elapsed_base+max(0.0,time.monotonic()-run_started),2))
                     if pending or self.stop.is_set():marker.touch()
-                    pool.shutdown(wait=True,cancel_futures=True)
+                    if completed_ok and not self.stop.is_set():
+                        unregister_pool(pool)
+                        pool.shutdown(wait=True,cancel_futures=False)
+                    else:
+                        stop_pool(pool)
                 if self.stop.is_set():raise InterruptedError('已停止；原输出未替换')
                 results.sort(key=lambda r:r['seq'])
                 self.progress('校验并合成大板 OAS 与补偿明细')
@@ -417,12 +424,14 @@ class RigidRunner:
                 if self.output.exists():
                     history=cache/'History';history.mkdir(exist_ok=True)
                     shutil.copy2(self.output,history/(self.output.stem+'_'+run_id[:10]+'.oas'))
-                # The temp file must share the destination volume for os.replace.
+                # The temp file must share the destination volume for atomic replacement.
+                from die_shift_studio.worker_health import resilient_replace
                 fd,name=tempfile.mkstemp(prefix='.layer-',suffix='.oas',dir=self.output.parent);os.close(fd)
                 try:
-                    shutil.copyfile(staged,name);os.replace(name,self.output)
+                    shutil.copyfile(staged,name);resilient_replace(name,self.output)
                 finally:
-                    Path(name).unlink(missing_ok=True)
+                    try:Path(name).unlink(missing_ok=True)
+                    except OSError:pass
                 with ledger.db:
                     ledger.db.execute("update packages set state=case when state='computed' then 'committed' else 'committed_with_issues' end")
                 ledger.set('failed_packages',failed);ledger.set('state','completed')

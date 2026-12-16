@@ -62,8 +62,8 @@ class Server:
         self.family='AF_PIPE' if os.name=='nt' else 'AF_UNIX'
         self.address=(r'\\.\pipe\DieShift-'+uuid.uuid4().hex if os.name=='nt' else str(self.endpoint.parent/('s-'+uuid.uuid4().hex[:12])))
         if self.family=='AF_UNIX' and len(self.address.encode())>100:
-            import tempfile
-            self.socket_directory=__import__('tempfile').TemporaryDirectory(prefix='dsa-ipc-')
+            from .worker_health import SafeTemporaryDirectory
+            self.socket_directory=SafeTemporaryDirectory(prefix='dsa-ipc-')
             self.address=str(Path(self.socket_directory.name)/'socket')
         self.token=secrets.token_bytes(32);self.dispatch=dispatch;self.closed=threading.Event()
         self.listener=Listener(self.address,family=self.family,backlog=64,authkey=self.token)
@@ -95,7 +95,9 @@ class Server:
             except RuntimeError:connection.close();self.slots.release();break
         self.listener.close()
         self.lock_file.close()
-        if hasattr(self,'socket_directory'):self.socket_directory.cleanup()
+        if hasattr(self,'socket_directory'):
+            try:self.socket_directory.cleanup()
+            except Exception:pass
     def _handle(self,connection):
         request={}
         try:

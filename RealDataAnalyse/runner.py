@@ -14,7 +14,10 @@ import threading
 import time
 import uuid
 
-from die_shift_studio.worker_health import PoolWatch, is_memory_low, wait_memory, stop_pool
+from die_shift_studio.worker_health import (
+    PoolWatch, is_memory_low, register_pool, safe_rmtree, stop_pool,
+    terminate_process_tree, unregister_pool, wait_memory,
+)
 from .storage import (
     GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, completion_text, copy_and_sha256,
     default_queue_lock_path, dumps, file_matches, file_stamp, is_lock_held, sha256,
@@ -98,6 +101,9 @@ class _BackgroundPolisher:
         from die_shift_studio.resources import resource_profile
         from .result_geometry import initialize_rewrite
 
+        if is_lock_held(default_queue_lock_path('finalize')):
+            # Another RealDataAnalyse instance is finalizing/saving OAS; defer polishing to Stage 5.
+            return False
         profile = resource_profile()
         per_worker = max(192, math.ceil(largest_bytes * 20 / 1024**2))
         avail = profile['available_memory_mb']
@@ -115,8 +121,8 @@ class _BackgroundPolisher:
             self.watch.heartbeat = self.heartbeat
             self.watch.reset()
             self.lanes = bg_lanes
-            self.pool = ProcessPoolExecutor(bg_lanes, mp_context=self.ctx, initializer=initialize_rewrite,
-                                            initargs=(self.cancel, self.heartbeat))
+            self.pool = register_pool(ProcessPoolExecutor(bg_lanes, mp_context=self.ctx, initializer=initialize_rewrite,
+                                            initargs=(self.cancel, self.heartbeat)))
             self.runner.note(f'已启动后台进程（{bg_lanes} 路），在批量计算期间并行优化已封存 OAS 段')
             return True
         except Exception as exc:
@@ -204,14 +210,16 @@ class _BackgroundPolisher:
         if cancel and self.cancel is not None:
             self.cancel.set()
         if self.pool is not None:
+            pool = self.pool
+            self.pool = None
             try:
                 if cancel and self.pending:
-                    stop_pool(self.pool)
+                    stop_pool(pool)
                 else:
-                    self.pool.shutdown(wait=True, cancel_futures=cancel)
+                    unregister_pool(pool)
+                    pool.shutdown(wait=True, cancel_futures=cancel)
             except Exception:
-                pass
-            self.pool = None
+                stop_pool(pool)
         self.pending.clear()
 
 
@@ -618,12 +626,12 @@ class Runner:
                     if proc is not None and proc.poll() is None and t.owns_descriptor():
                         self.note(f'自启后端进程无响应（{reason}），正在强制结束以便重启恢复', 'WARNING')
                         try:
-                            proc.terminate()
-                            proc.wait(timeout=3)
+                            terminate_process_tree(proc.pid, grace_seconds=0.8, wait_seconds=2.5)
+                            proc.wait(timeout=2)
                         except Exception:
                             try:
                                 proc.kill()
-                                proc.wait(timeout=3)
+                                proc.wait(timeout=2)
                             except Exception:
                                 pass
                         try:
@@ -1310,6 +1318,7 @@ class Runner:
                 )
                 ws_layers = args[11] if len(args) > 11 else ()
                 ws_ceiling = self._current_ws() if ws_layers else (None, None)
+                seg_label = f'正在整理第 {finished + 1}/{total_segs} 段（{mode_note}）'
                 ws_pair = rewrite(
                     *args[:8], self.stop,
                     via_layers=args[8] if len(args) > 8 else (),
@@ -1317,6 +1326,9 @@ class Runner:
                     write_trapezoids=args[10] if len(args) > 10 else None,
                     ws_rdl_layers=ws_layers, ws_ceiling=ws_ceiling,
                     ring_workers=ring_workers, ring_pool=ring_pool,
+                    on_progress=lambda detail, _lbl=seg_label, _fin=finished, _tot=total_segs: self.phase(
+                        f'{_lbl} · {detail}', stage_fraction=_fin / _tot,
+                    ),
                 )
                 verified(index, args[1], ws_pair)
                 finished += 1
@@ -1339,7 +1351,7 @@ class Runner:
             rpool_workers = min(max_lanes, 6) if (frozen and len(jobs) == 1) else max_lanes
             ctx = multiprocessing.get_context('spawn')
             done_set = set()
-            rpool = ProcessPoolExecutor(max_workers=rpool_workers, mp_context=ctx)
+            rpool = register_pool(ProcessPoolExecutor(max_workers=rpool_workers, mp_context=ctx))
             completed_ok = False
             stopped = False
             try:
@@ -1360,6 +1372,7 @@ class Runner:
                     run_serial(remaining_jobs)
             finally:
                 if completed_ok:
+                    unregister_pool(rpool)
                     rpool.shutdown(wait=True, cancel_futures=False)
                 elif not stopped:
                     stop_pool(rpool)
@@ -1386,8 +1399,11 @@ class Runner:
                 cancel = ctx.Event()
                 heartbeat = ctx.Value('q', 0)
                 try:
-                    with ProcessPoolExecutor(lanes, mp_context=ctx, initializer=initialize_rewrite,
-                                             initargs=(cancel, heartbeat)) as pool:
+                    pool = register_pool(ProcessPoolExecutor(lanes, mp_context=ctx, initializer=initialize_rewrite,
+                                             initargs=(cancel, heartbeat)))
+                    pool_completed = False
+                    pool_stopped = False
+                    try:
                         def submit():
                             item = next(remaining, None)
                             if item is not None:
@@ -1396,37 +1412,43 @@ class Runner:
                                     args = (*args[:12], self._current_ws())
                                 pending[pool.submit(rewrite_shard, *args)] = (index, args[1])
 
-                        try:
-                            self.phase(
-                                f'已完成 {finished}/{total_segs} 段，{lanes} 并发整理中',
-                                stage_fraction=finished / total_segs,
-                            )
-                            for _ in range(lanes):
+                        self.phase(
+                            f'已完成 {finished}/{total_segs} 段，{lanes} 并发整理中',
+                            stage_fraction=finished / total_segs,
+                        )
+                        for _ in range(lanes):
+                            submit()
+                        watch = PoolWatch(label='图纸整理子进程', heartbeat=heartbeat)
+                        while pending:
+                            if self.stop.is_set():
+                                pool_stopped = True
+                                stop_pool(pool)
+                            self.check_publication_stop()
+                            done = wait(pending, timeout=.25, return_when=FIRST_COMPLETED).done
+                            if done:
+                                watch.reset()
+                            else:
+                                watch.check(pool, self.phase)
+                            for future in done:
+                                index, target = pending.pop(future)
+                                ws_pair = future.result()
+                                verified(index, target, ws_pair)
+                                completed_indices.add(index)
+                                finished += 1
+                                self._advance_join(segments)
+                                self.phase(
+                                    f'已完成 {finished}/{total_segs} 段，{lanes} 并发整理中',
+                                    stage_fraction=finished / total_segs,
+                                )
                                 submit()
-                            watch = PoolWatch(label='图纸整理子进程', heartbeat=heartbeat)
-                            while pending:
-                                if self.stop.is_set():
-                                    stop_pool(pool)
-                                self.check_publication_stop()
-                                done = wait(pending, timeout=.25, return_when=FIRST_COMPLETED).done
-                                if done:
-                                    watch.reset()
-                                else:
-                                    watch.check(pool, self.phase)
-                                for future in done:
-                                    index, target = pending.pop(future)
-                                    ws_pair = future.result()
-                                    verified(index, target, ws_pair)
-                                    completed_indices.add(index)
-                                    finished += 1
-                                    self._advance_join(segments)
-                                    self.phase(
-                                        f'已完成 {finished}/{total_segs} 段，{lanes} 并发整理中',
-                                        stage_fraction=finished / total_segs,
-                                    )
-                                    submit()
-                        finally:
-                            cancel.set()
+                        pool_completed = True
+                    finally:
+                        cancel.set()
+                        if pool_completed:
+                            unregister_pool(pool)
+                            pool.shutdown(wait=True, cancel_futures=False)
+                        elif not pool_stopped:
+                            stop_pool(pool)
                     todo = [item for item in todo if item[0] not in completed_indices]
                 except InterruptedError:
                     raise
@@ -1480,6 +1502,10 @@ class Runner:
             return None
         join = getattr(self, '_join', None)
         if not join and final and len(segments) < 2:
+            return None
+        if (not final and join is None and not getattr(self, '_holding_finalize', False)
+                and is_lock_held(default_queue_lock_path('finalize'))):
+            # Another RealDataAnalyse instance is currently finalizing/saving OAS; defer background join until Stage 6.
             return None
         profile = resource_profile()
         available = profile['available_memory_mb']
@@ -1781,7 +1807,7 @@ class Runner:
         # is atomically published. Cache/History is preserved untouched.
         run_id = ledger.get('run_id')
         if run_id:
-            shutil.rmtree(self.cache / 'Batches' / run_id, ignore_errors=True)
+            safe_rmtree(self.cache / 'Batches' / run_id, ignore_errors=True)
         nominal=ledger.get('nominal_packages',0)
         self.set_stage(8, '本轮任务完成', f'共 {ledger.get("count")} 封装 · 最终 OAS 已保存')
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}')
@@ -1961,16 +1987,20 @@ class Runner:
                         finalize_queue = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
                                           if isinstance(self.transport, Transport) else nullcontext())
                         with finalize_queue:
-                            if segments:
-                                self._advance_join(segments)
-                            if bg_polisher.pending:
-                                self.set_stage(5, '图形优化与过孔整理', f'回收批中后台整理任务（{len(bg_polisher.pending)} 段在途）')
-                                bg_polisher.collect_ready(segments, block=True, report_phase=True)
-                            bg_polisher.close(cancel=False)
-                            if segments:
-                                self._advance_join(segments)
-                            wait_memory(self.stop, self.phase, 512, label='合图与保存')
-                            self.publish_segments()
+                            self._holding_finalize = True
+                            try:
+                                if segments:
+                                    self._advance_join(segments)
+                                if bg_polisher.pending:
+                                    self.set_stage(5, '图形优化与过孔整理', f'回收批中后台整理任务（{len(bg_polisher.pending)} 段在途）')
+                                    bg_polisher.collect_ready(segments, block=True, report_phase=True)
+                                bg_polisher.close(cancel=False)
+                                if segments:
+                                    self._advance_join(segments)
+                                wait_memory(self.stop, self.phase, 512, label='合图与保存')
+                                self.publish_segments()
+                            finally:
+                                self._holding_finalize = False
                         return self.completed_result()
                     except InterruptedError:
                         raise
