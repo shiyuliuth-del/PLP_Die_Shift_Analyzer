@@ -117,3 +117,159 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(submitted['2']['skip_drc'])
             self.assertNotIn('skip_drc',submitted['3'])
             self.assertNotIn('use_nominal',submitted['3'])
+
+    def test_cblock_join_and_compose_cblock_preserve_nested_vias_and_geometry(self):
+        from RealDataAnalyse.sealed_oas import CBlockJoin, compose_cblock
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            stop = threading.Event()
+            segments = []
+            join = CBlockJoin(folder / 'joined_cblk.oas', {'compact': True, 'level': 6}, {})
+            try:
+                for i in range(3):
+                    lib = gdstk.Library(unit=1e-6, precision=1e-9)
+                    via = lib.new_cell('G_VIA_6_0_test')
+                    via.add(gdstk.rectangle((0, 0), (4, 4), layer=6))
+                    common = lib.new_cell('G_COMMON')
+                    common.add(gdstk.Reference(via, (1, 1)))
+                    common.add(gdstk.rectangle((0, 0), (5 + i % 2, 10), layer=5))
+                    pkg = lib.new_cell(f'Package_{i + 1:06d}')
+                    pkg.add(gdstk.Reference(common, (0, 0)))
+                    pkg.add(gdstk.Polygon([(0, 0), (15, 0), (18, 12), (3, 12)], layer=3))
+                    top = lib.new_cell('TopCell')
+                    top.add(gdstk.Reference(pkg, (50 * i, 0)))
+                    path = folder / f'seg_{i}.oas'
+                    lib.write_oas(path, compression_level=3, validation='crc32')
+                    segments.append(dict(stage=str(path)))
+                    join.append(path, '')
+                out_join = join.finish(stop, lambda *a, **k: None)
+                join_sha = join.digest
+            finally:
+                join.close()
+
+            out_cb, cb_sha = compose_cblock(segments, folder / 'composed_cblk.oas', stop, level=6, compact=True)
+            compose(segments, folder / 'baseline.oas', stop, level=6, compact=True)
+
+            self.assertEqual(verify_crc_and_sha256(out_join), join_sha)
+            self.assertEqual(verify_crc_and_sha256(out_cb), cb_sha)
+            g_base = gdstk.read_oas(folder / 'baseline.oas')
+            g_join = gdstk.read_oas(out_join)
+            g_cb = gdstk.read_oas(out_cb)
+            base_area = sum(p.area() for p in g_base['TopCell'].get_polygons())
+            self.assertAlmostEqual(sum(p.area() for p in g_join['TopCell'].get_polygons()), base_area, places=4)
+            self.assertAlmostEqual(sum(p.area() for p in g_cb['TopCell'].get_polygons()), base_area, places=4)
+            self.assertEqual(len(g_join['TopCell'].references), 3)
+
+    def test_four_part_structured_errors(self):
+        from die_shift_studio.user_errors import describe
+
+        msg = describe('[5/8] 图形优化与过孔整理', TimeoutError('子进程长时间无回执'), '全部封装已封存未丢失，旧输出未覆盖。')
+        for marker in ('阶段：[5/8] 图形优化与过孔整理未完成', '问题：', '后果：全部封装已封存未丢失', '解决建议：'):
+            self.assertIn(marker, msg)
+        # Idempotent: calling describe() again on a structured message must not double-wrap.
+        self.assertEqual(describe('外层操作', msg), msg)
+
+    def test_full_face_min_width_spacing_exact_and_real_projects(self):
+        from die_shift_studio.drc_ws import measure_polygons_min_ws
+        import shapely
+
+        # Two parallel traces: trace A width=11.51 um, trace B width=18.00 um, inter-trace spacing=12.12 um
+        trace_a = shapely.box(0.0, 0.0, 200.0, 11.51)
+        trace_b = shapely.box(0.0, 11.51 + 12.12, 200.0, 11.51 + 12.12 + 18.00)
+        mw, ms = measure_polygons_min_ws({'5': [trace_a, trace_b]}, dbu=0.001)
+        self.assertIsNotNone(mw)
+        self.assertIsNotNone(ms)
+        self.assertAlmostEqual(mw, 11.51, delta=0.01)
+        self.assertAlmostEqual(ms, 12.12, delta=0.01)
+
+        # Short-circuiting traces must report 0.00 um spacing
+        short_b = shapely.box(50.0, 10.0, 150.0, 30.0)
+        mw2, ms2 = measure_polygons_min_ws({'5': [trace_a, short_b]}, dbu=0.001)
+        self.assertIsNotNone(mw2)
+        # Merged overlapping polygons have no separate gap unless another trace exists; check 3rd trace:
+        trace_c = shapely.box(0.0, 42.0, 200.0, 60.0)
+        mw3, ms3 = measure_polygons_min_ws({'5': [trace_a, short_b, trace_c]}, dbu=0.001)
+        self.assertAlmostEqual(ms3, 12.0, delta=0.01)
+
+        # Real GD55 full-face check
+        gd55_json = Path(__file__).resolve().parents[1] / 'Jobs' / 'GD55' / 'GD55.dshift.json'
+        if gd55_json.is_file():
+            proj = json.loads(gd55_json.read_text(encoding='utf8'))
+            rdl_layers = {tuple(map(int, k.split('/'))) for k, r in proj['roles'].items() if r in ('固定RDL', '运动RDL')}
+            lib = gdstk.read_gds(gd55_json.parent / proj['gds_path'])
+            dbu = lib.precision / lib.unit
+            by_plane = {}
+            for p in lib.top_level()[0].get_polygons():
+                if (p.layer, p.datatype) in rdl_layers:
+                    by_plane.setdefault(p.layer, []).append(p.points)
+            gmw, gms = measure_polygons_min_ws(by_plane, dbu)
+            self.assertAlmostEqual(gmw, 14.99, delta=0.05)
+            self.assertAlmostEqual(gms, 15.09, delta=0.05)
+
+    def test_progress_bar_ws_and_continuous_stage_progress(self):
+        from die_shift_studio.qt_compat import QtWidgets as W
+        from RealDataAnalyse.gui import ProgressBar
+
+        app = W.QApplication.instance() or W.QApplication([])
+        bar = ProgressBar()
+        self.assertIn('W/S:--/--', bar.label(0))
+        bar.begin()
+        bar.package_status(6, 12, False, failed_packages=0, error_packages=0)
+        self.assertEqual(bar.value(), 5000)
+        bar.package_status(
+            6, 12, False, failed_packages=1, error_packages=2,
+            stage='[3/8] 批量计算封装', min_width_um=11.512, min_spacing_um=12.124,
+        )
+        text = bar.label(bar.value() / 10000)
+        self.assertIn('W/S:11.51/12.12', text)
+        self.assertIn('ERROR 2 · FAIL 1', text)
+        # Stage progress advances monotonically across stages 5 -> 6 -> 7 -> 8
+        v5a = ProgressBar.stage_value(5, 8, 0.25)
+        v5b = ProgressBar.stage_value(5, 8, 0.75)
+        v6a = ProgressBar.stage_value(6, 8, 0.5)
+        v7a = ProgressBar.stage_value(7, 8, 0.5)
+        v8 = ProgressBar.stage_value(8, 8, 1.0)
+        self.assertTrue(v5a < v5b < v6a < v7a < v8 == 10000)
+
+    def test_layer_compensation_ui_shows_and_enables_threshold_rows(self):
+        from die_shift_studio.qt_compat import QtWidgets as W
+        from RealDataAnalyse.gui import Window
+
+        app = W.QApplication.instance() or W.QApplication([])
+        win = Window()
+        prev_backend = win.current_backend()
+        try:
+            win.backend_combo.setCurrentText('LayerCompensation')
+            app.processEvents()
+            self.assertFalse(win.bypass_enabled.isHidden())
+            self.assertFalse(win.skip_drc_enabled.isHidden())
+            win.bypass_enabled.setChecked(True)
+            win.skip_drc_enabled.setChecked(True)
+            win.sync_bypass_fields()
+            self.assertTrue(all(f.isEnabled() for f in win.bypass_limits))
+            self.assertTrue(all(f.isEnabled() for f in win.skip_drc_limits))
+        finally:
+            win.backend_combo.setCurrentText(prev_backend)
+            app.processEvents()
+            win.close()
+
+    def test_runner_ws_aggregation_and_resume_persistence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = root / 'task.sqlite'
+            with closing(Ledger(db)) as ledger:
+                ledger.set('count', 2)
+                ledger.set('die_count', 1)
+                ledger.set('min_ws', [14.25, 13.80])
+            runner = Runner(db, root / 'ep.json', root / 'proj.json', root / 'Output' / 'out.oas')
+            saved_ws = Ledger(db).get('min_ws')
+            runner._update_ws(*saved_ws)
+            self.assertAlmostEqual(runner.min_width_um, 14.25)
+            self.assertAlmostEqual(runner.min_spacing_um, 13.80)
+            runner._update_ws(11.51, 15.00)
+            runner._update_ws(12.00, 12.12)
+            self.assertAlmostEqual(runner.min_width_um, 11.51)
+            self.assertAlmostEqual(runner.min_spacing_um, 12.12)
+

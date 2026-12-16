@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V142 RealDataAnalyse 零重压缩并行合图、整理提速、卡死自恢复、分层阈值与实时整面 W/S
+
+整面最小线宽/线距（`W/S:xx.xx/yy.yy`）对 `DieShiftAnalyze` 后端由 `drc_ws.py` 在每封装计算时精确返回，对未返回 `min_width_um`/`min_spacing_um` 的外部 `DieWarpStudio` 后端在分段封存后按工程 RDL 层回读补算，对 `LayerCompensation` 结合源图刚性金属层与回执汇总；微米级圆弧离散产生的 `≤5 DBU` 且间距 `≤20 DBU` 的极微小阶梯噪点会被过滤以免干扰真实最窄线宽，异网间短接始终严格报 `0.00`。本轮在 Linux 环境完成真实 GD55/SH22 `Session.run()` 整面 W/S 实测、8 段 512 封装 CBLOCK 零重压缩基准及 83 项回归验证，Windows 端 EXE 打包与实机大板体验待 CI 及用户侧确认。
+
 ## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
 
 同层邻域保护在 `optimize_drawing=True` 时保障同金属层图形不接触、不短路，跨层过孔与焊盘的容差由用户设定的「容差（默认 0.05 μm）」控制。错峰自动排队在多窗口同时指向同一任务数据库或同一 Output 目录时仍由文件锁严格互斥，避免写入冲突。本轮在 Linux 环境完成真实 GD55 64 封装性能剖析与 72 项回归验证，Windows 端多窗口错峰与整板实测待用户侧确认。

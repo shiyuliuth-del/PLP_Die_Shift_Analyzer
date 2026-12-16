@@ -66,17 +66,72 @@ class LayerRunner:
         self.ledger = None
         self._elapsed_base = 0.0
         self._run_started = None
+        self.min_width_um = None
+        self.min_spacing_um = None
         self._stage = (1, 6, '核对配置与输入')
 
     TOTAL_STAGES = 6
 
-    def set_stage(self, index, title, detail=None):
+    def _update_ws(self, width_um, spacing_um):
+        import math
+        if isinstance(width_um, (int, float)) and not isinstance(width_um, bool) and math.isfinite(width_um) and width_um >= 0:
+            val = float(width_um)
+            if self.min_width_um is None or val < self.min_width_um:
+                self.min_width_um = val
+        if isinstance(spacing_um, (int, float)) and not isinstance(spacing_um, bool) and math.isfinite(spacing_um) and spacing_um >= 0:
+            val = float(spacing_um)
+            if self.min_spacing_um is None or val < self.min_spacing_um:
+                self.min_spacing_um = val
+
+    def _measure_source_ws(self, info):
+        """Measure full-face RDL min width/spacing once from the rigid layer source GDS."""
+        try:
+            import gdstk
+            from die_shift_studio.drc_ws import measure_polygons_min_ws
+            from .rigid_backend import load_config
+            _, doc, cfg = load_config(self.project)
+            source_path = Path(info.get('source') or doc.path)
+            if not source_path.is_file():
+                return
+            rdl_layers = set(cfg.rdl_layers.values())
+            if not rdl_layers:
+                return
+            lib = gdstk.read_gds(source_path, unit=1e-6)
+            top = next((c for c in lib.top_level() if c.name == doc.top_name), lib.top_level()[0])
+            dbu = lib.precision / lib.unit
+            by_plane = {}
+            for poly in top.get_polygons():
+                if (poly.layer, poly.datatype) in rdl_layers:
+                    by_plane.setdefault(poly.layer, []).append(poly.points)
+            if by_plane:
+                mw, ms = measure_polygons_min_ws(by_plane, dbu)
+                self._update_ws(mw, ms)
+        except Exception:
+            pass
+
+    def set_stage(self, index, title, detail=None, *, stage_fraction=0.0):
         self._stage = (index, self.TOTAL_STAGES, title)
         label = f'[{index}/{self.TOTAL_STAGES}] {title}'
         text = f'{label} · {detail}' if detail else label
         if self.ledger is not None:
             self.ledger.event(text)
-        self.progress(dict(phase=True, stage_index=index, stage_total=self.TOTAL_STAGES, text=text))
+        self.progress(dict(
+            phase=True, stage_index=index, stage_total=self.TOTAL_STAGES,
+            stage_fraction=float(stage_fraction), text=text,
+            min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
+        ))
+
+    def phase(self, text, *, stage_fraction=None):
+        tagged = str(text) if str(text).startswith('[') else f'{self._stage_prefix()} · {text}'
+        if self.ledger is not None:
+            self.ledger.event(tagged)
+        payload = dict(
+            phase=True, stage_index=self._stage[0], stage_total=self.TOTAL_STAGES, text=tagged,
+            min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
+        )
+        if stage_fraction is not None:
+            payload['stage_fraction'] = max(0.0, min(1.0, float(stage_fraction)))
+        self.progress(payload)
 
     def _stage_prefix(self):
         idx, total, title = self._stage
@@ -126,14 +181,26 @@ class LayerRunner:
                 transient = resource or isinstance(exc, (TimeoutError, ConnectionError, EOFError)) or (
                     isinstance(exc, RemoteError) and exc.kind in ('Busy', 'TimeoutError', 'BrokenProcessPool'))
                 if not transient or attempt >= self.retries or self._stage[0] >= 5:
-                    raise RuntimeError(describe(self._stage_prefix(), exc,
-                        '整板未完成，请核对服务状态和输出文件后重新计算。')) from exc
+                    impact = ('整板分层任务未完成，旧输出图纸与历史补偿报告均已保留未覆盖；'
+                              '排除故障后重新点击运行即可重新生成整板。')
+                    raise RuntimeError(describe(self._stage_prefix(), exc, impact)) from exc
                 if self.transport is not None and getattr(self.transport, 'process', None) is not None:
                     if self.transport.owns_descriptor():
-                        self.transport.recycle(stop=self.stop, allow_terminate_idle_child=True)
+                        recycled = self.transport.recycle(stop=self.stop, allow_terminate_idle_child=True)
+                        proc = getattr(self.transport, 'process', None)
+                        if not recycled and proc is not None and proc.poll() is None:
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=3)
+                            except Exception:
+                                try:
+                                    proc.kill()
+                                    proc.wait(timeout=3)
+                                except Exception:
+                                    pass
                 self.workers = max(1, (self.workers or 4) // 2)
-                self.progress(f'{self._stage_prefix()} · {exc}，整板未提交。降低到 {self.workers} 路，'
-                              f'准备第 {attempt+1}/{self.retries} 次整板重试')
+                self.phase(f'{exc}，整板未提交。已自动回收后端并降级到 {self.workers} 路，'
+                           f'准备第 {attempt+1}/{self.retries} 次整板重试')
                 self.ledger = None
                 if self.stop.wait(min(10, 2**attempt)):
                     raise InterruptedError('已停止分层重试')
@@ -217,6 +284,7 @@ class LayerRunner:
                 lock = threading.Lock()
                 if fallback:
                     self.note('分层服务未声明阈值支持。命中阈值的封装使用内置分层算法，其余封装由原服务计算')
+                self._measure_source_ws(info)
                 window = max(1, min(16, begin['queue_limit']))
                 completed = failed = rectangles = edge_rectangles = nominal_count = skipped_count = 0
                 self.set_stage(3, '批量计算封装', f'分层 Cell 整板 · {total} 封装 · {begin["threads"]} 进程')
@@ -264,9 +332,20 @@ class LayerRunner:
                             last_flush = time.monotonic()
 
                         try:
+                            from die_shift_studio.worker_health import is_memory_low, wait_memory
+                            last_mem_check = time.monotonic()
                             while pending or not exhausted:
                                 if self.stop.is_set():
                                     raise InterruptedError('已停止整板计算，旧图纸未替换')
+                                if not exhausted and time.monotonic() - last_mem_check >= 2.0:
+                                    last_mem_check = time.monotonic()
+                                    if is_memory_low(512):
+                                        if not pending:
+                                            wait_memory(self.stop, self.phase, 512, label='分层计算')
+                                        else:
+                                            self.phase('系统可用内存偏低，等待在途封装释放内存后再继续派发')
+                                            wait(pending, timeout=.5, return_when=FIRST_COMPLETED)
+                                            continue
                                 while not exhausted and len(pending) < window:
                                     row = cursor.fetchone()
                                     if row is None:
@@ -279,6 +358,7 @@ class LayerRunner:
                                     seq = pending.pop(future)
                                     task, result = future.result()
                                     completed += 1
+                                    self._update_ws(result.get('min_width_um'), result.get('min_spacing_um'))
                                     nominal_count += int(result.get('use_nominal', False))
                                     skipped_count += int(result.get('skip_drc', False))
                                     failed += result['failed_packages']
@@ -291,6 +371,7 @@ class LayerRunner:
                                     self.progress(dict(
                                         current=completed, total=total, package_count=True, published=False,
                                         failed_packages=failed, error_packages=failed,
+                                        min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                                         elapsed_seconds=self._current_elapsed(),
                                         text=f'已完成 {completed} / {total}',
                                         stage=self._stage_prefix(),
@@ -320,10 +401,11 @@ class LayerRunner:
                     else:
                         self.cancel_owned(owner)
                     if local:
-                        self.note(f'正在合入内置算法处理的 {len(local.rows)} 个封装与分层记录')
+                        self.phase(f'正在合入内置算法处理的 {len(local.rows)} 个封装与分层记录', stage_fraction=0.6)
                         if self.template and sha256(self.template,self.stop) != digest:
                             raise ValueError('分层补偿期间模板已改变，请重新创建任务')
                         stage, report_source = local.combine(receipt, self.template)
+                    self.phase('整板分层 Cell 图纸已生成并校验通过', stage_fraction=1.0)
                 except BaseException:
                     abort.set()
                     self.cancel_owned(owner)
@@ -358,10 +440,11 @@ class LayerRunner:
                     stats = ledger.completion_counts()
                     from .storage import completion_text
                     self.note('完成报告\n' + completion_text(stats))
-                    self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存')
+                    self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存', stage_fraction=1.0)
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
                         failed_packages=failed, error_packages=failed,
+                        min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         elapsed_seconds=self._current_elapsed(),
                         text=f'已完成 {total} / {total}',
                         stage=self._stage_prefix(),
@@ -370,6 +453,7 @@ class LayerRunner:
                         state='completed', output=str(self.output), chip_summary=stats,
                         failed_packages=failed, issue_packages=failed,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
+                        min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',
                     )
             finally:

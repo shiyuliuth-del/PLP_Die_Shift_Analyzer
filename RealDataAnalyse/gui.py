@@ -106,6 +106,9 @@ class ProgressBar(W.QProgressBar):
         self.count_only = False
         self.error_packages = 0
         self.failed_packages = 0
+        self.min_width_um = None
+        self.min_spacing_um = None
+        self.package_label = ''
         self.clock_timer = QtCore.QTimer(self)
         self.clock_timer.setTimerType(getattr(QtCore.Qt, 'TimerType', QtCore.Qt).PreciseTimer)
         self.clock_timer.setInterval(1000)
@@ -129,14 +132,17 @@ class ProgressBar(W.QProgressBar):
         painter.drawText(rect.adjusted(8, 0, -8, 0), alignment, self.fontMetrics().elidedText(label, elide, rect.width() - 16))
 
     def label(self, fraction, *, include_end=False):
-        percent = f'{round(fraction * 100)}% · ' if not self.count_only and self.maximum() > 1 else ''
+        percent = f'{round(fraction * 100)}% · ' if self.maximum() > 1 and (not self.count_only or self.value() > 0) else ''
         elapsed = int(self.base_elapsed + (time.monotonic() - self.started)) if self.started is not None else int(self.elapsed)
         started = time.strftime('%H:%M:%S', time.localtime(self.start_time)) if self.start_time is not None else '--:--:--'
         duration = f'{elapsed // 3600:02d}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}'
         times = f'开始 {started} · 总耗时 {duration} · '
         if include_end and self.end_time is not None:
             times += f'结束 {time.strftime("%H:%M:%S", time.localtime(self.end_time))} · '
-        return f'{percent}{times}ERROR {self.error_packages} · FAIL {self.failed_packages} · {self.detail}'
+        ws_w = f'{self.min_width_um:.2f}' if self.min_width_um is not None else '--'
+        ws_s = f'{self.min_spacing_um:.2f}' if self.min_spacing_um is not None else '--'
+        ws_text = f'W/S:{ws_w}/{ws_s}'
+        return f'{percent}{times}ERROR {self.error_packages} · FAIL {self.failed_packages} · {ws_text} · {self.detail}'
 
     def begin(self, base_elapsed=0.0):
         self.base_elapsed = max(0.0, float(base_elapsed or 0.0))
@@ -147,6 +153,9 @@ class ProgressBar(W.QProgressBar):
         self.count_only = False
         self.error_packages = 0
         self.failed_packages = 0
+        self.min_width_um = None
+        self.min_spacing_um = None
+        self.package_label = ''
         self.clock_timer.start()
 
     def sync_elapsed(self, elapsed_seconds):
@@ -175,14 +184,44 @@ class ProgressBar(W.QProgressBar):
         self.setToolTip(self.label(self.value() / max(1, self.maximum()), include_end=True))
         self.update()
 
-    def package_status(self, completed, total, published, failed_packages=0, error_packages=None, *, stage=None):
+    def update_ws(self, min_width_um=None, min_spacing_um=None):
+        if min_width_um is not None:
+            self.min_width_um = float(min_width_um)
+        if min_spacing_um is not None:
+            self.min_spacing_um = float(min_spacing_um)
+
+    @staticmethod
+    def stage_value(stage_index, stage_total, stage_fraction=0.0):
+        frac = max(0.0, min(1.0, float(stage_fraction or 0.0)))
+        bands = {
+            8: {1: (0, 100), 2: (100, 300), 3: (300, 8000), 4: (8000, 8200),
+                5: (8200, 9100), 6: (9100, 9800), 7: (9800, 9950), 8: (10000, 10000)},
+            6: {1: (0, 100), 2: (100, 300), 3: (300, 8600),
+                4: (8600, 9600), 5: (9600, 9950), 6: (10000, 10000)},
+        }.get(stage_total, {})
+        span = bands.get(stage_index)
+        if span is None:
+            return 0
+        lo, hi = span
+        return round(lo + (hi - lo) * frac)
+
+    def package_status(self, completed, total, published, failed_packages=0, error_packages=None, *,
+                       stage=None, min_width_um=None, min_spacing_um=None):
         self.count_only = True
         self.package_label = f'已完成 {completed} / {total}'
         self.failed_packages = failed_packages
         self.error_packages = max(failed_packages, error_packages if error_packages is not None else failed_packages)
-        fill = round((8500 if stage else 9900) * completed / max(1,total))
+        self.update_ws(min_width_um, min_spacing_um)
+        if published:
+            fill = 10000
+        elif stage:
+            band_hi = 8600 if '/6]' in str(stage) else 8200
+            fill = 300 + round((band_hi - 300) * completed / max(1, total)) if total else 0
+            fill = max(self.value(), min(fill, band_hi))
+        else:
+            fill = min(round(10000 * completed / max(1, total)), 9900) if total else 0
         display = f'{stage} · {self.package_label}' if stage else self.package_label
-        self.status(display, 10000 if published else min(fill, 9900), 10000)
+        self.status(display, fill, 10000)
 
 
 class Window(W.QMainWindow):
@@ -617,15 +656,25 @@ class Window(W.QMainWindow):
             if message.get('package_count'):
                 if 'elapsed_seconds' in message:
                     self.progress.sync_elapsed(message['elapsed_seconds'])
-                self.progress.package_status(message['current'], message['total'], message['published'],
-                                             message.get('failed_packages',0), message.get('error_packages'),
-                                             stage=message.get('stage'))
+                if message.get('stage'):
+                    self._last_stage = message['stage']
+                self.progress.package_status(
+                    message['current'], message['total'], message['published'],
+                    message.get('failed_packages', 0), message.get('error_packages'),
+                    stage=message.get('stage'),
+                    min_width_um=message.get('min_width_um'),
+                    min_spacing_um=message.get('min_spacing_um'),
+                )
                 return
             if message.get('phase') and self.progress.count_only:
                 index, total = message.get('stage_index', 0), message.get('stage_total', 8)
-                mark = {8: {5: 8600, 6: 9100, 7: 9700}, 6: {4: 8700, 5: 9700}}.get(total, {}).get(index, 0)
-                self.progress.status(f'{message["text"]} · {self.progress.package_label}',
-                                     max(self.progress.value(), mark), 10000)
+                frac = message.get('stage_fraction', 0.0)
+                if message.get('text') and str(message['text']).startswith('['):
+                    self._last_stage = str(message['text']).split(' · ')[0]
+                self.progress.update_ws(message.get('min_width_um'), message.get('min_spacing_um'))
+                mark = ProgressBar.stage_value(index, total, frac)
+                suffix = f' · {self.progress.package_label}' if self.progress.package_label else ''
+                self.progress.status(f'{message["text"]}{suffix}', max(self.progress.value(), mark), 10000)
                 self.log_view.appendPlainText(time.strftime('%H:%M:%S ') + message['text'])
                 return
             if not self.progress.count_only:
@@ -665,6 +714,7 @@ class Window(W.QMainWindow):
         if self.worker:
             return
         self.operation = operation
+        self._last_stage = ''
         self.busy(True)
         self.progress.failed = False
         self.progress.begin(base_elapsed=base_elapsed)
@@ -697,14 +747,18 @@ class Window(W.QMainWindow):
                 self.log(str(exc))
                 self.logger.error('%s', exc)
                 from die_shift_studio.user_errors import describe
-                message=describe(operation,exc,'本次操作未全部完成。批量任务请先核对已完成的封装。')
+                stage_op = self._last_stage or operation
+                impact = ('本次批量任务未全部完成，旧输出图纸已保护未覆盖，已完成且封存的封装可继续复用。'
+                          if count_only else '本次操作未完成，原有项目文件与输出结果未受破坏。')
+                message = describe(stage_op, exc, impact)
                 self.response.setPlainText(message)
                 self.log_view.appendPlainText(message)
                 self.logger.error('%s', message)
-                self.progress.status('已停止 · ' + message.splitlines()[0])
+                first_line = message.splitlines()[0]
+                self.progress.status('已停止 · ' + first_line)
                 self.progress.failed = True
                 if not count_only:
-                    self.progress.status(message.splitlines()[0] + ' · 详情见任务反馈')
+                    self.progress.status(first_line + ' · 详情见任务反馈')
                 if failure:
                     failure(str(exc))
         worker.done.connect(result)
@@ -780,6 +834,7 @@ class Window(W.QMainWindow):
         self.backend_dir_button.setVisible(not local)
         for widget in (self.bypass_enabled,self.skip_drc_enabled,self.create_cells,self.compress_output):
             widget.setEnabled(not local and self.worker is None)
+        self.sync_bypass_fields()
         native = backend == 'LayerCompensation'
         for widget in (self.create_cells, self.compress_output):
             if widget is not None:
@@ -1271,8 +1326,11 @@ class Window(W.QMainWindow):
             meta = read_task_metadata(kwargs['database'])
             completed, failed = meta.get('display_progress',[0,0])
             errors = max(failed, meta.get('issue_packages',0))
+            saved_ws = meta.get('min_ws')
+            mw = saved_ws[0] if isinstance(saved_ws, list) and len(saved_ws) == 2 else None
+            ms = saved_ws[1] if isinstance(saved_ws, list) and len(saved_ws) == 2 else None
             progress(dict(current=completed, total=meta.get('count',0), package_count=True, published=False,
-                          failed_packages=failed, error_packages=errors))
+                          failed_packages=failed, error_packages=errors, min_width_um=mw, min_spacing_um=ms))
             if (selected != sorted(p['path'] for p in meta.get('sources', [])) or profile != meta.get('profile')
                     or profiles != meta.get('profiles', {}) or self_die != meta.get('die_count')
                     or measurement != meta.get('measurement')

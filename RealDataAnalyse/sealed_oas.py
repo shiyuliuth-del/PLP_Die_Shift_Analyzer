@@ -68,7 +68,7 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
                 raise InterruptedError('已停止整合封存图纸')
             if on_progress is not None:
                 number = str(index + 1) if incremental else f'{index + 1}/{total_segs}'
-                on_progress(f'合图 · 正在读取和去重第 {number} 段')
+                on_progress(f'合图 · 加载并去重第 {number} 段')
             layout = gdstk.read_oas(segment['stage'])
             roots = [cell for cell in layout.cells if cell.name == 'TopCell']
             if len(roots) != 1:
@@ -919,6 +919,596 @@ class NativeJoin:
             if time.monotonic() - last >= 2:
                 last = time.monotonic()
                 progress(f'已合入 {self.loaded}/{len(self.submitted)} 段 · 已写 {self.size / 1024**2:.1f} MB · {self.phase}')
+        return self.destination
+
+    def close(self):
+        self.stop.set()
+        if self.process.is_alive():
+            self.process.join(.3)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join(3)
+        for channel in (self.commands, self.replies):
+            channel.cancel_join_thread()
+            channel.close()
+        self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)
+
+
+class _CBlockUnsupported(Exception):
+    """Raised when a segment contains OASIS entities requiring native compose fallback."""
+
+
+def _read_oas_uint(buf, pos):
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7f) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _extract_gdstk_cblocks(raw):
+    """Parse a gdstk polygon-only OASIS byte buffer and return {cell_name: raw_cblock_bytes}."""
+    if len(raw) < 14 or raw[:13] != b'%SEMI-OASIS\r\n' or raw[13] != 1:
+        raise _CBlockUnsupported('非标准 OASIS 头部')
+    pos = 14
+    ln, pos = _read_oas_uint(raw, pos)
+    pos += ln  # version string
+    rtype = raw[pos]
+    pos += 1
+    if rtype in (0, 1):
+        _, pos = _read_oas_uint(raw, pos)
+    elif rtype in (2, 3):
+        _, pos = _read_oas_uint(raw, pos)
+        _, pos = _read_oas_uint(raw, pos)
+    elif rtype == 6:
+        pos += 4
+    elif rtype == 7:
+        pos += 8
+    else:
+        raise _CBlockUnsupported(f'不支持的 START 实数类型 {rtype}')
+    flag, pos = _read_oas_uint(raw, pos)
+    if flag == 0:
+        for _ in range(12):
+            _, pos = _read_oas_uint(raw, pos)
+    cells_by_idx = {}
+    cells_by_name = {}
+    cur_idx = None
+    cur_name = None
+    cell_names = []
+    while pos < len(raw):
+        rec_start = pos
+        rec = raw[pos]
+        pos += 1
+        if rec == 2:  # END
+            break
+        if rec == 13:  # CELL by index
+            cur_idx, pos = _read_oas_uint(raw, pos)
+            cur_name = None
+            cells_by_idx.setdefault(cur_idx, [])
+        elif rec == 14:  # CELL by name
+            ln, pos = _read_oas_uint(raw, pos)
+            cur_name = raw[pos:pos + ln].decode('utf-8')
+            pos += ln
+            cur_idx = None
+            cells_by_name.setdefault(cur_name, [])
+        elif rec == 34:  # CBLOCK
+            _, pos = _read_oas_uint(raw, pos)
+            _, pos = _read_oas_uint(raw, pos)
+            clen, pos = _read_oas_uint(raw, pos)
+            pos += clen
+            chunk = raw[rec_start:pos]
+            if cur_idx is not None:
+                cells_by_idx[cur_idx].append(chunk)
+            elif cur_name is not None:
+                cells_by_name[cur_name].append(chunk)
+            else:
+                raise _CBlockUnsupported('CBLOCK 出现在 CELL 之前')
+        elif rec == 3:  # CELLNAME implicit
+            ln, pos = _read_oas_uint(raw, pos)
+            cell_names.append(raw[pos:pos + ln].decode('utf-8'))
+            pos += ln
+        elif rec == 4:  # CELLNAME explicit
+            ln, pos = _read_oas_uint(raw, pos)
+            name = raw[pos:pos + ln].decode('utf-8')
+            pos += ln
+            idx, pos = _read_oas_uint(raw, pos)
+            while len(cell_names) <= idx:
+                cell_names.append(None)
+            cell_names[idx] = name
+        elif rec in (5, 7, 9):  # TEXTSTRING / PROPNAME / PROPSTRING implicit
+            ln, pos = _read_oas_uint(raw, pos)
+            pos += ln
+        elif rec in (6, 8, 10):  # TEXTSTRING / PROPNAME / PROPSTRING explicit
+            ln, pos = _read_oas_uint(raw, pos)
+            pos += ln
+            _, pos = _read_oas_uint(raw, pos)
+        elif rec in (11, 12):  # LAYERNAME (geometry / text): string + 2 intervals
+            ln, pos = _read_oas_uint(raw, pos)
+            pos += ln
+            for _ in range(2):
+                itype, pos = _read_oas_uint(raw, pos)
+                if itype in (1, 2, 4):
+                    _, pos = _read_oas_uint(raw, pos)
+                elif itype == 3:
+                    _, pos = _read_oas_uint(raw, pos)
+                    _, pos = _read_oas_uint(raw, pos)
+                elif itype != 0:
+                    raise _CBlockUnsupported(f'不支持的 LAYERNAME 区间类型 {itype}')
+        else:
+            raise _CBlockUnsupported(f'不支持的顶层记录 {rec}')
+    result = {name: b''.join(chunks) for name, chunks in cells_by_name.items()}
+    for idx, chunks in cells_by_idx.items():
+        if idx >= len(cell_names) or cell_names[idx] is None:
+            raise _CBlockUnsupported(f'缺失 CELLNAME 索引 {idx}')
+        result[cell_names[idx]] = b''.join(chunks)
+    return result
+
+
+def _pack_segment_cblocks(stage_path, level, compact, template_text=None):
+    """Compress all cell polygons in one segment via C++ gdstk into relocatable OASIS CBLOCKs."""
+    import gdstk
+
+    template_text = template_text or {}
+    layout = gdstk.read_oas(stage_path)
+    roots = [cell for cell in layout.cells if cell.name == 'TopCell']
+    if len(roots) != 1:
+        raise ValueError('封存图纸必须具有一个 TopCell')
+    top = roots[0]
+    signature = (layout.unit, layout.precision, layout.layer_names)
+    if template_text and not any(cell.name == 'G_TEMPLATE' for cell in layout.cells):
+        raise ValueError('封存图纸缺少模板 Cell')
+
+    ordered_g = _ordered_g_cells(layout)
+    g_defs = {cell.name: definition(cell) for cell in ordered_g}
+
+    cell_refs = {}
+    cell_labels = {}
+    has_polys = set()
+    for cell in layout.cells:
+        if cell.paths:
+            raise _CBlockUnsupported('含路径记录')
+        for poly in cell.polygons:
+            if poly.properties:
+                raise _CBlockUnsupported('多边形含属性记录')
+        refs = []
+        for ref in cell.references:
+            if ref.properties:
+                raise _CBlockUnsupported('引用含属性记录')
+            if ref.x_reflection or ref.magnification != 1:
+                raise _CBlockUnsupported('引用含镜像或缩放')
+            rep = ref.repetition
+            offsets = tuple((float(dx), float(dy)) for dx, dy in rep.get_offsets()) if rep.size else None
+            refs.append((ref.cell_name, float(ref.origin[0]), float(ref.origin[1]), float(ref.rotation), offsets))
+        labels = []
+        is_template = cell.name == 'G_TEMPLATE'
+        for label in cell.labels:
+            if label.properties:
+                raise _CBlockUnsupported('文本含属性记录')
+            text = template_text.get(label.text, label.text) if is_template else label.text
+            rep = label.repetition
+            offsets = tuple((float(dx), float(dy)) for dx, dy in rep.get_offsets()) if rep.size else None
+            labels.append((text, int(label.layer), int(label.texttype),
+                           float(label.origin[0]), float(label.origin[1]), offsets))
+        cell_refs[cell.name] = tuple(refs)
+        cell_labels[cell.name] = tuple(labels)
+        if cell.polygons:
+            has_polys.add(cell.name)
+
+    # Strip references and labels IN-PLACE (zero polygon copies) so C++ gdstk emits
+    # pure index-independent polygon/rectangle/trapezoid CBLOCKs for every cell!
+    for cell in list(layout.cells):
+        if cell.references:
+            cell.remove(*cell.references)
+        if cell.labels:
+            cell.remove(*cell.labels)
+        if cell.name not in has_polys:
+            layout.remove(cell)
+
+    cblocks = {}
+    if layout.cells:
+        fd, tmp = tempfile.mkstemp(prefix='.cblk-', suffix='.oas', dir=Path(stage_path).parent)
+        os.close(fd)
+        try:
+            layout.write_oas(tmp, compression_level=level, detect_rectangles=True,
+                             detect_trapezoids=compact, validation=None)
+            cblocks = _extract_gdstk_cblocks(Path(tmp).read_bytes())
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+    g_entries = [
+        (cell.name, g_defs[cell.name], cblocks.get(cell.name, b''), cell_refs[cell.name], cell_labels[cell.name])
+        for cell in ordered_g
+    ]
+    g_names = {cell.name for cell in ordered_g}
+    pkg_entries = [
+        (name, cblocks.get(name, b''), cell_refs[name], cell_labels[name])
+        for name in cell_refs if name != 'TopCell' and name not in g_names
+    ]
+    top_entry = (cblocks.get('TopCell', b''), cell_refs['TopCell'], cell_labels['TopCell'])
+    del layout
+    return signature, g_entries, pkg_entries, top_entry
+
+
+def _encode_refs_labels_bytes(refs, labels, name_map, inv_dbu, *, skip_template=False):
+    import math
+    from die_shift_studio.oas_stream import real, string
+
+    body = bytearray()
+    _uint = _fast_uint
+    _sint = _fast_sint
+    name_cache = {}
+    for text, layer, texttype, ox, oy, offsets in labels:
+        prefix = b'\x13\x5b' + string(text) + _uint(layer) + _uint(texttype)
+        if offsets is None:
+            body.extend(prefix)
+            body.extend(_sint(round(ox * inv_dbu)))
+            body.extend(_sint(round(oy * inv_dbu)))
+        else:
+            for dx, dy in offsets:
+                body.extend(prefix)
+                body.extend(_sint(round((ox + dx) * inv_dbu)))
+                body.extend(_sint(round((oy + dy) * inv_dbu)))
+    for cell_name, ox, oy, rot, offsets in refs:
+        if skip_template and cell_name == 'G_TEMPLATE':
+            continue
+        target = name_map.get(cell_name, cell_name)
+        nbytes = name_cache.get(target)
+        if nbytes is None:
+            nbytes = string(target)
+            name_cache[target] = nbytes
+        prefix = (b'\x12\xb2' + nbytes + real(math.degrees(rot))) if rot else (b'\x11\xb0' + nbytes)
+        if offsets is None:
+            body.extend(prefix)
+            body.extend(_sint(round(ox * inv_dbu)))
+            body.extend(_sint(round(oy * inv_dbu)))
+        else:
+            for dx, dy in offsets:
+                body.extend(prefix)
+                body.extend(_sint(round((ox + dx) * inv_dbu)))
+                body.extend(_sint(round((oy + dy) * inv_dbu)))
+    return bytes(body)
+
+
+class _CBlockStreamAssembler:
+    """Streaming O(1)-RAM OASIS assembler that splices pre-compressed C++ CBLOCKs directly to disk."""
+    def __init__(self, destination, level, template_text):
+        self.destination = Path(destination)
+        self.temp = self.destination.with_suffix('.writing.oas')
+        self.level = level
+        self.template_text = template_text or {}
+        self.stream = None
+        self.top_spool = None
+        self.crc = 0
+        self.sha = hashlib.sha256()
+        self.signature = None
+        self.inv_dbu = None
+        self.shared_g = {}
+        self.all_names = set()
+        self.seg_index = 0
+
+    def _emit(self, data):
+        import zlib
+        if not data:
+            return
+        self.crc = zlib.crc32(data, self.crc)
+        self.sha.update(data)
+        self.stream.write(data)
+
+    def _write_cell(self, name, poly_cblock, extra_bytes):
+        import zlib
+        from die_shift_studio.oas_stream import string
+        self._emit(b'\x0e' + string(name))
+        if poly_cblock:
+            self._emit(poly_cblock)
+        if extra_bytes:
+            if len(extra_bytes) >= 128:
+                comp = zlib.compressobj(min(self.level, 6), zlib.DEFLATED, -15)
+                cdata = comp.compress(extra_bytes) + comp.flush()
+                self._emit(b'\x22\0' + _fast_uint(len(extra_bytes)) + _fast_uint(len(cdata)) + cdata)
+            else:
+                self._emit(extra_bytes)
+
+    def append_packed(self, packed):
+        from die_shift_studio.oas_stream import real, string, uint
+
+        signature, g_entries, pkg_entries, top_entry = packed
+        idx = self.seg_index
+        if self.signature is None:
+            self.signature = signature
+            unit, precision, layer_names = signature
+            dbu = precision / unit
+            self.inv_dbu = 1.0 / dbu
+            self.stream = self.temp.open('wb', buffering=4 * 1024 * 1024)
+            self.top_spool = tempfile.TemporaryFile(dir=self.destination.parent)
+            self._emit(b'%SEMI-OASIS\r\n\x01' + string('1.0') + real(unit / precision) + uint(0) + b'\0' * 12)
+            for (layer, datatype), names in sorted(layer_names.items()):
+                for lname in names:
+                    text = self.template_text.get(lname, lname)
+                    self._emit(b'\x0b' + string(text) + b'\x04' + _fast_uint(layer) + b'\x04' + _fast_uint(datatype))
+        elif signature != self.signature:
+            raise ValueError('封存图纸的格点或命名图层与首段不一致')
+
+        name_map = {}
+        for orig_name, def_digest, poly_cblock, refs, labels in g_entries:
+            # Re-hash with mapped child names if any child was renamed in this segment
+            if any(r[0] in name_map and name_map[r[0]] != r[0] for r in refs):
+                remapped = tuple((name_map.get(r[0], r[0]), r[1], r[2], r[3], r[4]) for r in refs)
+                effective_digest = hashlib.sha256(def_digest + repr(remapped).encode()).digest()
+            else:
+                effective_digest = def_digest
+            key = (orig_name, effective_digest)
+            if key in self.shared_g:
+                name_map[orig_name] = self.shared_g[key]
+                continue
+            final_name = orig_name
+            if final_name in self.all_names:
+                if orig_name == 'G_TEMPLATE':
+                    raise ValueError('封存封装或模板 Cell 冲突：' + orig_name)
+                final_name = f'{orig_name}_S{idx + 1}'
+                if final_name in self.all_names:
+                    raise ValueError('封存图纸共享 Cell 名称冲突')
+            self.shared_g[key] = final_name
+            self.all_names.add(final_name)
+            name_map[orig_name] = final_name
+            extra = _encode_refs_labels_bytes(refs, labels, name_map, self.inv_dbu)
+            self._write_cell(final_name, poly_cblock, extra)
+
+        for cell_name, poly_cblock, refs, labels in pkg_entries:
+            if cell_name in self.all_names:
+                raise ValueError('封存封装或模板 Cell 冲突：' + cell_name)
+            self.all_names.add(cell_name)
+            extra = _encode_refs_labels_bytes(refs, labels, name_map, self.inv_dbu)
+            self._write_cell(cell_name, poly_cblock, extra)
+
+        top_poly_cblock, top_refs, top_labels = top_entry
+        if top_poly_cblock:
+            self.top_spool.write(top_poly_cblock)
+        top_extra = _encode_refs_labels_bytes(top_refs, top_labels, name_map, self.inv_dbu, skip_template=(idx > 0))
+        if top_extra:
+            import zlib
+            comp = zlib.compressobj(min(self.level, 6), zlib.DEFLATED, -15)
+            cdata = comp.compress(top_extra) + comp.flush()
+            self.top_spool.write(b'\x22\0' + _fast_uint(len(top_extra)) + _fast_uint(len(cdata)) + cdata)
+        self.stream.flush()
+        self.seg_index += 1
+
+    def finalize(self):
+        import struct
+        from die_shift_studio.oas_stream import string, uint
+
+        if self.stream is None:
+            raise ValueError('没有可合并的封存分段')
+        self._emit(b'\x0e' + string('TopCell'))
+        self.top_spool.seek(0)
+        while True:
+            chunk = self.top_spool.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            self._emit(chunk)
+        self.top_spool.close()
+        self.top_spool = None
+        body = b'\x02' + b'\0' * 12
+        # END record must be exactly 256 bytes including 4-byte CRC32.
+        pad_len = 256 - len(body) - 2 - 1 - 4
+        end_prefix = body + uint(pad_len) + b'\0' * pad_len + uint(1)
+        self._emit(end_prefix)
+        crc_bytes = struct.pack('<I', self.crc & 0xffffffff)
+        self.sha.update(crc_bytes)
+        self.stream.write(crc_bytes)
+        self.stream.flush()
+        os.fsync(self.stream.fileno())
+        self.stream.close()
+        self.stream = None
+        os.replace(self.temp, self.destination)
+        return self.destination, self.sha.hexdigest()
+
+    def close(self):
+        for handle in (self.stream, self.top_spool):
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+        self.stream = self.top_spool = None
+        self.temp.unlink(missing_ok=True)
+
+
+def compose_cblock(segments, destination, stop, *, level=6, compact=False, template_text=None, on_progress=None):
+    """Parallel C++ gdstk CBLOCK compression + zero-recompression streaming splice (O(1) RAM)."""
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    import math
+    import multiprocessing
+    from die_shift_studio.resources import resource_profile
+    from die_shift_studio.worker_health import PoolWatch, stop_pool
+
+    profile = resource_profile()
+    largest = max((Path(s['stage']).stat().st_size for s in segments), default=0)
+    per_worker = max(192, math.ceil(largest * 18 / 1024**2))
+    mem_cap = max(1, int(profile['available_memory_mb'] * 0.45) // per_worker)
+    lanes = max(1, min(len(segments), min(4, profile['cpu']), mem_cap))
+    total = len(segments)
+    assembler = _CBlockStreamAssembler(destination, level, template_text)
+    try:
+        if lanes >= 2 and total >= 2:
+            ctx = multiprocessing.get_context('spawn')
+            in_flight_limit = lanes + 1
+            next_submit = 0
+            next_write = 0
+            futures = {}
+            watch = PoolWatch()
+            try:
+                with ProcessPoolExecutor(max_workers=lanes, mp_context=ctx) as pool:
+                    while next_write < total:
+                        if stop.is_set():
+                            stop_pool(pool)
+                            raise InterruptedError('已停止整合封存图纸')
+                        while next_submit < total and len(futures) < in_flight_limit:
+                            futures[next_submit] = pool.submit(
+                                _pack_segment_cblocks, str(segments[next_submit]['stage']), level, compact, template_text
+                            )
+                            next_submit += 1
+                        fut = futures[next_write]
+                        while not fut.done():
+                            if stop.is_set():
+                                stop_pool(pool)
+                                raise InterruptedError('已停止整合封存图纸')
+                            watch.check(pool, on_progress or (lambda _: None))
+                            try:
+                                fut.result(timeout=.2)
+                            except TimeoutError:
+                                continue
+                        packed = futures.pop(next_write).result()
+                        watch.reset()
+                        assembler.append_packed(packed)
+                        next_write += 1
+                        if on_progress is not None:
+                            mb = assembler.temp.stat().st_size / 1024**2 if assembler.temp.exists() else 0.0
+                            on_progress(f'并行 CBLOCK 零重压缩合图 · 加载并去重第 {next_write}/{total} 段 · 已写 {mb:.1f} MB')
+            except (BrokenProcessPool, MemoryError, OSError):
+                gc.collect()
+                for idx in range(next_write, total):
+                    if stop.is_set():
+                        raise InterruptedError('已停止整合封存图纸')
+                    if on_progress is not None:
+                        on_progress(f'CBLOCK 零重压缩合图 · 加载并去重第 {idx + 1}/{total} 段')
+                    assembler.append_packed(_pack_segment_cblocks(str(segments[idx]['stage']), level, compact, template_text))
+        else:
+            for idx, seg in enumerate(segments):
+                if stop.is_set():
+                    raise InterruptedError('已停止整合封存图纸')
+                if on_progress is not None:
+                    on_progress(f'CBLOCK 零重压缩合图 · 加载并去重第 {idx + 1}/{total} 段')
+                assembler.append_packed(_pack_segment_cblocks(str(seg['stage']), level, compact, template_text))
+        if on_progress is not None:
+            on_progress(f'CBLOCK 零重压缩合图 · 正在封口写出 TopCell 与 CRC32（共 {total} 段）')
+        return assembler.finalize()
+    finally:
+        assembler.close()
+
+
+def _cblock_join_worker(commands, replies, stop, destination, level, compact, template_text):
+    """Background O(1)-RAM OASIS assembler that compresses and streams each segment as soon as ready."""
+    assembler = _CBlockStreamAssembler(destination, level, template_text)
+    try:
+        while True:
+            path = commands.get()
+            if path is None:
+                break
+            if stop.is_set():
+                raise InterruptedError('已停止后台合图')
+            replies.put(('phase', f'正在压缩并写入第 {assembler.seg_index + 1} 段'))
+            packed = _pack_segment_cblocks(path, level, compact, template_text)
+            if stop.is_set():
+                raise InterruptedError('已停止后台合图')
+            assembler.append_packed(packed)
+            written_mb = assembler.temp.stat().st_size / 1024**2 if assembler.temp.exists() else 0.0
+            replies.put(('loaded', (path, written_mb)))
+        if stop.is_set():
+            raise InterruptedError('已停止后台合图')
+        replies.put(('phase', f'封口写出 TopCell 与 CRC32（共 {assembler.seg_index} 段）'))
+        _, digest = assembler.finalize()
+        replies.put(('done', digest))
+    except Exception as exc:
+        replies.put(('error', f'{type(exc).__name__} · {exc}'))
+    finally:
+        assembler.close()
+
+
+class CBlockJoin:
+    """Overlapped O(1)-RAM OASIS merger: writes pre-compressed C++ CBLOCKs during compute/polish."""
+    def __init__(self, destination, options, template_text):
+        import multiprocessing
+        import time
+
+        ctx = multiprocessing.get_context('spawn')
+        self.commands = ctx.Queue()
+        self.replies = ctx.Queue()
+        self.stop = ctx.Event()
+        self.destination = Path(destination)
+        self.submitted = []
+        self.loaded = 0
+        self.changed = time.monotonic()
+        self.size = 0
+        self.phase = ''
+        self.digest = None
+        compact = bool(options.get('compact', False))
+        level = options.get('level', 6) if compact else 3
+        self.process = ctx.Process(
+            target=_cblock_join_worker,
+            args=(self.commands, self.replies, self.stop, str(self.destination), level, compact, template_text),
+            name='rda-cblock-join',
+            daemon=True,
+        )
+        self.process.start()
+
+    def append(self, path, digest):
+        import time
+        if self.loaded == len(self.submitted):
+            self.changed = time.monotonic()
+        self.commands.put(str(path))
+        self.submitted.append((str(path), digest))
+
+    def poll(self, *, finishing=False):
+        import queue
+        import time
+        from die_shift_studio.worker_health import STALL_SECONDS
+
+        while True:
+            try:
+                kind, payload = self.replies.get(timeout=.1 if finishing else 0)
+            except queue.Empty:
+                break
+            self.changed = time.monotonic()
+            if kind == 'loaded':
+                self.loaded += 1
+                if isinstance(payload, tuple) and len(payload) == 2:
+                    self.size = int(payload[1] * 1024**2)
+            elif kind == 'phase':
+                self.phase = payload
+                if finishing:
+                    break
+            elif kind == 'done':
+                self.digest = payload
+                return True
+            elif kind == 'error':
+                raise RuntimeError(payload)
+        if not self.process.is_alive():
+            raise RuntimeError(f'后台流式合图进程意外退出，退出码 {self.process.exitcode}')
+        try:
+            size = self.destination.with_suffix('.writing.oas').stat().st_size
+        except FileNotFoundError:
+            size = self.size
+        if size != self.size:
+            self.size = size
+            self.changed = time.monotonic()
+        if (finishing or self.loaded < len(self.submitted)) and time.monotonic() - self.changed > STALL_SECONDS:
+            raise TimeoutError('后台流式合图子进程长时间没有读入新段或写入新数据')
+        return False
+
+    def finish(self, stop, progress):
+        import time
+
+        self.commands.put(None)
+        self.changed = time.monotonic()
+        last = 0.0
+        while not self.poll(finishing=True):
+            if stop.is_set():
+                raise InterruptedError('已停止合图')
+            now = time.monotonic()
+            if now - last >= 0.8:
+                last = now
+                total = max(1, len(self.submitted))
+                frac = min(0.95, self.loaded / total)
+                text = f'已合入 {self.loaded}/{total} 段 · 已写 {self.size / 1024**2:.1f} MB · {self.phase}'
+                try:
+                    progress(text, stage_fraction=frac)
+                except TypeError:
+                    progress(text)
         return self.destination
 
     def close(self):

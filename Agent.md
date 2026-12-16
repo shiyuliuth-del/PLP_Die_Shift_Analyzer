@@ -1,8 +1,8 @@
 # Die Shift Analyze：协作与交付规则
 
-## V142 实测合图、进程恢复与分层阈值
+## V142 RealDataAnalyse 零重压缩并行合图、整理提速、卡死自恢复、分层阈值与实时整面 W/S
 
-封装计算期间按顺序预读已校验的分段并去重。合图异常时保留分段，资源紧张时等待内存释放。分层补偿支持忽略重构和忽略 DRC，整板结果区分原图、未检查及普通计算。[V142 使用说明](docs/V142_使用说明.md)
+在 V141（`8d38bec`）及 `codex/v142-output-recovery`（`4f796ea`）基础上发布。性能方面：`sealed_oas.py` 新增 `CBlockJoin` 与 `compose_cblock`，在计算与整理期间即以 C++ `gdstk` 预压缩各段多边形 CBLOCK 并以 `O(1)` 内存流式拼接写入最终 OAS（8 段 512 封装 GD55 收尾由 1.29s 降至 0.19s，提速 **6.7×**，零内存暴涨）；`result_geometry.py` 将相对环优化缓存升级为跨段进程级有界 LRU 并加入 NumPy 包围盒预滤 + 过孔平移缓存，`boundary_optimizer.py` 去 `np.roll` 与 1D 孔桥查重（真实 GD55 多段整理热段由 6.03s 降至 1.51s，提速 **4.0×**）。稳定性方面：`worker_health.py`、`runner.py`、`layer_runner.py`、`transport.py` 与 `measured_workers.py` 完善低内存自动等待与子进程卡死强制回收重启重试（含多进程整理自动降级重启与无响应自启后端强杀重启）。交互方面：`user_errors.py` 统一输出「阶段 / 问题 / 后果 / 解决建议」四要素错误，进度条支持 `[1/8]..[8/8]`（分层 `[1/6]..[6/6]`）子阶段连续插值；`LayerCompensation` 开放并执行「忽略重构」「忽略DRC」（含旧服务客户端内置兜底）；新增 `die_shift_studio/drc_ws.py` 计算全部金属平面真实整面最窄线宽与线距（刚性缓存 + 变形上界裁剪），在进度条实时显示 `W/S:xx.xx/yy.yy` 并持久化断点续算。见 [V142 使用说明](docs/V142_使用说明.md)。
 
 ## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
 

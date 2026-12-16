@@ -1,8 +1,8 @@
 # 轮次协作记录
 
-## V142 实测合图、进程恢复与分层阈值
+## V142 RealDataAnalyse 零重压缩并行合图、整理提速、卡死自恢复、分层阈值与实时整面 W/S
 
-封装计算期间按顺序预读已校验的分段并去重。合图异常时保留分段，资源紧张时等待内存释放。分层补偿支持忽略重构和忽略 DRC，整板结果区分原图、未检查及普通计算。 验收覆盖 SH22 400 封装、分层双芯实图、子进程无响应及恢复、低内存等待与取消。
+基于 `origin/main`（V141 `8d38bec`）合入 `origin/codex/v142-output-recovery`（`4f796ea`）并完成全部 5 项升级：C++ CBLOCK 零重压缩并行流式合图（`CBlockJoin`/`compose_cblock`，8 段 512 封装 GD55 收尾提速 6.7×）、`result_geometry`/`boundary_optimizer` 跨段缓存与包围盒预滤（GD55 多段整理热段提速 4.0×）、子进程卡死强制回收重启与低内存可取消等待、四要素结构化报错与连续细化进度条、`LayerCompensation` 「忽略重构」「忽略DRC」显隐与执行（含旧服务内置兜底），以及进度条实时整面最窄线宽/线距 `W/S:xx.xx/yy.yy`（`drc_ws.py` 刚性缓存 + 变形上界裁剪，经真实 GD55 与 SH22 实测验证）。通过 `tools/check_contribution.py` 及 83 项单元/GUI/集成专项回归测试。
 
 ## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
 

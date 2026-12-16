@@ -89,7 +89,7 @@ class Session:
         self.lock=threading.RLock();self.plan_lock=threading.Lock();self.local=threading.local();self.instances=[]
         from .session_cache import EphemeralCache
         self.geometry_pool=EphemeralCache(budget=64*1024**2,max_entries=4096)
-        self._nominal_wkb=None;self._ref_owners=None;self._always_active_refs=None;self._zero_pose_cache={};self._die_cell_specs=None
+        self._nominal_wkb=None;self._ref_owners=None;self._always_active_refs=None;self._zero_pose_cache={};self._die_cell_specs=None;self._nominal_ws=None
     def _static_signature(self,p):
         d=asdict(p);d.pop('die_pivots',None);return repr(d)
     def model(self,p):
@@ -157,6 +157,32 @@ class Session:
 
     def nominal_snapshot(self, *, compress_output=False):
         return self._fast_snapshot(None, compress_output=compress_output)
+
+    def nominal_width_spacing(self):
+        """Cached exact full-face (min_width_um, min_spacing_um) of the nominal RDL metal planes."""
+        if self._nominal_ws is not None:
+            return self._nominal_ws
+        nominal_wkbs = self._nominal_wkbs()
+        with self.lock:
+            if self._nominal_ws is not None:
+                return self._nominal_ws
+            from .drc_ws import measure_polygons_min_ws
+            by_plane = {}
+            for key, blobs in nominal_wkbs.items():
+                if self.roles.get(key) not in ('固定RDL', '运动RDL'):
+                    continue
+                plane = key.split('/')[0]
+                bucket = by_plane.setdefault(plane, [])
+                for b in blobs:
+                    if b is not None:
+                        bucket.append(shapely.from_wkb(b))
+            start_um = max(
+                float(getattr(self.p, 'line_width_um', 15.0) or 15.0),
+                float(getattr(self.p, 'line_space_um', 15.0) or 15.0),
+                15.0,
+            )
+            self._nominal_ws = measure_polygons_min_ws(by_plane, self.data.dbu_um, start_um=start_um)
+            return self._nominal_ws
 
     def static_output_layers(self):
         roles = NON_PARTICIPATING | {'封装边框', '固定过孔', '禁布区'}
@@ -422,7 +448,8 @@ class Session:
         from .measured_issues import catalogue
         from .reconstruction_diagnostic import markers
         if not hasattr(r,'display_drc'):r.display_drc=GlobalDRC(model,p)
-        frame['drc']=r.display_drc.frame(states,result['replacements'],checks,progress_slice(progress,70,.15),electrical=True,pieces=result.get('pieces',()))
+        ws_out = {} if not preview else None
+        frame['drc']=r.display_drc.frame(states,result['replacements'],checks,progress_slice(progress,70,.15),electrical=True,pieces=result.get('pieces',()),ws_out=ws_out)
         if skip_drc:
             from .drc_policy import category
             frame['drc']=[dict(q,serious=True) if category(q['kind'])=='keepout' else q for q in frame['drc']]
@@ -436,7 +463,7 @@ class Session:
             # new post-omission witness; the grid short check still covers all nets.
             changed=frozenset(frame['reconstruction']['omitted_refs'])
             after=r.display_drc.frame(states,frame['reconstruction']['replacements'],checks,progress_slice(progress,85,.1),electrical=True,
-                                      changed_refs=changed)
+                                      changed_refs=changed,ws_out=ws_out)
             frame['drc'].extend(dict(q,serious=True) if skip_drc and category(q['kind'])=='keepout' else q for q in after)
             for q in omissions:
                 if q.get('quantization'):frame['drc'].append(dict(layer=q['layer'],layers=(q['layer'],),refs=((q['layer'],q['index']),),kind=q['reason'],geometry=shapely.box(*q['bounds_um']),connection_failure=True))
@@ -467,6 +494,11 @@ class Session:
         details=dict(output_policy=output_policy,partial_output=bool(original_failures),omitted_regions=omissions,omitted_region_count=len(omissions),connection_failures=failures,connection_failure_count=max(len(failures),len(original_failures)),
                      fixed_rdl_drc_checked=True,drc_issues=issues,drc_count=len(issues),drc_passed=not issues,coordinate_frame='GDS顶层坐标，单位μm；package_relative_bounds_um以名义封装左下角为原点',rule_groups=len(result.get('violations',())),
                      scope='当前实测姿态的实际铜DRC及连接检查；不计算其他姿态、概率或良率，不代表工艺签核')
+        if ws_out is not None:
+            if ws_out.get('min_width_um') is not None:
+                details['min_width_um'] = ws_out['min_width_um']
+            if ws_out.get('min_spacing_um') is not None:
+                details['min_spacing_um'] = ws_out['min_spacing_um']
         if skip_drc:
             details.update(skip_drc=True,fixed_rdl_drc_checked=False,drc_passed=None,
                            scope='实测重构、连通、异网接触和禁布区核验')
