@@ -86,6 +86,25 @@ def load(path, folder, progress=None):
     if unit not in UNIT_UM:
         raise ValueError(f'DXF 长度单位 {unit} 暂不支持。')
     scale = UNIT_UM[unit]
+    record = read_metadata(path)
+    unit_note = ''
+    if scale > 1.0 and record is None:
+        layer_names = {str(layer.dxf.name).upper() for layer in doc.layers}
+        for idx_e, ent in enumerate(doc.modelspace()):
+            if idx_e >= 20000:
+                break
+            lname = str(ent.dxf.get('layer', '0')).upper()
+            layer_names.add(lname)
+        stems_chk = Counter(name[:-2] for name in layer_names if re.search(r'_[ABC]$', name))
+        has_abc = any(
+            name[-2:-1] == '_' and name[-1:] in 'ABC' and (LAYER.fullmatch(name) or stems_chk[name[:-2]] >= 2)
+            for name in layer_names
+        )
+        if not has_abc:
+            from .drawing_input import inspect_dxf_scale_mismatch
+            scale, unit_note, _ = inspect_dxf_scale_mismatch(doc, scale)
+            if unit_note:
+                unit_note = unit_note.replace('已自动建议 1 DXF 单位 = 1 μm（可按实际图纸修改）。', '已自动按 1 DXF 单位 = 1 μm 导入。')
     if progress:
         progress(10,'展开 DXF 图形与块引用')
     lines = defaultdict(list)
@@ -158,7 +177,6 @@ def load(path, folder, progress=None):
             keys[base]=key
     occupied=set(keys.values())
     number=iter(f'{i}/0' for i in range(1,65536))
-    record=read_metadata(path)
     recorded=(record or {}).get('roles',{})
     if not isinstance(recorded,dict):
         recorded={}
@@ -261,6 +279,8 @@ def load(path, folder, progress=None):
             data.import_warnings.append(f'DXF 已导入原始轮廓。动静区恢复失败：{exc}')
     elif contours:
         data.import_warnings.append('DXF 已导入名义铜。重构位移需要封装边框和芯片边框。')
+    if unit_note:
+        data.import_warnings.append(unit_note)
     data.import_warnings.extend(f'DXF 根据圆孔与芯片及固定RDL的关系识别 {key} 为{role}。' for key,role in inferred)
     data.import_warnings.extend(f'DXF 已跳过 {count} 个 {kind} 实体或未闭合轮廓。'
                                 for kind,count in warnings.items() if count)

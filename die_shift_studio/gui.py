@@ -240,7 +240,7 @@ class MainWindow(W.QMainWindow):
         self.properties_shortcut=shortcut(QtGui.QKeySequence('Q'),self.canvas)
         self.properties_shortcut.setContext(getattr(Qt,'ShortcutContext',Qt).WidgetWithChildrenShortcut)
         self.properties_shortcut.activated.connect(self.show_properties)
-        self.selection=GeometrySelection(self);self.escape_shortcut=(QtGui.QShortcut if hasattr(QtGui,'QShortcut') else W.QShortcut)(QtGui.QKeySequence('Escape'),self);self.escape_shortcut.activated.connect(self.escape_action);self.scene_renderer=SceneRenderer(self.canvas,self.ax);self.refresh_jobs()
+        self.selection=GeometrySelection(self);self.escape_shortcut=(QtGui.QShortcut if hasattr(QtGui,'QShortcut') else W.QShortcut)(QtGui.QKeySequence('Escape'),self);self.escape_shortcut.activated.connect(self.escape_action);self.scene_renderer=SceneRenderer(self.canvas,self.ax);self.canvas._scene_renderer=self.scene_renderer;self.refresh_jobs()
         from .edit_history import EditHistory
         self.edit_history=EditHistory(self);self.pending_deleted_shapes={};self.pending_restored_shapes={}
         from .project_autosave import ProjectAutosave
@@ -1226,6 +1226,7 @@ class MainWindow(W.QMainWindow):
         if self.filter_job:self.filter_job.cancelled.set()
         self.stop_animation();self._prepared_motion=None;self._prepared_package=None
         self.cancel_previews()
+        if hasattr(self,'reconstruction_overlay'):self.reconstruction_overlay._scene_cache.clear()
         if self.motion_worker:self.motion_worker.cancelled.set()
         old=self.cache_registry.retire(self.cache_project_key)
         if old is not None:old.enabled=False;self.retired_sessions.append(old)
@@ -1329,18 +1330,50 @@ class MainWindow(W.QMainWindow):
         self._width_grid_summary=None;self._problem_tag=None
         self.revision+=1;self.dirty=self.result is not None;self.refresh_extreme_colors();self.engine=None;self.connections=None;self.probability_data=None;self.footprint_data=None;self.space_data=None
         self.statusBar().showMessage('参数已修改；保留上次计算结果。预演控制区使用当前工艺，重新评估后更新统计结论。')
-        if self.data and (self.active_preview is not None or self.manual_states is not None or self.probability_toggle.isChecked() or self.space_toggle.isChecked() or False or self.show_issues.isChecked() or self.width_toggle.isChecked() or self.reconstruction_toggle.isChecked()):
+        roles=self.roles() if self.data else {}
+        has_borders='封装边框' in roles.values() and '芯片边框' in roles.values()
+        needs_eval=self.result is None and (self.width_toggle.isChecked() or self.reconstruction_toggle.isChecked())
+        has_rdl=any(r in ('固定RDL','运动RDL') for r in roles.values())
+        if self.data and (self.case is not None or has_borders) and (not needs_eval or has_rdl) and (self.active_preview is not None or self.manual_states is not None or self.probability_toggle.isChecked() or self.space_toggle.isChecked() or False or self.show_issues.isChecked() or self.width_toggle.isChecked() or self.reconstruction_toggle.isChecked()):
             try:self.request_preview()
             except ValueError:pass
     def drop_result(self,*,redraw=True):
         if hasattr(self,'analysis'):self.analysis.cancel()
+        if hasattr(self,'reconstruction_overlay'):self.reconstruction_overlay._scene_cache.clear()
         self.result=None;self.clear_preview();self.manual_states=None;self.dirty=False;self.probability_data=None;self.footprint_data=None;self.space_data=None
         self.scheme_table.setRowCount(0)
         self.safe_range_plot_data=draw_safe_ranges(self.safe_range_figure,{});self.safe_range_canvas.setMinimumHeight(240);self.safe_range_canvas.draw_idle()
         self.scheme_figure.clear();self.scheme_canvas.draw_idle()
         if redraw:self.plot_layout(preserve=True)
         self.update_histograms()
+    def _missing_border_info(self):
+        if not self.data:return True,True,None
+        roles=self.roles()
+        has_pkg=any(r=='封装边框' and len(self.data.layers.get(k,()))>0 for k,r in roles.items())
+        has_die=any(r=='芯片边框' and len(self.data.layers.get(k,()))>0 for k,r in roles.items())
+        if has_pkg and has_die:return True,True,None
+        if not has_pkg and not has_die:return False,False,'尚未设置封装边框和芯片边框，请先在层叠表中指定。'
+        return has_pkg,has_die,('尚未设置封装边框，请先在层叠表中指定。' if not has_pkg else '尚未设置芯片边框，请先在层叠表中指定。')
+    def _missing_border_notice(self):
+        return self._missing_border_info()[2]
+    def _matches_missing_border(self,text):
+        has_pkg,has_die,notice=self._missing_border_info()
+        if notice is None:return False
+        tags=['封装、芯片','芯片和封装边框']
+        if not has_pkg:tags.append('封装边框')
+        if not has_die:tags.append('芯片边框')
+        return any(tag in text for tag in tags)
+    def _notify_missing_borders(self,message=None):
+        notice=message or self._missing_border_notice()
+        if not notice:return False
+        self.log_bus.emit(notice,'WARNING')
+        self.statusBar().showMessage(notice)
+        return True
     def operation_error(self,operation,details,impact):
+        text=str(details)
+        if not getattr(self,'remote_locked',False) and self._matches_missing_border(text):
+            self.log_bus.emit(f'{operation}跳过：{text}','WARNING')
+            self._notify_missing_borders();return
         from .user_errors import describe
         self.log_bus.emit(f'{operation}失败\n{details}','ERROR')
         self.error(describe(operation,details,impact))
@@ -1348,8 +1381,10 @@ class MainWindow(W.QMainWindow):
         if getattr(self,'remote_locked',False):
             self.log_bus.emit(str(text),'ERROR');self.measured_output.fail_transition(str(text));return
         from .user_errors import describe
-        self.log_bus.emit(str(text),'ERROR')
         msg=str(text)
+        if self._matches_missing_border(msg):
+            self._notify_missing_borders();return
+        self.log_bus.emit(msg,'ERROR')
         if 'Traceback (' in msg:msg=describe('图纸操作',msg,'本次操作未能正常结束。')
         W.QMessageBox.warning(self,'操作未完成',msg)
     def start_worker(self,fn,success,interactive=False,operation='图纸处理'):
@@ -1360,6 +1395,8 @@ class MainWindow(W.QMainWindow):
         worker.report_progress=self.progress_enabled()
         self.watch_worker(worker,operation)
         def failed(text):
+            if operation in ('方案评估','更新图形节点') and (self._reconstruction_edit or {}).get('operation') in ('重置划分','重构计算'):
+                self.rollback_reconstruction_edit(text,cancelled=True)
             self.refresh_jobs()
             impact='本次输出没有完成，请勿使用未完成的文件。' if '输出' in operation else '本次结果不可用，请检查当前图纸和设置。'
             self.operation_error(operation,text,impact)
@@ -1367,6 +1404,8 @@ class MainWindow(W.QMainWindow):
     def finish_worker(self,worker):
         self.controls.setEnabled(True);self.job_combo.setEnabled(True);self.save_button.setEnabled(True);self.run_button.setEnabled(True)
         if self.worker is worker:self.worker=None
+        if worker.cancelled.is_set() and (self._reconstruction_edit or {}).get('operation') in ('重置划分','重构计算'):
+            self.rollback_reconstruction_edit('',cancelled=True)
         worker.deleteLater()
         pending=getattr(self,'_queued_node_edit',None)
         if pending:
@@ -1662,6 +1701,7 @@ class MainWindow(W.QMainWindow):
             self.load_gds(self.data.path,name,source_metadata=metadata)
     def validate_geometry(self):
         if not self.data:self.error('未打开图纸，无法继续。请先通过「打开图纸」载入工程图形。');return
+        if self._notify_missing_borders():return
         try:
             self.case=build_case(self.data,self.roles(),layer_order=self.ordered_layers());self.plot_layout()
             self.statusBar().showMessage(f"几何有效：{len(self.case['dies'])}颗芯片；运动过孔{sum(map(len,self.case['pins']))}个；固定过孔{len(self.case['fixed_via'])}个")
@@ -2002,6 +2042,7 @@ class MainWindow(W.QMainWindow):
             self.cut_drag._cancel_live();self.cut_drag.retained=None
         self._clear_pending_layout_markers()
         self.reconstruction_pending=False;self._reconstruction_apply_once=True
+        self._applied_preview_settings=self.view_settings
         if hasattr(self,'reconstruction_overlay'):
             self.reconstruction_overlay._cancel_stage_worker()
             self.reconstruction_overlay.staged_overlay=None
@@ -2013,7 +2054,7 @@ class MainWindow(W.QMainWindow):
             self.reconstruction_toggle.blockSignals(previous)
             self.width_yield.refresh()
         try:
-            self.invalidate_reconstruction_edit();self.request_preview()
+            self.invalidate_reconstruction_edit();self.request_preview(pose_change=True)
         except Exception:
             if not self.rollback_reconstruction_edit(traceback.format_exc()):raise
 
@@ -2022,6 +2063,7 @@ class MainWindow(W.QMainWindow):
         if previous is None or previous['data'] is not self.data or previous['key']!=self.view_settings.reconstruction_key():
             previous=dict(data=self.data,settings=self.view_settings,applied=self._applied_preview_settings,
                           pending=self.reconstruction_pending,frame=self.current_frame,engine=self.engine,
+                          dxf_outlines=self.dxf_outlines,
                           history=tuple(tuple(stack) for stack in self.edit_history.stacks))
         self._reconstruction_edit=dict(previous,key=settings.reconstruction_key(),operation=operation)
 
@@ -2063,6 +2105,11 @@ class MainWindow(W.QMainWindow):
         self._applied_preview_settings=edit['applied']
         self.reconstruction_pending=edit['pending'];self._reconstruction_apply_once=False
         self.current_frame=edit['frame'];self.engine=edit['engine']
+        if 'dxf_outlines' in edit and self.dxf_outlines!=edit['dxf_outlines']:
+            self.dxf_outlines=edit['dxf_outlines']
+            for artist in self.dxf_outline_artists.values():
+                if artist.axes is not None:artist.remove()
+            self.dxf_outline_artists={}
         self.cancel_previews();self.stop_animation()
         self.preview_ticket+=1;self.preview_pending=None
         for stack,saved in zip(self.edit_history.stacks,edit['history']):stack[:]=saved
@@ -2096,7 +2143,10 @@ class MainWindow(W.QMainWindow):
             return False
         overlay=self.reconstruction_overlay
         if not auto and overlay._stage_worker is None and overlay._stage_pending is None:
-            self.finish_reconstruction_edit(updated.reconstruction_key(),{'reconstruction':overlay.draft_data})
+            if overlay.draft_data is not None:
+                self.finish_reconstruction_edit(updated.reconstruction_key(),{'reconstruction':overlay.draft_data})
+            elif self._reconstruction_edit is not None and self._reconstruction_edit.get('key')==updated.reconstruction_key():
+                self._reconstruction_edit=None
         return self.view_settings!=previous
 
     def change_moving_pad_mode(self,updated):
@@ -2124,6 +2174,7 @@ class MainWindow(W.QMainWindow):
         if not self.view_settings.reconstruction_auto and not getattr(self,"_reconstruction_apply_once",False):
             self.defer_reconstruction();return
         self.cancel_previews()
+        if hasattr(self,'reconstruction_overlay'):self.reconstruction_overlay._scene_cache.clear()
         if self.motion_worker:self.motion_worker.cancelled.set()
         if hasattr(self,"reconstruction_yield"):self.reconstruction_yield.refresh()
         self._coupled_key=None;self._coupled_data=None;self._coupled_error=False
@@ -2143,15 +2194,34 @@ class MainWindow(W.QMainWindow):
         if self.remote_locked or self.data is None:return
         if self.native_tools.available is False:
             self.statusBar().showMessage('重置划分需要先配置 KLayout');return
+        stage_busy=hasattr(self,'reconstruction_overlay') and self.reconstruction_overlay._stage_worker is not None
+        if (self._reconstruction_edit is not None and self.worker is None
+                and not self.preview_workers and self.preview_pending is None and not stage_busy):
+            self._reconstruction_edit=None
         if self.worker is not None or self._reconstruction_edit is not None:
             self.statusBar().showMessage('等待当前操作完成后再重置划分');return
+        if self._notify_missing_borders():return
         from .reconstruction_edits import reset_partition
         self.exit_region_mode()
         if self.cut_drag.state:self.cut_drag.cancel()
+        self.cut_drag._cancel_live();self.cut_drag.retained=None
+        if hasattr(self,'reconstruction_overlay'):self.reconstruction_overlay._cancel_stage_worker()
+        if hasattr(self,'reconstruction_yield'):self.reconstruction_yield.reset()
+        if hasattr(self,'constraint_feedback'):self.constraint_feedback.cancel()
+        self.stop_animation();self.cancel_previews();self.preview_ticket+=1;self.preview_pending=None
         updated=reset_partition(self.view_settings)
         self.begin_reconstruction_edit(updated,'重置划分')
+        # Retire the old cache group safely instead of closing live Reconstructor
+        # SQLite caches in-place while background workers may still unwind.
+        self.reset_session_cache()
+        if self.dxf_outlines:
+            self.dxf_outlines=()
+            for artist in self.dxf_outline_artists.values():
+                if artist.axes is not None:artist.remove()
+            self.dxf_outline_artists={}
         self.edit_history.record()
         self.view_settings=updated
+        self._applied_preview_settings=updated
         self.compute_reconstruction()
 
     def clear_manual_regions(self,*_):
@@ -2239,6 +2309,22 @@ class MainWindow(W.QMainWindow):
         if enabled:
             if self._clear_analysis_toggle(self.width_toggle):
                 self.cancel_previews();self.preview_ticket+=1;self.preview_pending=None
+            has_staged=(
+                self._has_pending_deletion_changes()
+                or self._staged_node_edits is not None
+                or (self._applied_preview_settings is not None
+                    and self.view_settings.reconstruction_key()!=self._applied_preview_settings.reconstruction_key())
+            )
+            if not has_staged:
+                self.reconstruction_pending=False
+                self._reconstruction_apply_once=True
+                self._applied_preview_settings=self.view_settings
+                if hasattr(self,'reconstruction_overlay'):
+                    self.reconstruction_overlay._cancel_stage_worker()
+                    self.reconstruction_overlay.staged_overlay=None
+                    self.reconstruction_overlay.draft_frame=self.reconstruction_overlay.draft_data=self.reconstruction_overlay.draft_key=None
+            if self.result is None:
+                self.cancel_previews()
         else:self._leave_reconstruction_view()
         self.enable_settings();self.width_yield.refresh()
         self.filter_changed(pending_ok=True)
@@ -2303,6 +2389,7 @@ class MainWindow(W.QMainWindow):
         if frame:
             for key in self.ordered_layers():
                 if roles[key]!='运动过孔':continue
+                if key not in frame['layers']:continue
                 q=self.geometry_cache.layers[key]
                 if motions.get(key)=='fixed':continue
                 mask=np.zeros(len(q['centers']),bool)
@@ -2349,9 +2436,11 @@ class MainWindow(W.QMainWindow):
     def _plot_layout(self,preserve=False):
         if not getattr(self,'_axes_configured',False):
             self.ax.set(xlabel='',ylabel='');self.ax.set_aspect('equal',adjustable='datalim');self.ax.grid(alpha=.12)
+            self.ax.xaxis.set_label_coords(.5,-.05);self.ax.yaxis.set_label_coords(-.05,.5)
             self.ax.ticklabel_format(style='plain',useOffset=False,axis='both')
             self.ax.xaxis.set_minor_locator(DistanceMinorLocator());self.ax.yaxis.set_minor_locator(DistanceMinorLocator())
-            self.ax.tick_params(which='major',labelsize=8,pad=2,length=4);self.ax.tick_params(which='minor',length=2,width=.55)
+            self.ax.tick_params(which='major',labelsize=8,pad=2,length=4,top=False,right=False,labeltop=False,labelright=False)
+            self.ax.tick_params(which='minor',length=2,width=.55,top=False,right=False,labelbottom=False,labelleft=False,labeltop=False,labelright=False)
             self._axes_configured=True
         if not self.data:self.canvas.draw_idle();return
         roles=self.roles();motions=self.motions();order=self.ordered_layers();frame=self.current_frame
@@ -2707,6 +2796,11 @@ class MainWindow(W.QMainWindow):
         if self.remote_locked or getattr(self,'requested_measured',False):return
         self._preview_quiet=bool(quiet)
         if not self.data or getattr(self,'_restoring_project',False):return
+        if self._missing_border_notice() is not None:
+            if (self._reconstruction_edit or {}).get('operation') in ('重置划分','重构计算'):
+                self.rollback_reconstruction_edit('',cancelled=True)
+            self._notify_missing_borders()
+            return
         if self.result is None and (self.width_toggle.isChecked() or self.reconstruction_toggle.isChecked()):
             self.log_bus.emit('分析需要完整方案评估，先建立全部极端情况。')
             if self.worker is not None:
@@ -2968,11 +3062,21 @@ class MainWindow(W.QMainWindow):
     def run_evaluation(self,automatic=False):
         if self.remote_locked or getattr(self,'requested_measured',False):return
         if not self.data:self.error('未打开图纸，无法继续。请先通过「打开图纸」载入工程图形。');return
+        if self._missing_border_notice() is not None:
+            if (self._reconstruction_edit or {}).get('operation') in ('重置划分','重构计算'):
+                self.rollback_reconstruction_edit('',cancelled=True)
+            self._notify_missing_borders()
+            return
         try:p=self.params();roles=self.roles();order=self.ordered_layers()
-        except Exception as e:self.operation_error('方案评估',e,'本次评估未启动。');return
+        except Exception as e:
+            if (self._reconstruction_edit or {}).get('operation') in ('重置划分','重构计算'):
+                self.rollback_reconstruction_edit(str(e),cancelled=True)
+            self.operation_error('方案评估',e,'本次评估未启动。');return
         if self.worker is not None:return
         self._evaluation_requested=True
-        self.view_settings=self._preserved_settings()
+        if (self._reconstruction_edit or {}).get('operation')!='重置划分':
+            self.view_settings=self._preserved_settings()
+        self.cancel_previews()
         if not automatic:self.reset_session_cache();self.drop_result()
         rev=self.revision;data=self.data;cache=self.geometry_cache;motions=self.motions();settings=self.view_settings;values=self.session_values
         group=self.cache_group;prepare_width=self.width_toggle.isChecked();native=self.native_tools.available is not False
@@ -3043,7 +3147,8 @@ class MainWindow(W.QMainWindow):
             self.extreme_table.blockSignals(True);self.extreme_table.setCurrentCell(-1 if manual is not None else row,0);self.extreme_table.blockSignals(False)
         else:self.tabs.setCurrentIndex(0);self.preview_tabs.setCurrentIndex(0)
         self.plot_layout(preserve=preserve)
-        self.request_preview(pose_change=bool(self.pending_deleted_shapes or self.pending_restored_shapes or self._reconstruction_apply_once));self.width_yield.refresh();self.analysis.activate()
+        need_recon_frame=bool(self.reconstruction_toggle.isChecked() and self.current_frame is None)
+        self.request_preview(pose_change=bool(self.pending_deleted_shapes or self.pending_restored_shapes or self._reconstruction_apply_once or need_recon_frame));self.width_yield.refresh();self.analysis.activate()
         self.statusBar().showMessage('评估完成：选择极端情况预演；进入结果分析后计算安全范围与良率')
     def render_analysis_result(self,r,preserve=False):
         rec=r['recommendation']
@@ -3994,6 +4099,7 @@ class MainWindow(W.QMainWindow):
             if measured.active():measured.stop(disable=True)
             if measured.running or measured.stopping:
                 event.ignore();QtCore.QTimer.singleShot(100,self.close);return
+        if hasattr(self,'navigation'):self.navigation.cancel()
         self.stop_animation();self.cut_drag.cancel(redraw=False);self.width_yield.reset();self.reconstruction_yield.reset();self.constraint_feedback.cancel()
         from .resources import set_ui_interaction
         set_ui_interaction(False)

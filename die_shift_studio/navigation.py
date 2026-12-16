@@ -2,6 +2,7 @@
 import math
 import numpy as np
 from matplotlib.backend_bases import MouseButton
+from matplotlib.colors import to_rgba
 from matplotlib.patches import Rectangle
 
 def pointer_modifiers(event):
@@ -21,19 +22,121 @@ def control_held(event):
 class Navigation:
     def __init__(self,canvas,ax,on_context=None):
         self.canvas=canvas;self.ax=ax;self.on_context=on_context;self.drag=None;self.zoom=None;self.rubber=None;self.background=None
+        self._pan_snapshot=None;self._pan_pending_limits=None;self._pan_blitted=False;self._draw_serial=0;self._pan_wait_draw=-1
         self.ids=[canvas.mpl_connect(event,fn) for event,fn in
                   [('scroll_event',self.scroll),('button_press_event',self.press),
                    ('motion_notify_event',self.motion),('button_release_event',self.release),
-                   ('figure_leave_event',self.release),('resize_event',lambda _:self.cancel())]]
+                   ('figure_leave_event',self.release),('resize_event',self._on_resize),
+                   ('draw_event',self._on_draw)]]
         # Widget-local Qt shortcuts take precedence over MPL history keys and
         # Qt focus traversal, without stealing arrows from tables or editors.
-        from .qt_compat import Qt,QtGui,QtWidgets
+        from .qt_compat import Qt,QtCore,QtGui,QtWidgets
+        self._pan_settle_timer=QtCore.QTimer(canvas)
+        self._pan_settle_timer.setSingleShot(True)
+        self._pan_settle_timer.setInterval(140)
+        self._pan_settle_timer.timeout.connect(self._settle_pan)
         shortcut=getattr(QtGui,'QShortcut',None) or QtWidgets.QShortcut
         self.arrow_shortcuts=[]
         for name,dx,dy in [('Left',-1,0),('Right',1,0),('Up',0,1),('Down',0,-1)]:
             action=shortcut(QtGui.QKeySequence(name),canvas)
             action.setContext(getattr(Qt,'ShortcutContext',Qt).WidgetShortcut)
             action.activated.connect(lambda dx=dx,dy=dy:self.step(dx,dy));self.arrow_shortcuts.append(action)
+
+    def _on_draw(self,_=None):
+        self._draw_serial=getattr(self,'_draw_serial',0)+1
+
+    def _on_resize(self,_=None):
+        # Drop old-dimension pan snapshot before cancel() so resize never blits stale bounds.
+        self._pan_snapshot=None;self._pan_blitted=False
+        self.cancel()
+
+    def _invalidate_scene_cache(self):
+        sr=getattr(self.canvas,'_scene_renderer',None)
+        if sr is not None:
+            sr.invalidate_feedback()
+            sr.selection_background=None
+            sr.selection_images.clear()
+            sr.unselected_key=None
+
+    def _capture_pan_snapshot(self):
+        try:
+            renderer=self.canvas.get_renderer()
+            buf=np.asarray(renderer.buffer_rgba())
+            h,w_px=buf.shape[:2]
+            x0=max(0,int(math.floor(self.ax.bbox.x0)));x1=min(w_px,int(math.ceil(self.ax.bbox.x1)))
+            y0=max(0,int(math.floor(self.ax.bbox.y0)));y1=min(h,int(math.ceil(self.ax.bbox.y1)))
+            if x1<=x0 or y1<=y0:return None
+            row0=h-y1;row1=h-y0
+            snap=buf[row0:row1,x0:x1].copy()
+            bg=np.clip(np.rint(np.asarray(to_rgba(self.ax.get_facecolor()))*255),0,255).astype(np.uint8)
+            bg[3]=255
+            return (x0,y0,x1,y1,row0,row1,h,w_px,snap,bg)
+        except Exception:
+            return None
+
+    def _blit_pan(self,dx_px,dy_px):
+        snap_info=getattr(self,'_pan_snapshot',None)
+        if snap_info is None:return False
+        x0,y0,x1,y1,row0,row1,snap_h,snap_w,snap,bg=snap_info
+        ph,pw=snap.shape[:2]
+        if abs(dx_px)>int(pw*.65) or abs(dy_px)>int(ph*.65):return False
+        try:
+            renderer=self.canvas.get_renderer()
+            buf=np.asarray(renderer.buffer_rgba())
+            if buf.shape[:2]!=(snap_h,snap_w):return False
+            # Matplotlib e.y grows upward; Agg buffer rows grow downward.
+            dy_row=-dy_px
+            sx0=max(0,-dx_px);dx0=max(0,dx_px);cw=pw-abs(dx_px)
+            sy0=max(0,-dy_row);dy0=max(0,dy_row);ch=ph-abs(dy_row)
+            if buf.flags.writeable:
+                dst=buf[row0:row1,x0:x1]
+                if dx_px>0:dst[:,:dx_px]=bg
+                elif dx_px<0:dst[:,pw+dx_px:]=bg
+                if dy_row>0:dst[:dy_row,:]=bg
+                elif dy_row<0:dst[ph+dy_row:,:]=bg
+                if cw>0 and ch>0:
+                    dst[dy0:dy0+ch,dx0:dx0+cw]=snap[sy0:sy0+ch,sx0:sx0+cw]
+            else:
+                shifted=np.empty_like(snap);shifted[:]=bg
+                if cw>0 and ch>0:
+                    shifted[dy0:dy0+ch,dx0:dx0+cw]=snap[sy0:sy0+ch,sx0:sx0+cw]
+                gc=renderer.new_gc();gc.set_clip_rectangle(self.ax.bbox)
+                renderer.draw_image(gc,x0,y0,shifted[::-1]);gc.restore()
+            self.canvas.blit(self.ax.bbox)
+            if not getattr(self,'_pan_blitted',False):
+                self._invalidate_scene_cache()
+            self._pan_blitted=True
+            return True
+        except Exception:
+            return False
+
+    def _commit_pan_limits(self,*,recapture=False):
+        pending=getattr(self,'_pan_pending_limits',None)
+        self._pan_pending_limits=None
+        if pending is None:
+            if getattr(self,'_pan_blitted',False) and getattr(self,'_pan_snapshot',None) is not None:
+                self._blit_pan(0,0)
+            self._pan_blitted=False
+            return False
+        xlim_new,ylim_new,ex,ey=pending
+        orig_x=self.ax.get_xlim();orig_y=self.ax.get_ylim()
+        self._pan_blitted=False
+        if np.allclose(orig_x,xlim_new,rtol=0.,atol=0.) and np.allclose(orig_y,ylim_new,rtol=0.,atol=0.):
+            if getattr(self,'_pan_snapshot',None) is not None:
+                self._blit_pan(0,0);self._pan_blitted=False
+            return False
+        self.ax.set_xlim(xlim_new);self.ax.set_ylim(ylim_new)
+        if recapture and self.drag is not None:
+            self.drag=(ex,ey,self.ax.get_xlim(),self.ax.get_ylim(),self.ax.transData.inverted().frozen())
+            self._pan_snapshot=None
+            self._pan_wait_draw=getattr(self,'_draw_serial',0)
+        if not getattr(self.canvas,'_managed_viewport',False):self.canvas.draw_idle()
+        return True
+
+    def _settle_pan(self):
+        if self.drag is None:
+            self._pan_pending_limits=None;self._pan_snapshot=None;self._pan_blitted=False;return
+        self._commit_pan_limits(recapture=True)
 
     def step(self,dx,dy):
         if self.drag is not None or self.zoom is not None or getattr(self.canvas,'reconstruction_drag_active',False) or getattr(self.canvas,'region_rotating',False):return
@@ -67,9 +170,13 @@ class Navigation:
         if getattr(e,'reconstruction_cut_handled',False) or e.inaxes is not self.ax or self.busy():return
         if e.button==MouseButton.MIDDLE:
             if self.zoom is not None:return
+            if self.drag is not None:self.cancel()
             from .resources import set_ui_interaction
             set_ui_interaction(True,self)
             self.history();self.drag=(e.x,e.y,self.ax.get_xlim(),self.ax.get_ylim(),self.ax.transData.inverted().frozen())
+            self._pan_pending_limits=None;self._pan_blitted=False;self._pan_wait_draw=-1
+            self._invalidate_scene_cache()
+            self._pan_snapshot=self._capture_pan_snapshot()
         elif e.button==MouseButton.RIGHT and self.drag is None and not getattr(self.canvas,'die_move_active',False):
             self.cancel_zoom()
             self.zoom=(np.array([e.x,e.y],float),self.ax.transData.inverted().frozen())
@@ -84,8 +191,13 @@ class Navigation:
 
     def cancel(self):
         self.cancel_zoom()
+        timer=getattr(self,'_pan_settle_timer',None)
+        if timer is not None:timer.stop()
         if self.drag is not None:
             self.drag=None
+            if getattr(self,'_pan_pending_limits',None) is not None or getattr(self,'_pan_blitted',False):
+                self._commit_pan_limits(recapture=False)
+            self._pan_snapshot=None;self._pan_pending_limits=None;self._pan_blitted=False
             self.history()
             from .resources import set_ui_interaction
             set_ui_interaction(False,self)
@@ -104,8 +216,19 @@ class Navigation:
             return
         if self.drag is None or e.x is None or e.y is None:return
         x,y,xlim,ylim,inv=self.drag;delta=inv.transform((e.x,e.y))-inv.transform((x,y))
-        self.ax.set_xlim(np.array(xlim)-delta[0]);self.ax.set_ylim(np.array(ylim)-delta[1])
-        if not getattr(self.canvas,'_managed_viewport',False):self.canvas.draw_idle()
+        xlim_new=tuple(np.asarray(xlim)-delta[0]);ylim_new=tuple(np.asarray(ylim)-delta[1])
+        if getattr(self,'_pan_snapshot',None) is None and getattr(self,'_pan_wait_draw',-1)!=getattr(self,'_draw_serial',0):
+            self._pan_snapshot=self._capture_pan_snapshot()
+        dx_px=int(round(e.x-x));dy_px=int(round(e.y-y))
+        if getattr(self,'_pan_snapshot',None) is not None and self._blit_pan(dx_px,dy_px):
+            self._pan_pending_limits=(xlim_new,ylim_new,e.x,e.y)
+            timer=getattr(self,'_pan_settle_timer',None)
+            if timer is not None:timer.start()
+            return
+        self._pan_pending_limits=(xlim_new,ylim_new,e.x,e.y)
+        timer=getattr(self,'_pan_settle_timer',None)
+        if timer is not None:timer.stop()
+        self._commit_pan_limits(recapture=True)
     def release(self,e):
         if self.zoom is not None:
             pixel,inv=self.zoom

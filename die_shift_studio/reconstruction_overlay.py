@@ -40,9 +40,12 @@ STAGED_STYLE={
 
 def _lines(g):
     if g is None or g.is_empty:return []
-    if g.geom_type=='Point':return [np.repeat(shapely.get_coordinates(g),2,axis=0)]
-    if g.geom_type=='LineString':return [np.asarray(g.coords)]
-    return [xy for q in getattr(g,'geoms',()) for xy in _lines(q)]
+    tid=int(shapely.get_type_id(g))
+    if tid==1:return [shapely.get_coordinates(g)]
+    if tid==0:return [np.repeat(shapely.get_coordinates(g),2,axis=0)]
+    if tid==5:return [shapely.get_coordinates(q) for q in g.geoms if not q.is_empty]
+    if tid in (4,7):return [xy for q in g.geoms for xy in _lines(q)]
+    return []
 
 
 def _in_view(bounds,view):
@@ -92,7 +95,7 @@ class ReconstructionOverlay:
         self.selected=self.selected_kind=None;self.hover=None;self.hover_key=None
         self.hover_edge_geometry=None
         self.end_artists=[];self.region_artists=[];self.arrow_artists=[];self.path_cache=OrderedDict();self.handles={};self.union_cache=OrderedDict();self.labels=[];self.staged_tags=[];self.text_sizes={};self.zone_views={};self.zone_low={};self.zone_clips=OrderedDict()
-        self.rigid_clips=OrderedDict()
+        self.rigid_clips=OrderedDict();self._scene_cache=OrderedDict();self._last_handles_spread=False
         self.pulse_timer=QtCore.QTimer(window);self.pulse_timer.setInterval(33);self.pulse_timer.timeout.connect(self.pulse)
     def active(self):return self.w.reconstruction_toggle.isChecked()
     @staticmethod
@@ -348,8 +351,10 @@ class ReconstructionOverlay:
                     groups.setdefault((q['layer'],kind,q['die'] if side==0 else -1,anchor),[]).append((key,g,local))
                 else:result[key]=g
         # Same-pad branch handles must remain individually pickable at any zoom.
+        self._last_handles_spread=False
         for rows in groups.values():
             if len(rows)<2:continue
+            self._last_handles_spread=True
             center=np.asarray(self.w.ax.transData.transform(rows[0][1].coords[0]))
             angles=[]
             for key,actual,display in rows:
@@ -442,7 +447,7 @@ class ReconstructionOverlay:
     def draw(self):
         w=self.w
         if self.cuts is None or self.cuts.axes is not w.ax:
-            self.artists={};self.stationary_artists={}
+            self.artists={};self.stationary_artists={};self._scene_cache.clear()
             self.staged=PatchCollection([],facecolor='#5992b62a',edgecolor='#44698c',linestyles='--',linewidths=1.3,zorder=10);w.ax.add_collection(self.staged)
             self.warning=PatchCollection([],facecolor='none',edgecolor=WARNING_COLOR,linestyles='--',linewidths=.8,zorder=9.4);w.ax.add_collection(self.warning)
             self.problems=LineCollection([],colors='#b92d39',alpha=.7,linestyles='--',linewidths=.9,zorder=9.7);w.ax.add_collection(self.problems)
@@ -488,6 +493,55 @@ class ReconstructionOverlay:
             if self.hover is not None:self.hover.set_visible(False)
             self.pulse_timer.stop();self.hover_key=None
         w.scene_renderer.invalidate_feedback()
+        roles_map=w.roles()
+        clean_scene=(data is not None and edit is None and staged_info is None and not deleted and not restored and not nodes
+                     and not getattr(w,'reconstruction_pending',False) and not data.get('draft_refs'))
+        scene_key=(stamp,tuple((k,roles_map.get(k)) for k in order)) if clean_scene else None
+        if scene_key is not None:
+            cached=self._scene_cache.get(scene_key)
+            if (cached is not None and cached['data'] is data and cached['bank'] is bank
+                    and (cached['spread_view'] is None or cached['spread_view']==(tuple(w.ax.get_xlim()),tuple(w.ax.get_ylim())))):
+                self._scene_cache.move_to_end(scene_key)
+                self.between_views=cached['between_views'];self.endpoint_views=cached['endpoint_views']
+                self.edge_views=cached['edge_views'];self.zone_views=cached['zone_views'];self.zone_low=cached['zone_low']
+                self.handles=cached['handles'];self.hit_items=cached['hit_items'];self.hit_geometry=cached['hit_geometry']
+                c_paths=cached['paths'];c_colors=cached['colors']
+                for key in c_paths:
+                    if key not in self.artists:
+                        artist=PatchCollection([],linewidths=0);w.ax.add_collection(artist);self.artists[key]=artist
+                for (layer,k),artist in self.artists.items():
+                    shapes=c_paths.get((layer,k),[]);artist.set_paths(shapes);artist.set_visible(bool(shapes));artist.set_facecolors(c_colors.get((layer,k),[]));artist.set_edgecolors('none')
+                    artist.set_alpha(None)
+                    artist.set_zorder(2+(order.index(layer) if layer in order else 0)/max(1,len(order))+.001*('BCA'.index(k)+1))
+                self.draw_stationary_pattern(cached['stationary_clips'],viewport)
+                self.staged.set_paths([]);self.staged.set_visible(False)
+                for t in self.staged_tags:t.set_visible(False)
+                self.problems.set_segments(cached['red']);self.problems.set_visible(bool(cached['red']))
+                self.low_problems.set_segments(cached['low_red']);self.low_problems.set_visible(bool(cached['low_red']))
+                self.warning.set_paths(cached['warnings']);self.warning.set_visible(bool(cached['warnings']))
+                self.cuts.set_segments(cached['first']);self.cuts.set_visible(bool(cached['first']));self.second_cuts.set_segments(cached['second']);self.second_cuts.set_visible(bool(cached['second']))
+                self.cuts.set_colors(cached['first_colors']);self.second_cuts.set_colors(cached['second_colors'])
+                self.points.set_data(cached['dots']);self.points.set_visible(bool(cached['dots_vis']))
+                self.second_points.set_data(cached['far_dots']);self.second_points.set_visible(bool(cached['far_dots_vis']))
+                self.free_points.set_data(cached['free_dots']);self.free_points.set_visible(bool(cached['free_dots_vis']))
+                self.show_hinges(cached['hinges'])
+                edge_rows=cached['edge_rows']
+                previous=self.edge_artwork
+                same=previous is not None and len(previous)==len(edge_rows) and all(
+                    a['id']==b['id'] and a['mode']==b['mode'] and a['geometry'] is b['geometry']
+                    for a,b in zip(previous,edge_rows))
+                if not same:
+                    self.edge_artwork=edge_rows
+                    self.edge_index=cached['edge_index'];self.edge_ids=cached['edge_ids']
+                    self.edge_lines.set_segments(cached['edge_seg_xy'])
+                    self.edge_lines.set_colors(cached['edge_seg_colors'])
+                    self.edge_lines.set_linestyle(cached['edge_seg_styles'])
+                self.edge_lines.set_visible(bool(cached['edge_seg_xy']))
+                self.edge_selection(self.selected_edge if self.selected_edge in self.edge_views else None,redraw=False)
+                self.draw_labels()
+                self.painted_reconstruction=id(data)
+                self.stamp=stamp
+                return
         self.stamp=None;paths={};colors={};first=[];second=[];dots=[];far_dots=[];warnings=[];region_groups={};red=[];low_red=[];hinges=set()
         from .reconstruction_edits import key as plan_key,via_crossing_map
         from .branch_regions import editable_piece
@@ -683,7 +737,7 @@ class ReconstructionOverlay:
             if middle:g=clip_rigid(g,middle)
             if not g.is_empty:
                 region_groups[layer,index,'B','following' if (layer,index) in following else '']={id(g):g}
-        stationary_clips=defaultdict(list)
+        stationary_clips=defaultdict(list);style_cache={}
         for (layer,index,kind,status),values in sorted(region_groups.items(),key=lambda item:RANK.get(item[0][3].removeprefix('low_'),-1)):
             geos=tuple(values.values());cache_key=(layer,index,kind,status,tuple(values));previous=self.union_cache.get(cache_key)
             if previous is not None and len(previous[0])==len(geos) and all(a is b for a,b in zip(previous[0],geos)):
@@ -697,8 +751,12 @@ class ReconstructionOverlay:
                 color=LOW_PALETTE[base] if low else PALETTE[base]
                 alpha=.24 if low else .66
             else:
-                color=FOLLOW_COLOR if status=='following' else w.style_for(layer)['color']
-                alpha=FOLLOW_ALPHA if status=='following' else w.style_for(layer)['alpha']
+                if status=='following':
+                    color=FOLLOW_COLOR;alpha=FOLLOW_ALPHA
+                else:
+                    sty=style_cache.get(layer)
+                    if sty is None:sty=w.style_for(layer);style_cache[layer]=sty
+                    color=sty['color'];alpha=sty['alpha']
                 if kind=='C':color=between_color(to_rgba(color)[:3],status)
             shape=patch(g)
             if kind=='C' and status==STATIONARY:stationary_clips[layer].append(shape.get_path())
@@ -780,9 +838,12 @@ class ReconstructionOverlay:
         self.warning.set_paths(warnings);self.warning.set_visible(bool(warnings))
         self.cuts.set_segments(first);self.cuts.set_visible(bool(first));self.second_cuts.set_segments(second);self.second_cuts.set_visible(bool(second))
         self.cuts.set_colors(first_colors);self.second_cuts.set_colors(second_colors)
-        self.points.set_data(np.array(dots).T if dots else [[],[]]);self.points.set_visible(bool(dots))
-        self.second_points.set_data(np.array(far_dots).T if far_dots else [[],[]]);self.second_points.set_visible(bool(far_dots))
-        self.free_points.set_data(np.array(free_dots).T if free_dots else [[],[]]);self.free_points.set_visible(bool(free_dots))
+        dots_xy=np.array(dots).T if dots else [[],[]]
+        far_dots_xy=np.array(far_dots).T if far_dots else [[],[]]
+        free_dots_xy=np.array(free_dots).T if free_dots else [[],[]]
+        self.points.set_data(dots_xy);self.points.set_visible(bool(dots))
+        self.second_points.set_data(far_dots_xy);self.second_points.set_visible(bool(far_dots))
+        self.free_points.set_data(free_dots_xy);self.free_points.set_visible(bool(free_dots))
         self.show_hinges(hinges)
         edge_rows=tuple(self.edge_views.values())
         previous=self.edge_artwork
@@ -795,9 +856,39 @@ class ReconstructionOverlay:
             self.edge_ids=tuple(edge['id'] for edge in edge_rows)
             segments=[(xy,*hinge_style(edge['mode'])) for edge in edge_rows if edge['mode'] is not None
                       for xy in _lines(edge['geometry'])]
-            self.edge_lines.set_segments([xy for xy,_,_ in segments])
-            self.edge_lines.set_colors([color for _,color,_ in segments])
-            self.edge_lines.set_linestyle([style for _,_,style in segments] or '-')
+            edge_seg_xy=[xy for xy,_,_ in segments]
+            edge_seg_colors=[color for _,color,_ in segments]
+            edge_seg_styles=[style for _,_,style in segments] or '-'
+            self.edge_lines.set_segments(edge_seg_xy)
+            self.edge_lines.set_colors(edge_seg_colors)
+            self.edge_lines.set_linestyle(edge_seg_styles)
+            self.edge_lines.set_visible(bool(edge_seg_xy))
+        else:
+            edge_seg_xy=None;edge_seg_colors=None;edge_seg_styles=None
+            self.edge_lines.set_visible(any(edge['mode'] is not None for edge in edge_rows))
+        if scene_key is not None:
+            if edge_seg_xy is None:
+                segments=[(xy,*hinge_style(edge['mode'])) for edge in edge_rows if edge['mode'] is not None
+                          for xy in _lines(edge['geometry'])]
+                edge_seg_xy=[xy for xy,_,_ in segments]
+                edge_seg_colors=[color for _,color,_ in segments]
+                edge_seg_styles=[style for _,_,style in segments] or '-'
+            self._scene_cache[scene_key]=dict(
+                data=data,bank=bank,
+                spread_view=(tuple(w.ax.get_xlim()),tuple(w.ax.get_ylim())) if self._last_handles_spread else None,
+                between_views=self.between_views,endpoint_views=self.endpoint_views,
+                edge_views=self.edge_views,zone_views=self.zone_views,zone_low=self.zone_low,
+                handles=self.handles,hit_items=self.hit_items,hit_geometry=self.hit_geometry,
+                paths=paths,colors=colors,stationary_clips=dict(stationary_clips),
+                red=red,low_red=low_red,warnings=warnings,
+                first=first,first_colors=first_colors,second=second,second_colors=second_colors,
+                dots=dots_xy,dots_vis=bool(dots),far_dots=far_dots_xy,far_dots_vis=bool(far_dots),
+                free_dots=free_dots_xy,free_dots_vis=bool(free_dots),hinges=frozenset(hinges),
+                edge_rows=edge_rows,edge_index=self.edge_index,edge_ids=self.edge_ids,
+                edge_seg_xy=edge_seg_xy,edge_seg_colors=edge_seg_colors,edge_seg_styles=edge_seg_styles,
+            )
+            self._scene_cache.move_to_end(scene_key)
+            while len(self._scene_cache)>8:self._scene_cache.popitem(last=False)
         self.edge_selection(self.selected_edge if self.selected_edge in self.edge_views else None,redraw=False)
         self.draw_labels()
         self.painted_reconstruction=id(data)
@@ -1011,6 +1102,8 @@ class ReconstructionOverlay:
     def pulse(self):
         if self.hover is None or not self.hover.get_visible() or not self.active() or self.w._closing or not hasattr(self.w,'scene_renderer'):
             self.pulse_timer.stop();return
+        if getattr(getattr(self.w,'navigation',None),'drag',None) is not None:
+            return
         wave=.5+.5*math.sin(time.monotonic()*7)
         self.hover.set_alpha(.68+.12*wave);self.hover.set_linewidth(2.5+.35*wave)
         self.hover.set_markersize(9.+.6*wave)
@@ -1019,8 +1112,8 @@ class ReconstructionOverlay:
     def hide(self):
         self._cancel_stage_worker();self._stage_ref_keys={}
         self.w.cut_drag.retained=None
-        self.staged_overlay=None;self._stage_frame=None;self.between_views={}
-        self.clear_hover();self.stamp=None;self.handles={};self.zone_views={};self.zone_clips.clear();self.rigid_clips.clear();self.hit_items=[];self.hit_geometry=None
+        self.staged_overlay=None;self._stage_frame=None;self.between_views={};self.endpoint_views={};self.edge_views={};self.zone_low={};self.edge_artwork=None
+        self.clear_hover();self.stamp=None;self.handles={};self.zone_views={};self.zone_clips.clear();self.rigid_clips.clear();self._scene_cache.clear();self.hit_items=[];self.hit_geometry=None
         for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points','free_points','hinge_points','edge_lines','edge_selected')]]:
             if artist is not None:artist.set_visible(False)
         self.w.scene_renderer.external_draw(None)
@@ -1028,7 +1121,7 @@ class ReconstructionOverlay:
     def release_artwork(self):
         """Forget detached artists and their geometry when replacing the drawing."""
         self.draft_frame=self.draft_data=self.draft_key=None
-        self.artists.clear();self.stationary_artists.clear();self.path_cache.clear();self.union_cache.clear();self.zone_clips.clear();self.rigid_clips.clear()
+        self.artists.clear();self.stationary_artists.clear();self.path_cache.clear();self.union_cache.clear();self.zone_clips.clear();self.rigid_clips.clear();self._scene_cache.clear()
         for items in (self.labels,self.staged_tags,self.end_artists,self.region_artists,self.arrow_artists):items.clear()
         self.cuts=self.second_cuts=self.points=self.second_points=self.free_points=self.warning=self.problems=self.low_problems=self.staged=self.hover=None
         self.selected_edge=None;self.edge_views={};self.edge_ids=();self.edge_index=None;self.edge_artwork=None

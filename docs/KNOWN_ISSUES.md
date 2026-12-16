@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V148 DieShiftAnalyze 修复 DXF 自动建动静区、取消缺边框弹窗并全面提速重构与交互
+
+DXF 比例失配自动识别仅在头部单位 `> 1 μm` 且按头单位换算跨度超过 `1 m`（`> 1,000,000 μm`）同时原始跨度处于微米封装尺度（`100～1,000,000`）时触发，对极大文件（`> 20 MB`）在导入对话框中改为轻量头部 `$EXTMIN`/`$EXTMAX` 流式扫描以避免阻塞主线程；用户仍可在导入对话框随时覆写实际比例。`Navigation` 中键实时平移 blit 在单次连续拖动超出视口 65% 或停顿超过 140 ms 时自动触发一次完整矢量重绘以刷新屏外铜与坐标刻度；在非 Agg 或无缓冲后端下平滑回退原始同步重绘。`tests/test_v114_branch_and_yield.py` 中 1 项依赖旧版 `Jobs/SH22/SH22.dshift.json` 的断言（`48 != 47`）及 `tests/test_branch_integration.py` 中 2 项旧授权弹窗断言为 V146/V147 既有历史用例。本轮 179 项回归测试、16 项代码审计修复、SH22/A12 基准与 `P0BJ87PQ0001.dxf` 端到端核验均在 Linux 环境完成，Windows 实机高 DPI 显示器中键平移手感与打包 EXE 待 CI 及用户侧确认。
+
 ## V147 RealDataAnalyse 根治阶段 5 卡死、`Failed to remove temporary directory` 与进程/文件并发冲突
 
 纯 Shapely 回退 `_shapely_geom_min_ws()` 采用 50%/5% 内缩中点与小半径倍增探测，对常规及变形走线/焊盘与 KLayout 误差 `< 0.003 μm`；若极端图形出现超出 `max(500 μm, explicit_caps)` 才存在唯一相邻金属平面的孤立大间距情况，其线距上界按该封顶返回（所有真实制造窄距均远小于 `500 μm` 且全覆盖）。`SafeTemporaryDirectory`/`safe_rmtree` 在 Windows 遭遇持续超过退避窗口（约 1 秒）的第三方独占锁时，会安全放行当前已完成任务并仅留下待操作系统下次回收的孤立临时目录，不再弹出 `Failed to remove temporary directory` 中断输出；若用户手动使用系统任务管理器强杀 `RealDataAnalyse.exe`（`TerminateProcess`），操作系统本身无法执行进程内 `atexit` 钩子。本轮全部 149 项回归测试、禁用 KLayout 的 `PGD181`/`sh22V33` 阶段 5 基准与 12 项审计修复均在 Linux 环境完成，Windows 实机 PyInstaller `--onefile` 打包 EXE 与后台并发重任务表现待 CI 及用户侧验证。

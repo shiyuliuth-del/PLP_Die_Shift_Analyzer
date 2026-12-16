@@ -399,15 +399,276 @@ def deduplicate_dxf(source, destination, *, unit=1.0, dbu=0.001, polyline_mode=3
     return destination, removed, recovered
 
 
-def options_dialog(window,path):
-    from .qt_compat import QtWidgets as W, run_dialog, ACCEPTED
+def inspect_dxf_scale_mismatch(doc, header_scale, *, entity_limit=20000):
+    """Detect DXFs whose header declares mm/cm/in while coordinates are already in μm.
+
+    Many IC/PLP CAD tools export micrometer coordinates in an AutoCAD metric (mm)
+    template (``$INSUNITS=4``). Multiplying by 1000 turns a 2.5 mm package into a
+    2.5 m board and causes automatic active/static zone partitioning to classify
+    every trace as stationary.
+
+    Returns ``(suggested_scale, note, stats)`` where ``stats`` also tracks zero-width
+    closed contours vs nonzero-width polylines for ``polyline_mode`` suggestion.
+    """
+    header_scale = float(header_scale or 1.0)
+    min_x = min_y = math.inf
+    max_x = max_y = -math.inf
+    min_circle_diam = math.inf
+    zero_width_closed = 0
+    nonzero_width = 0
+    line_arc_count = 0
+
+    def add_pt(x, y):
+        nonlocal min_x, min_y, max_x, max_y
+        if math.isfinite(x) and math.isfinite(y):
+            if x < min_x: min_x = x
+            if x > max_x: max_x = x
+            if y < min_y: min_y = y
+            if y > max_y: max_y = y
+
+    visited = 0
+    def _visit(entity, depth=0):
+        nonlocal min_circle_diam, zero_width_closed, nonzero_width, line_arc_count, visited
+        if visited >= entity_limit:
+            return
+        visited += 1
+        kind = entity.dxftype()
+        if kind == 'CIRCLE':
+            try:
+                c = entity.ocs().to_wcs(entity.dxf.center)
+                r = float(entity.dxf.radius)
+                if math.isfinite(r) and r > 0:
+                    add_pt(c[0] - r, c[1] - r)
+                    add_pt(c[0] + r, c[1] + r)
+                    d = 2.0 * r
+                    if d < min_circle_diam:
+                        min_circle_diam = d
+            except Exception:
+                pass
+        elif kind == 'LWPOLYLINE':
+            try:
+                cw = float(entity.dxf.get('const_width', 0.0) or 0.0)
+                raw = list(entity.get_points('xyseb'))
+                if not raw:
+                    return
+                has_w = cw != 0.0 or any(float(sw or 0.0) != 0.0 or float(ew or 0.0) != 0.0 for _, _, sw, ew, _ in raw)
+                closed = bool(entity.closed) or (
+                    len(raw) >= 3 and abs(raw[0][0] - raw[-1][0]) < 1e-6 and abs(raw[0][1] - raw[-1][1]) < 1e-6
+                )
+                if has_w:
+                    nonzero_width += 1
+                elif closed:
+                    zero_width_closed += 1
+                elev = float(entity.dxf.get('elevation', 0.0) or 0.0)
+                ocs = entity.ocs()
+                for x, y, _, _, _ in raw:
+                    p = ocs.to_wcs((float(x), float(y), elev))
+                    add_pt(p[0], p[1])
+            except Exception:
+                pass
+        elif kind == 'POLYLINE':
+            try:
+                if getattr(entity, 'is_2d_polyline', False):
+                    has_w = (float(entity.dxf.get('default_start_width', 0.0) or 0.0) != 0.0
+                             or float(entity.dxf.get('default_end_width', 0.0) or 0.0) != 0.0)
+                    verts = list(entity.vertices)
+                    if verts:
+                        if not has_w:
+                            has_w = any(
+                                float(v.dxf.get('start_width', 0.0) or 0.0) != 0.0
+                                or float(v.dxf.get('end_width', 0.0) or 0.0) != 0.0
+                                for v in verts
+                            )
+                        closed = bool(entity.is_closed)
+                        if not closed and len(verts) >= 3:
+                            p0, p1 = verts[0].dxf.location, verts[-1].dxf.location
+                            closed = abs(p0.x - p1.x) < 1e-6 and abs(p0.y - p1.y) < 1e-6
+                        if has_w:
+                            nonzero_width += 1
+                        elif closed:
+                            zero_width_closed += 1
+                        ocs = entity.ocs()
+                        for v in verts:
+                            loc = v.dxf.location
+                            p = ocs.to_wcs((float(loc.x), float(loc.y), float(loc.z)))
+                            add_pt(p[0], p[1])
+            except Exception:
+                pass
+        elif kind == 'LINE':
+            try:
+                s, e = entity.dxf.start, entity.dxf.end
+                add_pt(float(s.x), float(s.y))
+                add_pt(float(e.x), float(e.y))
+                line_arc_count += 1
+            except Exception:
+                pass
+        elif kind == 'ARC':
+            try:
+                c = entity.ocs().to_wcs(entity.dxf.center)
+                r = float(entity.dxf.radius)
+                if math.isfinite(r) and r > 0:
+                    add_pt(c[0] - r, c[1] - r)
+                    add_pt(c[0] + r, c[1] + r)
+                line_arc_count += 1
+            except Exception:
+                pass
+        elif kind == 'INSERT':
+            expanded = False
+            if depth < 4:
+                try:
+                    for sub in entity.virtual_entities():
+                        expanded = True
+                        _visit(sub, depth + 1)
+                        if visited >= entity_limit:
+                            break
+                except Exception:
+                    pass
+            if not expanded:
+                try:
+                    ins = entity.dxf.insert
+                    add_pt(float(ins.x), float(ins.y))
+                except Exception:
+                    pass
+
+    try:
+        for entity in doc.modelspace():
+            _visit(entity)
+            if visited >= entity_limit:
+                break
+    except Exception:
+        pass
+
+    if not math.isfinite(min_x) or (max_x <= min_x and max_y <= min_y):
+        try:
+            extmin = doc.header.get('$EXTMIN')
+            extmax = doc.header.get('$EXTMAX')
+            if extmin is not None and extmax is not None:
+                if extmax[0] > extmin[0] and extmax[1] > extmin[1]:
+                    add_pt(float(extmin[0]), float(extmin[1]))
+                    add_pt(float(extmax[0]), float(extmax[1]))
+        except Exception:
+            pass
+
+    span_x = max(0.0, max_x - min_x) if math.isfinite(min_x) else 0.0
+    span_y = max(0.0, max_y - min_y) if math.isfinite(min_y) else 0.0
+    raw_span = max(span_x, span_y)
+    stats = dict(
+        span_x=span_x,
+        span_y=span_y,
+        raw_span=raw_span,
+        min_circle_diam=min_circle_diam if math.isfinite(min_circle_diam) else None,
+        zero_width_closed=zero_width_closed,
+        nonzero_width=nonzero_width,
+        line_arc_count=line_arc_count,
+    )
+
+    suggested_scale = header_scale
+    note = ''
+    if header_scale > 1.0 and raw_span > 0.0:
+        scaled_span = raw_span * header_scale
+        # Even the largest 600mm x 600mm PLP panel is 600,000 um (< 1,000,000 um = 1 m).
+        # If scaling by header_scale produces a >1 m drawing while raw coordinates are
+        # squarely in micrometer package scale (and any circles match um-scale vias/pads),
+        # the drawing was authored directly in um inside a metric/imperial CAD template.
+        circles_ok = (
+            stats['min_circle_diam'] is None
+            or (1.0 <= stats['min_circle_diam'] <= 2000.0 and stats['min_circle_diam'] * header_scale >= 2000.0)
+        )
+        if scaled_span > 1_000_000.0 and 100.0 <= raw_span <= 1_000_000.0 and circles_ok:
+            suggested_scale = 1.0
+            note = (
+                f'检测到 DXF 头部单位按 {header_scale:g} μm/单位换算后尺寸约 '
+                f'{scaled_span / 1e6:.2f} m（原始跨度约 {span_x:.0f}×{span_y:.0f}），'
+                f'已自动建议 1 DXF 单位 = 1 μm（可按实际图纸修改）。'
+            )
+    return suggested_scale, note, stats
+
+
+def _header_extents_fallback(path, header_scale):
+    """Fast streaming scan of $EXTMIN/$EXTMAX in ASCII DXF header for huge files."""
+    if header_scale <= 1.0:
+        return header_scale, ''
+    ext = {}
+    cur = None
+    try:
+        with open(path, encoding='latin1', errors='replace') as stream:
+            for _ in range(40000):
+                code = stream.readline()
+                if not code:
+                    break
+                val = stream.readline()
+                if not val:
+                    break
+                c = code.strip()
+                v = val.strip()
+                if c == '0' and v == 'ENDSEC':
+                    break
+                if c == '9':
+                    cur = v if v in ('$EXTMIN', '$EXTMAX') else None
+                elif cur is not None and c in ('10', '20'):
+                    ext.setdefault(cur, {})[c] = float(v)
+    except (OSError, ValueError):
+        return header_scale, ''
+    lo = ext.get('$EXTMIN'); hi = ext.get('$EXTMAX')
+    if lo and hi and '10' in lo and '20' in lo and '10' in hi and '20' in hi:
+        sx = hi['10'] - lo['10']; sy = hi['20'] - lo['20']
+        raw_span = max(sx, sy)
+        if sx > 0 and sy > 0 and raw_span * header_scale > 1_000_000.0 and 100.0 <= raw_span <= 1_000_000.0:
+            note = (
+                f'检测到 DXF 头部单位按 {header_scale:g} μm/单位换算后尺寸约 '
+                f'{raw_span * header_scale / 1e6:.2f} m（原始跨度约 {sx:.0f}×{sy:.0f}），'
+                f'已自动建议 1 DXF 单位 = 1 μm（可按实际图纸修改）。'
+            )
+            return 1.0, note
+    return header_scale, ''
+
+
+def suggest_dxf_import_defaults(path):
+    """Infer sensible unit scale and polyline_mode defaults for a DXF file."""
     from ezdxf.lldxf.validator import dxf_info
     from ezdxf.lldxf.const import DXFError
+    header_scale = 1.0
+    header_parsed = False
     try:
-        with open(path,encoding='latin1',errors='replace') as stream:
-            scale=UNITS.get(dxf_info(stream).insert_units,1.)
-    except (OSError,ValueError,AttributeError,DXFError):
-        scale=1.
+        with open(path, encoding='latin1', errors='replace') as stream:
+            header_scale = UNITS.get(dxf_info(stream).insert_units, 1.0)
+            header_parsed = True
+    except (OSError, ValueError, AttributeError, DXFError):
+        header_scale = 1.0
+    defaults = dict(unit=header_scale, polyline_mode=0, unit_note='')
+    try:
+        if Path(path).stat().st_size > 20 * 1024 * 1024:
+            u, note = _header_extents_fallback(path, header_scale)
+            defaults['unit'] = u; defaults['unit_note'] = note
+            return defaults
+    except OSError:
+        pass
+    try:
+        import ezdxf
+        from ezdxf import recover
+        try:
+            doc = ezdxf.readfile(path)
+        except (DXFError, OSError, UnicodeError):
+            doc, audit = recover.readfile(path)
+            if audit.has_errors:
+                return defaults
+        if not header_parsed or header_scale == 1.0:
+            header_scale = UNITS.get(int(doc.header.get('$INSUNITS', 0) or 0), header_scale)
+            defaults['unit'] = header_scale
+        suggested_scale, note, stats = inspect_dxf_scale_mismatch(doc, header_scale)
+        defaults['unit'] = suggested_scale
+        defaults['unit_note'] = note
+        if stats['zero_width_closed'] > 0 and stats['nonzero_width'] == 0:
+            defaults['polyline_mode'] = 3
+    except Exception:
+        pass
+    return defaults
+
+
+def options_dialog(window,path):
+    from .qt_compat import QtWidgets as W, run_dialog, ACCEPTED
+    defaults=suggest_dxf_import_defaults(path)
+    scale=defaults['unit']
     dialog=W.QDialog(window);dialog.setWindowTitle('DXF 导入参数 · KLayout')
     form=W.QFormLayout(dialog)
     fields={}
@@ -418,8 +679,14 @@ def options_dialog(window,path):
     def flag(key,label,value):
         field=W.QCheckBox(label);field.setChecked(value);fields[key]=field.isChecked;form.addRow(field)
     number('unit','每 DXF 单位对应 / μm',.000000001,1e12,scale,9)
+    if defaults['unit_note']:
+        hint=W.QLabel(defaults['unit_note'])
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color:#8a5614;font-size:11px;')
+        form.addRow('',hint)
     number('dbu','数据库网格 / μm',.000000001,1000,.001,9)
     mode=W.QComboBox();mode.addItems(['自动','保留线','零宽闭合多段线转面','合并零宽线为面','合并并闭合开口轮廓'])
+    mode.setCurrentIndex(int(defaults['polyline_mode']))
     fields['polyline_mode']=mode.currentIndex;form.addRow('多段线处理',mode)
     number('circle_points','整圆插值点数',4,16384,100,0)
     number('circle_accuracy','圆弧近似精度 / μm',0.,1e6,0.,6)

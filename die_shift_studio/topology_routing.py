@@ -675,21 +675,116 @@ def spacing(r,out,pieces):
     geos=r.rules.geometries(out);planes={}
     for key,g in geos.items():
         if not g.is_empty:planes.setdefault(key[0],[]).append((key,g))
-    tables={plane:(values,shapely.STRtree([g for key,g in values])) for plane,values in planes.items() if len(values)>1}
+    tables={}
+    for plane,values in planes.items():
+        if len(values)>1:
+            geoms=np.asarray([g for _,g in values],object)
+            bounds=shapely.bounds(geoms)
+            key_idx={k:i for i,(k,_) in enumerate(values)}
+            tables[plane]=(values,geoms,bounds,key_idx,shapely.STRtree(geoms))
     measured={}
+    by_plane={}
+    seen=set()
     for q in pieces:
         key=r.rules.refnet[q['layer'],q['index']]
-        table=tables.get(key[0]);copper=geos[key]
-        if table is None or copper.is_empty:continue
-        if key not in measured:
-            values,tree=table
-            # First include exact coincident geometry from a different net.
-            hits=[j for j in tree.query(copper,predicate='intersects') if values[int(j)][0]!=key]
-            indices=hits if hits else [j for j in tree.query(copper,predicate='dwithin',distance=r.rules.space) if values[int(j)][0]!=key]
-            if not len(indices):indices=tree.query_nearest(copper,exclusive=True)
-            best=min(indices,key=lambda i:(copper.distance(values[int(i)][1])-r.rules.separation(key,values[int(i)][0]),int(i)))
-            net,other=values[int(best)]
-            distance=copper.distance(other)
+        if key not in seen and key[0] in tables and not geos[key].is_empty:
+            seen.add(key)
+            by_plane.setdefault(key[0],[]).append(key)
+    for plane,keys in by_plane.items():
+        values,geoms,bounds,key_idx,tree=tables[plane]
+        q_geoms=np.asarray([geos[k] for k in keys],object)
+        q_self=[key_idx[k] for k in keys]
+        # 1. Batch exact intersects
+        qi,ti=tree.query(q_geoms,predicate='intersects')
+        hits_map={}
+        for a,b in zip(qi,ti):
+            a_i,b_i=int(a),int(b)
+            if b_i!=q_self[a_i]:
+                hits_map.setdefault(a_i,[]).append(b_i)
+        # 2. Batch dwithin(space) for non-intersecting nets
+        rem1=[idx for idx in range(len(keys)) if idx not in hits_map]
+        dwithin_map={}
+        if rem1:
+            qi2,ti2=tree.query(q_geoms[rem1],predicate='dwithin',distance=r.rules.space)
+            for a,b in zip(qi2,ti2):
+                a_orig=rem1[int(a)];b_i=int(b)
+                if b_i!=q_self[a_orig]:
+                    dwithin_map.setdefault(a_orig,[]).append(b_i)
+        # 3. Progressive dwithin fallback for isolated nets, preserving exact query_nearest set
+        rem2=[idx for idx in rem1 if idx not in dwithin_map]
+        nearest_map={}
+        for mult in (4.0,16.0):
+            if not rem2:break
+            rad=max(r.rules.space*mult,1.0)
+            qi3,ti3=tree.query(q_geoms[rem2],predicate='dwithin',distance=rad)
+            found={}
+            for a,b in zip(qi3,ti3):
+                a_orig=rem2[int(a)];b_i=int(b)
+                if b_i!=q_self[a_orig]:
+                    found.setdefault(a_orig,[]).append(b_i)
+            next_rem=[]
+            for idx in rem2:
+                if idx in found:nearest_map[idx]=found[idx]
+                else:next_rem.append(idx)
+            rem2=next_rem
+        if rem2:
+            qi4,ti4=tree.query_nearest(q_geoms[rem2],exclusive=True,all_matches=True)
+            for a,b in zip(qi4,ti4):
+                a_orig=rem2[int(a)];b_i=int(b)
+                if b_i!=q_self[a_orig]:
+                    nearest_map.setdefault(a_orig,[]).append(b_i)
+        pair_dist={}
+        def _bbox_dist(ia,ib):
+            dx=max(0.0,float(bounds[ia,0]-bounds[ib,2]),float(bounds[ib,0]-bounds[ia,2]))
+            dy=max(0.0,float(bounds[ia,1]-bounds[ib,3]),float(bounds[ib,1]-bounds[ia,3]))
+            return math.hypot(dx,dy)
+        def _exact_dist(ia,ib):
+            pk=(ia,ib) if ia<ib else (ib,ia)
+            d=pair_dist.get(pk)
+            if d is None:
+                d=float(geoms[ia].distance(geoms[ib]))
+                pair_dist[pk]=d
+            return d
+        for idx,key in enumerate(keys):
+            ia=q_self[idx];copper=geoms[ia]
+            if idx in hits_map:
+                cands=hits_map[idx]
+                best_i=min(cands,key=lambda j:(-r.rules.separation(key,values[j][0]),j))
+                distance=0.0
+                for j in cands:pair_dist[(ia,j) if ia<j else (j,ia)]=0.0
+            elif idx in dwithin_map:
+                cands=dwithin_map[idx]
+                scored=[]
+                for j in cands:
+                    sep=r.rules.separation(key,values[j][0])
+                    scored.append((_bbox_dist(ia,j)-sep,sep,j))
+                scored.sort()
+                best_key=None;best_i=scored[0][2];distance=float('inf')
+                for lb,sep,j in scored:
+                    if best_key is not None and lb>best_key[0]+max(1e-12,1e-12*max(abs(best_key[0]),1.0)):
+                        break
+                    d=_exact_dist(ia,j)
+                    cand_key=(d-sep,j)
+                    if best_key is None or cand_key<best_key:
+                        best_key=cand_key;best_i=j;distance=d
+            else:
+                cands=nearest_map.get(idx)
+                if not cands:
+                    cands=[int(j) for j in tree.query_nearest(copper,exclusive=True) if int(j)!=ia]
+                cands.sort(key=lambda j:_bbox_dist(ia,j))
+                min_d=float('inf');near_pairs=[]
+                for j in cands:
+                    if _bbox_dist(ia,j)>min_d+max(1e-12,1e-12*max(abs(min_d),1.0)):break
+                    d=_exact_dist(ia,j)
+                    if d<min_d:
+                        min_d=d;near_pairs=[(j,d)]
+                    elif d==min_d:
+                        near_pairs.append((j,d))
+                best_i,distance=min(near_pairs,key=lambda row:(row[1]-r.rules.separation(key,values[row[0]][0]),row[0]))
+            net,other=values[best_i]
             measured[key]=dict(clearance_um=distance,conflict=distance<r.rules.separation(key,net)-r.tol,conflict_net=net[1],
                                conflict_link=shapely.get_coordinates(shapely.shortest_line(copper,other)).tolist())
-        q.update(measured[key])
+    for q in pieces:
+        key=r.rules.refnet[q['layer'],q['index']]
+        if key in measured:
+            q.update(measured[key])
