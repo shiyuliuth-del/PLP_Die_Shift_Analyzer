@@ -1684,7 +1684,8 @@ class MainWindow(W.QMainWindow):
         self.probability_artists=[];self.probability_stamp=None;self.zone_artists=[]
         if self.legend is not None:self.legend.remove();self.legend=None
         self.space_stamp=None
-        self._path_frame=None;self._path_cache={};self._contact_ranges=None
+        from collections import OrderedDict
+        self._path_data=None;self._path_cache=OrderedDict();self._contact_ranges=None
         self.viewport_index=None;self._viewport_stamp=None
         if hasattr(self,'reconstruction_overlay'):self.reconstruction_overlay.release_artwork()
         if hasattr(self,'width_overlay'):
@@ -2331,10 +2332,19 @@ class MainWindow(W.QMainWindow):
         self._contact_ranges.draw(self.zone_artists,self.view_settings,{k for k,c in self.visible_boxes.items() if c.isChecked()},self.view_bounds)
 
     def geometry_patch(self,geometry):
-        if not hasattr(self,'_path_cache'):self._path_cache={}
+        cache=getattr(self,'_path_cache',None)
+        if cache is None:
+            from collections import OrderedDict
+            cache=OrderedDict();self._path_cache=cache
         key=id(geometry)
-        if key not in self._path_cache:self._path_cache[key]=(geometry,geometry_path(geometry))
-        return PathPatch(self._path_cache[key][1])
+        entry=cache.get(key)
+        if entry is not None and entry[0] is geometry:
+            cache.move_to_end(key)
+            return PathPatch(entry[1])
+        path=geometry_path(geometry)
+        cache[key]=(geometry,path)
+        if len(cache)>4096:cache.popitem(last=False)
+        return PathPatch(path)
 
     def _plot_layout(self,preserve=False):
         if not getattr(self,'_axes_configured',False):
@@ -2345,7 +2355,9 @@ class MainWindow(W.QMainWindow):
             self._axes_configured=True
         if not self.data:self.canvas.draw_idle();return
         roles=self.roles();motions=self.motions();order=self.ordered_layers();frame=self.current_frame
-        if getattr(self,'_path_frame',None) is not frame:self._path_frame=frame;self._path_cache={}
+        if getattr(self,'_path_data',None) is not self.data:
+            from collections import OrderedDict
+            self._path_data=self.data;self._path_cache=OrderedDict()
         if not preserve or self._default_view is None:self.fit_plot()
         from .viewport import ViewportIndex,expanded_bounds,overlaps
         bounds=expanded_bounds(self.ax.get_xlim(),self.ax.get_ylim(),0.)

@@ -1,8 +1,10 @@
-# Die Shift Analyze V145
+# Die Shift Analyze V146
 
-## V145 彻底修复阶段 7 最终保存死锁、Windows 原子替换加固与合图/整理潜在缺陷修复
+## V146 普世修复 DXF 导入过孔缺失、实测输出与界面流畅度深度优化及代码审计闭环
 
-RealDataAnalyse 彻底修复阶段 7 最终保存误报「目标文件被其他程序修改，保留新旧输出等待人工处理」导致的永久死锁（包括已卡在阶段 7 的历史任务可直接继续保存）：目标文件变化或新出现时自动归档至 `Cache/History/<run_id>/`（零数据丢失，重试零重复多 GB 拷贝）后顺利发布，旧目标已删除时直接发布不再误报；新增 `atomic_replace()` 支持 Windows 瞬态文件占用退避重试与跨卷 `EXDEV` 原子移动，加固 `archive_file()` 跨文件系统兼容性与 `OtherOutputFiles` 锁定容错；同步修复 `LayerRunner` 同类发布缺陷与 `InterruptedError` 透传、`CBlockJoin` 退出码 0 队列竞态、`compose_cblock`/`rpool` 异常快速回收与超时续写、末段后台整理调度及 `G_*` 邻域去重性能问题，并经独立代码审计子代理审查闭环修复全部 12 项缺陷。[V145 使用说明](docs/V145_使用说明.md)
+DieShiftAnalyze 普世修复 DXF 导入过孔/闭合轮廓缺失缺陷：针对 CAD 图纸中同一空间存在完全重合的重复闭合实体导致 KLayout XOR 合并模式（`polyline_mode=0/3/4`）奇偶抵消丢孔的问题，新增按空间与 DBU 精确网格规范化去重（覆盖 `CIRCLE`、零宽闭合 `LWPOLYLINE`/2D `POLYLINE`、全闭合 `ELLIPSE`、含权重与节点向量的 `SPLINE`、退化整圆 `ARC` 及纯重复 `LINE`/`ARC` 连通分量按 `gcd` 降重，绝不破坏正常 2×1/3×3 拼接网格与同心孔，`P0BJ87PQ0001.dxf` 14/14 过孔完整恢复）；同步深度优化实测输出与 UI 交互流畅性：`native_ops`/`drc_ws` 复用 DRC 边对下界与 `kdb.Region`（`measure_nets_min_ws` 提速 **>5×** 且 100% 数值等价）、`oas_fixed_copper` 精确整数面积校验与多源并发切分（SH22 `Store.write` 提速 **5.17×**）、`measured_issues` 批次持久 WAL `IssueWriter`（问题入库提速 **8.9×～13.6×**）、`session_cache` 有界体积估算，以及 `SceneRenderer` 零重绘悬停 blit / 离屏图例缓存与 `ReconstructionOverlay` 有界 LRU 缓存（SH22 悬停提速 **6.4×**、平移提速 **2.14×**、姿态切换提速 **1.73×**）；发布前经独立代码审计子代理审查并闭环修复全部 17 项问题。[V146 使用说明](docs/V146_使用说明.md)
+
+[V145 使用说明](docs/V145_使用说明.md) · RealDataAnalyse 彻底修复阶段 7 最终保存误报「目标文件被其他程序修改，保留新旧输出等待人工处理」导致的永久死锁（包括已卡在阶段 7 的历史任务可直接继续保存）：目标文件变化或新出现时自动归档至 `Cache/History/<run_id>/`（零数据丢失，重试零重复多 GB 拷贝）后顺利发布，旧目标已删除时直接发布不再误报；新增 `atomic_replace()` 支持 Windows 瞬态文件占用退避重试与跨卷 `EXDEV` 原子移动，加固 `archive_file()` 跨文件系统兼容性与 `OtherOutputFiles` 锁定容错；同步修复 `LayerRunner` 同类发布缺陷与 `InterruptedError` 透传、`CBlockJoin` 退出码 0 队列竞态、`compose_cblock`/`rpool` 异常快速回收与超时续写、末段后台整理调度及 `G_*` 邻域去重性能问题，并经独立代码审计子代理审查闭环修复全部 12 项缺陷。
 
 [V144 使用说明](docs/V144_使用说明.md) · RealDataAnalyse 彻底消除 5712 封装大板阶段 4（`OAS 分段封存`）与阶段 5（`图形优化与过孔整理`）超时卡点：将 `DieWarpStudio` 阻塞式单核 W/S 校验并入并行阶段 5（配合严格上界裁剪、RDL 去重与多进程并行），阶段 4 阻塞归零；为 `DieShiftAnalyze` 私有层（固定 RDL）接入 `SharedGeometry.encode_private` 批量与动态缓存，启用 `Store(write_crc=False)` 标准 256 字节 END 记录与多线程并发 C zlib 压缩；阶段 5 以数学等价的 `(B Δ A) ⊆ (B ∪ A)` `PreparedGeometry` 预筛替代高开销预拆 sliver（较 `dwithin` 快 **9.4×**），叠加 `boundary_optimizer` 标量快路径、段内多核并行池及跨进程整型心跳 `PoolWatch`（杜绝慢尾超时误杀）；全面抬升阶段 3/4/5/6 多核利用率（8～12 核下 5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 **`~2～6 分钟`**），并经独立代码审计子代理审查修复全部 9 项缺陷。
 

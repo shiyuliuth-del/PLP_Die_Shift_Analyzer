@@ -1,5 +1,5 @@
 """Nominal shared A/B/C regions and independently draggable source endpoints."""
-from collections import Counter,defaultdict
+from collections import Counter,OrderedDict,defaultdict
 from dataclasses import replace
 import time
 import math
@@ -91,8 +91,8 @@ class ReconstructionOverlay:
         self.w=window;self.artists={};self.stationary_artists={};self.cuts=None;self.stamp=self.table_stamp=None
         self.selected=self.selected_kind=None;self.hover=None;self.hover_key=None
         self.hover_edge_geometry=None
-        self.end_artists=[];self.region_artists=[];self.arrow_artists=[];self.path_cache={};self.handles={};self.union_cache={};self.labels=[];self.staged_tags=[];self.text_sizes={};self.zone_views={};self.zone_low={};self.zone_clips={}
-        self.rigid_clips={}
+        self.end_artists=[];self.region_artists=[];self.arrow_artists=[];self.path_cache=OrderedDict();self.handles={};self.union_cache=OrderedDict();self.labels=[];self.staged_tags=[];self.text_sizes={};self.zone_views={};self.zone_low={};self.zone_clips=OrderedDict()
+        self.rigid_clips=OrderedDict()
         self.pulse_timer=QtCore.QTimer(window);self.pulse_timer.setInterval(33);self.pulse_timer.timeout.connect(self.pulse)
     def active(self):return self.w.reconstruction_toggle.isChecked()
     @staticmethod
@@ -487,15 +487,28 @@ class ReconstructionOverlay:
         if getattr(self,'painted_reconstruction',None)!=id(data) and edit is None:
             if self.hover is not None:self.hover.set_visible(False)
             self.pulse_timer.stop();self.hover_key=None
-        w.scene_renderer.feedback_background=None
+        w.scene_renderer.invalidate_feedback()
         self.stamp=None;paths={};colors={};first=[];second=[];dots=[];far_dots=[];warnings=[];region_groups={};red=[];low_red=[];hinges=set()
-        from .reconstruction_edits import via_crossing_map
+        from .reconstruction_edits import key as plan_key,via_crossing_map
         from .branch_regions import editable_piece
         policies=via_crossing_map(cfg);first_colors=[];second_colors=[];free_dots=[]
         def add_handle(piece,kind,component):
-            if policies and piece.get('graph_members'):
-                piece=editable_piece(piece,component.centroid.coords[0],kind)
-            color=self.handle_color(piece,kind,policies)
+            members=piece.get('graph_members')
+            if policies and members:
+                side=1 if kind=='extra' else 0
+                allowed_vals=set()
+                for m in members:
+                    mp=m.get('route_plan')
+                    allowed_vals.add(policies.get((plan_key(mp),side),mp.crosses_vias(side)) if mp is not None else False)
+                    if len(allowed_vals)>1:break
+                if len(allowed_vals)>1:
+                    piece=editable_piece(piece,component.centroid.coords[0],kind)
+                    color=self.handle_color(piece,kind,policies)
+                else:
+                    allowed=next(iter(allowed_vals),False)
+                    color=FREE_CUT_COLOR if allowed else SECOND_CUT_COLOR if side else CUT_COLOR
+            else:
+                color=self.handle_color(piece,kind,policies)
             if component.geom_type in ('Point','MultiPoint'):
                 dots_for_cut=free_dots if color==FREE_CUT_COLOR else far_dots if kind=='extra' else dots
                 dots_for_cut.extend(shapely.get_coordinates(component))
@@ -504,12 +517,16 @@ class ReconstructionOverlay:
                 segments,palette=(second,second_colors) if kind=='extra' else (first,first_colors)
                 segments.extend(lines);palette.extend([color]*len(lines))
         self.between_views={};self.endpoint_views={};self.edge_views={};active_by_ref=defaultdict(list)
-        old_unions=self.union_cache;self.union_cache={};old_cache=self.path_cache;self.path_cache={};self.zone_views={};self.zone_low={}
-        old_clips=self.zone_clips;self.zone_clips={}
-        old_rigid_clips=self.rigid_clips;self.rigid_clips={}
+        self.zone_views={};self.zone_low={}
+        _CACHE_LIMIT=2048
         def patch(g):
-            previous=old_cache.get(id(g));item=previous if previous is not None and previous[0] is g else (g,w.geometry_patch(g))
-            self.path_cache[id(g)]=item;return item[1]
+            gid=id(g);previous=self.path_cache.get(gid)
+            if previous is not None and previous[0] is g:
+                self.path_cache.move_to_end(gid);return previous[1]
+            item=(g,w.geometry_patch(g))
+            self.path_cache[gid]=item
+            if len(self.path_cache)>_CACHE_LIMIT:self.path_cache.popitem(last=False)
+            return item[1]
         if not self.active():self.clear_hover()
         current=self.pieces();self.handles=self.handle_geometries(current)
         self.hit_items=[]
@@ -543,9 +560,14 @@ class ReconstructionOverlay:
             material=copper.get(ref)
             if material is not None and not gactive.is_empty and not q.get('connection_failed'):
                 key=(id(material),id(gactive))
-                clip=old_clips.get(key)
-                if clip is None:clip=(material,gactive,gactive if material.covers(gactive) else material.intersection(gactive))
-                self.zone_clips[key]=clip;gactive=clip[2]
+                clip=self.zone_clips.get(key)
+                if clip is not None and clip[0] is material and clip[1] is gactive:
+                    self.zone_clips.move_to_end(key)
+                else:
+                    clip=(material,gactive,gactive if material.covers(gactive) else material.intersection(gactive))
+                    self.zone_clips[key]=clip
+                    if len(self.zone_clips)>_CACHE_LIMIT:self.zone_clips.popitem(last=False)
+                gactive=clip[2]
             zk=zone_key(q)
             self.zone_views[zk]=(q,status,gactive);self.zone_low[zk]=is_low
             paint_status=('low_'+status) if is_low else status
@@ -598,28 +620,30 @@ class ReconstructionOverlay:
             # Retain the input objects so their ids stay unique across redraws.
             inputs=(geometry,base,*masks)
             key=tuple(map(id,inputs))
-            entry=old_rigid_clips.get(key)
-            if entry is None:
-                region=geometry
-                try:
-                    if base is not None and not base.covers(region):
-                        region=base.intersection(region)
-                    if masks:
-                        mask=masks[0] if len(masks)==1 else shapely.union_all(masks)
-                        region=region.difference(mask)
-                except shapely.errors.GEOSException:
-                    # Sub-grid coincident seams can fail exact intersection.
-                    # Use the layout grid for this display mask, preserving
-                    # physical copper and the shared hit-geometry coordinates.
-                    from .reconstruction_route import union_region_masks
-                    region=union_region_masks([geometry],dbu)
-                    if base is not None:
-                        region=shapely.intersection(union_region_masks([base],dbu),region,grid_size=dbu)
-                    if masks:
-                        region=shapely.difference(region,union_region_masks(masks,dbu),grid_size=dbu)
-                entry=(inputs,region)
-            self.rigid_clips[key]=entry
-            return entry[1]
+            entry=self.rigid_clips.get(key)
+            if entry is not None and len(entry[0])==len(inputs) and all(a is b for a,b in zip(entry[0],inputs)):
+                self.rigid_clips.move_to_end(key)
+                return entry[1]
+            region=geometry
+            try:
+                if base is not None and not base.covers(region):
+                    region=base.intersection(region)
+                if masks:
+                    mask=masks[0] if len(masks)==1 else shapely.union_all(masks)
+                    region=region.difference(mask)
+            except shapely.errors.GEOSException:
+                # Sub-grid coincident seams can fail exact intersection.
+                # Use the layout grid for this display mask, preserving
+                # physical copper and the shared hit-geometry coordinates.
+                from .reconstruction_route import union_region_masks
+                region=union_region_masks([geometry],dbu)
+                if base is not None:
+                    region=shapely.intersection(union_region_masks([base],dbu),region,grid_size=dbu)
+                if masks:
+                    region=shapely.difference(region,union_region_masks(masks,dbu),grid_size=dbu)
+            self.rigid_clips[key]=(inputs,region)
+            if len(self.rigid_clips)>_CACHE_LIMIT:self.rigid_clips.popitem(last=False)
+            return region
 
         for block in (data or {}).get('between_blocks',()):
             ref=block['ref']
@@ -661,8 +685,13 @@ class ReconstructionOverlay:
                 region_groups[layer,index,'B','following' if (layer,index) in following else '']={id(g):g}
         stationary_clips=defaultdict(list)
         for (layer,index,kind,status),values in sorted(region_groups.items(),key=lambda item:RANK.get(item[0][3].removeprefix('low_'),-1)):
-            geos=tuple(values.values());cache_key=(layer,index,kind,status,tuple(values));previous=old_unions.get(cache_key)
-            g=previous[1] if previous is not None and all(a is b for a,b in zip(previous[0],geos)) else (geos[0] if len(geos)==1 else shapely.union_all(geos))
+            geos=tuple(values.values());cache_key=(layer,index,kind,status,tuple(values));previous=self.union_cache.get(cache_key)
+            if previous is not None and len(previous[0])==len(geos) and all(a is b for a,b in zip(previous[0],geos)):
+                self.union_cache.move_to_end(cache_key);g=previous[1]
+            else:
+                g=geos[0] if len(geos)==1 else shapely.union_all(geos)
+                self.union_cache[cache_key]=(geos,g)
+                if len(self.union_cache)>_CACHE_LIMIT:self.union_cache.popitem(last=False)
             if kind=='A':
                 low=status.startswith('low_');base=status.removeprefix('low_')
                 color=LOW_PALETTE[base] if low else PALETTE[base]
@@ -673,7 +702,7 @@ class ReconstructionOverlay:
                 if kind=='C':color=between_color(to_rgba(color)[:3],status)
             shape=patch(g)
             if kind=='C' and status==STATIONARY:stationary_clips[layer].append(shape.get_path())
-            self.union_cache[cache_key]=(geos,g);paths.setdefault((layer,kind),[]).append(shape);colors.setdefault((layer,kind),[]).append(to_rgba(color,alpha))
+            paths.setdefault((layer,kind),[]).append(shape);colors.setdefault((layer,kind),[]).append(to_rgba(color,alpha))
         for key in paths:
             if key not in self.artists:
                 artist=PatchCollection([],linewidths=0);w.ax.add_collection(artist);self.artists[key]=artist
@@ -810,7 +839,7 @@ class ReconstructionOverlay:
         self.painted_hinges=points
         self.hinge_points.set_data(np.asarray(list(points)).T if points else [[],[]])
         self.hinge_points.set_visible(bool(points))
-        self.w.scene_renderer.feedback_background=None
+        self.w.scene_renderer.invalidate_feedback()
         self.w.canvas.draw_idle()
 
     def draw_labels(self):
@@ -926,7 +955,9 @@ class ReconstructionOverlay:
             self.hover=Line2D([],[],color=CUT_COLOR,lw=4,alpha=.7,zorder=13);self.w.ax.add_line(self.hover)
         if picked is None or picked[2] in ('bridge','problem'):
             visible=self.hover.get_visible();self.hover.set_visible(False);self.pulse_timer.stop();self.hover_key=None
-            if visible and hasattr(self.w,'scene_renderer'):self.w.render_scene()
+            if visible and hasattr(self.w,'scene_renderer'):
+                if not self.w.scene_renderer.clear_feedback((id(self.data()),self.stamp),self.w.legend):
+                    self.w.render_scene()
             return False
         q,xy,kind=picked
         new_key=(self._key(q),kind)
@@ -935,10 +966,25 @@ class ReconstructionOverlay:
         xys=[xy,*linked]
         self.hover.set_data(np.concatenate([np.vstack((segment,[np.nan,np.nan])) for segment in xys]).T if linked else xy.T)
         self.hover.set_visible(True)
-        if q.get('graph_members'):
-            from .branch_regions import editable_piece
-            q=editable_piece(q,np.mean(xy,axis=0),kind)
-        self.hover.set_color(self.handle_color(q,kind))
+        members=q.get('graph_members')
+        if members:
+            from .reconstruction_edits import key as plan_key,via_crossing_map
+            policies=via_crossing_map(self.w.view_settings);side=1 if kind=='extra' else 0
+            allowed_vals=set()
+            for m in members:
+                mp=m.get('route_plan')
+                allowed_vals.add(policies.get((plan_key(mp),side),mp.crosses_vias(side)) if mp is not None else False)
+                if len(allowed_vals)>1:break
+            if len(allowed_vals)>1:
+                from .branch_regions import editable_piece
+                q=editable_piece(q,np.mean(xy,axis=0),kind)
+                color=self.handle_color(q,kind,policies)
+            else:
+                allowed=next(iter(allowed_vals),False)
+                color=FREE_CUT_COLOR if allowed else SECOND_CUT_COLOR if side else CUT_COLOR
+        else:
+            color=self.handle_color(q,kind)
+        self.hover.set_color(color)
         self.hover.set_linestyle('-')
         points=[];offset=0
         for segment in xys:
@@ -946,6 +992,7 @@ class ReconstructionOverlay:
             offset+=len(segment)+1
         self.hover.set_marker('o' if points else '');self.hover.set_markevery(points or None);self.hover.set_markersize(9)
         self.hover_key=new_key
+        if self.w.cut_drag.state is None and hasattr(self.w,'scene_renderer'):self.pulse()
         if not self.pulse_timer.isActive():self.pulse_timer.start()
         return True
 
@@ -962,7 +1009,7 @@ class ReconstructionOverlay:
         self.hover.set_visible(True);self.hover_key=key;self.hover_edge_geometry=edge['geometry']
         self.pulse();self.pulse_timer.start()
     def pulse(self):
-        if self.hover is None or not self.hover.get_visible() or not self.active() or self.w._closing:
+        if self.hover is None or not self.hover.get_visible() or not self.active() or self.w._closing or not hasattr(self.w,'scene_renderer'):
             self.pulse_timer.stop();return
         wave=.5+.5*math.sin(time.monotonic()*7)
         self.hover.set_alpha(.68+.12*wave);self.hover.set_linewidth(2.5+.35*wave)
@@ -973,7 +1020,7 @@ class ReconstructionOverlay:
         self._cancel_stage_worker();self._stage_ref_keys={}
         self.w.cut_drag.retained=None
         self.staged_overlay=None;self._stage_frame=None;self.between_views={}
-        self.clear_hover();self.stamp=None;self.handles={};self.zone_views={};self.zone_clips={};self.hit_items=[];self.hit_geometry=None
+        self.clear_hover();self.stamp=None;self.handles={};self.zone_views={};self.zone_clips.clear();self.rigid_clips.clear();self.hit_items=[];self.hit_geometry=None
         for artist in [*self.artists.values(),*self.stationary_artists.values(),*self.labels,*self.staged_tags,*self.end_artists,*self.region_artists,*self.arrow_artists,*[getattr(self,n,None) for n in ('staged','warning','problems','low_problems','cuts','second_cuts','points','second_points','free_points','hinge_points','edge_lines','edge_selected')]]:
             if artist is not None:artist.set_visible(False)
         self.w.scene_renderer.external_draw(None)
@@ -981,7 +1028,7 @@ class ReconstructionOverlay:
     def release_artwork(self):
         """Forget detached artists and their geometry when replacing the drawing."""
         self.draft_frame=self.draft_data=self.draft_key=None
-        self.artists.clear();self.stationary_artists.clear();self.path_cache.clear();self.union_cache.clear()
+        self.artists.clear();self.stationary_artists.clear();self.path_cache.clear();self.union_cache.clear();self.zone_clips.clear();self.rigid_clips.clear()
         for items in (self.labels,self.staged_tags,self.end_artists,self.region_artists,self.arrow_artists):items.clear()
         self.cuts=self.second_cuts=self.points=self.second_points=self.free_points=self.warning=self.problems=self.low_problems=self.staged=self.hover=None
         self.selected_edge=None;self.edge_views={};self.edge_ids=();self.edge_index=None;self.edge_artwork=None
@@ -1555,7 +1602,7 @@ class RegionSelect:
         if clear_cursor:self.cursor=None
         self.state=None
         if removed:
-            self.w.scene_renderer.feedback_background=None
+            self.w.scene_renderer.invalidate_feedback()
             self.w.canvas.draw_idle()
     def _point(self,event):
         return np.array([event.xdata,event.ydata],float) if event.xdata is not None and event.ydata is not None else None

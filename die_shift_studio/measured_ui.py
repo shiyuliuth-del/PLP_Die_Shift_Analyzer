@@ -136,6 +136,7 @@ class MeasuredOutput(QtCore.QObject):
         from .jobs import measured_workspace
         area=measured_workspace(self.w.project_path) if self.w.project_path else self.w.jobs_dir
         issue_path=area/'Cache'/'MeasuredDiagnostics.sqlite'
+        issue_writer=self.batch.get('issue_writer') if kind=='batch.pose' and self.batch else None
         self.running[key]=(event,gen,kind)
         with self._jobs_lock:self.jobs[key]['status']='running'
         def work():
@@ -146,7 +147,7 @@ class MeasuredOutput(QtCore.QObject):
                     if kind=='preview':
                         product,engine=result;frame,snapshot,details=product;result=((frame,snapshot,write(issue_path,key,details)),engine)
                     elif isinstance(result,dict):
-                        result=write(issue_path,key,result)
+                        result=write(issue_path,key,result,writer=issue_writer)
                 self.finished.emit(key,result,None)
             except Exception as exc:
                 import traceback
@@ -167,7 +168,7 @@ class MeasuredOutput(QtCore.QObject):
                     try:
                         with cancellation_scope(event):
                             cancel_check()
-                            payload=dict(payload,ipc_details=write(issue_path,key,getattr(exc,'details',{})))
+                            payload=dict(payload,ipc_details=write(issue_path,key,getattr(exc,'details',{}),writer=issue_writer))
                     except Exception as storage_error:
                         payload=dict(payload,ipc_details=dict(drc_status='catalog_write_error',message=str(storage_error)))
                 self.finished.emit(key,payload,(type(exc).__name__,str(exc)))
@@ -265,7 +266,11 @@ class MeasuredOutput(QtCore.QObject):
             if batch.get('processes'):
                 batch['processes'].close()
         finally:
-            batch['store'].close()
+            try:
+                if batch.get('issue_writer'):
+                    batch['issue_writer'].close()
+            finally:
+                batch['store'].close()
 
     def tick(self):
         w=self.w
@@ -532,8 +537,19 @@ class MeasuredOutput(QtCore.QObject):
                         die_cells=self.session.die_cell_bodies() if compress_output else None,
                         package_center=self.session.case['board'].centroid.coords[0],
                         write_crc=not skip_crc)
-            self.batch=dict(id=uuid.uuid4().hex,client_id=client_id,store=store,lock=threading.Lock(),path=destination,baseline=baseline,budget_lock=threading.Lock(),budget_sample=0.,over_budget=False,
-                            executor=ThreadPoolExecutor(max_workers=lanes*2 if use_processes else lanes,thread_name_prefix='dsa-batch'),processes=reusable_pool,pool_key=(id(self.session),pool_budget),pending=set(),inflight=set(),completed=0,failed=0,failures=[],ending=False,lanes=lanes,memory_mb=memory,template_sha256=template_sha256,semaphore=threading.Semaphore(lanes),output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip)
+            from .jobs import measured_workspace
+            from .measured_issues import IssueWriter
+            issue_area=measured_workspace(w.project_path) if w.project_path else w.jobs_dir
+            issue_writer=None
+            try:
+                issue_writer=IssueWriter(issue_area/'Cache'/'MeasuredDiagnostics.sqlite')
+                executor=ThreadPoolExecutor(max_workers=lanes*2 if use_processes else lanes,thread_name_prefix='dsa-batch')
+            except Exception:
+                if issue_writer is not None:issue_writer.close()
+                store.close()
+                raise
+            self.batch=dict(id=uuid.uuid4().hex,client_id=client_id,store=store,issue_writer=issue_writer,lock=threading.Lock(),path=destination,baseline=baseline,budget_lock=threading.Lock(),budget_sample=0.,over_budget=False,
+                            executor=executor,processes=reusable_pool,pool_key=(id(self.session),pool_budget),pending=set(),inflight=set(),completed=0,failed=0,failures=[],ending=False,lanes=lanes,memory_mb=memory,template_sha256=template_sha256,semaphore=threading.Semaphore(lanes),output_policy=policy,nominal_bypass=nominal_bypass,allow_drc_skip=allow_drc_skip)
             if use_processes and reusable_pool is None:
                 from .measured_workers import BatchWorkers
                 try:
@@ -643,8 +659,11 @@ class MeasuredOutput(QtCore.QObject):
                 owner=batch['client_id']
                 processes=batch['processes']
                 pool_key=batch.get('pool_key')
+                issue_writer=batch.get('issue_writer')
                 self.batch=None
                 batch['executor'].shutdown(wait=False,cancel_futures=True)
+                if issue_writer is not None:
+                    issue_writer.close()
                 if (processes is not None and processes.pool is not None
                         and not processes.stop.is_set() and not processes.over_budget.is_set()
                         and not batch['over_budget']):

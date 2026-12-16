@@ -5,10 +5,34 @@ Coordinates are integer DBU. No design file or payload is executed as code.
 """
 from collections import OrderedDict
 import json
+import math
 
 _REGIONS=OrderedDict()
 _REGION_POINTS=0
 _REGION_POINT_LIMIT=500_000
+
+
+def _edge_pair_dist_dbu(x, y):
+    """Exact unsigned Euclidean distance between two KLayout edges in integer DBU."""
+    if not x.is_degenerate() and not y.is_degenerate() and x.intersects(y):
+        return 0.0
+    def pt_seg(px, py, ax, ay, bx, by):
+        dx, dy = bx - ax, by - ay
+        dd = dx * dx + dy * dy
+        if dd == 0:
+            return math.hypot(px - ax, py - ay)
+        t = ((px - ax) * dx + (py - ay) * dy) / dd
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+    return min(
+        pt_seg(x.p1.x, x.p1.y, y.p1.x, y.p1.y, y.p2.x, y.p2.y),
+        pt_seg(x.p2.x, x.p2.y, y.p1.x, y.p1.y, y.p2.x, y.p2.y),
+        pt_seg(y.p1.x, y.p1.y, x.p1.x, x.p1.y, x.p2.x, x.p2.y),
+        pt_seg(y.p2.x, y.p2.y, x.p1.x, x.p1.y, x.p2.x, x.p2.y),
+    )
 
 def clear_regions():
     global _REGION_POINTS
@@ -78,21 +102,51 @@ def template_shapes(kdb, path):
     return layers
 
 def convert_dxf(kdb, path, output, values):
+    import os, tempfile
     options = kdb.LoadLayoutOptions()
+    already_deduped = bool(values.get('_deduped', False))
     scale=values.get('unit',1.)
     for field,value in values.items():
+        if field.startswith('_'):continue
         # The controls use μm. KLayout's two tolerances use drawing units.
         if field in ('circle_accuracy','contour_accuracy'):value=value/scale
         setattr(options,'dxf_'+field,value)
-    for attempt in range(7):
-        layout=kdb.Layout()
+    temp_dxf = None
+    read_path = path
+    if not already_deduped and int(values.get('polyline_mode', 0) or 0) in (0, 3, 4):
         try:
-            layout.read(path,options)
-            break
-        except RuntimeError as exc:
-            if 'coordinate value overflow' not in str(exc).lower() or attempt==6:
-                raise
-            options.dxf_dbu*=10.
+            from .drawing_input import deduplicate_dxf
+            fd, temp_name = tempfile.mkstemp(prefix='.dsa-dedup-', suffix='.dxf')
+            os.close(fd)
+            temp_dxf = temp_name
+            dedup_path, removed, recovered = deduplicate_dxf(
+                path, temp_name, unit=scale, dbu=values.get('dbu', 0.001),
+                polyline_mode=values.get('polyline_mode', 0),
+            )
+            if removed > 0 or recovered:
+                read_path = str(dedup_path)
+            else:
+                os.unlink(temp_name)
+                temp_dxf = None
+        except Exception:
+            if temp_dxf and os.path.exists(temp_dxf):
+                try:os.unlink(temp_dxf)
+                except OSError:pass
+            temp_dxf = None
+    try:
+        for attempt in range(7):
+            layout=kdb.Layout()
+            try:
+                layout.read(read_path,options)
+                break
+            except RuntimeError as exc:
+                if 'coordinate value overflow' not in str(exc).lower() or attempt==6:
+                    raise
+                options.dxf_dbu*=10.
+    finally:
+        if temp_dxf and os.path.exists(temp_dxf):
+            try:os.unlink(temp_dxf)
+            except OSError:pass
     names = {}
     next_layer = max((layout.get_info(i).layer for i in layout.layer_indexes()),default=0) + 1
     for index in layout.layer_indexes():
@@ -133,19 +187,29 @@ def execute(kdb,request):
             if not dist:continue
             pairs=getattr(a,kind+'_check')(dist,**options)
             if pairs.is_empty():
-                out[kind]=dict(polygons=[],area=0.)
+                out[kind]=dict(polygons=[],area=0.,min_dbu=None,checked_dbu=dist)
                 continue
             kept=kdb.EdgePairs()
+            best=None
             for pair in pairs.each():
                 x,y=pair.first,pair.second
                 if x.p1==y.p1 or x.p1==y.p2 or x.p2==y.p1 or x.p2==y.p2:continue
                 kept.insert(pair)
+                if not x.is_degenerate() and not y.is_degenerate():
+                    dist_dbu=float(pair.distance())
+                    if dist_dbu<=0.0:
+                        dist_dbu=_edge_pair_dist_dbu(x,y)
+                else:
+                    dist_dbu=_edge_pair_dist_dbu(x,y)
+                if not (dist_dbu<=20.0 and x.length()<=5.0 and y.length()<=5.0):
+                    if best is None or dist_dbu<best:
+                        best=dist_dbu
             if kept.is_empty():
-                out[kind]=dict(polygons=[],area=0.)
+                out[kind]=dict(polygons=[],area=0.,min_dbu=None,checked_dbu=dist)
                 continue
             res=kept.polygons(1)
             area=float(res.area());res.merge()
-            out[kind]=dict(polygons=encode(res),area=area)
+            out[kind]=dict(polygons=encode(res),area=area,min_dbu=best,checked_dbu=dist)
         return out
     if op in ('width','space','notch','separation'):
         options=dict(whole_edges=False,ignore_angle=5.+1e-8,metrics=kdb.Region.Projection,shielded=False)
