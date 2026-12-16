@@ -1,4 +1,5 @@
 """Durable, bounded-memory run ledger. No executable serialization."""
+import errno
 import hashlib
 from contextlib import closing
 import json
@@ -6,6 +7,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import time
 import uuid
@@ -60,32 +62,114 @@ def file_matches(path, token, stop=None):
     return sha256(p, stop) == token
 
 
+def _is_transient_lock_error(exc):
+    """True when Windows antivirus/Explorer/indexing briefly locks a file during replace."""
+    return isinstance(exc, PermissionError) or getattr(exc, 'winerror', None) in (5, 32, 33)
+
+
+def _is_cross_device_error(exc):
+    return exc.errno == errno.EXDEV or getattr(exc, 'winerror', None) == 17
+
+
+def atomic_replace(source, destination, stop=None, *, replace_fn=None, attempts=12, unlink_source=True):
+    """Atomically replace destination with source, retrying transient Windows locks and handling EXDEV."""
+    src = Path(source)
+    dst = Path(destination)
+    do_replace = os.replace if replace_fn is None else replace_fn
+    max_attempts = max(1, int(attempts))
+
+    def _replace_with_retry(from_path, to_path):
+        for attempt in range(max_attempts):
+            try:
+                do_replace(from_path, to_path)
+                return
+            except OSError as exc:
+                if not _is_transient_lock_error(exc) or attempt + 1 >= max_attempts:
+                    raise
+                delay = min(0.5, 0.05 * (attempt + 1))
+                if stop is not None:
+                    if stop.wait(delay):
+                        raise InterruptedError('已停止文件替换')
+                else:
+                    time.sleep(delay)
+
+    try:
+        _replace_with_retry(src, dst)
+        return
+    except OSError as exc:
+        if not _is_cross_device_error(exc):
+            raise
+
+    # Cross-volume move: copy into destination's directory first so final rename stays atomic.
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir() and not src.is_symlink():
+        shutil.move(str(src), str(dst))
+        return
+    st = src.stat()
+    tmp = dst.with_name(f'.{dst.name}.{uuid.uuid4().hex[:8]}.moving')
+    try:
+        with src.open('rb') as fin, tmp.open('wb', buffering=4 * 1024 * 1024) as fout:
+            for chunk in iter(lambda: fin.read(8 * 1024 * 1024), b''):
+                if stop is not None and stop.is_set():
+                    raise InterruptedError('已停止文件替换')
+                fout.write(chunk)
+        try:
+            os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except OSError:
+            pass
+        _replace_with_retry(tmp, dst)
+        if unlink_source:
+            try:
+                src.unlink(missing_ok=True)
+            except OSError:
+                pass
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def archive_file(source, destination, stop=None):
     """Fast archive without hashing: O(1) hardlink when on same volume, else 8 MB chunk copy."""
     src = Path(source)
     dst = Path(destination)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    st = src.stat()
-    stamp = f'file:{st.st_size}:{st.st_mtime_ns}'
-    tmp = dst.with_suffix(dst.suffix + '.copying')
-    tmp.unlink(missing_ok=True)
+    tmp = dst.with_name(f'.{dst.name}.{uuid.uuid4().hex[:8]}.copying')
     try:
-        try:
-            os.link(src, tmp)
-        except OSError:
-            with src.open('rb') as fin, tmp.open('wb', buffering=4 * 1024 * 1024) as fout:
-                for chunk in iter(lambda: fin.read(8 * 1024 * 1024), b''):
-                    if stop is not None and stop.is_set():
-                        raise InterruptedError('已停止归档旧结果')
-                    fout.write(chunk)
+        for attempt in range(2):
+            tmp.unlink(missing_ok=True)
+            st = src.stat()
+            linked = False
             try:
-                os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                os.link(src, tmp)
+                linked = True
             except OSError:
-                pass
-        os.replace(tmp, dst)
-        return stamp
+                with src.open('rb') as fin, tmp.open('wb', buffering=4 * 1024 * 1024) as fout:
+                    for chunk in iter(lambda: fin.read(8 * 1024 * 1024), b''):
+                        if stop is not None and stop.is_set():
+                            raise InterruptedError('已停止归档旧结果')
+                        fout.write(chunk)
+                try:
+                    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                except OSError:
+                    pass
+            st_after = src.stat()
+            st_tmp = tmp.stat()
+            if st_tmp.st_size == st.st_size and st_after.st_size == st.st_size and st_after.st_mtime_ns == st.st_mtime_ns:
+                atomic_replace(tmp, dst, stop)
+                return file_stamp(dst)
+            if attempt == 0:
+                if stop is not None and stop.wait(0.1):
+                    raise InterruptedError('已停止归档旧结果')
+                elif stop is None:
+                    time.sleep(0.1)
+        raise OSError('旧结果在归档期间正被其他程序写入，暂未覆盖目标')
     finally:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def read_task_metadata(path):

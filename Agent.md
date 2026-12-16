@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V145 RealDataAnalyse 阶段 7 最终保存死锁根治、Windows 原子替换加固与全链路审计修复
+
+在 V144（`62e19b5`）基础上发布。根治阶段 7 最终保存误报「目标文件被其他程序修改，保留新旧输出等待人工处理」导致的永久死锁：`runner.py` 与 `layer_runner.py` 在目标输出与启动时印记不一致（或新出现）时自动将当前旧目标完整归档至 `Cache/History/<run_id>/`（不冲突命名并记录 `archive_stamp` 避免重试重复拷贝，替换前二次 `stat` 防并发写覆盖）后继续完成发布，旧目标已不存在时直接发布不再误报，已卡在阶段 7 的历史任务可直接点击继续完成保存；`storage.py` 新增 `atomic_replace()`（Windows `PermissionError`/`WinError 5/32/33` 退避重试 + `EXDEV` 跨卷同目录原子移动 + 可控 `unlink_source` 保单段崩溃恢复）并加固 `archive_file()` 跨文件系统校验；`OtherOutputFiles` 归档容忍无关附属文件外部锁定；同步修复 `CBlockJoin` 退出码 0 队列竞态与报错保真、`compose_cblock`/`rpool` 异常立即 `stop_pool()` 与超时续写、末段 `_poll_pending_seals` 误投小后台池、非优化多段 W/S 并行回退、`G_*` NumPy 原地平移去重与随机临时文件原子写出、`plans.py` 跨版本归档回填与 `user_errors.py` 中文占用提示。发布前完成独立代码审计子代理审查并全部修复 12 项缺陷。见 [V145 使用说明](docs/V145_使用说明.md)。
+
 ## V144 RealDataAnalyse 阶段 4/5 深度提速、全链路多核并行与代码审计闭环
 
 在 V143（`dc071a4`）基础上发布。彻底消除 5712 封装大板在阶段 4（`OAS 分段封存`）与阶段 5（`图形优化与过孔整理`）的性能瓶颈：将 `DieWarpStudio` 工程原在阶段 4 单核阻塞执行的 W/S 校验并入并行阶段 5（直接复用已加载 OAS 并结合 `drc_ws.py` 严格上界裁剪 + SHA-1 去重 + 多核并行；未开图纸优化时改由有界单线程后台执行器异步补算并加锁同步）；`oas_compression.py` 新增 `SharedGeometry.encode_private()` 解决私有固定 RDL 绕过缓存问题，`oas_stream.py` 支持 `write_crc=False` 标准精确 256 字节 SEMI P39 END 记录与多线程并发 C zlib 压缩；`result_geometry.py` 以数学等价 `(B Δ A) ⊆ (B ∪ A)` `PreparedGeometry` `intersects` 预筛替代高开销预拆 sliver（较 `dwithin` 快 **9.4×**），配合 `boundary_optimizer.py` 标量快路径、段内多核 `ring_pool`（消除 512 封装尾段单核超时）及 `worker_health.py` 跨进程整型心跳 `PoolWatch`；全面提升阶段 3/4/5/6 多核利用率（Windows `BatchWorkers` 上限 `6→16`，`_BackgroundPolisher` 提至 `4` 路，`_polish_worker_count` 提至 `12/16` 路，`compose_cblock` 提至 `8` 路）。发布前完成独立代码审计子代理全量 diff 审查并闭环修复全部 9 项缺陷（含 `END` 记录精确 256 字节规范、段内并行池看门狗与清理、`nonlocal dyn`、W/S 线程同步等），5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 `~2～6 分钟`。见 [V144 使用说明](docs/V144_使用说明.md)。

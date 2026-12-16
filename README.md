@@ -1,8 +1,10 @@
-# Die Shift Analyze V144
+# Die Shift Analyze V145
 
-## V144 阶段 4/5 深度提速、全链路多核并行与代码审计闭环
+## V145 彻底修复阶段 7 最终保存死锁、Windows 原子替换加固与合图/整理潜在缺陷修复
 
-RealDataAnalyse 彻底消除 5712 封装大板阶段 4（`OAS 分段封存`）与阶段 5（`图形优化与过孔整理`）超时卡点：将 `DieWarpStudio` 阻塞式单核 W/S 校验并入并行阶段 5（配合严格上界裁剪、RDL 去重与多进程并行），阶段 4 阻塞归零；为 `DieShiftAnalyze` 私有层（固定 RDL）接入 `SharedGeometry.encode_private` 批量与动态缓存，启用 `Store(write_crc=False)` 标准 256 字节 END 记录与多线程并发 C zlib 压缩；阶段 5 以数学等价的 `(B Δ A) ⊆ (B ∪ A)` `PreparedGeometry` 预筛替代高开销预拆 sliver（较 `dwithin` 快 **9.4×**），叠加 `boundary_optimizer` 标量快路径、段内多核并行池及跨进程整型心跳 `PoolWatch`（杜绝慢尾超时误杀）；全面抬升阶段 3/4/5/6 多核利用率（8～12 核下 5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 **`~2～6 分钟`**），并经独立代码审计子代理审查修复全部 9 项缺陷。[V144 使用说明](docs/V144_使用说明.md)
+RealDataAnalyse 彻底修复阶段 7 最终保存误报「目标文件被其他程序修改，保留新旧输出等待人工处理」导致的永久死锁（包括已卡在阶段 7 的历史任务可直接继续保存）：目标文件变化或新出现时自动归档至 `Cache/History/<run_id>/`（零数据丢失，重试零重复多 GB 拷贝）后顺利发布，旧目标已删除时直接发布不再误报；新增 `atomic_replace()` 支持 Windows 瞬态文件占用退避重试与跨卷 `EXDEV` 原子移动，加固 `archive_file()` 跨文件系统兼容性与 `OtherOutputFiles` 锁定容错；同步修复 `LayerRunner` 同类发布缺陷与 `InterruptedError` 透传、`CBlockJoin` 退出码 0 队列竞态、`compose_cblock`/`rpool` 异常快速回收与超时续写、末段后台整理调度及 `G_*` 邻域去重性能问题，并经独立代码审计子代理审查闭环修复全部 12 项缺陷。[V145 使用说明](docs/V145_使用说明.md)
+
+[V144 使用说明](docs/V144_使用说明.md) · RealDataAnalyse 彻底消除 5712 封装大板阶段 4（`OAS 分段封存`）与阶段 5（`图形优化与过孔整理`）超时卡点：将 `DieWarpStudio` 阻塞式单核 W/S 校验并入并行阶段 5（配合严格上界裁剪、RDL 去重与多进程并行），阶段 4 阻塞归零；为 `DieShiftAnalyze` 私有层（固定 RDL）接入 `SharedGeometry.encode_private` 批量与动态缓存，启用 `Store(write_crc=False)` 标准 256 字节 END 记录与多线程并发 C zlib 压缩；阶段 5 以数学等价的 `(B Δ A) ⊆ (B ∪ A)` `PreparedGeometry` 预筛替代高开销预拆 sliver（较 `dwithin` 快 **9.4×**），叠加 `boundary_optimizer` 标量快路径、段内多核并行池及跨进程整型心跳 `PoolWatch`（杜绝慢尾超时误杀）；全面抬升阶段 3/4/5/6 多核利用率（8～12 核下 5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 **`~2～6 分钟`**），并经独立代码审计子代理审查修复全部 9 项缺陷。
 
 [V143 使用说明](docs/V143_使用说明.md) · RealDataAnalyse 全面取消 OAS 分段封存/整理/合图/发布环节的慢速 CRC32 与 SHA-256 全量回读校验（改用 `O(1)` 文件印记与同卷硬链接归档，`gdstk`/`KLayout` 原生兼容）；默认分段上限由 `256` 提升至 **`512` 封装**；新增服务端 `async_seal` 后台异步封存与 `BatchWorkers` 热池复用，分段封存期间后台无缝继续计算下一段封装并按 FIFO 排队流水推进；同步向量化 `oas_stream.polygon_rings` 与批量缓存 `SharedGeometry`（16 封装 GD55 `Store.prepare` 提速 **65.7×**），1024 封装 GD55 终期 `CBlockJoin` 收尾仅 **`1.24 s`**（较 V141/V142 等级 9 + 梯形检测 + CRC32 提速 **12.8×**）。
 

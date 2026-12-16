@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from .storage import GlobalRunQueue, Ledger, Lease, dumps, file_matches, file_stamp, sha256
+from .storage import GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, dumps, file_matches, file_stamp, sha256
 from .instances import connect
 
 
@@ -27,14 +27,32 @@ def publish_panel(stage, output, source_report, stop):
             shutil.copy2(report, backup)
         if stop.is_set():
             raise InterruptedError('分层补偿已取消，原图纸和报告均未替换。')
-        os.replace(pending, report)
+        atomic_replace(pending, report, stop, replace_fn=os.replace)
         try:
-            os.replace(stage, output)
+            atomic_replace(stage, output, stop, replace_fn=os.replace)
+        except InterruptedError:
+            if backup.exists():
+                try:
+                    atomic_replace(backup, report, None, replace_fn=os.replace)
+                except OSError:
+                    pass
+            else:
+                try:
+                    report.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
         except OSError as exc:
             if backup.exists():
-                os.replace(backup, report)
+                try:
+                    atomic_replace(backup, report, None, replace_fn=os.replace)
+                except OSError:
+                    pass
             else:
-                report.unlink(missing_ok=True)
+                try:
+                    report.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise OSError(f'分层补偿图纸保存失败，旧图纸和报告已保留。请检查写入权限及文件占用。{exc}') from exc
     return report
 
@@ -50,10 +68,15 @@ class LayerRunner:
         self.skip = skip_drc_limits if all(skip_drc_limits) else None
         self.database = Path(database).resolve()
         self.project = str(Path(project).resolve())
-        self.output = Path(output).resolve()
+        raw_output = Path(output)
+        if raw_output.is_symlink():
+            raise ValueError('分层 Cell 输出路径不能为符号链接')
+        self.output = raw_output.resolve()
         self.endpoint = str(Path(endpoint).resolve())
         if self.output.suffix.lower() != '.oas' or not self.output.is_relative_to(Path(self.project).parent):
             raise ValueError('分层 Cell 输出须为项目文件夹内的 .oas 文件')
+        if self.output.exists() and not self.output.is_file():
+            raise ValueError('目标输出路径已被同名文件夹占用')
         self.workers, self.memory_mb, self.retries, self.timeout = workers, memory_mb, retries, timeout
         self.stop = stop if stop is not None else threading.Event()
         self.progress = progress
@@ -142,10 +165,10 @@ class LayerRunner:
             return round(self._elapsed_base, 2)
         return round(self._elapsed_base + max(0.0, time.monotonic() - self._run_started), 2)
 
-    def note(self, text):
+    def note(self, text, level='INFO'):
         tagged = str(text) if str(text).startswith('[') else f'{self._stage_prefix()} · {text}'
         if self.ledger is not None:
-            self.ledger.event(tagged)
+            self.ledger.event(tagged, level)
         self.progress(tagged)
 
     def cancel_owned(self, owner):
@@ -249,7 +272,9 @@ class LayerRunner:
                     raise ValueError('输出不能覆盖源图纸')
                 if info.get('batch'):
                     raise ValueError('外部服务已有活动任务')
-                previous = file_stamp(self.output) if self.output.exists() else None
+                if self.output.exists() and not self.output.is_file():
+                    raise ValueError('目标输出路径已被同名文件夹占用')
+                previous = file_stamp(self.output) if self.output.is_file() else None
                 ledger.set('layer_native', dict(run_id=owner, session_identity=info['session_identity'],
                                                 output=str(self.output), output_mode='per_layer_cells'))
                 ledger.set('state', 'running')
@@ -421,11 +446,25 @@ class LayerRunner:
                     self.set_stage(5, '原子替换与报告发布', '核对目标图纸并发布结果与补偿报告')
                     if self.stop.is_set():
                         raise InterruptedError('已停止发布，旧图纸未替换')
-                    if self.output.exists():
-                        if previous is None or not file_matches(self.output, previous, self.stop):
-                            raise ValueError('目标图纸在计算期间被修改，未覆盖')
+                    if self.output.is_symlink():
+                        raise ValueError('目标输出路径为符号链接，已保留旧图纸未覆盖')
+                    if self.output.exists() and not self.output.is_file():
+                        raise ValueError('目标输出路径已被同名文件夹占用，未覆盖')
+                    if self.output.is_file():
+                        same_as_previous = (previous is not None and file_matches(self.output, previous, self.stop))
+                        if not same_as_previous:
+                            history_dir = cache / 'History' / owner
+                            history_dir.mkdir(parents=True, exist_ok=True)
+                            archive = history_dir / self.output.name
+                            if archive.exists():
+                                archive = history_dir / f'{self.output.stem}_{uuid.uuid4().hex[:8]}{self.output.suffix}'
+                            archive_file(self.output, archive, self.stop)
+                            self.note(
+                                f'检测到目标图纸在计算期间发生变化，已自动归档当前旧图纸至 {archive} 后继续发布新结果',
+                                'WARNING',
+                            )
                     elif previous is not None:
-                        raise ValueError('目标图纸在计算期间被修改，未覆盖')
+                        self.note('任务启动时的旧目标图纸已不存在，直接发布新结果', 'INFO')
                     report = publish_panel(stage, self.output, report_source, self.stop)
                     finished = True
                     with ledger.db:
