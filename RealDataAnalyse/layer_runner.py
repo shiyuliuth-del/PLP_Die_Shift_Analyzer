@@ -42,7 +42,12 @@ def publish_panel(stage, output, source_report, stop):
 class LayerRunner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0, retries=3, timeout=0,
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
-                 expected_template_sha256=None, on_launch=None, app_dir=None, **unused):
+                 expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), **unused):
+        from .runner import nominal_limits
+        bypass_limits = nominal_limits(bypass_limits)
+        skip_drc_limits = nominal_limits(skip_drc_limits)
+        self.bypass = bypass_limits if all(bypass_limits) else None
+        self.skip = skip_drc_limits if all(skip_drc_limits) else None
         self.database = Path(database).resolve()
         self.project = str(Path(project).resolve())
         self.output = Path(output).resolve()
@@ -105,6 +110,35 @@ class LayerRunner:
         raise TimeoutError('服务仍在安全停止，旧图纸未替换')
 
     def run(self):
+        from die_shift_studio.worker_health import wait_memory
+        from .runner import Runner
+        from .transport import RemoteError
+        from die_shift_studio.user_errors import describe
+
+        for attempt in range(self.retries + 1):
+            wait_memory(self.stop, self.progress)
+            try:
+                return self._run_panel()
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                resource = Runner._is_memory_error(exc)
+                transient = resource or isinstance(exc, (TimeoutError, ConnectionError, EOFError)) or (
+                    isinstance(exc, RemoteError) and exc.kind in ('Busy', 'TimeoutError', 'BrokenProcessPool'))
+                if not transient or attempt >= self.retries or self._stage[0] >= 5:
+                    raise RuntimeError(describe(self._stage_prefix(), exc,
+                        '整板未完成，请核对服务状态和输出文件后重新计算。')) from exc
+                if self.transport is not None and getattr(self.transport, 'process', None) is not None:
+                    if self.transport.owns_descriptor():
+                        self.transport.recycle(stop=self.stop, allow_terminate_idle_child=True)
+                self.workers = max(1, (self.workers or 4) // 2)
+                self.progress(f'{self._stage_prefix()} · {exc}，整板未提交。降低到 {self.workers} 路，'
+                              f'准备第 {attempt+1}/{self.retries} 次整板重试')
+                self.ledger = None
+                if self.stop.wait(min(10, 2**attempt)):
+                    raise InterruptedError('已停止分层重试')
+
+    def _run_panel(self):
         if not self.database.is_file():
             raise FileNotFoundError('任务数据库不存在')
         self.output.parent.mkdir(parents=True, exist_ok=True)
@@ -157,6 +191,10 @@ class LayerRunner:
                     ledger.db.execute("update packages set state='pending',task=null,result=null")
                 args = dict(filename='Panel_' + owner + '.oas', client_id=owner,
                             output_policy='retain_best_candidate', output_mode='per_layer_cells')
+                if self.bypass and info['capabilities'].get('nominal_bypass'):
+                    args['nominal_bypass'] = True
+                if self.skip and info['capabilities'].get('allow_drc_skip'):
+                    args['allow_drc_skip'] = True
                 if self.template:
                     root = Path(self.project).parent
                     if not Path(self.template).is_relative_to(root):
@@ -172,19 +210,35 @@ class LayerRunner:
                 if begin.get('output_mode') != 'per_layer_cells' or begin.get('segmented_output') is not False:
                     self.cancel_owned(owner)
                     raise ValueError('外部服务未确认整板分层 Cell 输出')
+                requested = {'nominal_bypass': self.bypass, 'allow_drc_skip': self.skip}
+                fallback = {flag for flag, limits in requested.items()
+                            if limits and not (args.get(flag) and begin.get(flag, True))}
+                local = None
+                lock = threading.Lock()
+                if fallback:
+                    self.note('分层服务未声明阈值支持。命中阈值的封装使用内置分层算法，其余封装由原服务计算')
                 window = max(1, min(16, begin['queue_limit']))
-                completed = failed = rectangles = edge_rectangles = 0
+                completed = failed = rectangles = edge_rectangles = nominal_count = skipped_count = 0
                 self.set_stage(3, '批量计算封装', f'分层 Cell 整板 · {total} 封装 · {begin["threads"]} 进程')
 
                 def calculate(raw):
+                    nonlocal local
                     payload = json.loads(raw)
-                    payload.pop('measured_max', None)
-                    payload.pop('use_nominal', None)
-                    payload.pop('skip_drc', None)
+                    from .runner import apply_thresholds
+                    nominal, skip = apply_thresholds(payload, self.bypass, self.skip, False)
+                    if (nominal and 'nominal_bypass' in fallback) or (skip and 'allow_drc_skip' in fallback):
+                        with lock:
+                            if local is None:
+                                local = LocalThresholds(self.project, directory, info, self.stop)
+                            return None, local.calculate(payload)
                     reply = t.request('batch.submit', dict(payload, batch_id=batch), stop=abort, retries=self.retries)
                     result = t.wait_task(reply['task_id'], abort, self.timeout)
                     if result.get('cell') != payload['cell'] or result.get('output_mode') != 'per_layer_cells':
                         raise ValueError('分层补偿回执不匹配')
+                    if result.get('use_nominal', False) is not nominal or result.get('skip_drc', False) is not skip:
+                        raise ValueError('分层服务未按阈值执行，整板未发布。请核对分层服务版本')
+                    if nominal or skip:
+                        result.update(fixed_rdl_drc_checked=False, drc_passed=None)
                     return reply['task_id'], result
 
                 try:
@@ -225,10 +279,14 @@ class LayerRunner:
                                     seq = pending.pop(future)
                                     task, result = future.result()
                                     completed += 1
+                                    nominal_count += int(result.get('use_nominal', False))
+                                    skipped_count += int(result.get('skip_drc', False))
                                     failed += result['failed_packages']
                                     rectangles += result['error_rectangles']
                                     edge_rectangles += result['error2_rectangles']
-                                    state = 'computed' if result['feasible'] else 'computed_with_issues'
+                                    if task is None:
+                                        local.rows.append((seq, result))
+                                    state = 'computed_with_issues' if result['feasible'] is False else 'computed'
                                     pending_rows.append((state, task, dumps(result), seq))
                                     self.progress(dict(
                                         current=completed, total=total, package_count=True, published=False,
@@ -246,14 +304,26 @@ class LayerRunner:
                             raise
                     if completed != total:
                         raise ValueError('整板封装数量不一致')
+                    self.note(f'已按阈值原图直出 {nominal_count} 个封装，跳过普通 DRC {skipped_count} 个封装')
                     self.set_stage(4, '生成整板分层 Cell 图纸', f'正在写出 {total} 封装分层 Cell OAS')
-                    answer = t.request('batch.end', dict(batch_id=batch), stop=self.stop)
-                    receipt = t.wait_task(answer['task_id'], self.stop, self.timeout)
-                    if receipt['cells'] != total or receipt['failed_packages'] != failed:
-                        raise ValueError('整板完成回执不匹配')
-                    stage = Path(receipt['path']).resolve()
-                    if stage.parent != directory or receipt.get('segmented_output') is not False:
-                        raise ValueError('整板输出路径或模式不符')
+                    remote_count = total - (len(local.rows) if local else 0)
+                    receipt = None
+                    if remote_count:
+                        answer = t.request('batch.end', dict(batch_id=batch), stop=self.stop)
+                        receipt = t.wait_task(answer['task_id'], self.stop, self.timeout)
+                        if receipt['cells'] != remote_count or receipt['failed_packages'] != failed:
+                            raise ValueError('整板完成回执不匹配')
+                        stage = Path(receipt['path']).resolve()
+                        if stage.parent != directory or receipt.get('segmented_output') is not False:
+                            raise ValueError('整板输出路径或模式不符')
+                        report_source = Path(receipt['compensation_report'])
+                    else:
+                        self.cancel_owned(owner)
+                    if local:
+                        self.note(f'正在合入内置算法处理的 {len(local.rows)} 个封装与分层记录')
+                        if self.template and sha256(self.template,self.stop) != digest:
+                            raise ValueError('分层补偿期间模板已改变，请重新创建任务')
+                        stage, report_source = local.combine(receipt, self.template)
                 except BaseException:
                     abort.set()
                     self.cancel_owned(owner)
@@ -272,20 +342,22 @@ class LayerRunner:
                     current = sha256(self.output, self.stop) if self.output.exists() else None
                     if current != previous:
                         raise ValueError('目标图纸在计算期间被修改，未覆盖')
-                    report = publish_panel(stage, self.output, receipt['compensation_report'], self.stop)
+                    report = publish_panel(stage, self.output, report_source, self.stop)
                     finished = True
                     with ledger.db:
                         ledger.db.execute("update packages set state=case when state='computed_with_issues' then 'committed_with_issues' else 'committed' end")
                     for key_name, value in dict(
                         state='completed', failed_packages=failed, issue_packages=failed,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
-                        nominal_packages=0, elapsed_seconds=self._current_elapsed(),
+                        nominal_packages=nominal_count, skip_drc_packages=skipped_count, elapsed_seconds=self._current_elapsed(),
                     ).items():
                         ledger.set(key_name, value)
                     ledger.set('layer_native_output', dict(
                         output=str(self.output), compensation_report=str(report), output_mode='per_layer_cells',
                     ))
                     stats = ledger.completion_counts()
+                    from .storage import completion_text
+                    self.note('完成报告\n' + completion_text(stats))
                     self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存')
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
@@ -307,3 +379,151 @@ class LayerRunner:
                     pass
                 if not finished:
                     ledger.set('state', 'interrupted' if self.stop.is_set() else 'error')
+
+
+class LocalThresholds:
+    """Place requested bypasses for an older external per-layer service."""
+    def __init__(self, project, directory, info, stop):
+        from .rigid_backend import load_config, project_info
+        from .measurements import nominal_geometry
+        self.project, self.directory, self.stop = project, directory, stop
+        self.settings, self.doc, self.base = load_config(project)
+        self.identity = project_info(project)
+        if (Path(info['source']).resolve() != Path(self.doc.path).resolve()
+                or nominal_geometry(info) != nominal_geometry(self.identity)):
+            raise ValueError('分层工程与服务的图纸或芯片中心不一致，请重新载入同一工程')
+        self.source_hash = self.identity['source_sha256']
+        self.project_hash = sha256(project, stop)
+        self.rows = []
+        self.specs = None
+
+    def calculate(self, payload):
+        from dataclasses import asdict
+        from .rigid_engine.core import Pose
+        from .rigid_engine.dual import prepare, solve_dual
+        from .rigid_backend import _pose_config
+        nominal = payload.get('use_nominal', False)
+        if nominal:
+            poses = {name: Pose(disabled=p.disabled) for name, p in self.base.bodies.items()}
+        else:
+            cfg = _pose_config(payload, (self.settings, self.doc, self.base))
+            if self.specs is None:
+                self.specs = prepare(self.doc, self.base)
+            def check():
+                if self.stop.is_set():
+                    raise InterruptedError('已停止分层求解')
+            poses = solve_dual(self.doc, cfg, prepared=self.specs, cancel_check=check)['poses']
+        return dict(cell=payload['cell'], position_um=payload['position_um'], input_dies=payload['dies'],
+                    poses={k: asdict(v) for k,v in poses.items()}, output_mode='per_layer_cells',
+                    feasible=None, bad_ports=None, bad_edges=None, failed_packages=0, error_rectangles=0, error2_rectangles=0,
+                    use_nominal=nominal, skip_drc=not nominal, fixed_rdl_drc_checked=False, drc_passed=None)
+
+    def combine(self, receipt, template):
+        import csv
+        import gdstk
+        import math
+        from shapely.geometry import Polygon, Point
+        from .rigid_engine.core import center
+        from .rigid_engine.dual import origins
+        from .rigid_backend import _pose_config
+        from die_shift_studio.oas_validation import verify_crc_and_sha256
+
+        cfg = self.base
+        if receipt:
+            lib = gdstk.read_oas(receipt['path'])
+            panel, = lib.top_level()
+            if not math.isclose(lib.unit, 1e-6) or not math.isclose(lib.precision, self.doc.grid_um*1e-6):
+                raise ValueError('外部整板与源图纸单位或格点不同，无法安全合并，请升级分层服务')
+        else:
+            lib = gdstk.Library(unit=1e-6, precision=self.doc.grid_um*1e-6)
+            panel = lib.new_cell('TopCell')
+            if template:
+                source = (gdstk.read_gds if Path(template).suffix.lower()=='.gds' else gdstk.read_oas)(template)
+                lib.layer_names = source.layer_names
+                for i, cell in enumerate(source.cells):
+                    cell.name = f'RDA_TEMPLATE_{i}'
+                lib.add(*source.cells)
+                for cell in source.top_level():
+                    panel.add(gdstk.Reference(cell, magnification=source.unit/lib.unit))
+
+        source = gdstk.read_gds(self.doc.path, unit=1e-6)
+        top = next(c for c in source.top_level() if c.name == self.doc.top_name)
+        dies = self.doc.dies(cfg.die_layer)
+        bodies = {key: name for name,key in {**cfg.rdl_layers, **cfg.via_layers}.items()}
+        origin = self.doc.frame(cfg.pkg_layer).bounds[:2]
+        board = origins(self.doc, cfg)['board']
+        groups = {}
+        names = {c.name for c in lib.cells}
+        def new_cell(name):
+            if name in names:
+                raise ValueError(f'合并分层图形时 Cell 名称冲突：{name}，请检查模板或服务输出')
+            names.add(name)
+            return lib.new_cell(name)
+        for items, is_text in ((top.get_polygons(),False),(top.get_labels(),True)):
+            for shape in items:
+                key = (shape.layer, shape.texttype if is_text else shape.datatype)
+                body = bodies.get(key)
+                pivot = board
+                if key in (cfg.die_layer, cfg.v0_layer):
+                    geom = Point(shape.origin) if is_text else Polygon(shape.points)
+                    owners = [i for i, die in enumerate(dies) if die.buffer(1e-7).covers(geom)]
+                    if len(owners) != 1:
+                        raise ValueError('分层输出中的芯片或过孔归属不唯一，请检查芯片边框及层映射')
+                    body = owners[0]
+                    pivot = center(dies[body])
+                group = (key, body)
+                if group not in groups:
+                    groups[group] = (new_cell(f'RDA_LAYER_{len(groups)}'), pivot)
+                if is_text:
+                    shape.origin = tuple(x-y for x,y in zip(shape.origin,pivot))
+                else:
+                    shape.translate(-pivot[0], -pivot[1])
+                groups[group][0].add(shape)
+
+        report = self.directory/'combined.csv'
+        direction = -1 if self.settings.get('input_angle_direction','ccw') == 'ccw' else 1
+        fields = ['cell','status','body','dx_um','dy_um','rotation_deg_input_convention']
+        with report.open('w', encoding='utf-8-sig', newline='') as stream:
+            writer = csv.writer(stream)
+            if receipt:
+                with open(receipt['compensation_report'], encoding='utf-8-sig', newline='') as src:
+                    reader = csv.reader(src)
+                    header = next(reader)
+                    additional = [key for key in fields if key not in header]
+                    header.extend(additional)
+                    writer.writerow(header)
+                    writer.writerows(row + [''] * len(additional) for row in reader)
+            else:
+                header = fields
+                writer.writerow(header)
+            for seq, result in sorted(self.rows):
+                if self.stop.is_set():
+                    raise InterruptedError('已停止合并分层图纸')
+                cell = new_cell(result['cell'])
+                posed = _pose_config({'dies':result['input_dies']}, (self.settings,self.doc,cfg))
+                for (_,body), (layer,pivot) in groups.items():
+                    dx = dy = angle = 0.
+                    if not result['use_nominal']:
+                        if isinstance(body,int):
+                            pose = posed.main_pose if body == cfg.main_index else posed.sub_pose
+                            dx,dy,angle = pose.dx,pose.dy,pose.angle
+                        elif body in result['poses']:
+                            pose = result['poses'][body]
+                            dx,dy,angle = pose['dx'],pose['dy'],pose['angle']
+                    cell.add(gdstk.Reference(layer, (pivot[0]-origin[0]+dx,pivot[1]-origin[1]+dy),
+                                             rotation=-math.radians(angle)))
+                panel.add(gdstk.Reference(cell, result['position_um']))
+                for body, pose in result['poses'].items():
+                    values = dict(cell=result['cell'],package=result['cell'],seq=seq,body=body,layer=body,
+                                  status='NOMINAL' if result['use_nominal'] else 'UNCHECKED',
+                                  dx_um=pose['dx'],dy_um=pose['dy'],angle_deg=direction*pose['angle'],
+                                  rotation_deg_input_convention=direction*pose['angle'],
+                                  panel_x_um=result['position_um'][0],panel_y_um=result['position_um'][1])
+                    writer.writerow([values.get(key,'') for key in header])
+        target = self.directory/'combined.oas'
+        lib.write_oas(target, validation='crc32')
+        if not verify_crc_and_sha256(target,stop=self.stop):
+            raise ValueError('合并后的分层 OAS 校验失败，旧图纸保留，请检查磁盘')
+        if sha256(self.doc.path,self.stop)!=self.source_hash or sha256(self.project,self.stop)!=self.project_hash:
+            raise ValueError('分层工程或原图已改变，请重新创建任务')
+        return target, report

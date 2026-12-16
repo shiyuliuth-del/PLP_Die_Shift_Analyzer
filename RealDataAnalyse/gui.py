@@ -33,7 +33,7 @@ def layer_result_text(receipt,state,angle_direction='ccw'):
     status=('已输出（达标）' if passed else ('已输出（未达标候选）' if retained else '已输出 FAIL 标记')) if published else ('已计算（达标）' if passed else '已计算（未达标）')
     ports,edges=receipt.get('bad_ports',0),receipt.get('bad_edges',0)
     summary=('全部达标' if passed else f'孔口未达标 {ports} 处 · 边距未达标 {edges} 处')
-    if passed:
+    if passed and not receipt.get('skip_drc') and not receipt.get('use_nominal'):
         summary+=f' · 最小 overlap {receipt["min_actual_um"]:.3f} μm · 最小边距 {receipt["min_edge_um"]:.3f} μm'
     details=[summary]
     if not passed:
@@ -43,6 +43,10 @@ def layer_result_text(receipt,state,angle_direction='ccw'):
     if receipt.get('use_nominal'):
         status='已输出（原图直出，未检查）' if published else '已计算（原图直出，未检查）'
         summary='原图直出；未校核实际偏移下的 overlap / 边距。';details=[summary]
+    elif receipt.get('skip_drc') and not receipt.get('failed_packages'):
+        status = '已输出（已补偿，未查 DRC）' if published else '已计算（已补偿，未查 DRC）'
+        summary = '保留实测姿态和分层补偿，按阈值跳过普通 DRC。'
+        details = [summary]
     direction=-1 if angle_direction=='ccw' else 1
     details.append('\n各层补偿（角度与测量输入方向一致）：')
     for name,p in sorted(receipt.get('poses',{}).items()):
@@ -176,7 +180,7 @@ class ProgressBar(W.QProgressBar):
         self.package_label = f'已完成 {completed} / {total}'
         self.failed_packages = failed_packages
         self.error_packages = max(failed_packages, error_packages if error_packages is not None else failed_packages)
-        fill = round(10000 * completed / max(1,total))
+        fill = round((8500 if stage else 9900) * completed / max(1,total))
         display = f'{stage} · {self.package_label}' if stage else self.package_label
         self.status(display, 10000 if published else min(fill, 9900), 10000)
 
@@ -618,7 +622,11 @@ class Window(W.QMainWindow):
                                              stage=message.get('stage'))
                 return
             if message.get('phase') and self.progress.count_only:
-                self.progress.status(f'{message["text"]} · {self.progress.package_label}')
+                index, total = message.get('stage_index', 0), message.get('stage_total', 8)
+                mark = {8: {5: 8600, 6: 9100, 7: 9700}, 6: {4: 8700, 5: 9700}}.get(total, {}).get(index, 0)
+                self.progress.status(f'{message["text"]} · {self.progress.package_label}',
+                                     max(self.progress.value(), mark), 10000)
+                self.log_view.appendPlainText(time.strftime('%H:%M:%S ') + message['text'])
                 return
             if not self.progress.count_only:
                 self.progress.status(message.get('text', ''), message.get('current'), message.get('total'))
@@ -691,6 +699,9 @@ class Window(W.QMainWindow):
                 from die_shift_studio.user_errors import describe
                 message=describe(operation,exc,'本次操作未全部完成。批量任务请先核对已完成的封装。')
                 self.response.setPlainText(message)
+                self.log_view.appendPlainText(message)
+                self.logger.error('%s', message)
+                self.progress.status('已停止 · ' + message.splitlines()[0])
                 self.progress.failed = True
                 if not count_only:
                     self.progress.status(message.splitlines()[0] + ' · 详情见任务反馈')
@@ -770,7 +781,7 @@ class Window(W.QMainWindow):
         for widget in (self.bypass_enabled,self.skip_drc_enabled,self.create_cells,self.compress_output):
             widget.setEnabled(not local and self.worker is None)
         native = backend == 'LayerCompensation'
-        for widget in (self.create_cells, self.compress_output, *getattr(self, 'backend_threshold_widgets', ())):
+        for widget in (self.create_cells, self.compress_output):
             if widget is not None:
                 widget.setVisible(not native)
         self.native_output_label.setVisible(native)
@@ -1251,8 +1262,7 @@ class Window(W.QMainWindow):
                       result_options=self.geometry_options(),
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
         if self.current_backend() == 'LayerCompensation':
-            kwargs.update(create_cells=True, compress_output=None, result_options=None,
-                          bypass_limits=(0, 0, 0), skip_drc_limits=(0, 0, 0))
+            kwargs.update(create_cells=True, compress_output=None, result_options=None)
         entries = self.file_entries()
         selected = sorted(p['path'] for p in entries if p['enabled'])
         profile = copy.deepcopy(self.shared_profile)
@@ -1541,7 +1551,9 @@ class Window(W.QMainWindow):
                     if isinstance(receipt,dict) and 'feasible' in receipt and 'bad_ports' in receipt:
                         angle_direction=(meta.get('layer_compensation') or {}).get('settings',{}).get('input_angle_direction','ccw')
                         state,result,detail=layer_result_text(receipt,raw_state,angle_direction)
-                        layer_pass=receipt['feasible']
+                        layer_pass=None if receipt.get('skip_drc') or receipt.get('use_nominal') else receipt['feasible']
+                    elif isinstance(receipt,dict) and receipt.get('skip_drc') and receipt.get('output_mode')=='per_layer_cells':
+                        result = '已按实测姿态补偿，跳过普通 DRC'
                     elif isinstance(receipt,dict) and receipt.get('use_nominal'):
                         result = '原图直出 · 共享名义封装Cell'
                     elif isinstance(receipt,dict) and ('drc_count' in receipt or receipt.get('connection_failure_count')):

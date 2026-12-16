@@ -160,8 +160,8 @@ def _check_cancel():
         raise InterruptedError('已停止分层补偿计算')
 
 
-def _pose_config(payload):
-    settings,doc,cfg,*_ = _worker
+def _pose_config(payload, context=None):
+    settings,doc,cfg,*_ = _worker if context is None else context
     dies = payload['dies']
     if len(dies)!=len(doc.dies(cfg.die_layer)) or {p['die'] for p in dies}!=set(range(1,len(dies)+1)):
         raise ValueError('任务 DIE 编号与分层图纸不一致，请重新导入测量数据')

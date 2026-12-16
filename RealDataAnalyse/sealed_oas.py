@@ -60,13 +60,15 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
     combined = None
     cells = {}
     shared = {}
-    total_segs = len(segments)
+    incremental = not hasattr(segments, '__len__')
+    total_segs = None if incremental else len(segments)
     try:
         for index, segment in enumerate(segments):
             if stop.is_set():
                 raise InterruptedError('已停止整合封存图纸')
             if on_progress is not None:
-                on_progress(f'原生高速合图 · 加载并去重第 {index + 1}/{total_segs} 段')
+                number = str(index + 1) if incremental else f'{index + 1}/{total_segs}'
+                on_progress(f'合图 · 正在读取和去重第 {number} 段')
             layout = gdstk.read_oas(segment['stage'])
             roots = [cell for cell in layout.cells if cell.name == 'TopCell']
             if len(roots) != 1:
@@ -129,8 +131,12 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
                 key: tuple(template_text.get(name, name) for name in names)
                 for key, names in combined.layer_names.items()
             }
-        fd, temp = tempfile.mkstemp(prefix='.resume-', suffix='.oas', dir=destination.parent)
-        os.close(fd)
+        if incremental:
+            temp = destination.with_suffix('.writing.oas')
+            total_segs = index + 1
+        else:
+            fd, temp = tempfile.mkstemp(prefix='.resume-', suffix='.oas', dir=destination.parent)
+            os.close(fd)
         try:
             if on_progress is not None:
                 on_progress(f'原生高速合图 · 写出最终 OAS（{total_segs} 段，压缩等级 {level}）')
@@ -523,6 +529,14 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                             if stop.is_set():
                                 raise InterruptedError('已停止整合封存图纸')
                             future = futures.pop(idx)
+                            from die_shift_studio.worker_health import PoolWatch, stop_pool
+                            from concurrent.futures import wait
+                            watch = PoolWatch()
+                            while not wait([future], timeout=.25).done:
+                                if stop.is_set():
+                                    stop_pool(pool)
+                                    raise InterruptedError('已停止合图')
+                                watch.check(pool, on_progress or (lambda _: None))
                             preencoded = future.result()
                             if next_submit < len(segments):
                                 futures[next_submit] = pool.submit(
@@ -536,7 +550,11 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                             del preencoded
                             if written_idx % 8 == 0:
                                 gc.collect()
-                except (BrokenProcessPool, MemoryError, OSError):
+                except InterruptedError:
+                    raise
+                except (BrokenProcessPool, MemoryError, OSError) as exc:
+                    if on_progress:
+                        on_progress(f'并行编码中断（{exc}），从第 {written_idx+1} 段切换到单路合图')
                     gc.collect()
             for idx in range(written_idx, len(segments)):
                 write_segment_data(idx, segments[idx]['stage'])
@@ -805,3 +823,112 @@ class IncrementalOasWriter:
             except Exception:
                 pass
             self._proc = None
+
+
+def _native_join_worker(commands, replies, stop, destination, level, compact, template_text):
+    """Read each verified segment once, retaining the native layout until finalization."""
+    def segments():
+        while True:
+            path = commands.get()
+            if path is None:
+                return
+            yield {'stage': path}
+            replies.put(('loaded', path))
+
+    try:
+        compose(segments(), destination, stop, level=level, compact=compact,
+                template_text=template_text, on_progress=lambda text: replies.put(('phase', text)))
+        replies.put(('done', None))
+    except Exception as exc:
+        replies.put(('error', f'{type(exc).__name__} · {exc}'))
+
+
+class NativeJoin:
+    """An optional, single-owner native merger. Sealed files remain the recovery source."""
+    def __init__(self, destination, options, template_text):
+        import multiprocessing
+        import time
+
+        ctx = multiprocessing.get_context('spawn')
+        self.commands = ctx.Queue()
+        self.replies = ctx.Queue()
+        self.stop = ctx.Event()
+        self.destination = destination
+        self.submitted = []
+        self.loaded = 0
+        self.changed = time.monotonic()
+        self.size = 0
+        self.phase = ''
+        compact = options.get('compact', False)
+        self.process = ctx.Process(target=_native_join_worker, args=(
+            self.commands, self.replies, self.stop, destination,
+            options.get('level', 6) if compact else 3, compact, template_text))
+        self.process.start()
+
+    def append(self, path, digest):
+        import time
+        if self.loaded == len(self.submitted):
+            self.changed = time.monotonic()
+        self.commands.put(str(path))
+        self.submitted.append((str(path), digest))
+
+    def poll(self, *, finishing=False):
+        import queue
+        import time
+        from die_shift_studio.worker_health import STALL_SECONDS
+
+        while True:
+            try:
+                kind, text = self.replies.get(timeout=.1 if finishing else 0)
+            except queue.Empty:
+                break
+            self.changed = time.monotonic()
+            if kind == 'loaded':
+                self.loaded += 1
+            elif kind == 'phase':
+                self.phase = text
+                if finishing:
+                    break
+            elif kind == 'done':
+                return True
+            elif kind == 'error':
+                raise RuntimeError(text)
+        if not self.process.is_alive():
+            raise RuntimeError(f'合图进程退出，退出码 {self.process.exitcode}')
+        if finishing:
+            try:
+                size = self.destination.with_suffix('.writing.oas').stat().st_size
+            except FileNotFoundError:
+                size = 0
+            if size != self.size:
+                self.size = size
+                self.changed = time.monotonic()
+        if (finishing or self.loaded < len(self.submitted)) and time.monotonic() - self.changed > STALL_SECONDS:
+            raise TimeoutError('合图子进程长时间没有读入新段或写入新数据')
+        return False
+
+    def finish(self, stop, progress):
+        import time
+
+        self.commands.put(None)
+        self.changed = time.monotonic()
+        last = 0
+        while not self.poll(finishing=True):
+            if stop.is_set():
+                raise InterruptedError('已停止合图')
+            if time.monotonic() - last >= 2:
+                last = time.monotonic()
+                progress(f'已合入 {self.loaded}/{len(self.submitted)} 段 · 已写 {self.size / 1024**2:.1f} MB · {self.phase}')
+        return self.destination
+
+    def close(self):
+        self.stop.set()
+        if self.process.is_alive():
+            self.process.join(.3)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join(3)
+        for channel in (self.commands, self.replies):
+            channel.cancel_join_thread()
+            channel.close()
+        self.destination.with_suffix('.writing.oas').unlink(missing_ok=True)

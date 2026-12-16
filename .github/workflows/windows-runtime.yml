@@ -23,6 +23,10 @@ on:
         description: 'With drawing_release, verify a short SH22 four-quadrant run through the packaged named pipe'
         type: boolean
         default: false
+      measured_recovery:
+        description: 'Exercise the measured 400-package merge through both Windows executables'
+        type: boolean
+        default: false
       unicode_project:
         description: 'With drawing_release, build in a Chinese directory and exercise a Unicode SH22 project'
         type: boolean
@@ -475,7 +479,7 @@ jobs:
           Expand-Archive -LiteralPath $file -DestinationPath $extract
           $source = (Get-ChildItem -LiteralPath $extract -Directory).FullName
           $env:DIE_SHIFT_PYTHON = (Get-Command python).Source
-          python -m unittest -v RealDataAnalyse.test_layer_compensation
+          python -m unittest -v RealDataAnalyse.test_layer_compensation test_v142
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location $source
           try {
@@ -494,6 +498,14 @@ jobs:
             $app = Start-Process "$exe\Die_Shift_Analyze.exe" -ArgumentList '--smoke-test', ('"{0}"' -f $smoke) -PassThru -Wait
             if (Test-Path $smoke) { Get-Content -LiteralPath $smoke }
             if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $smoke | ConvertFrom-Json).status -ne 'PASS') { throw 'Die Shift Analyze startup smoke failed' }
+          }
+          if ('${{ inputs.measured_recovery }}' -eq 'true') {
+            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
+            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            $env:SH22_BATCH_PACKAGES = '400'
+            $env:SH22_BATCH_BYPASS = '1000,1000,10'
+            python tests/gui_sh22_measurements.py
+            exit $LASTEXITCODE
           }
           if ('${{ inputs.unicode_project }}' -eq 'true') {
             $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'

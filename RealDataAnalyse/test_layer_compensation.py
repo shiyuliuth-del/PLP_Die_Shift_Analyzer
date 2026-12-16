@@ -58,6 +58,24 @@ class IntegrationTests(unittest.TestCase):
                                               v0_layer=[3,0],rdl_layers={'RDL1':[1,0],'UBM':[2,0]},via_layers={'V1:2':[4,0]})))
         cls.settings,cls.doc,cls.cfg=backend.load_config(PROJECT)
 
+    def test_local_threshold_layers(self):
+        from .layer_runner import LocalThresholds
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            local = LocalThresholds(PROJECT, root, backend.project_info(PROJECT), threading.Event())
+            for i, dx in enumerate((1.,2.)):
+                payload = dict(cell=f'Package_{i}', position_um=[i*2000,0],
+                               dies=[dict(die=j,dx_um=dx,dy_um=0,angle_deg=0) for j in (1,2)],
+                               use_nominal=i==0, skip_drc=i==1)
+                local.rows.append((i, local.calculate(payload)))
+            output, report = local.combine(None, None)
+            panel, = gdstk.read_oas(output).top_level()
+            self.assertEqual(len(panel.references), 2)
+            self.assertIn('UNCHECKED', report.read_text(encoding='utf-8-sig'))
+            self.assertIn('NOMINAL', report.read_text(encoding='utf-8-sig'))
+            left = sorted(p.bounding_box()[0][0] for p in panel.get_polygons(layer=6, datatype=0))
+            self.assertAlmostEqual(left[2]-left[0], 2002., places=3)
+
     def test_complete_stack_and_nominal_enclosure(self):
         specs=prepare(self.doc,self.cfg)
         self.assertEqual(len(analyze_dual(self.doc,self.cfg,specs).rows),88)

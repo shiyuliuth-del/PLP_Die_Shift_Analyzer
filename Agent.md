@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V142 实测合图、进程恢复与分层阈值
+
+封装计算期间按顺序预读已校验的分段并去重。合图异常时保留分段，资源紧张时等待内存释放。分层补偿支持忽略重构和忽略 DRC，整板结果区分原图、未检查及普通计算。[V142 使用说明](docs/V142_使用说明.md)
+
 ## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
 
 在 V140（`5631503`）基础上针对 RealDataAnalyse 迭代发布。彻底消除全开「图纸优化 + 过孔同形嵌套 + 紧凑编码」时 OAS 收尾单核卡顿：`boundary_optimizer.py` 对小切片 RDP 走纯 Python 标量快路径并复用 RDP 结果（`optimize_ring` 提速 6×）；`result_geometry.py` 缓存平移无关相对差集 `rel_delta` 及分片小包围盒，改为按同层 `(layer, datatype)` 单次批量 C++ `STRtree.query`（真实 GD55 64 封装实测整理耗时从 **54.58s 降至 3.33s，提速 16.4×**，且消除跨层误拦截使体积压缩量提升 **2.8×**）；多段批中由 `_BackgroundPolisher`（1–2 路并行）以快速中间压缩档并行整理，批后由多路 `optimized_segments()` 补齐并优先调用原生 C++ `compose()`（带 `detect_trapezoids`）高速合图，合图全过程通过 `on_progress` 实时汇报逐段进度。自动排队拆分为 `global-compute` 与 `global-finalize` 两级错峰锁：前任务进入整理/合图/保存阶段立即释放计算锁让后任务并行开算，并通过 `is_lock_held()` 自动预留 CPU/RAM 裕量避免资源冲突。全流程统一编号阶段 `[1/8]..[8/8]`（`LayerRunner` 为 `[1/6]..[6/6]`），所有日志、阶段与进度条均归属明确阶段，到达末阶段即代表本轮任务完成。见 [V141 使用说明](docs/V141_使用说明.md)。

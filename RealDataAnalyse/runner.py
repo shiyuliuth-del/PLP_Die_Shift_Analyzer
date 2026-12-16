@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from die_shift_studio.worker_health import PoolWatch, wait_memory, stop_pool
 from .storage import (
     GlobalRunQueue, Ledger, Lease, completion_text, copy_and_sha256,
     default_queue_lock_path, dumps, is_lock_held, sha256,
@@ -27,6 +28,30 @@ def nominal_limits(values):
                    for value,limit in zip(values,(1e9,1e9,360)))):
         raise ValueError('原图直出阈值须为非负的X/Y偏移量和旋转角度')
     return list(values)
+
+
+def apply_thresholds(payload, bypass_limits, skip_drc_limits, production):
+    payload.pop('use_nominal', None)
+    payload.pop('skip_drc', None)
+    measured_max = payload.pop('measured_max', None)
+    use_nominal = skip_drc = False
+    if bypass_limits or skip_drc_limits:
+        if measured_max is None:
+            if production:
+                raise ValueError('实测偏移摘要缺失，请重新创建任务')
+            measured_max = [max(abs(pose[key]) for pose in payload['dies'])
+                            for key in ('dx_um', 'dy_um', 'angle_deg')]
+        if (not isinstance(measured_max,list) or len(measured_max)!=3
+                or any(type(v) not in (int,float) or v<0 or not math.isfinite(v) for v in measured_max)):
+            raise ValueError('实测偏移摘要无效，请重新创建任务')
+        use_nominal = bool(bypass_limits) and all(value < limit for value, limit in zip(measured_max, bypass_limits))
+        skip_drc = not use_nominal and bool(skip_drc_limits) and all(
+            value < limit for value, limit in zip(measured_max, skip_drc_limits))
+        if use_nominal:
+            payload['use_nominal'] = True
+        elif skip_drc:
+            payload['skip_drc'] = True
+    return use_nominal, skip_drc
 
 
 COUNT_FIELDS = ('issue_packages', 'error_rectangles', 'error2_rectangles',
@@ -56,6 +81,7 @@ class _BackgroundPolisher:
         self.pool = None
         self.lanes = 1
         self.pending = {}
+        self.watch = PoolWatch()
         self.submitted = set()
         self.disabled = False
 
@@ -108,6 +134,8 @@ class _BackgroundPolisher:
             self.runner.note(f'后台图纸整理提交失败，将在计算完成后统一整理：{exc}', 'WARNING')
             self.close(cancel=True)
             return
+        if not self.pending:
+            self.watch.reset()
         self.pending[future] = (index, args[1])
         self.submitted.add(index)
 
@@ -115,6 +143,7 @@ class _BackgroundPolisher:
         from die_shift_studio.oas_validation import verify_crc_and_sha256
         index, target = self.pending.pop(future)
         future.result()
+        self.watch.reset()
         digest = verify_crc_and_sha256(target, stop=self.runner.stop)
         if digest is None:
             raise ValueError('后台整理后 OAS 校验失败')
@@ -133,12 +162,16 @@ class _BackgroundPolisher:
                 while self.pending:
                     self.runner.check_publication_stop()
                     done = wait(self.pending, timeout=.25, return_when=FIRST_COMPLETED).done
+                    if not done:
+                        self.watch.check(self.pool, self.runner.phase)
                     for future in done:
                         self._finish_future(future, segments)
                         if report_phase:
                             done_cnt = sum(1 for seg in segments if seg.get('optimized_sha256'))
                             self.runner.phase(f'等待批中后台整理 · 已完成 {done_cnt}/{len(segments)} 段')
             else:
+                if not any(f.done() for f in self.pending):
+                    self.watch.check(self.pool, self.runner.phase)
                 for future in [f for f in list(self.pending) if f.done()]:
                     self._finish_future(future, segments)
         except InterruptedError:
@@ -154,7 +187,10 @@ class _BackgroundPolisher:
             self.cancel.set()
         if self.pool is not None:
             try:
-                self.pool.shutdown(wait=True, cancel_futures=cancel)
+                if cancel and self.pending:
+                    stop_pool(self.pool)
+                else:
+                    self.pool.shutdown(wait=True, cancel_futures=cancel)
             except Exception:
                 pass
             self.pool = None
@@ -411,6 +447,8 @@ class Runner:
 
     @staticmethod
     def _is_memory_error(exc):
+        if isinstance(exc, OSError) and (exc.errno in (11, 12) or getattr(exc, 'winerror', None) in (8, 14, 1450, 1455)):
+            return True
         if isinstance(exc, (ConnectionError, EOFError, MemoryError)):
             return True
         if isinstance(exc, RemoteError):
@@ -465,24 +503,7 @@ class Runner:
             raise InterruptedError(stop_reason(abort, '批次已中止，停止提交'))
         key = uuid.uuid5(uuid.UUID(self.run_id), f'{attempt}:{seq}').hex
         stop = abort
-        measured_max = payload.pop('measured_max', None)
-        use_nominal = skip_drc = False
-        if self.bypass_limits or self.skip_drc_limits:
-            if measured_max is None:
-                if self.production:
-                    raise ValueError('实测偏移摘要缺失，请重新创建任务')
-                measured_max = [max(abs(pose[key]) for pose in payload['dies'])
-                                for key in ('dx_um', 'dy_um', 'angle_deg')]
-            if (not isinstance(measured_max,list) or len(measured_max)!=3
-                    or any(type(v) not in (int,float) or v<0 or not math.isfinite(v) for v in measured_max)):
-                raise ValueError('实测偏移摘要无效，请重新创建任务')
-            use_nominal = bool(self.bypass_limits) and all(value < limit for value, limit in zip(measured_max, self.bypass_limits))
-            skip_drc = not use_nominal and bool(self.skip_drc_limits) and all(
-                value < limit for value, limit in zip(measured_max, self.skip_drc_limits))
-            if use_nominal:
-                payload['use_nominal'] = True
-            elif skip_drc:
-                payload['skip_drc'] = True
+        use_nominal, skip_drc = apply_thresholds(payload, self.bypass_limits, self.skip_drc_limits, self.production)
         if getattr(self, '_center_translation', False):
             payload['translation_at_die_center'] = True
             payload['dies'] = [{key: value for key, value in pose.items() if key != 'rotation_center_um'}
@@ -731,7 +752,19 @@ class Runner:
                     ledger.store_receipts(pending_receipts, totals)
                 pending_receipts.clear()
                 last_flush = time.monotonic()
+            last_feedback = time.monotonic()
+            last_polish = last_feedback
             while pending or not exhausted:
+                polisher = getattr(self, '_polisher', None)
+                if polisher and polisher.pending and time.monotonic() - last_polish >= .5:
+                    last_polish = time.monotonic()
+                    before = len(polisher.pending)
+                    polisher.collect_ready(segments)
+                    if len(polisher.pending) < before:
+                        self._advance_join(segments)
+                if pending and time.monotonic() - last_feedback >= 15:
+                    self.phase(f'正在等待 {len(pending)} 个封装回执，最早在途序号 {min(pending.values())}。超时后将自动尝试补算')
+                    last_feedback = time.monotonic()
                 if self.stop.is_set():
                     if not exhausted:
                         self.note('安全停止 · 等待在途封装完成并封存图纸')
@@ -759,6 +792,7 @@ class Runner:
                 wait_for = max(0., flush_interval - (time.monotonic() - last_flush)) if pending_receipts else .25
                 done, _ = wait(pending, timeout=wait_for, return_when=FIRST_COMPLETED)
                 for future in done:
+                    last_feedback = time.monotonic()
                     seq = pending.pop(future)
                     try:
                         task, result = future.result()
@@ -980,7 +1014,7 @@ class Runner:
         lanes = self._polish_worker_count(len(jobs), largest)
         finished = len(segments) - len(jobs)
 
-        if lanes >= 2:
+        if lanes >= 2 or (isinstance(self.transport, Transport) and self.total > 256):
             from concurrent.futures import ProcessPoolExecutor
             from concurrent.futures.process import BrokenProcessPool
             import multiprocessing
@@ -1003,9 +1037,16 @@ class Runner:
                         self.phase(f'已完成 {finished}/{len(segments)} 段，{lanes} 并发整理中')
                         for _ in range(lanes):
                             submit()
+                        watch = PoolWatch()
                         while pending:
+                            if self.stop.is_set():
+                                stop_pool(pool)
                             self.check_publication_stop()
                             done = wait(pending, timeout=.25, return_when=FIRST_COMPLETED).done
+                            if done:
+                                watch.reset()
+                            else:
+                                watch.check(pool, self.phase)
                             for future in done:
                                 index, target = pending.pop(future)
                                 future.result()
@@ -1042,6 +1083,69 @@ class Runner:
         elif sha256(self.template, self.stop) != self.template_sha256:
             raise ValueError('模板图纸已改变，请重新创建任务')
         return self._warp_template
+
+    def _close_join(self):
+        join = getattr(self, '_join', None)
+        if join is not None:
+            join.close()
+            self._join = None
+
+    def _advance_join(self, segments, *, final=False):
+        """Speculatively assemble only the contiguous prefix with verified digests."""
+        from die_shift_studio.resources import resource_profile
+        from .sealed_oas import NativeJoin
+
+        if not segments or getattr(self, '_join_disabled', False) or not isinstance(self.transport, Transport):
+            return None
+        join = getattr(self, '_join', None)
+        if not join and final and len(segments) < 2:
+            return None
+        profile = resource_profile()
+        available = profile['available_memory_mb']
+        if self.memory_mb:
+            available = min(available, self.memory_mb)
+        size = sum(Path(s['stage']).stat().st_size for s in segments)
+        count = sum(s['receipt']['cells'] for s in segments)
+        estimate = size * self.total / max(count, 1)
+        if available < 768 or estimate * 48 > available * 1024**2 * .35:
+            if join:
+                self._close_join()
+                self._join_disabled = True
+                self.phase('可用内存不足以继续后台合图，已保留分段，将在收尾时按可用内存合并')
+            return None
+        try:
+            if join is None:
+                if not final and (self.workers == 1 or profile['cpu'] < 2 or self.total <= count):
+                    return None
+                path = Path(segments[0]['stage']).with_name('Joined.oas')
+                template = self.warp_template()[2] if self._is_diewarp and self.template else {}
+                join = self._join = NativeJoin(path, self.result_options or {}, template)
+            join.poll()
+            for index, segment in enumerate(segments):
+                if index < len(join.submitted) and not final:
+                    continue
+                path, digest = Path(segment['stage']), segment['sha256']
+                if not final and 'optimize' in segment:
+                    digest = segment.get('optimized_sha256')
+                    if not digest:
+                        break
+                    path = self._polish_args(segment, multi_segment=True)[1]
+                if index < len(join.submitted):
+                    if join.submitted[index] != (str(path), digest):
+                        raise ValueError('后台合图所用分段已更新')
+                else:
+                    join.append(path, digest)
+            if final:
+                return join.finish(self.stop, self.phase)
+            if join.submitted:
+                self.phase(f'后台合图已读入 {join.loaded} 段，待处理 {len(join.submitted)-join.loaded} 段')
+        except InterruptedError:
+            raise
+        except (RuntimeError, OSError, EOFError, MemoryError, ValueError) as exc:
+            self._join_disabled = True
+            self._close_join()
+            self.note(f'后台合图中断（{exc}），将用校验通过的分段重新合并。若反复出现，请释放内存并检查磁盘空间', 'WARNING')
+        return None
 
     def publish_segments(self, *, premerged_stage=None):
         from die_shift_studio.oas_validation import verify_crc_and_sha256
@@ -1095,7 +1199,12 @@ class Runner:
             # headroom if another instance is concurrently computing), falling back to streaming.
             ram_ratio = .35 if is_lock_held(default_queue_lock_path('compute')) else .45
             use_fast_compose = (self.total <= 256) or (seg_bytes * 48 <= avail_bytes * ram_ratio)
-            if use_fast_compose:
+            if not use_fast_compose:
+                self._close_join()
+            early = self._advance_join(segments, final=True) if use_fast_compose else None
+            if early is not None:
+                stage = early
+            elif use_fast_compose and not getattr(self, '_join_disabled', False):
                 try:
                     compose(segments, stage, self.stop, level=level, compact=compact,
                             template_text=template_text, on_progress=self.phase)
@@ -1327,9 +1436,11 @@ class Runner:
                         raise InterruptedError('用户停止')
                     attempt = ledger.get('attempt', 0) + 1
                     ledger.set('attempt', attempt)
-                    bg_polisher = _BackgroundPolisher(self)
+                    self._polisher = bg_polisher = _BackgroundPolisher(self)
                     try:
+                        wait_memory(self.stop, self.phase)
                         saved = self.sealed_segments()
+                        self._join_disabled = False
                         if saved < self.total:
                             self.set_stage(2, '排队与连接后端', '等待计算队列并连接预演服务')
                             compute_queue = (GlobalRunQueue(role='compute', stop=self.stop, progress=self.progress)
@@ -1344,12 +1455,14 @@ class Runner:
                                                                       progress=self.progress, label='同一后端入口已有其他任务运行')
                                     with backend_lock:
                                         self.set_stage(2, '排队与连接后端', '核对后端工程与任务身份')
+                                        wait_memory(self.stop, self.phase)
                                         self.prepare()
                                         self.batch(attempt)
                                     segments = ledger.get('sealed_segments', [])
                                     saved = sum(part['receipt']['cells'] for part in segments)
                                     bg_polisher.collect_ready(segments, block=False)
                                     if saved < self.total:
+                                        self._advance_join(segments)
                                         if self.result_options and segments:
                                             bg_polisher.submit(len(segments) - 1, segments[-1], multi_segment=True)
                                         attempt += 1
@@ -1362,10 +1475,13 @@ class Runner:
                         finalize_queue = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
                                           if isinstance(self.transport, Transport) else nullcontext())
                         with finalize_queue:
+                            if bg_polisher.pending and segments and 'optimize' in segments[-1]:
+                                bg_polisher.submit(len(segments)-1, segments[-1], multi_segment=True)
                             if bg_polisher.pending:
                                 self.set_stage(5, '图形优化与过孔整理', f'回收批中后台整理任务（{len(bg_polisher.pending)} 段在途）')
                                 bg_polisher.collect_ready(segments, block=True, report_phase=True)
                             bg_polisher.close(cancel=False)
+                            wait_memory(self.stop, self.phase)
                             self.publish_segments()
                         return self.completed_result()
                     except InterruptedError:
@@ -1374,7 +1490,9 @@ class Runner:
                         is_memory = self._is_memory_error(exc)
                         if isinstance(exc, RuntimeError) and not isinstance(exc, RemoteError) and not is_memory:
                             raise
-                        self.note(f'第{attempt}批次未提交：{exc}', 'WARNING')
+                        self._close_join()
+                        bg_polisher.close(cancel=True)
+                        self.note(f'本次处理未完成（{self._error_brief(exc)}），已封存分段可复用', 'WARNING')
                         if ledger.get('publish'):
                             raise  # never overwrite a pending publication record
                         # Deterministic input/geometry failures need correction.
@@ -1397,19 +1515,23 @@ class Runner:
                             ))
                         if retry >= self.retries:
                             raise
-                        if is_memory:
+                        if is_memory or isinstance(exc, TimeoutError) or getattr(exc, 'kind', '') == 'TimeoutError':
                             self._recycle_backend_if_safe(self._error_brief(exc))
                         self.note(f'等待后补算未封存封装（剩余自动重试{self.retries - retry}次）', 'WARNING')
                         if self.stop.wait(min(5, retry + 1)):
                             raise InterruptedError('用户停止')
                     finally:
+                        self._polisher = None
+                        self._close_join()
                         bg_polisher.close(cancel=True)
                 raise RuntimeError('自动恢复耗尽')
             except Exception as exc:
                 user_stopped = isinstance(exc, InterruptedError) and self.stop.is_set()
                 ledger.set('elapsed_seconds', self._current_elapsed())
                 ledger.set('state', 'paused' if user_stopped else 'blocked')
-                self.note(f'已保留任务，可修复后继续：{exc}', 'ERROR')
+                from die_shift_studio.user_errors import describe
+                message = describe(self._stage_prefix(), exc, '本轮未完成，已保留任务记录。修复后点击「运行 / 继续补算」。')
+                self.note(message, 'ERROR')
                 try:
                     self.cancel_owned()
                 except Exception as cleanup:

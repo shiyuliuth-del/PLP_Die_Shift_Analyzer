@@ -1,4 +1,8 @@
 
+
+## V142 实测合图、进程恢复与分层阈值
+
+封装计算期间按顺序预读已校验的分段并去重。合图异常时保留分段，资源紧张时等待内存释放。分层补偿支持忽略重构和忽略 DRC，整板结果区分原图、未检查及普通计算。 NativeJoin 使用独立进程接收已验证分段，结束时核对顺序、路径与摘要。LayerRunner 对没有声明阈值的服务使用 LocalThresholds，依据工程配置为命中封装生成各层参考并与服务结果合并。
 ## V141 RealDataAnalyse 16× 整理提速、错峰自动排队与 `[1/8]` 全流程阶段编号
 
 `RealDataAnalyse/boundary_optimizer.py` 的 `_rdp_indices` 为 `span <= 24` 引入纯 Python 标量快路径并在 `optimize_chain` 复用 `rdp_keep`；`result_geometry.py` 在 `optimize_rel_ring` 中缓存相对差集 `rel_delta` 及 `sliver_parts` 数组，`simplify()` 改按同层 `(layer, datatype)` 合并所有变更分片并执行单次 C++ `STRtree.query(flat_parts, predicate='intersects')`，同时支持 `write_level`/`write_trapezoids` 以便多段中间文件使用快速压缩档（最终 `Joined.oas` 仍使用用户完整紧凑编码等级）。`sealed_oas.py` 为 `compose()`、`compose_streamed()` 与 `IncrementalOasWriter.finish()` 增加 `on_progress` 实时逐段进度回调。`storage.py` 新增 `default_queue_lock_path(role='compute'|'finalize')` 与非阻塞 `is_lock_held()`，支持 `GlobalRunQueue(role=...)` 错峰排队。`runner.py` 拆出计算期 `global-compute` 与收尾期 `global-finalize` 锁，并按对手锁状态自适应调节整理并发与内存占用；`Runner` 引入 `set_stage(1..8)` 统一 `[1/8]..[8/8]` 阶段编号（`LayerRunner` 为 `[1/6]..[6/6]`），`gui.py` 的 `ProgressBar.package_status` 同步展示阶段编号前缀。
