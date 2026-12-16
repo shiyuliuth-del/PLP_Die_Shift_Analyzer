@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V143 RealDataAnalyse 取消慢速 CRC/SHA-256、512 分段、后台并行封存流水线与全链路提速
+
+取消 OAS 保存与发布阶段的 CRC32/SHA-256 校验后，文件完整性依赖操作系统正常落盘与非空/元数据印记核对（输入工程、模板图纸与测量表格仍保留 SHA-256 防篡改核对）；历史遗留账本中记录的 64 位 SHA-256 仍可通过 `file_matches` 兼容恢复。后台异步封存 `async_seal` 与 `BatchWorkers` 跨段热池复用在配套 `DieShiftAnalyze` 后端自动启用，旧版或外部 `DieWarpStudio` 后端自动平滑回退同步封存；并发后台封存数限制在 `1～2` 段以控制峰值内存。本轮在 Linux 环境完成真实 GD55 1024 封装阶段 4–7 基准、`gdstk` 与 `KLayout` 读回校验及 117 项回归测试，Windows 端大板实机与打包验证待 CI 及用户侧确认。
+
 ## V142 RealDataAnalyse 零重压缩并行合图、整理提速、卡死自恢复、分层阈值与实时整面 W/S
 
 整面最小线宽/线距（`W/S:xx.xx/yy.yy`）对 `DieShiftAnalyze` 后端由 `drc_ws.py` 在每封装计算时精确返回，对未返回 `min_width_um`/`min_spacing_um` 的外部 `DieWarpStudio` 后端在分段封存后按工程 RDL 层回读补算，对 `LayerCompensation` 结合源图刚性金属层与回执汇总；微米级圆弧离散产生的 `≤5 DBU` 且间距 `≤20 DBU` 的极微小阶梯噪点会被过滤以免干扰真实最窄线宽，异网间短接始终严格报 `0.00`。本轮在 Linux 环境完成真实 GD55/SH22 `Session.run()` 整面 W/S 实测、8 段 512 封装 CBLOCK 零重压缩基准及 83 项回归验证，Windows 端 EXE 打包与实机大板体验待 CI 及用户侧确认。

@@ -152,8 +152,9 @@ class RecoveryTests(unittest.TestCase):
             out_cb, cb_sha = compose_cblock(segments, folder / 'composed_cblk.oas', stop, level=6, compact=True)
             compose(segments, folder / 'baseline.oas', stop, level=6, compact=True)
 
-            self.assertEqual(verify_crc_and_sha256(out_join), join_sha)
-            self.assertEqual(verify_crc_and_sha256(out_cb), cb_sha)
+            from RealDataAnalyse.storage import file_stamp
+            self.assertEqual(file_stamp(out_join), join_sha)
+            self.assertEqual(file_stamp(out_cb), cb_sha)
             g_base = gdstk.read_oas(folder / 'baseline.oas')
             g_join = gdstk.read_oas(out_join)
             g_cb = gdstk.read_oas(out_cb)

@@ -305,12 +305,13 @@ class Contracts(unittest.TestCase):
         out = self.root / 'out.oas'
         out.write_bytes(b'previous output')
         runner = self.runner(stop=self.stop)
-        from die_shift_studio.oas_validation import verify_crc_and_sha256
-        def stop_after_crc(path, **kwargs):
-            good = verify_crc_and_sha256(path)
-            self.stop.set()
+        from RealDataAnalyse.storage import file_stamp
+        def stop_after_seal_stamp(path):
+            good = file_stamp(path)
+            if Path(path).name.startswith('RDA_'):
+                self.stop.set()
             return good
-        with patch('die_shift_studio.oas_validation.verify_crc_and_sha256', stop_after_crc):
+        with patch('RealDataAnalyse.runner.file_stamp', stop_after_seal_stamp):
             with self.assertRaises(InterruptedError):
                 runner.run()
         self.assertEqual(out.read_bytes(), b'previous output')

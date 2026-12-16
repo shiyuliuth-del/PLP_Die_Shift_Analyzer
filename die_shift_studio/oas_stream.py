@@ -11,14 +11,54 @@ import shapely
 from .resources import cancel_check
 
 
-def uint(value):
-    n=int(value)
-    if n<0:raise ValueError('Negative unsigned OAS integer')
-    out=bytearray()
-    while n>=128:out.append((n&127)|128);n>>=7
-    out.append(n);return bytes(out)
+def _build_uint_table(limit=4096):
+    table = [None] * limit
+    for i in range(limit):
+        if i < 128:
+            table[i] = bytes((i,))
+        else:
+            table[i] = bytes(((i & 127) | 128, i >> 7))
+    return table
 
-def sint(n):return uint((abs(int(n))<<1)|(n<0))
+
+_UINT_TABLE = _build_uint_table(4096)
+_SINT_OFFSET = 2048
+_SINT_TABLE = [
+    _UINT_TABLE[(abs(v) << 1) | (1 if v < 0 else 0)] if ((abs(v) << 1) | (1 if v < 0 else 0)) < 4096 else None
+    for v in range(-_SINT_OFFSET, _SINT_OFFSET)
+]
+
+
+def uint(value, _tbl=_UINT_TABLE):
+    n = int(value)
+    if 0 <= n < 4096:
+        return _tbl[n]
+    if n < 0:
+        raise ValueError('Negative unsigned OAS integer')
+    out = bytearray()
+    while n >= 128:
+        out.append((n & 127) | 128)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def sint(n, _stbl=_SINT_TABLE, _utbl=_UINT_TABLE):
+    v = int(n)
+    idx = v + _SINT_OFFSET
+    if 0 <= idx < 4096:
+        cached = _stbl[idx]
+        if cached is not None:
+            return cached
+    u = (-v << 1) | 1 if v < 0 else (v << 1)
+    if u < 4096:
+        return _utbl[u]
+    out = bytearray()
+    while u >= 128:
+        out.append((u & 127) | 128)
+        u >>= 7
+    out.append(u)
+    return bytes(out)
 def string(s):
     # Match the template and label encoding read by gdstk and KLayout.
     # Generated Cell names still use the ASCII identifiers validated in Store.
@@ -68,22 +108,35 @@ def _put_uint(out, n):
 
 
 def polygon_record(layer,datatype,xy,*,canonical=False):
-    if len(xy)==4 and np.all(np.any(xy==np.roll(xy,1,axis=0),axis=1)):
-        xmin,ymin=map(int,xy.min(axis=0));xmax,ymax=map(int,xy.max(axis=0))
-        corners={(xmin,ymin),(xmax,ymin),(xmax,ymax),(xmin,ymax)}
-        if len(corners)==4 and {tuple(row) for row in xy}==corners:
-            return (b'\x14\x7b'+uint(layer)+uint(datatype)+uint(xmax-xmin)+uint(ymax-ymin),xmin,ymin)
+    n = len(xy)
+    if n == 4:
+        p0x, p0y = int(xy[0, 0]), int(xy[0, 1])
+        p1x, p1y = int(xy[1, 0]), int(xy[1, 1])
+        p2x, p2y = int(xy[2, 0]), int(xy[2, 1])
+        p3x, p3y = int(xy[3, 0]), int(xy[3, 1])
+        if ((p0x == p1x or p0y == p1y) and (p1x == p2x or p1y == p2y)
+                and (p2x == p3x or p2y == p3y) and (p3x == p0x or p3y == p0y)):
+            xmin = min(p0x, p1x, p2x, p3x)
+            xmax = max(p0x, p1x, p2x, p3x)
+            ymin = min(p0y, p1y, p2y, p3y)
+            ymax = max(p0y, p1y, p2y, p3y)
+            if (xmin < xmax and ymin < ymax
+                    and {(p0x, p0y), (p1x, p1y), (p2x, p2y), (p3x, p3y)}
+                    == {(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)}):
+                return (b'\x14\x7b'+uint(layer)+uint(datatype)+uint(xmax-xmin)+uint(ymax-ymin),xmin,ymin)
     if canonical:
         start=np.lexsort((xy[:,1],xy[:,0]))[0]
-        xy=np.roll(xy,-start,axis=0)
-    out=bytearray(b'\x15\x3b'+uint(layer)+uint(datatype)+b'\x04'+uint(len(xy)-1))
-    diffs=np.diff(xy,axis=0)
+        if start:
+            xy=np.concatenate((xy[start:],xy[:start]),axis=0)
+    out=bytearray(b'\x15\x3b'+uint(layer)+uint(datatype)+b'\x04'+uint(n-1))
+    _utbl=_UINT_TABLE
+    diffs=xy[1:]-xy[:-1]
     for x,y in diffs.tolist():
         vx=(-x<<2)|3 if x<0 else (x<<2)|1
-        if vx<128:out.append(vx)
+        if vx<4096:out.extend(_utbl[vx])
         else:_put_uint(out,vx)
         vy=(-y<<1)|1 if y<0 else (y<<1)
-        if vy<128:out.append(vy)
+        if vy<4096:out.extend(_utbl[vy])
         else:_put_uint(out,vy)
     return bytes(out),int(xy[0,0]),int(xy[0,1])
 
@@ -99,36 +152,52 @@ def _signed_area2(xy):
     if len(xy)<3:return 0
     dx=xy-xy[0]
     if int(np.max(np.abs(dx)))<(1<<30):
-        return int(np.sum(dx[:,0]*np.roll(dx[:,1],-1)-dx[:,1]*np.roll(dx[:,0],-1)))
-    return sum(int(a[0])*int(b[1])-int(a[1])*int(b[0]) for a,b in zip(xy,np.roll(xy,-1,axis=0)))
+        x=dx[:,0];y=dx[:,1]
+        return int(np.dot(x[:-1],y[1:])-np.dot(x[1:],y[:-1])+x[-1]*y[0]-x[0]*y[-1])
+    return sum(int(a[0])*int(b[1])-int(a[1])*int(b[0]) for a,b in zip(xy,np.concatenate((xy[1:],xy[:1]),axis=0)))
 
 
 def polygon_rings(blobs,dbu,translation=(0,0),stats=None):
     from .gds_merge import winding_outline
     if not blobs:return
     geoms=shapely.from_wkb(blobs)
+    if not bool(np.all(shapely.is_valid(geoms))):
+        raise ValueError('Cannot output invalid copper')
+    if bool(np.any(shapely.get_num_geometries(geoms)!=1)):
+        geoms=shapely.get_parts(geoms)
+    non_empty=~shapely.is_empty(geoms)
+    if not bool(np.all(non_empty)):
+        geoms=geoms[non_empty]
+    if len(geoms)==0:
+        return
+    if not bool(np.all(shapely.get_type_id(geoms)==3)):
+        raise ValueError('Output copper must be polygonal')
+    has_holes_arr=shapely.get_num_interior_rings(geoms)>0
     tx,ty=int(translation[0]),int(translation[1])
     has_shift=bool(tx or ty)
-    for geometry in geoms:
-        cancel_check()
-        if not geometry.is_valid:raise ValueError('Cannot output invalid copper')
-        for g in shapely.get_parts(geometry):
-            if g.is_empty:continue
-            if g.geom_type!='Polygon':raise ValueError('Output copper must be polygonal')
-            # Quantize before translating; ties-to-even is not translation invariant.
-            has_holes=bool(g.interiors)
-            outline=winding_outline(g) if has_holes else shapely.get_coordinates(g.exterior)[:-1]
-            xy=np.rint(outline/dbu)
-            if has_shift:xy+=translation
-            if not np.isfinite(xy).all() or np.max(abs(xy),initial=0)>2**52:raise ValueError('Polygon coordinates outside safe range')
-            xy=xy.astype(np.int64);xy=xy[np.any(xy!=np.roll(xy,1,axis=0),axis=1)]
-            area2=_signed_area2(xy)
-            if not area2:
-                if stats is not None:stats['discarded_subgrid_fragments']=stats.get('discarded_subgrid_fragments',0)+1
-                continue
-            if area2<0 and not has_holes:
-                xy=xy[::-1]
-            yield xy
+    inv_dbu=1.0/dbu
+    for idx,(g,has_holes) in enumerate(zip(geoms,has_holes_arr.tolist())):
+        if idx%64==0:
+            cancel_check()
+        # Quantize before translating; ties-to-even is not translation invariant.
+        outline=winding_outline(g) if has_holes else shapely.get_coordinates(g.exterior)[:-1]
+        xy=np.rint(outline*inv_dbu)
+        if has_shift:xy+=translation
+        if not np.isfinite(xy).all() or np.max(abs(xy),initial=0)>2**52:raise ValueError('Polygon coordinates outside safe range')
+        xy=xy.astype(np.int64)
+        if len(xy)>1 and (np.any(np.all(xy[1:]==xy[:-1],axis=1)) or (xy[0,0]==xy[-1,0] and xy[0,1]==xy[-1,1])):
+            keep=np.ones(len(xy),dtype=bool)
+            keep[1:]=np.any(xy[1:]!=xy[:-1],axis=1)
+            xy=xy[keep]
+            if len(xy)>1 and xy[0,0]==xy[-1,0] and xy[0,1]==xy[-1,1]:
+                xy=xy[:-1]
+        area2=_signed_area2(xy)
+        if not area2:
+            if stats is not None:stats['discarded_subgrid_fragments']=stats.get('discarded_subgrid_fragments',0)+1
+            continue
+        if area2<0 and not has_holes:
+            xy=xy[::-1]
+        yield xy
 
 
 def polygon_records(layers,dbu,origin=(0.,0.),*,stats=None,offset=(0.,0.),canonical=False):
@@ -163,7 +232,7 @@ def text_records(layers,dbu,offset=(0.,0.)):
 
 
 def block_record(body):
-    compressor=zlib.compressobj(3,zlib.DEFLATED,-15)
+    compressor=zlib.compressobj(1,zlib.DEFLATED,-15)
     compressed=compressor.compress(body)+compressor.flush()
     return b'\x22\0'+uint(len(body))+uint(len(compressed))+compressed
 
@@ -203,7 +272,7 @@ class Store:
         self.batch_geometry=None
         self.nominal_count=0
         self.dbu=float(dbu);self.limit=max(1024**2,int(memory_bytes));self.pending=[];self.pending_names=set();self.bytes=0;self.count=0
-        self.stage=Path(self.temp.name)/'stage.oas';self.stream=self.stage.open('wb');self.crc=0;self.finished=False
+        self.stage=Path(self.temp.name)/'stage.oas';self.stream=self.stage.open('wb',buffering=4*1024*1024);self.crc=0;self.finished=False
         if compress_output:
             from .oas_compression import BatchGeometry
             # The spool is disposable after interruption. Recovery uses the
@@ -413,8 +482,6 @@ class Store:
             elif body:
                 self.block(body)
         self.db.commit();self.stream.flush();self.pending.clear();self.pending_names.clear();self.bytes=0
-        if self.batch_geometry is None:
-            os.fsync(self.stream.fileno())
         if checkpoint and self.checkpoint_destination and self.count:self.checkpoint()
     def compressed_layout(self,emit,progress,*,share_fixed=True):
         from .oas_compression import COMMON_CELL
@@ -472,8 +539,8 @@ class Store:
         import shutil
         fd,name=tempfile.mkstemp(prefix='.checkpoint-',dir=target.parent)
         try:
-            with os.fdopen(fd,'wb') as out,self.stage.open('rb') as src:
-                shutil.copyfileobj(src,out,1024*1024)
+            with os.fdopen(fd,'wb',buffering=4*1024*1024) as out,self.stage.open('rb',buffering=4*1024*1024) as src:
+                shutil.copyfileobj(src,out,4*1024*1024)
                 crc=self.crc
                 def emit(data):
                     nonlocal crc
@@ -483,8 +550,7 @@ class Store:
                 else:
                     self.append_top(emit,progress)
                     common=0
-                emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc));out.flush();os.fsync(out.fileno())
-            if not verify_crc(name):raise ValueError('阶段OAS校验失败')
+                emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc));out.flush()
             cancel_check()
             if check_fixed_size and self.batch_geometry and self.batch_geometry.fixed_shared:
                 with tempfile.TemporaryDirectory(prefix='.rdl-',dir=target.parent) as folder:
@@ -494,15 +560,13 @@ class Store:
                         os.replace(baseline,name)
                         common = baseline_count
             if copy_checkpoint:
-                # The private file has already been verified. Keep a readable
-                # checkpoint without replaying the full compressed lot twice.
                 checkpoint=self.checkpoint_destination
                 fd,stage=tempfile.mkstemp(prefix='.checkpoint-',dir=checkpoint.parent)
                 try:
-                    with os.fdopen(fd,'wb') as out,open(name,'rb') as src:
-                        while chunk:=src.read(1024**2):
+                    with os.fdopen(fd,'wb',buffering=4*1024*1024) as out,open(name,'rb',buffering=4*1024*1024) as src:
+                        while chunk:=src.read(4*1024**2):
                             cancel_check();out.write(chunk)
-                        out.flush();os.fsync(out.fileno())
+                        out.flush()
                     os.replace(stage,checkpoint);self.checkpoint_count=self.count
                 finally:
                     if os.path.exists(stage):os.unlink(stage)
@@ -531,8 +595,7 @@ class Store:
                 geometry_cells-=self.db.execute('select count(*) from packages where name=target').fetchone()[0]
             self.append_top(self.emit,progress)
             self.emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');self.stream.write(struct.pack('<I',self.crc))
-            self.stream.flush();os.fsync(self.stream.fileno());self.stream.close()
-            if not verify_crc(self.stage):raise ValueError('OAS checksum validation failed')
+            self.stream.flush();self.stream.close()
             cancel_check();os.replace(self.stage,destination)
         self.finished=True
         return dict(path=str(destination.resolve()),cells=self.count,create_cells=self.create_cells,compress_output=self.compress_output,nominal_packages=self.nominal_count,failed_packages=self.failed_packages,failure_layer=(dict(layer=self.failure_layer[0],datatype=self.failure_layer[1],name='FAIL') if self.failure_layer else None),unique_geometry_cells=geometry_cells,bytes=destination.stat().st_size,dbu_um=self.dbu,top_cell='TopCell',error_layer=(dict(layer=self.error_layer[0],datatype=self.error_layer[1],name='ERROR') if self.error_layer else None),error_rectangles=self.error_rectangles,error2_layer=self.serious_layer_receipt(),error2_rectangles=self.error2_rectangles,error_packages=self.error_packages,discarded_subgrid_fragments=self.discarded_subgrid_fragments)

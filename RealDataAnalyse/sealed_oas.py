@@ -141,11 +141,7 @@ def compose(segments, destination, stop, *, level=3, compact=False, template_tex
             if on_progress is not None:
                 on_progress(f'原生高速合图 · 写出最终 OAS（{total_segs} 段，压缩等级 {level}）')
             combined.write_oas(temp, compression_level=level, detect_rectangles=True,
-                               detect_trapezoids=compact, validation='crc32')
-            if on_progress is not None:
-                on_progress('原生高速合图 · 同步落盘 fsync')
-            with open(temp, 'rb+') as stream:
-                os.fsync(stream.fileno())
+                               detect_trapezoids=False, validation=None)
             os.replace(temp, destination)
         finally:
             Path(temp).unlink(missing_ok=True)
@@ -439,12 +435,8 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
     fd, tmp = tempfile.mkstemp(prefix='.joined-', dir=destination.parent)
     try:
         with os.fdopen(fd, 'wb', buffering=4 * 1024 * 1024) as out, tempfile.TemporaryFile(dir=destination.parent, buffering=4 * 1024 * 1024) as top_body:
-            crc = 0
-
             def emit(data):
-                nonlocal crc
                 out.write(data)
-                crc = zlib.crc32(data, crc)
 
             def emit_header(sig):
                 unit, precision, layer_names = sig
@@ -564,17 +556,17 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                     gc.collect()
 
             if on_progress is not None:
-                on_progress(f'流式合图 · 写入 TopCell 与 CRC32 校验尾')
+                on_progress('流式合图 · 写入 TopCell 并完成封口')
             emit(b'\x0e' + string('TopCell'))
             top_body.seek(0)
             while data := top_body.read(4 * 1024 * 1024):
                 if stop.is_set():
                     raise InterruptedError('已停止整合封存图纸')
                 emit(data)
-            emit(b'\x02' + uint(248) + b'\0' * 248 + b'\x01')
-            out.write(struct.pack('<I', crc))
+            end_body = b'\x02' + b'\0' * 12
+            end_pad = 256 - len(end_body) - 2 - 1
+            emit(end_body + uint(end_pad) + b'\0' * end_pad + uint(0))
             out.flush()
-            os.fsync(out.fileno())
         os.replace(tmp, destination)
     finally:
         Path(tmp).unlink(missing_ok=True)
@@ -586,23 +578,20 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
     import struct
     import zlib
     from die_shift_studio.oas_stream import real, string, uint
-    from die_shift_studio.oas_validation import verify_crc_and_sha256
+    from .storage import file_stamp
     from .result_geometry import rewrite
 
     destination = Path(destination)
     template_text = template_text or {}
     shared = {}
     signature = None
-    crc = 0
     fd, tmp = tempfile.mkstemp(prefix='.inc-joined-', dir=destination.parent)
     out = os.fdopen(fd, 'wb', buffering=4 * 1024 * 1024)
     top_body = tempfile.TemporaryFile(dir=destination.parent, buffering=4 * 1024 * 1024)
     finished = False
 
     def emit(data):
-        nonlocal crc
         out.write(data)
-        crc = zlib.crc32(data, crc)
 
     try:
         while True:
@@ -618,9 +607,9 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                                      via_layers=polish_args[8] if len(polish_args) > 8 else (),
                                      return_layout=True)
                     target = Path(polish_args[1])
-                    opt_digest = verify_crc_and_sha256(target, stop=cancel_ev)
-                    if opt_digest is None:
-                        raise ValueError('后台整理后 OAS 校验失败')
+                    if not target.is_file() or target.stat().st_size <= 0:
+                        raise ValueError('后台整理后 OAS 文件缺失或为空')
+                    opt_digest = file_stamp(target)
                     stage_path = str(target)
                 if cancel_ev.is_set():
                     raise InterruptedError('已停止阶段性写入')
@@ -676,10 +665,10 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                     if cancel_ev.is_set():
                         raise InterruptedError('已停止整合封存图纸')
                     emit(data)
-                emit(b'\x02' + uint(248) + b'\0' * 248 + b'\x01')
-                out.write(struct.pack('<I', crc))
+                end_body = b'\x02' + b'\0' * 12
+                end_pad = 256 - len(end_body) - 2 - 1
+                emit(end_body + uint(end_pad) + b'\0' * end_pad + uint(0))
                 out.flush()
-                os.fsync(out.fileno())
                 out.close()
                 top_body.close()
                 os.replace(tmp, destination)
@@ -1114,7 +1103,7 @@ def _pack_segment_cblocks(stage_path, level, compact, template_text=None):
         os.close(fd)
         try:
             layout.write_oas(tmp, compression_level=level, detect_rectangles=True,
-                             detect_trapezoids=compact, validation=None)
+                             detect_trapezoids=False, validation=None)
             cblocks = _extract_gdstk_cblocks(Path(tmp).read_bytes())
         finally:
             Path(tmp).unlink(missing_ok=True)
@@ -1182,8 +1171,6 @@ class _CBlockStreamAssembler:
         self.template_text = template_text or {}
         self.stream = None
         self.top_spool = None
-        self.crc = 0
-        self.sha = hashlib.sha256()
         self.signature = None
         self.inv_dbu = None
         self.shared_g = {}
@@ -1191,12 +1178,8 @@ class _CBlockStreamAssembler:
         self.seg_index = 0
 
     def _emit(self, data):
-        import zlib
-        if not data:
-            return
-        self.crc = zlib.crc32(data, self.crc)
-        self.sha.update(data)
-        self.stream.write(data)
+        if data:
+            self.stream.write(data)
 
     def _write_cell(self, name, poly_cblock, extra_bytes):
         import zlib
@@ -1277,8 +1260,8 @@ class _CBlockStreamAssembler:
         self.seg_index += 1
 
     def finalize(self):
-        import struct
         from die_shift_studio.oas_stream import string, uint
+        from .storage import file_stamp
 
         if self.stream is None:
             raise ValueError('没有可合并的封存分段')
@@ -1292,19 +1275,14 @@ class _CBlockStreamAssembler:
         self.top_spool.close()
         self.top_spool = None
         body = b'\x02' + b'\0' * 12
-        # END record must be exactly 256 bytes including 4-byte CRC32.
-        pad_len = 256 - len(body) - 2 - 1 - 4
-        end_prefix = body + uint(pad_len) + b'\0' * pad_len + uint(1)
-        self._emit(end_prefix)
-        crc_bytes = struct.pack('<I', self.crc & 0xffffffff)
-        self.sha.update(crc_bytes)
-        self.stream.write(crc_bytes)
+        # Standard 256-byte SEMI P39 END record with validation_scheme=0 (no CRC/checksum overhead).
+        pad_len = 256 - len(body) - 2 - 1
+        self._emit(body + uint(pad_len) + b'\0' * pad_len + uint(0))
         self.stream.flush()
-        os.fsync(self.stream.fileno())
         self.stream.close()
         self.stream = None
         os.replace(self.temp, self.destination)
-        return self.destination, self.sha.hexdigest()
+        return self.destination, file_stamp(self.destination)
 
     def close(self):
         for handle in (self.stream, self.top_spool):
@@ -1385,7 +1363,7 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
                     on_progress(f'CBLOCK 零重压缩合图 · 加载并去重第 {idx + 1}/{total} 段')
                 assembler.append_packed(_pack_segment_cblocks(str(seg['stage']), level, compact, template_text))
         if on_progress is not None:
-            on_progress(f'CBLOCK 零重压缩合图 · 正在封口写出 TopCell 与 CRC32（共 {total} 段）')
+            on_progress(f'CBLOCK 零重压缩合图 · 正在封口写出 TopCell（共 {total} 段）')
         return assembler.finalize()
     finally:
         assembler.close()
@@ -1410,7 +1388,7 @@ def _cblock_join_worker(commands, replies, stop, destination, level, compact, te
             replies.put(('loaded', (path, written_mb)))
         if stop.is_set():
             raise InterruptedError('已停止后台合图')
-        replies.put(('phase', f'封口写出 TopCell 与 CRC32（共 {assembler.seg_index} 段）'))
+        replies.put(('phase', f'封口写出 TopCell（共 {assembler.seg_index} 段）'))
         _, digest = assembler.finalize()
         replies.put(('done', digest))
     except Exception as exc:

@@ -1054,9 +1054,9 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
 
     def write(trial, path):
         lvl = write_level if write_level is not None else (options['level'] if options['compact'] else 3)
-        traps = write_trapezoids if write_trapezoids is not None else options['compact']
+        traps = write_trapezoids if write_trapezoids is not None else False
         trial.write_oas(path, compression_level=lvl,
-                        detect_rectangles=True, detect_trapezoids=traps, validation='crc32')
+                        detect_rectangles=True, detect_trapezoids=traps, validation=None)
 
     if share_fixed and warp and packages and layers and bounds:
         center = np.rint((np.asarray(bounds[:2])+bounds[2:])/(2*grid))*grid
@@ -1091,8 +1091,6 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         write(layout,target)
     if stop.is_set():
         raise InterruptedError('已停止图纸整理')
-    with Path(target).open('rb+') as stream:
-        os.fsync(stream.fileno())
     simplify_ring.cache_clear()
     package_cache.clear()
     ref_boundary_cache.clear()

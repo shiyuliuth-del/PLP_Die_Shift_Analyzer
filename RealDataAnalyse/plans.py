@@ -20,7 +20,7 @@ from . import quadrants
 from .instances import connect
 from .projects import inside, template_file
 from .runner import Runner, nominal_limits
-from .storage import Lease, completion_text, sha256, configure_logging
+from .storage import Lease, completion_text, file_matches, sha256, configure_logging
 from .transport import default_endpoint
 
 TERMINAL = ('completed', 'error')
@@ -356,7 +356,7 @@ class PlanRunner:
                 with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as db:
                     meta = {k: json.loads(v) for k,v in db.execute('select key,value from meta')}
                 record = meta.get('publish')
-                if record and Path(row['output']).is_file() and sha256(row['output'], self.stop) == record['sha256']:
+                if record and Path(row['output']).is_file() and file_matches(row['output'], record['sha256'], self.stop):
                     configure_logging(workspace)
                     if self.trace: self.trace.set_root(workspace)
                     return Runner(database, meta['config']['endpoint'], meta['config']['project'], row['output'],

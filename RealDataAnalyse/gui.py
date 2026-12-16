@@ -403,7 +403,7 @@ class Window(W.QMainWindow):
         self.encoding.setChecked(True)
         self.level = W.QSpinBox()
         self.level.setRange(1,9)
-        self.level.setValue(9)
+        self.level.setValue(6)
         level_label = W.QLabel('压缩等级')
         self.geometry_widgets = (self.optimize_drawing, self.encoding, level_label, self.level)
         for widget in self.geometry_widgets:
@@ -1034,7 +1034,7 @@ class Window(W.QMainWindow):
             self.opt_arc_uniform.setChecked(options.get('enable_arc_uniform', True))
             self.opt_curve_uniform.setChecked(options.get('enable_curve_uniform', True))
             self.encoding.setChecked(options.get('compact', False if resuming else True))
-            self.level.setValue(options.get('level', 9))
+            self.level.setValue(options.get('level', 6))
             self.logger = configure_logging(config['workspace'])
             self.page = 0
             self.table.setRowCount(0)
