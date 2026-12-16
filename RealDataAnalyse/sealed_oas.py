@@ -563,9 +563,8 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
                 if stop.is_set():
                     raise InterruptedError('已停止整合封存图纸')
                 emit(data)
-            end_body = b'\x02' + b'\0' * 12
-            end_pad = 256 - len(end_body) - 2 - 1
-            emit(end_body + uint(end_pad) + b'\0' * end_pad + uint(0))
+            # START has offset-flag=0, so SEMI P39 END (validation_scheme=0) is 1+2+252+1 = 256 bytes.
+            emit(b'\x02' + uint(252) + b'\0' * 252 + b'\x00')
             out.flush()
         os.replace(tmp, destination)
     finally:
@@ -665,9 +664,7 @@ def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, ca
                     if cancel_ev.is_set():
                         raise InterruptedError('已停止整合封存图纸')
                     emit(data)
-                end_body = b'\x02' + b'\0' * 12
-                end_pad = 256 - len(end_body) - 2 - 1
-                emit(end_body + uint(end_pad) + b'\0' * end_pad + uint(0))
+                emit(b'\x02' + uint(252) + b'\0' * 252 + b'\x00')
                 out.flush()
                 out.close()
                 top_body.close()
@@ -1274,10 +1271,8 @@ class _CBlockStreamAssembler:
             self._emit(chunk)
         self.top_spool.close()
         self.top_spool = None
-        body = b'\x02' + b'\0' * 12
-        # Standard 256-byte SEMI P39 END record with validation_scheme=0 (no CRC/checksum overhead).
-        pad_len = 256 - len(body) - 2 - 1
-        self._emit(body + uint(pad_len) + b'\0' * pad_len + uint(0))
+        # Standard 256-byte SEMI P39 END record (offset-flag=0 in START, validation_scheme=0).
+        self._emit(b'\x02' + uint(252) + b'\0' * 252 + b'\x00')
         self.stream.flush()
         self.stream.close()
         self.stream = None
@@ -1308,7 +1303,7 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
     largest = max((Path(s['stage']).stat().st_size for s in segments), default=0)
     per_worker = max(192, math.ceil(largest * 18 / 1024**2))
     mem_cap = max(1, int(profile['available_memory_mb'] * 0.45) // per_worker)
-    lanes = max(1, min(len(segments), min(4, profile['cpu']), mem_cap))
+    lanes = max(1, min(len(segments), min(8, max(1, profile['cpu'] - 1)), mem_cap))
     total = len(segments)
     assembler = _CBlockStreamAssembler(destination, level, template_text)
     try:

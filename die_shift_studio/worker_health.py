@@ -59,17 +59,49 @@ def stop_pool(pool):
         pass
 
 
+def tick_heartbeat(heartbeat):
+    """Increment a cross-process monotonic integer heartbeat counter safely."""
+    if heartbeat is None:
+        return
+    try:
+        lock = getattr(heartbeat, 'get_lock', None)
+        if lock is not None:
+            with lock():
+                heartbeat.value += 1
+        else:
+            heartbeat.value += 1
+    except Exception:
+        pass
+
+
 class PoolWatch:
-    def __init__(self, stall_seconds=None, label='子进程'):
+    def __init__(self, stall_seconds=None, label='子进程', heartbeat=None):
         self.stall_seconds = STALL_SECONDS if stall_seconds is None else max(1, float(stall_seconds))
         self.label = label
+        self.heartbeat = heartbeat
+        self._last_hb = None
         self.reset()
 
+    def _read_hb(self):
+        if self.heartbeat is None:
+            return None
+        try:
+            return int(self.heartbeat.value)
+        except Exception:
+            return None
+
     def reset(self):
-        self.last = self.reported = time.monotonic()
+        now = time.monotonic()
+        self.last = self.reported = now
+        self._last_hb = self._read_hb()
 
     def check(self, pool, report):
         now = time.monotonic()
+        hb = self._read_hb()
+        if hb is not None and hb != self._last_hb:
+            # Refresh using strictly the parent process's own monotonic clock.
+            self._last_hb = hb
+            self.last = now
         elapsed = now - self.last
         if elapsed >= self.stall_seconds:
             stop_pool(pool)

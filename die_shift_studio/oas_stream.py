@@ -244,8 +244,9 @@ class Store:
     the package index and, when compressing, spools private geometry on disk.
     Compressed snapshots resolve the common Cell against all included packages.
     """
-    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None,die_cells=None,package_center=(0.,0.),private_layers=()):
+    def __init__(self,directory,dbu,memory_bytes=64*1024**2,checkpoint_destination=None,*,error_layer=None,error2_layer=None,failure_layer=None,template=None,create_cells=True,compress_output=None,static_layers=(),load_nominal=None,die_cells=None,package_center=(0.,0.),private_layers=(),write_crc=True):
         if not math.isfinite(dbu) or dbu<=0:raise ValueError('Output DBU must be finite and positive')
+        self.write_crc=bool(write_crc)
         self.template=template is not None
         self.create_cells=create_cells;self.nominal_layers=None;self.nominal_stats={};self.nominal_records=();self.nominal_copper=();self.nominal_die_placements=()
         self.compress_output=compress_output
@@ -305,18 +306,19 @@ class Store:
                 if self.compressor is None:
                     from .oas_compression import SharedGeometry
                     nominal=self.load_nominal() if self.load_nominal else {}
-                    nominal={key: blobs for key, blobs in nominal.items() if key not in self.private_layers}
-                    self.compressor=SharedGeometry(nominal,self.static_layers,self.dbu)
+                    self.compressor=SharedGeometry(nominal,self.static_layers - self.private_layers,self.dbu)
         return self.compressor
 
     def encode_shared(self,layers,labels,stats,fixed_sources):
         private = ()
+        shared = self.shared_geometry()
         if self.private_layers:
-            private = tuple(polygon_records({key: blobs for key, blobs in layers.items()
-                                             if key in self.private_layers},self.dbu,stats=stats))
+            priv_layers = {key: blobs for key, blobs in layers.items() if key in self.private_layers}
+            if priv_layers:
+                private = shared.encode_private(priv_layers, stats)
             layers = {key: blobs for key, blobs in layers.items() if key not in self.private_layers}
             fixed_sources = {ref: source for ref,source in fixed_sources.items() if ref[0] not in self.private_layers}
-        records,copper = self.shared_geometry().encode(layers,labels,stats,fixed_sources)
+        records,copper = shared.encode(layers,labels,stats,fixed_sources)
         return records,copper,private
 
     def prepare(self,name,layers,position,board_origin,*,errors=None,die_count=0,failure_outline=None,labels=None,fixed_sources=None,die_placements=()):
@@ -451,7 +453,9 @@ class Store:
     def serious_layer_receipt(self):
         return dict(layer=self.error2_layer[0],datatype=self.error2_layer[1],name='ERROR2') if self.error2_layer else None
     def emit(self,data):
-        self.stream.write(data);self.crc=zlib.crc32(data,self.crc)
+        self.stream.write(data)
+        if self.write_crc:
+            self.crc=zlib.crc32(data,self.crc)
     def cell(self,name,body):
         self.emit(b'\x0e'+string(name))
         self.block(body)
@@ -499,34 +503,63 @@ class Store:
             self.start_top(emit)
         placements=bytearray()
         geometry_block=bytearray()
-        for index,(name,x,y,block,private,die_placements) in enumerate(self.batch_geometry.packages()):
-            shift=grid_xy((x,y),self.dbu) if not self.create_cells else 0
-            if self.create_cells:
-                geometry_block.extend(b'\x0e'+string(name))
-            geometry_block.extend(block)
-            geometry_block.extend(private)
-            if common:
+        # Parallelize GIL-releasing C zlib CBLOCK compression across threads while writing in exact order.
+        from concurrent.futures import ThreadPoolExecutor
+        from collections import deque
+        z_workers = min(4, max(1, (os.cpu_count() or 1) // 2))
+        use_zpool = self.count >= 16 and z_workers >= 2
+        zpool = ThreadPoolExecutor(max_workers=z_workers, thread_name_prefix='oas-zlib') if use_zpool else None
+        pending_blocks = deque()
+
+        def emit_block(buf):
+            raw = bytes(buf)
+            buf.clear()
+            if zpool is None:
+                emit(block_record(raw))
+                return
+            pending_blocks.append(zpool.submit(block_record, raw))
+            if len(pending_blocks) >= z_workers * 2:
+                emit(pending_blocks.popleft().result())
+
+        def drain_blocks():
+            while pending_blocks:
+                emit(pending_blocks.popleft().result())
+
+        try:
+            for index,(name,x,y,block,private,die_placements) in enumerate(self.batch_geometry.packages()):
+                shift=grid_xy((x,y),self.dbu) if not self.create_cells else 0
                 if self.create_cells:
-                    geometry_block.extend(placement(COMMON_CELL,self.package_center,dbu=1.))
-                else:
-                    placements.extend(placement(COMMON_CELL,self.package_center+shift,dbu=1.))
-                    if len(placements)>=1024**2:
-                        emit(block_record(placements));placements.clear()
-            for die_name,px,py,angle_deg in die_placements:
-                if die_name not in emitted_dies:
-                    continue
-                if self.create_cells:
-                    geometry_block.extend(placement(die_name,(px,py),angle=angle_deg,dbu=self.dbu))
-                else:
-                    placements.extend(placement(die_name,grid_xy((px,py),self.dbu)+shift,angle=angle_deg,dbu=1.))
-                    if len(placements)>=1024**2:
-                        emit(block_record(placements));placements.clear()
-            if len(geometry_block)>=1024**2:
-                emit(block_record(geometry_block));geometry_block.clear()
-            if progress and index%256==0:
-                progress(round(90*index/max(self.count,1)),'输出封装公共图形')
-        if geometry_block:
-            emit(block_record(geometry_block))
+                    geometry_block.extend(b'\x0e'+string(name))
+                geometry_block.extend(block)
+                geometry_block.extend(private)
+                if common:
+                    if self.create_cells:
+                        geometry_block.extend(placement(COMMON_CELL,self.package_center,dbu=1.))
+                    else:
+                        placements.extend(placement(COMMON_CELL,self.package_center+shift,dbu=1.))
+                        if len(placements)>=1024**2:
+                            drain_blocks()
+                            emit_block(placements)
+                for die_name,px,py,angle_deg in die_placements:
+                    if die_name not in emitted_dies:
+                        continue
+                    if self.create_cells:
+                        geometry_block.extend(placement(die_name,(px,py),angle=angle_deg,dbu=self.dbu))
+                    else:
+                        placements.extend(placement(die_name,grid_xy((px,py),self.dbu)+shift,angle=angle_deg,dbu=1.))
+                        if len(placements)>=1024**2:
+                            drain_blocks()
+                            emit_block(placements)
+                if len(geometry_block)>=1024**2:
+                    emit_block(geometry_block)
+                if progress and index%256==0:
+                    progress(round(90*index/max(self.count,1)),'输出封装公共图形')
+            if geometry_block:
+                emit_block(geometry_block)
+            drain_blocks()
+        finally:
+            if zpool is not None:
+                zpool.shutdown(wait=True, cancel_futures=True)
         if self.create_cells:
             self.append_top(emit,progress)
         else:
@@ -542,15 +575,23 @@ class Store:
             with os.fdopen(fd,'wb',buffering=4*1024*1024) as out,self.stage.open('rb',buffering=4*1024*1024) as src:
                 shutil.copyfileobj(src,out,4*1024*1024)
                 crc=self.crc
+                do_crc=self.write_crc
                 def emit(data):
                     nonlocal crc
-                    out.write(data);crc=zlib.crc32(data,crc)
+                    out.write(data)
+                    if do_crc:
+                        crc=zlib.crc32(data,crc)
                 if self.batch_geometry is not None:
                     common=self.compressed_layout(emit,progress,share_fixed=share_fixed)
                 else:
                     self.append_top(emit,progress)
                     common=0
-                emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc));out.flush()
+                if do_crc:
+                    emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');out.write(struct.pack('<I',crc))
+                else:
+                    # START has offset-flag=0 (table offsets in START), so END is 1+2+252+1 = 256 bytes.
+                    out.write(b'\x02'+uint(252)+b'\0'*252+b'\x00')
+                out.flush()
             cancel_check()
             if check_fixed_size and self.batch_geometry and self.batch_geometry.fixed_shared:
                 with tempfile.TemporaryDirectory(prefix='.rdl-',dir=target.parent) as folder:
@@ -594,7 +635,10 @@ class Store:
             if self.create_cells:
                 geometry_cells-=self.db.execute('select count(*) from packages where name=target').fetchone()[0]
             self.append_top(self.emit,progress)
-            self.emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');self.stream.write(struct.pack('<I',self.crc))
+            if self.write_crc:
+                self.emit(b'\x02'+uint(248)+b'\0'*248+b'\x01');self.stream.write(struct.pack('<I',self.crc))
+            else:
+                self.stream.write(b'\x02'+uint(252)+b'\0'*252+b'\x00')
             self.stream.flush();self.stream.close()
             cancel_check();os.replace(self.stage,destination)
         self.finished=True

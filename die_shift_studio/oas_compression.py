@@ -55,7 +55,7 @@ class SharedGeometry:
             pending_uncached = []
 
             def flush_uncached():
-                nonlocal discarded
+                nonlocal discarded, dyn
                 if not pending_uncached:
                     return
                 if len(pending_uncached) == 1:
@@ -66,9 +66,10 @@ class SharedGeometry:
                     records.extend(recs_single)
                     discarded += disc_single
                     with self._dyn_lock:
-                        if len(dyn) >= self._DYNAMIC_CACHE_LIMIT:
-                            dyn.clear()
-                        dyn[(key, blob_single)] = (recs_single, disc_single)
+                        if len(self._dyn_cache) >= self._DYNAMIC_CACHE_LIMIT:
+                            self._dyn_cache = {}
+                        self._dyn_cache[(key, blob_single)] = (recs_single, disc_single)
+                        dyn = self._dyn_cache
                 else:
                     # Check if blobs repeat across packages (only cache if we can map 1-to-1 or batch-encode directly)
                     st_local = {}
@@ -77,10 +78,11 @@ class SharedGeometry:
                     discarded += st_local.get('discarded_subgrid_fragments', 0)
                     if len(pending_uncached) <= 512 and len(recs_batch) == len(pending_uncached) and not st_local:
                         with self._dyn_lock:
-                            if len(dyn) + len(pending_uncached) >= self._DYNAMIC_CACHE_LIMIT:
-                                dyn.clear()
+                            if len(self._dyn_cache) + len(pending_uncached) >= self._DYNAMIC_CACHE_LIMIT:
+                                self._dyn_cache = {}
                             for b_item, r_item in zip(pending_uncached, recs_batch):
-                                dyn[(key, b_item)] = ((r_item,), 0)
+                                self._dyn_cache[(key, b_item)] = ((r_item,), 0)
+                            dyn = self._dyn_cache
                 pending_uncached.clear()
 
             for i, blob in enumerate(blobs):
@@ -109,6 +111,63 @@ class SharedGeometry:
             stats['discarded_subgrid_fragments'] = stats.get('discarded_subgrid_fragments', 0) + discarded
         records.extend(label_records(labels, self.dbu))
         return tuple(records), tuple(copper)
+
+    def encode_private(self, layers, stats):
+        """Encode private layers (e.g. unshared fixed RDL) using the same batched/LRU WKB cache."""
+        records = []
+        discarded = 0
+        dyn = self._dyn_cache
+        for key, blobs in sorted(layers.items()):
+            cancel_check()
+            nominal = self.nominal.get(key, {})
+            pending_uncached = []
+
+            def flush_uncached():
+                nonlocal discarded, dyn
+                if not pending_uncached:
+                    return
+                if len(pending_uncached) == 1:
+                    blob_single = pending_uncached[0]
+                    st_local = {}
+                    recs_single = tuple(polygon_records({key: [blob_single]}, self.dbu, canonical=False, stats=st_local))
+                    disc_single = st_local.get('discarded_subgrid_fragments', 0)
+                    records.extend(recs_single)
+                    discarded += disc_single
+                    with self._dyn_lock:
+                        if len(self._dyn_cache) >= self._DYNAMIC_CACHE_LIMIT:
+                            self._dyn_cache = {}
+                        self._dyn_cache[(key, blob_single)] = (recs_single, disc_single)
+                        dyn = self._dyn_cache
+                else:
+                    st_local = {}
+                    recs_batch = tuple(polygon_records({key: pending_uncached}, self.dbu, canonical=False, stats=st_local))
+                    records.extend(recs_batch)
+                    discarded += st_local.get('discarded_subgrid_fragments', 0)
+                    if len(pending_uncached) <= 512 and len(recs_batch) == len(pending_uncached) and not st_local:
+                        with self._dyn_lock:
+                            if len(self._dyn_cache) + len(pending_uncached) >= self._DYNAMIC_CACHE_LIMIT:
+                                self._dyn_cache = {}
+                            for b_item, r_item in zip(pending_uncached, recs_batch):
+                                self._dyn_cache[(key, b_item)] = ((r_item,), 0)
+                            dyn = self._dyn_cache
+                pending_uncached.clear()
+
+            for i, blob in enumerate(blobs):
+                if i % 64 == 0:
+                    cancel_check()
+                cached = nominal.get(blob)
+                if cached is None:
+                    cached = dyn.get((key, blob))
+                if cached is None:
+                    pending_uncached.append(blob)
+                else:
+                    flush_uncached()
+                    records.extend(cached[0])
+                    discarded += cached[1]
+            flush_uncached()
+        if discarded:
+            stats['discarded_subgrid_fragments'] = stats.get('discarded_subgrid_fragments', 0) + discarded
+        return tuple(records)
 
 
 def set_indices(bits):

@@ -9,9 +9,35 @@ import numpy as np
 import shapely
 
 
+def _optimize_ring_chunk(grid, opt_tol_dbu, corner_angle_deg, enable_arc_uniform, enable_curve_uniform, raw_list):
+    """Worker-process batch optimization of unique relative rings (pickles only pure-NumPy tuples)."""
+    out = []
+    for raw_rel in raw_list:
+        res = _cached_optimize_rel_ring(
+            grid, opt_tol_dbu, corner_angle_deg, enable_arc_uniform, enable_curve_uniform, raw_rel
+        )
+        out.append((raw_rel, res))
+    return out
+
+
+def _as_valid_poly(pts, is_simple):
+    try:
+        poly = shapely.Polygon(pts)
+        if not is_simple or not poly.is_valid:
+            poly = poly.buffer(0)
+        return poly
+    except shapely.GEOSException:
+        return None
+
+
 @lru_cache(maxsize=32768)
 def _cached_optimize_rel_ring(grid, opt_tol_dbu, corner_angle_deg, enable_arc_uniform, enable_curve_uniform, raw_rel):
-    """Persistent process-local cache across segments for translation-invariant ring optimization."""
+    """Persistent process-local cache across segments for translation-invariant ring optimization.
+
+    Returns (optimized_rel_pts, max_dev_um, is_simple_valid) without eagerly computing
+    symmetric_difference or splitting hundreds of sliver parts; exact symmetric_difference is
+    computed lazily only for the rare (<1%) polygons that have a same-layer neighbor within max_dev_um.
+    """
     from .boundary_optimizer import OptimizeConfig, optimize_ring
 
     rel = np.frombuffer(raw_rel, dtype=np.int64).reshape(-1, 2)
@@ -27,33 +53,26 @@ def _cached_optimize_rel_ring(grid, opt_tol_dbu, corner_angle_deg, enable_arc_un
     before = shapely.Polygon(rel.astype(np.float64) * grid)
     after = shapely.Polygon(res.pts.astype(np.float64) * grid)
     if before.is_valid and after.is_valid:
-        try:
-            rel_delta = before.symmetric_difference(after)
-        except shapely.GEOSException:
-            return None
-    elif not before.is_valid:
+        if res.max_offset_dbu == 0.0 and res.method == 'cleanup':
+            return res.pts, 0.0, True
+        # Safe guaranteed upper bound on Hausdorff(before, after) for dwithin screening.
+        bound_um = (float(opt_tol_dbu) + 1.5) * float(grid)
+        return res.pts, bound_um, True
+    if not before.is_valid:
         # Support valid GDSII keyhole (hole-bridge) polygons when topology and Hausdorff bound hold.
         try:
             fb = before.buffer(0)
             fa = after.buffer(0)
+            bound_um = (float(opt_tol_dbu) + 1.5) * float(grid)
             if not (fb.is_valid and fa.is_valid and not fb.is_empty and not fa.is_empty
                     and fb.geom_type == fa.geom_type == 'Polygon'
                     and len(fb.interiors) == len(fa.interiors)
-                    and shapely.hausdorff_distance(fb, fa) <= (opt_tol_dbu + 1.5) * grid):
+                    and shapely.hausdorff_distance(fb, fa) <= bound_um):
                 return None
-            rel_delta = fb.symmetric_difference(fa)
+            return res.pts, bound_um, False
         except shapely.GEOSException:
             return None
-    else:
-        return None
-    if rel_delta.is_empty:
-        return res.pts, None, np.empty(0, dtype=object), np.empty((0, 4), dtype=np.float64)
-    parts_list = [part for part in shapely.get_parts(rel_delta) if not part.is_empty]
-    if not parts_list:
-        return res.pts, None, np.empty(0, dtype=object), np.empty((0, 4), dtype=np.float64)
-    parts = np.array(parts_list, dtype=object)
-    part_boxes = np.array([part.bounds for part in parts_list], dtype=np.float64)
-    return res.pts, rel_delta, parts, part_boxes
+    return None
 
 
 def settings(angle=.1, edge=False, area=1., compact=False, level=9, share_fixed_rdl=True,
@@ -319,14 +338,14 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             cached = rel_cache(rel.tobytes())
             if cached is None:
                 continue
-            rel_pts, rel_delta, sliver_parts, part_boxes = cached
+            rel_pts, max_dev_um, is_simple = cached
             points = (rel_pts + base).astype(np.float64) * grid
             if points.shape == original.shape and np.allclose(points, original, rtol=0, atol=grid * 1e-5):
                 continue
-            if rel_delta is None or rel_delta.is_empty or len(sliver_parts) == 0:
+            if max_dev_um <= 0.0:
                 accepted_direct.append((i, points))
             else:
-                by_layer.setdefault(layer_key, []).append((i, base, points, rel_delta, sliver_parts, part_boxes))
+                by_layer.setdefault(layer_key, []).append((i, base, points, max_dev_um, is_simple))
 
         for i, points in accepted_direct:
             p = shapes[i]
@@ -335,8 +354,9 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             updated[i] = new
 
         if by_layer:
-            # Index local shapes by layer once; store lightweight bounding boxes and defer
-            # LinearRing + shapely.transform creation strictly to bbox-overlapping pairs!
+            # Index local shapes by layer once; screen neighbors via expanded bbox overlap ->
+            # single C++ STRtree.query(predicate='dwithin') -> lazy exact symmetric_difference ONLY
+            # on the rare (<1%) pairs that actually lie within max_dev_um of a neighbor!
             local_by_layer = {}
             for idx, shape in enumerate(shapes):
                 lk = (shape.layer, shape.datatype)
@@ -385,8 +405,10 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                     t_chunks = []
                     t_owners = []
                     local_shapes = [shapes[idx] for idx in local_idxs]
+                    local_boxes = _poly_bboxes(local_shapes) if local_shapes else None
+                    local_pos_map = {idx: pos for pos, idx in enumerate(local_idxs)}
                     if local_shapes:
-                        t_chunks.append(_poly_bboxes(local_shapes))
+                        t_chunks.append(local_boxes)
                         t_owners.extend(local_idxs)
                     ref_sources = []
                     for rchunk, rspec in zip(ref_box_chunks, ref_polys_by_layer.get(layer_key, ())):
@@ -396,35 +418,22 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                     t_boxes = np.concatenate(t_chunks, axis=0) if len(t_chunks) > 1 else t_chunks[0]
                     t_owner_arr = np.array(t_owners, dtype=np.int64)
 
-                    # Shift candidate sliver part bboxes purely in NumPy (zero GEOS calls!)
-                    q_box_chunks = []
-                    q_cand_pos = []
-                    q_part_pos = []
-                    for c_pos, (i, base, _, _, _, part_boxes) in enumerate(cands):
-                        bx, by = float(base[0]) * grid, float(base[1]) * grid
-                        if bx or by:
-                            sb = part_boxes + np.array([bx, by, bx, by], dtype=np.float64)
-                        else:
-                            sb = part_boxes
-                        q_box_chunks.append(sb)
-                        n_p = len(sb)
-                        q_cand_pos.extend([c_pos] * n_p)
-                        q_part_pos.extend(range(n_p))
-                    q_boxes = np.concatenate(q_box_chunks, axis=0) if len(q_box_chunks) > 1 else q_box_chunks[0]
-                    q_cand_arr = np.array(q_cand_pos, dtype=np.int64)
-                    q_part_arr = np.array(q_part_pos, dtype=np.int64)
                     cand_ids = np.array([item[0] for item in cands], dtype=np.int64)
+                    q_boxes = np.empty((len(cands), 4), dtype=np.float64)
+                    for c_pos, (owner_id, _, _, max_dev_um, _) in enumerate(cands):
+                        margin = max_dev_um + 1e-6
+                        bb = local_boxes[local_pos_map[owner_id]]
+                        q_boxes[c_pos, 0] = bb[0] - margin
+                        q_boxes[c_pos, 1] = bb[1] - margin
+                        q_boxes[c_pos, 2] = bb[2] + margin
+                        q_boxes[c_pos, 3] = bb[3] + margin
 
                     qi, ti = _bbox_overlap_pairs(q_boxes, t_boxes)
                     if len(qi):
-                        q_owners = cand_ids[q_cand_arr[qi]]
-                        t_hit_owners = t_owner_arr[ti]
-                        keep = t_hit_owners != q_owners
+                        keep = t_owner_arr[ti] != cand_ids[qi]
                         qi = qi[keep]
                         ti = ti[keep]
                     if len(qi):
-                        # Only construct LinearRings and shifted slivers for bbox-overlapping subsets,
-                        # then execute ONE vectorized C++ GEOS PreparedGeometry STRtree.query!
                         n_local = len(local_shapes)
                         hit_t = np.unique(ti)
                         hit_q = np.unique(qi)
@@ -448,42 +457,60 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                         t_owners_sub = t_owner_arr[hit_t]
                         tree = shapely.STRtree(boundaries)
 
-                        hit_slivers_chunks = []
-                        q_owners_sub = []
-                        # Group hit_q by candidate index so shapely.transform runs once per candidate
-                        # (vectorized over all its hit sliver parts) instead of once per sliver!
-                        by_cand = {}
-                        for q_idx_val in hit_q.tolist():
-                            c_pos = int(q_cand_arr[q_idx_val])
-                            by_cand.setdefault(c_pos, []).append(int(q_part_arr[q_idx_val]))
-                        for c_pos, p_positions in by_cand.items():
-                            owner_id, base, _, _, sliver_parts, _ = cands[c_pos]
-                            sub_parts = sliver_parts if len(p_positions) == len(sliver_parts) else sliver_parts[p_positions]
-                            bx, by = float(base[0]) * grid, float(base[1]) * grid
-                            if bx or by:
-                                shifted = shapely.transform(sub_parts, lambda c, _bx=bx, _by=by: c + (_bx, _by))
-                            else:
-                                shifted = sub_parts
-                            hit_slivers_chunks.append(shifted)
-                            q_owners_sub.extend([owner_id] * len(shifted))
-                        flat_slivers = (np.concatenate(hit_slivers_chunks)
-                                        if len(hit_slivers_chunks) > 1 else hit_slivers_chunks[0])
-                        q_owner_arr_sub = np.array(q_owners_sub, dtype=np.int64)
-                        pairs = tree.query(flat_slivers, predicate='intersects')
-                        if pairs.shape[1]:
-                            qo = q_owner_arr_sub[pairs[0]]
-                            to = t_owners_sub[pairs[1]]
-                            bad = qo[to != qo]
-                            if len(bad):
-                                blocked.update(bad.tolist())
+                        # Exact set-theory screen: since (B Δ A) ⊆ (B ∪ A), if neither B nor A
+                        # intersects target ring N, (B Δ A) CANNOT intersect N! PreparedGeometry
+                        # Polygon-vs-LinearRing intersects is ~10x faster than STRtree dwithin.
+                        valid_hit_q = []
+                        before_polys = []
+                        after_polys = []
+                        for c_pos in hit_q:
+                            owner_id, _, new_pts, _, is_s = cands[int(c_pos)]
+                            bp = _as_valid_poly(shapes[owner_id].points, is_s)
+                            ap = _as_valid_poly(new_pts, is_s)
+                            if bp is None or ap is None:
+                                blocked.add(owner_id)
+                                continue
+                            valid_hit_q.append(int(c_pos))
+                            before_polys.append(bp)
+                            after_polys.append(ap)
+                        if valid_hit_q:
+                            q_owners_sub = cand_ids[valid_hit_q]
+                            p_before = tree.query(before_polys, predicate='intersects')
+                            p_after = tree.query(after_polys, predicate='intersects')
+                            near_targets = {}
+                            for pairs in (p_before, p_after):
+                                if not pairs.shape[1]:
+                                    continue
+                                qo = q_owners_sub[pairs[0]]
+                                to = t_owners_sub[pairs[1]]
+                                mask = to != qo
+                                if mask.any():
+                                    for q_sub_idx, t_sub_idx in zip(pairs[0][mask].tolist(), pairs[1][mask].tolist()):
+                                        near_targets.setdefault(q_sub_idx, set()).add(t_sub_idx)
+                            if near_targets:
+                                # Exact lazy symmetric_difference ONLY for pairs where B or A actually touches N!
+                                for q_sub_idx, t_set in near_targets.items():
+                                    c_pos = valid_hit_q[q_sub_idx]
+                                    owner_id = cands[c_pos][0]
+                                    try:
+                                        delta = before_polys[q_sub_idx].symmetric_difference(after_polys[q_sub_idx])
+                                    except shapely.GEOSException:
+                                        blocked.add(owner_id)
+                                        continue
+                                    if delta.is_empty:
+                                        continue
+                                    for t_sub_idx in t_set:
+                                        if delta.intersects(boundaries[t_sub_idx]):
+                                            blocked.add(owner_id)
+                                            break
 
                 surviving = [item for item in cands if item[0] not in blocked]
                 if surviving and touches_layer is not None:
-                    ext_blocked = touches_layer(layer_key, surviving, grid)
+                    ext_blocked = touches_layer(layer_key, surviving, shapes, grid)
                     if ext_blocked:
                         blocked.update(ext_blocked)
 
-                for i, _, points, _, _, _ in surviving:
+                for i, _, points, _, _ in surviving:
                     if i in blocked:
                         continue
                     p = shapes[i]
@@ -839,12 +866,61 @@ def restore_warp_copper(layout, packages, layers, grid, stop):
 
 
 def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop, via_layers=(),
-            *, return_layout=False, write_level=None, write_trapezoids=None):
+            *, return_layout=False, write_level=None, write_trapezoids=None,
+            ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None):
     import os
     from pathlib import Path
+    import time
+    from die_shift_studio.worker_health import tick_heartbeat
     layout = gdstk.read_oas(source)
-    grid = layout.precision/layout.unit
+    tick_heartbeat(heartbeat)
+    shared_pool = ring_pool
+    owns_shared_pool = False
     packages = [c for c in layout.cells if c.name.startswith('Package_')]
+    need_pool = bool(ws_rdl_layers or options.get('optimize_drawing'))
+    if shared_pool is None and need_pool and ring_workers >= 2 and len(packages) >= 8:
+        from concurrent.futures import ProcessPoolExecutor
+        import multiprocessing
+        try:
+            shared_pool = ProcessPoolExecutor(max_workers=int(ring_workers), mp_context=multiprocessing.get_context('spawn'))
+            owns_shared_pool = True
+        except Exception:
+            shared_pool = None
+    try:
+        return _rewrite_body(
+            layout, packages, target, options, warp, layers, bounds, keep_cells, receipt, stop,
+            via_layers=via_layers, return_layout=return_layout, write_level=write_level,
+            write_trapezoids=write_trapezoids, ws_rdl_layers=ws_rdl_layers, ws_ceiling=ws_ceiling,
+            heartbeat=heartbeat, ring_workers=ring_workers, ring_pool=shared_pool,
+        )
+    finally:
+        if owns_shared_pool and shared_pool is not None:
+            if stop.is_set():
+                from die_shift_studio.worker_health import stop_pool
+                stop_pool(shared_pool)
+            else:
+                shared_pool.shutdown(wait=True, cancel_futures=False)
+
+
+def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_cells, receipt, stop,
+                  *, via_layers=(), return_layout=False, write_level=None, write_trapezoids=None,
+                  ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None):
+    import os
+    from pathlib import Path
+    from die_shift_studio.worker_health import PoolWatch, stop_pool, tick_heartbeat
+    ws_result = (None, None)
+    if ws_rdl_layers:
+        from die_shift_studio.drc_ws import measure_layout_packages_ws
+        ws_result = measure_layout_packages_ws(
+            layout, ws_rdl_layers, stop=stop,
+            w_ceiling_um=ws_ceiling[0] if ws_ceiling else None,
+            s_ceiling_um=ws_ceiling[1] if ws_ceiling else None,
+            pool=ring_pool, workers=max(1, int(ring_workers)), heartbeat=heartbeat,
+        )
+        if stop.is_set():
+            raise InterruptedError('已停止图纸整理')
+        tick_heartbeat(heartbeat)
+    grid = layout.precision/layout.unit
     share_fixed = options.get('share_fixed_rdl', True)
     if not share_fixed and packages and layers:
         restore_warp_copper(layout, packages, layers, grid, stop)
@@ -865,8 +941,93 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
 
     opt_cfg = _optimize_config(options) if opt_drawing else None
     opt_tol_dbu = opt_cfg.tolerance_um / grid if opt_cfg is not None else 0.0
+    precomputed_rel = {}
+
+    if do_simplify and opt_drawing and (ring_pool is not None or ring_workers >= 2) and len(packages) >= 8:
+        # Multi-core intra-segment ring optimization eliminates tail stragglers when few
+        # large 512-package segments remain on a multi-core machine.
+        inv_grid = 1.0 / grid
+        unique_rels = set()
+        for cell in packages:
+            if stop.is_set():
+                raise InterruptedError('已停止图纸精简')
+            for p in cell.polygons:
+                if (p.layer, p.datatype) in protected or len(p.points) <= 4:
+                    continue
+                xy = np.rint(p.points * inv_grid).astype(np.int64)
+                unique_rels.add((xy - xy[0]).tobytes())
+        for cell in layout.cells:
+            if cell.name == 'G_TEMPLATE' or not cell.name.startswith('G_'):
+                continue
+            for p in cell.polygons:
+                if (p.layer, p.datatype) in protected or len(p.points) <= 4:
+                    continue
+                xy = np.rint(p.points * inv_grid).astype(np.int64)
+                unique_rels.add((xy - xy[0]).tobytes())
+        if len(unique_rels) >= 64:
+            from concurrent.futures import ProcessPoolExecutor, wait as cf_wait, FIRST_COMPLETED
+            from concurrent.futures.process import BrokenProcessPool
+            import multiprocessing
+            raw_items = list(unique_rels)
+            workers = (min(int(ring_workers), max(1, len(raw_items) // 64))
+                       if ring_pool is None else max(2, int(ring_workers)))
+            if workers >= 2:
+                chunk_size = max(16, (len(raw_items) + workers * 4 - 1) // (workers * 4))
+                chunks = [raw_items[i : i + chunk_size] for i in range(0, len(raw_items), chunk_size)]
+                owns_pool = ring_pool is None
+                try:
+                    if owns_pool:
+                        ctx = multiprocessing.get_context('spawn')
+                        active_pool = ProcessPoolExecutor(max_workers=workers, mp_context=ctx)
+                    else:
+                        active_pool = ring_pool
+                    try:
+                        pending_futs = {
+                            active_pool.submit(
+                                _optimize_ring_chunk,
+                                grid, opt_tol_dbu, opt_cfg.corner_angle_deg,
+                                opt_cfg.enable_arc_uniform, opt_cfg.enable_curve_uniform, chunk,
+                            )
+                            for chunk in chunks
+                        }
+                        rwatch = PoolWatch(label='段内并发整理进程')
+                        while pending_futs:
+                            if stop.is_set():
+                                for fut in pending_futs:
+                                    fut.cancel()
+                                if owns_pool:
+                                    stop_pool(active_pool)
+                                raise InterruptedError('已停止图纸精简')
+                            done_futs, pending_futs = cf_wait(pending_futs, timeout=.2, return_when=FIRST_COMPLETED)
+                            if done_futs:
+                                rwatch.reset()
+                            else:
+                                rwatch.check(active_pool, lambda _: None)
+                            for fut in done_futs:
+                                for raw_k, res_v in fut.result():
+                                    precomputed_rel[raw_k] = res_v
+                                tick_heartbeat(heartbeat)
+                    finally:
+                        if owns_pool:
+                            if stop.is_set():
+                                stop_pool(active_pool)
+                            else:
+                                active_pool.shutdown(wait=True, cancel_futures=False)
+                except (InterruptedError, TimeoutError):
+                    raise
+                except BrokenProcessPool:
+                    if not owns_pool:
+                        raise
+                    precomputed_rel.clear()
+                except Exception:
+                    precomputed_rel.clear()
 
     def optimize_rel_ring(raw_rel):
+        if precomputed_rel:
+            sentinel = _MISSING
+            hit = precomputed_rel.get(raw_rel, sentinel)
+            if hit is not sentinel:
+                return hit
         return _cached_optimize_rel_ring(
             grid,
             opt_tol_dbu,
@@ -884,9 +1045,11 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     ref_boundary_cache = {}
     if do_simplify:
         pack_hdr = struct.Struct('<III').pack
-        for cell in packages:
+        for pkg_idx, cell in enumerate(packages):
             if stop.is_set():
                 raise InterruptedError('已停止图纸精简')
+            if pkg_idx % 16 == 0:
+                tick_heartbeat(heartbeat)
             shapes = cell.polygons
             refs = cell.references
             if any(item.repetition.size for item in (*shapes, *refs)):
@@ -941,11 +1104,12 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         for cell in layout.cells:
             if cell.name == 'G_TEMPLATE' or not cell.name.startswith('G_'):
                 continue
+            tick_heartbeat(heartbeat)
             contexts = placements.get(cell.name, ())
             if opt_drawing and contexts:
                 layer_trees = {}
 
-                def touches_layer(layer_key, cands, _grid):
+                def touches_layer(layer_key, cands, cell_shapes, _grid):
                     # Build one combined same-layer STRtree in cell-local coords for all unrotated
                     # placements, plus per-context STRtree for rotated placements (e.g. G_DIE_*).
                     entry = layer_trees.get(layer_key)
@@ -972,37 +1136,73 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                             else:
                                 rot_trees.append((ref, shapely.STRtree([_ring_boundary(p) for p in nbrs])))
                         local_tree = shapely.STRtree(local_rings) if local_rings else None
-                        entry = (local_tree, rot_trees)
+                        entry = (local_tree, local_rings, rot_trees)
                         layer_trees[layer_key] = entry
-                    local_tree, rot_trees = entry
+                    local_tree, local_rings, rot_trees = entry
                     blocked = set()
                     if local_tree is not None:
-                        part_chunks = []
-                        cand_owners = []
-                        for i, base, _, _, sliver_parts, _ in cands:
-                            bx, by = float(base[0]) * _grid, float(base[1]) * _grid
-                            shifted = (shapely.transform(sliver_parts, lambda c, _bx=bx, _by=by: c + (_bx, _by))
-                                       if (bx or by) else sliver_parts)
-                            part_chunks.append(shifted)
-                            cand_owners.extend([i] * len(shifted))
-                        flat_parts = np.concatenate(part_chunks) if len(part_chunks) > 1 else part_chunks[0]
-                        cand_arr = np.array(cand_owners, dtype=np.int64)
-                        pairs = local_tree.query(flat_parts, predicate='intersects')
-                        if pairs.shape[1]:
-                            blocked.update(cand_arr[pairs[0]].tolist())
+                        valid_cands = []
+                        before_polys = []
+                        after_polys = []
+                        for c_idx, (i, _, new_pts, _, is_s) in enumerate(cands):
+                            bp = _as_valid_poly(cell_shapes[i].points, is_s)
+                            ap = _as_valid_poly(new_pts, is_s)
+                            if bp is None or ap is None:
+                                blocked.add(i)
+                                continue
+                            valid_cands.append(c_idx)
+                            before_polys.append(bp)
+                            after_polys.append(ap)
+                        near = {}
+                        if valid_cands:
+                            for pairs in (
+                                local_tree.query(before_polys, predicate='intersects'),
+                                local_tree.query(after_polys, predicate='intersects'),
+                            ):
+                                if pairs.shape[1]:
+                                    for q_idx, t_idx in zip(pairs[0].tolist(), pairs[1].tolist()):
+                                        near.setdefault(q_idx, set()).add(t_idx)
+                        for q_idx, t_set in near.items():
+                            owner_id = cands[valid_cands[q_idx]][0]
+                            try:
+                                delta = before_polys[q_idx].symmetric_difference(after_polys[q_idx])
+                            except shapely.GEOSException:
+                                blocked.add(owner_id)
+                                continue
+                            if delta.is_empty:
+                                continue
+                            for t_idx in t_set:
+                                if delta.intersects(local_rings[t_idx]):
+                                    blocked.add(owner_id)
+                                    break
                     for ref, rtree in rot_trees:
                         if stop.is_set():
                             raise InterruptedError('已停止公共边界精简')
-                        for i, base, _, rel_delta, _, _ in cands:
-                            if i in blocked:
+                        for owner_id, _, new_pts, _, is_s in cands:
+                            if owner_id in blocked:
                                 continue
-                            bx, by = float(base[0]) * _grid, float(base[1]) * _grid
-                            posed = affinity.translate(rel_delta, bx, by) if (bx or by) else rel_delta
-                            if ref.rotation:
-                                posed = affinity.rotate(posed, ref.rotation, origin=(0, 0), use_radians=True)
+                            b_poly = _as_valid_poly(cell_shapes[owner_id].points, is_s)
+                            a_poly = _as_valid_poly(new_pts, is_s)
+                            if b_poly is None or a_poly is None:
+                                blocked.add(owner_id)
+                                continue
+                            pb = affinity.rotate(b_poly, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else b_poly
+                            pb = affinity.translate(pb, *ref.origin)
+                            pa = affinity.rotate(a_poly, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else a_poly
+                            pa = affinity.translate(pa, *ref.origin)
+                            if not len(rtree.query(pb, predicate='intersects')) and not len(rtree.query(pa, predicate='intersects')):
+                                continue
+                            try:
+                                delta = b_poly.symmetric_difference(a_poly)
+                            except shapely.GEOSException:
+                                blocked.add(owner_id)
+                                continue
+                            if delta.is_empty:
+                                continue
+                            posed = affinity.rotate(delta, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else delta
                             posed = affinity.translate(posed, *ref.origin)
                             if len(rtree.query(posed, predicate='intersects')):
-                                blocked.add(i)
+                                blocked.add(owner_id)
                     return blocked
 
                 simplify(cell, grid, options, protected, stop, rel_cache=optimize_rel_ring,
@@ -1029,7 +1229,9 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                      ring_cache=simplify_ring if contexts else None)
 
     if via_layers:
+        tick_heartbeat(heartbeat)
         factor_vias(layout, via_layers, grid, stop, protected=protected)
+        tick_heartbeat(heartbeat)
     def flatten(trial):
         top = trial['TopCell']
         packages = [c for c in trial.cells if c.name.startswith('Package_')]
@@ -1059,6 +1261,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
                         detect_rectangles=True, detect_trapezoids=traps, validation=None)
 
     if share_fixed and warp and packages and layers and bounds:
+        tick_heartbeat(heartbeat)
         center = np.rint((np.asarray(bounds[:2])+bounds[2:])/(2*grid))*grid
         layers = restore_warp_copper(layout, packages, layers, grid, stop)
         # Compare both exports with the user's encoding and hierarchy. Keep
@@ -1091,6 +1294,8 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         write(layout,target)
     if stop.is_set():
         raise InterruptedError('已停止图纸整理')
+    tick_heartbeat(heartbeat)
+    precomputed_rel.clear()
     simplify_ring.cache_clear()
     package_cache.clear()
     ref_boundary_cache.clear()
@@ -1098,14 +1303,21 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         return layout
     del layout, packages
     gc.collect()
+    return ws_result
 
 
-def initialize_rewrite(stop):
-    global _rewrite_stop
+_MISSING = object()
+_rewrite_heartbeat = None
+
+
+def initialize_rewrite(stop, heartbeat=None):
+    global _rewrite_stop, _rewrite_heartbeat
     _rewrite_stop = stop
+    _rewrite_heartbeat = heartbeat
 
 
 def rewrite_shard(source, target, options, warp, layers, bounds, keep_cells, receipt, via_layers=(),
-                  write_level=None, write_trapezoids=None):
-    rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, _rewrite_stop,
-            via_layers=via_layers, write_level=write_level, write_trapezoids=write_trapezoids)
+                  write_level=None, write_trapezoids=None, ws_rdl_layers=(), ws_ceiling=(None, None)):
+    return rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, _rewrite_stop,
+                   via_layers=via_layers, write_level=write_level, write_trapezoids=write_trapezoids,
+                   ws_rdl_layers=ws_rdl_layers, ws_ceiling=ws_ceiling, heartbeat=_rewrite_heartbeat)

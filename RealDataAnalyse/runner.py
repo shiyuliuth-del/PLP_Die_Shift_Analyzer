@@ -75,11 +75,12 @@ class _BatchAbort(threading.Event):
 
 
 class _BackgroundPolisher:
-    """Overlap OAS boundary/via/common-geometry polishing in 1-2 background processes while compute runs."""
+    """Overlap OAS boundary/via/common-geometry polishing in background processes while compute runs."""
     def __init__(self, runner):
         self.runner = runner
         self.ctx = None
         self.cancel = None
+        self.heartbeat = None
         self.pool = None
         self.lanes = 1
         self.pending = {}
@@ -99,17 +100,23 @@ class _BackgroundPolisher:
 
         profile = resource_profile()
         per_worker = max(192, math.ceil(largest_bytes * 20 / 1024**2))
-        if profile['available_memory_mb'] < max(1024, per_worker * 2):
+        avail = profile['available_memory_mb']
+        if avail < max(1024, per_worker * 2):
             return False
-        bg_lanes = 2 if (profile['cpu'] >= 8 and profile['available_memory_mb'] >= max(2048, per_worker * 4)) else 1
+        cpu_target = max(1, min(4, profile['cpu'] // 3)) if profile['cpu'] >= 6 else 1
+        mem_target = max(1, (avail - 768) // per_worker)
+        bg_lanes = max(1, min(cpu_target, mem_target))
         if self.runner.workers:
             bg_lanes = min(bg_lanes, max(1, self.runner.workers))
         try:
             self.ctx = multiprocessing.get_context('spawn')
             self.cancel = self.ctx.Event()
+            self.heartbeat = self.ctx.Value('q', 0)
+            self.watch.heartbeat = self.heartbeat
+            self.watch.reset()
             self.lanes = bg_lanes
             self.pool = ProcessPoolExecutor(bg_lanes, mp_context=self.ctx, initializer=initialize_rewrite,
-                                            initargs=(self.cancel,))
+                                            initargs=(self.cancel, self.heartbeat))
             self.runner.note(f'已启动后台进程（{bg_lanes} 路），在批量计算期间并行优化已封存 OAS 段')
             return True
         except Exception as exc:
@@ -146,8 +153,10 @@ class _BackgroundPolisher:
 
     def _finish_future(self, future, segments):
         index, target = self.pending.pop(future)
-        future.result()
+        ws_pair = future.result()
         self.watch.reset()
+        if isinstance(ws_pair, tuple) and len(ws_pair) == 2:
+            self.runner._apply_ws_update(ws_pair[0], ws_pair[1])
         if not target.is_file() or target.stat().st_size <= 0:
             raise ValueError('后台整理后 OAS 文件缺失或为空')
         digest = file_stamp(target)
@@ -276,6 +285,9 @@ class Runner:
         self.min_spacing_um = None
         self._verified_digests = {}
         self._pending_seals = []
+        self._ws_executor = None
+        self._ws_futures = []
+        self._ws_lock = threading.Lock()
         self._elapsed_base = 0.0
         self._run_started = None
         self._stage = (1, 8, '核对配置与输入')
@@ -308,34 +320,65 @@ class Runner:
                 changed = True
         return changed
 
-    def _measure_segment_ws_fallback(self, stage_path):
-        """Fallback full-face RDL min width/spacing for external backends that omit W/S in receipts."""
+    def _current_ws(self):
+        with self._ws_lock:
+            return self.min_width_um, self.min_spacing_um
+
+    def _apply_ws_update(self, width_um, spacing_um):
+        with self._ws_lock:
+            changed = self._update_ws(width_um, spacing_um)
+            mw, ms = self.min_width_um, self.min_spacing_um
+        if changed and self.ledger is not None:
+            self.ledger.set('min_ws', [mw, ms])
+            self.report_packages(self.completed_count, self.failed_count, self.error_count)
+
+    def _measure_segment_ws_fallback(self, stage_path, rdl_layers=None):
+        """Deduplicated, running-ceiling full-face RDL min W/S for external backends omitting W/S."""
         try:
             import gdstk
-            from die_shift_studio.drc_ws import measure_polygons_min_ws
-            from die_shift_studio.layer_roles import canonical_roles
-            project_data = json.loads(Path(self.project).read_bytes())
-            roles = canonical_roles(project_data.get('roles', {}), project_data.get('layer_motions'))
-            rdl_layers = {tuple(map(int, k.split('/'))) for k, r in roles.items() if r in ('固定RDL', '运动RDL')}
+            from die_shift_studio.drc_ws import measure_layout_packages_ws
+            if rdl_layers is None:
+                from die_shift_studio.layer_roles import canonical_roles
+                project_data = json.loads(Path(self.project).read_bytes())
+                roles = canonical_roles(project_data.get('roles', {}), project_data.get('layer_motions'))
+                rdl_layers = [tuple(map(int, k.split('/'))) for k, r in roles.items() if r in ('固定RDL', '运动RDL')]
             if not rdl_layers:
-                return
+                return None, None
             lib = gdstk.read_oas(stage_path)
-            dbu = lib.precision / lib.unit
-            pkgs = [c for c in lib.cells if c.name.startswith('Package_')]
-            if not pkgs:
-                return
-            for pkg in pkgs:
-                if self.stop.is_set():
-                    return
-                by_plane = {}
-                for poly in pkg.get_polygons():
-                    if (poly.layer, poly.datatype) in rdl_layers:
-                        by_plane.setdefault(poly.layer, []).append(poly.points)
-                if by_plane:
-                    mw, ms = measure_polygons_min_ws(by_plane, dbu)
-                    self._update_ws(mw, ms)
+            cw, cs = self._current_ws()
+            mw, ms = measure_layout_packages_ws(lib, rdl_layers, stop=self.stop, w_ceiling_um=cw, s_ceiling_um=cs)
+            del lib
+            with self._ws_lock:
+                self._update_ws(mw, ms)
+            return mw, ms
         except Exception:
-            pass
+            return None, None
+
+    def _submit_ws_fallback(self, stage_path, rdl_layers):
+        """Queue non-blocking W/S fallback on a single-worker executor (bounded RAM + tight ceilings)."""
+        if self._ws_executor is None:
+            self._ws_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rda-ws')
+        self._ws_futures.append(self._ws_executor.submit(self._measure_segment_ws_fallback, stage_path, rdl_layers))
+
+    def _drain_ws_threads(self):
+        futures = list(self._ws_futures)
+        self._ws_futures.clear()
+        executor = self._ws_executor
+        self._ws_executor = None
+        for fut in futures:
+            try:
+                fut.result(timeout=60)
+            except Exception:
+                pass
+        if executor is not None:
+            try:
+                executor.shutdown(wait=True, cancel_futures=self.stop.is_set())
+            except Exception:
+                pass
+        mw, ms = self._current_ws()
+        if futures and self.ledger is not None and (mw is not None or ms is not None):
+            self.ledger.set('min_ws', [mw, ms])
+            self.report_packages(self.completed_count, self.failed_count, self.error_count)
 
     def set_stage(self, index, title, detail=None, *, stage_fraction=0.0):
         self._stage = (index, self.TOTAL_STAGES, title)
@@ -734,35 +777,38 @@ class Runner:
         digest = file_stamp(stage)
         self._remember_digest(stage, digest)
         part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
-        if self.result_options:
+        rdl_ws_layers = ()
+        need_ws_fallback = (not receipt_had_ws and getattr(self, '_is_diewarp', False))
+        if self.result_options or need_ws_fallback:
             from die_shift_studio.layer_roles import canonical_roles
             project = json.loads(Path(self.project).read_bytes())
             roles = canonical_roles(project.get('roles', {}), project.get('layer_motions'))
-            layers = [tuple(map(int, key.split('/'))) for key, role in roles.items() if role == '固定RDL']
-            via_layers = [tuple(map(int, key.split('/'))) for key, role in roles.items()
-                          if role in ('固定过孔', '运动过孔')]
-            needs_rewrite = (
-                is_diewarp or not self.create_cells
-                or bool(self.result_options.get('optimize_drawing'))
-                or bool(self.result_options.get('compact'))
-                or self.result_options.get('angle', 0) > 0
-                or bool(self.result_options.get('edge'))
-                or self.result_options.get('share_fixed_rdl', True)
-                or bool(via_layers)
-            )
-            if needs_rewrite:
-                part['optimize'] = dict(warp=is_diewarp, layers=layers, via_layers=via_layers,
-                                        bounds=locked.get('board_bounds_um'))
+            if need_ws_fallback:
+                rdl_ws_layers = [tuple(map(int, key.split('/'))) for key, role in roles.items()
+                                 if role in ('固定RDL', '运动RDL')]
+            if self.result_options:
+                layers = [tuple(map(int, key.split('/'))) for key, role in roles.items() if role == '固定RDL']
+                via_layers = [tuple(map(int, key.split('/'))) for key, role in roles.items()
+                              if role in ('固定过孔', '运动过孔')]
+                needs_rewrite = (
+                    is_diewarp or not self.create_cells
+                    or bool(self.result_options.get('optimize_drawing'))
+                    or bool(self.result_options.get('compact'))
+                    or self.result_options.get('angle', 0) > 0
+                    or bool(self.result_options.get('edge'))
+                    or self.result_options.get('share_fixed_rdl', True)
+                    or bool(via_layers)
+                )
+                if needs_rewrite:
+                    part['optimize'] = dict(warp=is_diewarp, layers=layers, via_layers=via_layers,
+                                            bounds=locked.get('board_bounds_um'),
+                                            ws_rdl_layers=rdl_ws_layers if need_ws_fallback else ())
         segments = ledger.get('sealed_segments', [])
         prior_sealed = sum(seg['receipt']['cells'] for seg in segments)
         prior_failed = sum(seg['counts']['failed_packages'] for seg in segments)
-        prior_issues = sum(seg['counts']['issue_packages'] for seg in segments)
-        if not receipt_had_ws and getattr(self, '_is_diewarp', False):
-            self._measure_segment_ws_fallback(stage)
-            ledger.set('min_ws', [self.min_width_um, self.min_spacing_um])
-            self.report_packages(prior_sealed + completed, prior_failed + counts['failed_packages'],
-                                 max(prior_failed + counts['failed_packages'],
-                                     prior_issues + counts['issue_packages']))
+        if need_ws_fallback and 'optimize' not in part and rdl_ws_layers:
+            # Never block Stage 4 sealing on W/S fallback: queue sequentially on 1 background worker.
+            self._submit_ws_fallback(stage, rdl_ws_layers)
         segments.append(part)
         new_sealed = prior_sealed + completed
         ledger.seal_segment(segments, new_sealed, prior_failed + counts['failed_packages'], seqs=seal.get('seqs'))
@@ -834,7 +880,7 @@ class Runner:
             budget_mb = min(budget_mb, self.memory_mb)
         lanes_requested = self.workers
         if self.total > DEFAULT_SHARD_LIMIT:
-            lanes_requested = max(1, min(self.workers or 64, budget_mb // 384))
+            lanes_requested = max(1, min(self.workers or 64, budget_mb // 256))
         server = ledger.get('server_info', {})
         is_diewarp = self._is_diewarp
         configuration = (server.get('instance_id'), str(directory), lanes_requested, self.memory_mb)
@@ -859,6 +905,7 @@ class Runner:
         request = dict(filename=stage_name,client_id=run,output_policy=expected_policy,package_count=limit)
         if not is_diewarp:
             request['write_partial_oas'] = False
+            request['skip_crc'] = True
         if not self.backend_cells:
             request['create_cells'] = False
         if self.compress_output is not None:
@@ -1173,9 +1220,11 @@ class Runner:
         # (no trapezoid detection); the final merged Joined.oas applies the full compact level.
         w_level = 1 if multi_segment else None
         w_traps = False if multi_segment else None
+        ws_layers = tuple(tuple(pair) for pair in geometry.get('ws_rdl_layers', ()))
+        ws_ceiling = self._current_ws() if ws_layers else (None, None)
         return (stage, target, self.result_options, geometry['warp'], geometry['layers'],
                 geometry['bounds'], self.create_cells, segment['receipt'], geometry.get('via_layers', ()),
-                w_level, w_traps)
+                w_level, w_traps, ws_layers, ws_ceiling)
 
     def _polish_worker_count(self, job_count, largest_bytes):
         from die_shift_studio.resources import resource_profile
@@ -1185,13 +1234,13 @@ class Runner:
         if compute_active:
             # Another RealDataAnalyse instance is computing packages in parallel;
             # leave generous CPU and RAM headroom so neither instance stalls or OOMs.
-            cpu_cap = max(1, min(3, cpu // 3))
+            cpu_cap = max(1, min(4, cpu // 3))
             mem_fraction = .35
         else:
-            cpu_cap = max(1, cpu - 2) if cpu >= 6 else (max(1, cpu - 1) if cpu >= 3 else 1)
-            mem_fraction = .55
+            cpu_cap = max(1, cpu - 2) if cpu >= 8 else (max(1, cpu - 1) if cpu >= 3 else 1)
+            mem_fraction = .60
         frozen = bool(getattr(sys, 'frozen', False))
-        max_procs = min(cpu_cap, 6 if frozen else 8)
+        max_procs = min(cpu_cap, 12 if frozen else 16)
         if self.workers:
             max_procs = min(max_procs, self.workers)
         per_worker = max(192, math.ceil(largest_bytes * 20 / 1024**2))
@@ -1202,7 +1251,7 @@ class Runner:
         return max(1, min(job_count, max_procs, mem_cap, backoff_cap))
 
     def optimized_segments(self, segments):
-        """Polish sealed shards with bounded memory without slow CRC/SHA-256 re-reads."""
+        """Polish sealed shards with full multi-core parallelism (segment-level or intra-segment)."""
         from .result_geometry import rewrite
 
         jobs = []
@@ -1216,7 +1265,9 @@ class Runner:
             receipt.pop('unique_geometry_cells', None)
             result[index] = dict(segment, stage=str(target), sha256=digest, receipt=receipt)
 
-        def verified(index, target):
+        def verified(index, target, ws_pair=None):
+            if isinstance(ws_pair, tuple) and len(ws_pair) == 2:
+                self._apply_ws_update(ws_pair[0], ws_pair[1])
             if not target.is_file() or target.stat().st_size <= 0:
                 raise ValueError('整理后 OAS 文件缺失或为空')
             digest = file_stamp(target)
@@ -1242,28 +1293,72 @@ class Runner:
             return result
 
         largest = max(args[0].stat().st_size for _, args in jobs)
-        lanes = self._polish_worker_count(len(jobs), largest)
+        max_lanes = self._polish_worker_count(max(len(jobs), 16), largest)
+        lanes = min(len(jobs), max_lanes)
         finished = len(segments) - len(jobs)
         total_segs = max(1, len(segments))
 
-        def run_serial(todo_jobs):
+        def run_serial(todo_jobs, *, ring_workers=1, ring_pool=None):
             nonlocal finished
+            mode_note = f'{ring_workers} 核段内并行' if ring_workers >= 2 else '单路'
             for index, args in todo_jobs:
                 self.check_publication_stop()
-                wait_memory(self.stop, self.phase, 384, label='单路图纸整理')
+                wait_memory(self.stop, self.phase, 384, label='图纸整理')
                 self.phase(
-                    f'正在整理第 {finished + 1}/{total_segs} 段（单路）',
+                    f'正在整理第 {finished + 1}/{total_segs} 段（{mode_note}）',
                     stage_fraction=finished / total_segs,
                 )
-                rewrite(*args[:8], self.stop, via_layers=args[8] if len(args) > 8 else (),
-                        write_level=args[9] if len(args) > 9 else None,
-                        write_trapezoids=args[10] if len(args) > 10 else None)
-                verified(index, args[1])
+                ws_layers = args[11] if len(args) > 11 else ()
+                ws_ceiling = self._current_ws() if ws_layers else (None, None)
+                ws_pair = rewrite(
+                    *args[:8], self.stop,
+                    via_layers=args[8] if len(args) > 8 else (),
+                    write_level=args[9] if len(args) > 9 else None,
+                    write_trapezoids=args[10] if len(args) > 10 else None,
+                    ws_rdl_layers=ws_layers, ws_ceiling=ws_ceiling,
+                    ring_workers=ring_workers, ring_pool=ring_pool,
+                )
+                verified(index, args[1], ws_pair)
                 finished += 1
                 self._advance_join(segments)
                 self.phase(f'已完成 {finished}/{total_segs} 段', stage_fraction=finished / total_segs)
 
-        if lanes >= 2 or (isinstance(self.transport, Transport) and self.total > DEFAULT_SHARD_LIMIT):
+        use_intra_parallel = (
+            max_lanes >= 2
+            and 1 <= len(jobs) <= max(1, max_lanes // 2)
+            and bool(self.result_options and self.result_options.get('optimize_drawing'))
+            and any(segments[idx]['receipt'].get('cells', 0) >= 16 for idx, _ in jobs)
+        )
+        if use_intra_parallel:
+            from concurrent.futures import ProcessPoolExecutor
+            from concurrent.futures.process import BrokenProcessPool
+            import multiprocessing
+
+            frozen = bool(getattr(sys, 'frozen', False))
+            rpool_workers = min(max_lanes, 6) if (frozen and len(jobs) == 1) else max_lanes
+            ctx = multiprocessing.get_context('spawn')
+            done_set = set()
+            rpool = ProcessPoolExecutor(max_workers=rpool_workers, mp_context=ctx)
+            aborted = False
+            try:
+                for index, args in jobs:
+                    run_serial([(index, args)], ring_workers=rpool_workers, ring_pool=rpool)
+                    done_set.add(index)
+            except InterruptedError:
+                aborted = True
+                stop_pool(rpool)
+                raise
+            except (BrokenProcessPool, TimeoutError, MemoryError, OSError) as exc:
+                aborted = True
+                stop_pool(rpool)
+                remaining_jobs = [item for item in jobs if item[0] not in done_set]
+                if remaining_jobs:
+                    self.note(f'段内并行整理降级为单路完成剩余 {len(remaining_jobs)} 段（{self._error_brief(exc)}）', 'WARNING')
+                    run_serial(remaining_jobs)
+            finally:
+                if not aborted:
+                    rpool.shutdown(wait=True, cancel_futures=False)
+        elif lanes >= 2 or (isinstance(self.transport, Transport) and self.total > DEFAULT_SHARD_LIMIT):
             from concurrent.futures import ProcessPoolExecutor
             from concurrent.futures.process import BrokenProcessPool
             import multiprocessing
@@ -1284,13 +1379,16 @@ class Runner:
                 completed_indices = set()
                 ctx = multiprocessing.get_context('spawn')
                 cancel = ctx.Event()
+                heartbeat = ctx.Value('q', 0)
                 try:
                     with ProcessPoolExecutor(lanes, mp_context=ctx, initializer=initialize_rewrite,
-                                             initargs=(cancel,)) as pool:
+                                             initargs=(cancel, heartbeat)) as pool:
                         def submit():
                             item = next(remaining, None)
                             if item is not None:
                                 index, args = item
+                                if len(args) > 12 and args[11]:
+                                    args = (*args[:12], self._current_ws())
                                 pending[pool.submit(rewrite_shard, *args)] = (index, args[1])
 
                         try:
@@ -1300,7 +1398,7 @@ class Runner:
                             )
                             for _ in range(lanes):
                                 submit()
-                            watch = PoolWatch(label='图纸整理子进程')
+                            watch = PoolWatch(label='图纸整理子进程', heartbeat=heartbeat)
                             while pending:
                                 if self.stop.is_set():
                                     stop_pool(pool)
@@ -1312,8 +1410,8 @@ class Runner:
                                     watch.check(pool, self.phase)
                                 for future in done:
                                     index, target = pending.pop(future)
-                                    future.result()
-                                    verified(index, target)
+                                    ws_pair = future.result()
+                                    verified(index, target, ws_pair)
                                     completed_indices.add(index)
                                     finished += 1
                                     self._advance_join(segments)
@@ -1520,6 +1618,7 @@ class Runner:
             receipt.pop('unique_geometry_cells', None)
         else:
             self.phase('单段无需合并 · 已保存就绪', stage_fraction=1.0)
+        self._drain_ws_threads()
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
         self.publish()
@@ -1777,8 +1876,6 @@ class Runner:
                         with finalize_queue:
                             if segments:
                                 self._advance_join(segments)
-                            if bg_polisher.pending and segments and 'optimize' in segments[-1]:
-                                bg_polisher.submit(len(segments) - 1, segments[-1], multi_segment=True)
                             if bg_polisher.pending:
                                 self.set_stage(5, '图形优化与过孔整理', f'回收批中后台整理任务（{len(bg_polisher.pending)} 段在途）')
                                 bg_polisher.collect_ready(segments, block=True, report_phase=True)
@@ -1831,6 +1928,7 @@ class Runner:
                         self._polisher = None
                         self._close_join()
                         bg_polisher.close(cancel=True)
+                        self._drain_ws_threads()
                 raise RuntimeError('自动恢复耗尽')
             except Exception as exc:
                 user_stopped = isinstance(exc, InterruptedError) and self.stop.is_set()

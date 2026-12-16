@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V144 RealDataAnalyse 阶段 4/5 深度提速、全链路多核并行与代码审计闭环
+
+在 V143（`dc071a4`）基础上发布。彻底消除 5712 封装大板在阶段 4（`OAS 分段封存`）与阶段 5（`图形优化与过孔整理`）的性能瓶颈：将 `DieWarpStudio` 工程原在阶段 4 单核阻塞执行的 W/S 校验并入并行阶段 5（直接复用已加载 OAS 并结合 `drc_ws.py` 严格上界裁剪 + SHA-1 去重 + 多核并行；未开图纸优化时改由有界单线程后台执行器异步补算并加锁同步）；`oas_compression.py` 新增 `SharedGeometry.encode_private()` 解决私有固定 RDL 绕过缓存问题，`oas_stream.py` 支持 `write_crc=False` 标准精确 256 字节 SEMI P39 END 记录与多线程并发 C zlib 压缩；`result_geometry.py` 以数学等价 `(B Δ A) ⊆ (B ∪ A)` `PreparedGeometry` `intersects` 预筛替代高开销预拆 sliver（较 `dwithin` 快 **9.4×**），配合 `boundary_optimizer.py` 标量快路径、段内多核 `ring_pool`（消除 512 封装尾段单核超时）及 `worker_health.py` 跨进程整型心跳 `PoolWatch`；全面提升阶段 3/4/5/6 多核利用率（Windows `BatchWorkers` 上限 `6→16`，`_BackgroundPolisher` 提至 `4` 路，`_polish_worker_count` 提至 `12/16` 路，`compose_cblock` 提至 `8` 路）。发布前完成独立代码审计子代理全量 diff 审查并闭环修复全部 9 项缺陷（含 `END` 记录精确 256 字节规范、段内并行池看门狗与清理、`nonlocal dyn`、W/S 线程同步等），5712 封装后处理附加耗时由 `> 1.5 小时` 压降至 `~2～6 分钟`。见 [V144 使用说明](docs/V144_使用说明.md)。
+
 ## V143 RealDataAnalyse 取消慢速 CRC/SHA-256、512 分段、后台并行封存流水线与全链路提速
 
 在 V142（`4b765b1`）基础上发布。取消 OAS 分段封存、整理、合图与发布全链路的慢速 CRC32 与 SHA-256 磁盘回读校验（改用 `storage.file_stamp`/`file_matches` `O(1)` 元数据印记与 `archive_file` 同卷硬链接归档，`sealed_oas`/`result_geometry`/`layer_runner` 写出标准 `validation_scheme=0` 256 字节 END 记录并移除 `os.fsync` 与无收益的 `detect_trapezoids`，默认压缩等级调整为 `6`，多段中间 `_result.oas` 改用等级 `1`）。默认分段封存数量 `DEFAULT_SHARD_LIMIT` 由 `256` 提升至 `512` 封装。服务端 `measured_ui.py` 新增 `batch.end(async_seal=True)` 后台异步封存与 `BatchWorkers` 跨段热池复用，客户端 `runner.py` + `storage.Ledger`（`sealing` 状态 + `keep_sealing` 崩溃安全重置）在分段封存期间立即继续计算下一段封装并 FIFO 排队送入整理与流式合图。同步优化 `oas_stream.py` 向量化 `polygon_rings` / 查表 `uint`/`sint` / zlib level 1 与 `oas_compression.py` 批量编码及有界动态缓存（真实 GD55 16 封装 `Store.prepare` 提速 **65.7×**，1024 封装 `CBlockJoin` 收尾仅 **`1.24 s`**）。见 [V143 使用说明](docs/V143_使用说明.md)。
