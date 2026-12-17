@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -28,12 +29,74 @@ def installation():
     return Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parents[1]
 
 
+_BACKEND_EXE_STEMS = {
+    BACKEND_DIE_SHIFT: 'Die_Shift_Analyze',
+    BACKEND_DIE_WARP: 'DieWarpStudio',
+    BACKEND_LAYER: 'LayerCompensation',
+}
+
+
+def _current_version_number():
+    try:
+        from die_shift_studio import __version__
+    except Exception:
+        return None
+    match = re.fullmatch(r'v(\d+)', str(__version__).strip(), re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
 def _backend_candidates(backend, frozen):
-    if backend == BACKEND_DIE_WARP:
-        return ('DieWarpStudio.exe', 'main.py') if frozen else ('main.py', 'DieWarpStudio.exe')
-    if backend == BACKEND_LAYER:
-        return ('LayerCompensation.exe', 'main.py') if frozen else ('main.py', 'LayerCompensation.exe')
-    return ('Die_Shift_Analyze.exe', 'main.py') if frozen else ('main.py', 'Die_Shift_Analyze.exe')
+    stem = _BACKEND_EXE_STEMS[normalize_backend(backend)]
+    exes = (f'{stem}_V*.exe', f'{stem}.exe')
+    return (*exes, 'main.py') if frozen else ('main.py', *exes)
+
+
+def _find_backend_exe(folder, stem, *, prefer_version=None):
+    """Find ``<stem>_V<N>.exe`` (preferring matching version, then highest N) or legacy ``<stem>.exe``."""
+    pattern = re.compile(rf'^{re.escape(stem)}_v(\d+)\.exe$', re.IGNORECASE)
+    legacy_name = f'{stem}.exe'.casefold()
+    versioned = []
+    legacy = None
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        name = entry.name
+        match = pattern.match(name)
+        if match:
+            ver = int(match.group(1))
+            exact = 1 if (prefer_version is not None and ver == prefer_version) else 0
+            versioned.append((exact, ver, name.casefold(), entry))
+        elif name.casefold() == legacy_name:
+            legacy = entry
+    if versioned:
+        versioned.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        return versioned[0][3]
+    return legacy
+
+
+def _resolve_in_folder(folder, backend, frozen, *, allow_main=True):
+    stem = _BACKEND_EXE_STEMS[backend]
+    prefer = _current_version_number() if backend == BACKEND_DIE_SHIFT else None
+    order = ('exe', 'main') if frozen else ('main', 'exe')
+    for kind in order:
+        if kind == 'main':
+            if not allow_main:
+                continue
+            app = folder / 'main.py'
+            if app.is_file():
+                return app
+        else:
+            exe = _find_backend_exe(folder, stem, prefer_version=prefer)
+            if exe is not None:
+                return exe
+    return None
 
 
 def _resolve_python_command(app_dir=None):
@@ -94,12 +157,28 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
             roots = (base, base / 'dist', base / 'LayerCompensation')
         else:
             roots = (base, base / 'dist')
-        for root in roots:
-            if not root.is_dir():
-                continue
-            for name in names:
-                app = root / name
+        has_sub = backend in (BACKEND_DIE_WARP, BACKEND_LAYER) and (base / backend).is_dir()
+        if frozen:
+            stem = _BACKEND_EXE_STEMS[backend]
+            prefer = _current_version_number() if backend == BACKEND_DIE_SHIFT else None
+            for root in roots:
+                if not root.is_dir():
+                    continue
+                exe = _find_backend_exe(root, stem, prefer_version=prefer)
+                if exe is not None:
+                    return exe
+            for root in roots:
+                if not root.is_dir() or (has_sub and root == base):
+                    continue
+                app = root / 'main.py'
                 if app.is_file():
+                    return app
+        else:
+            for root in roots:
+                if not root.is_dir():
+                    continue
+                app = _resolve_in_folder(root, backend, frozen, allow_main=not (has_sub and root == base))
+                if app is not None:
                     return app
         raise FileNotFoundError(f'在所选目录中未找到 {backend} 程序（需要 {" / ".join(names)}）：{base}')
     root = installation()
@@ -107,28 +186,23 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
         for folder in (root / 'LayerCompensation', root.parent / 'LayerCompensation'):
             if not folder.is_dir():
                 continue
-            for name in names:
-                app = folder / name
-                if app.is_file():
-                    return app
+            app = _resolve_in_folder(folder, backend, frozen)
+            if app is not None:
+                return app
         raise FileNotFoundError('未找到 LayerCompensation。请点击「选择程序目录」指定分层服务所在文件夹')
     if backend == BACKEND_DIE_WARP:
         roots = (root, root / 'DieWarpStudio', root.parent / 'DieWarpStudio')
         for folder in roots:
             if not folder.is_dir():
                 continue
-            for name in names:
-                # Avoid picking DieShiftAnalyze's own main.py when root == installation()
-                if folder == root and name == 'main.py':
-                    continue
-                app = folder / name
-                if app.is_file():
-                    return app
+            # Avoid picking DieShiftAnalyze's own main.py when folder == installation()
+            app = _resolve_in_folder(folder, backend, frozen, allow_main=(folder != root))
+            if app is not None:
+                return app
         raise FileNotFoundError('未找到 DieWarpStudio 程序；请点击「选择程序目录」手动指定 DieWarpStudio 所在目录')
-    for name in names:
-        app = root / name
-        if app.is_file():
-            return app
+    app = _resolve_in_folder(root, backend, frozen)
+    if app is not None:
+        return app
     raise FileNotFoundError(f'未找到同目录程序（需要 {" / ".join(names)}）；请点击「选择程序目录」手动指定 {backend} 所在目录')
 
 
@@ -283,7 +357,7 @@ class Transport:
     def find_starting(self, project):
         """Inspect only argv for this exact target backend program/endpoint, not disk paths."""
         import psutil
-        app = sibling_app(self.backend, self.app_dir or None)
+        app = sibling_app(self.backend, self.app_dir or None).resolve()
         for process in psutil.process_iter(['pid','cmdline','create_time']):
             args = process.info['cmdline'] or []
             try:
@@ -347,7 +421,7 @@ class Transport:
             raise RuntimeError(f'{self.backend} 进程仍在；等待安全恢复，不重复启动或强杀')
         self.expected_instance = None
         self.starting = None
-        app = sibling_app(self.backend, self.app_dir or None)
+        app = sibling_app(self.backend, self.app_dir or None).resolve()
         project = Path(project).resolve()
         if not project.is_file():
             raise FileNotFoundError('重启需要已保存的工程文件')

@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V150 打包 EXE 文件名带版本号 Vxx、中键拖动无白边露馅优化与代码审计闭环
+
+所有 Windows PyInstaller 打包输出的可执行文件（`Die_Shift_Analyze_{__version__}.exe`、`RealDataAnalyse_{__version__}.exe`、`LicenseManager_{__version__}.exe`）文件名均须自动携带当前 `die_shift_studio.__version__` 版本号 `Vxx`；构建脚本（`BUILD.bat` / `LicenseManager_BUILD.bat`）、启动脚本（`DieShiftAnalyze_RUN.bat` / `RealDataAnalyze_RUN.bat`）、`RealDataAnalyse/transport.py` 后端自动发现、`die_shift_studio/startup_config.py` 启动配置查找、`tools/windows_acceptance.py` 及 Windows CI 均须全链路适配带版本号的 EXE（按数值版本号优先，保留旧版无版本号 EXE 与源码回退兼容，并兼容含空格/括号/`&` 的 Python 路径及防范含 `;` 的异常文件名）。中键拖动画面平移期间不得采用单视口位图移位并填充空白边缘，须实时矢量重绘视口内全部几何与动态网格并在触达或越过预加载 `view_bounds` 边界前同步重载视口几何，保证任意缩放与连续长拖零未加载白边露馅；平移期间 `CutDrag.move` 与 `WidthOverlay.hover` 须短路避免抢占重绘，未裁剪标注与坐标轴边框线须临时裁剪至 `ax.bbox` 防污染刻度区，空画布松开平移须刷新刻度，且异常/退化坐标轴绝不得令 `set_ui_interaction(True)` 永久泄漏。
+
 ## V149 DieShiftAnalyze 与 RealDataAnalyse 支持 EXE 同目录 JSON 配置启动自动打开工程
 
 `Die_Shift_Analyze` 与 `RealDataAnalyse` 均须在交互式界面启动时检查与可执行文件同目录（源码模式为仓库根目录）的可选启动配置 JSON（优先匹配分软件 `*.startup.json`，其次匹配共用 `startup_config.json`）：未检测到配置文件、配置关闭 `"auto_open"` 或工程路径为空时，两款软件均须保持原有默认启动状态且零副作用（不得写 `QSettings`、不得报错弹窗）；检测到有效配置时自动打开指定工程。命令行 `--project` 始终优先于 JSON 配置；`Die_Shift_Analyze` 在 `--measured-output`/`--ipc-endpoint` 实测联动模式下及 `RealDataAnalyse` 在 `--run`/`--import-data`/`--run-plans` 无界面批处理模式下严禁读取启动自动打开配置。配置文件解析失败、目录无访问权限、目标不存在、工程类型不匹配或关联图纸缺失时均须安全降级为默认状态并记录非阻塞中文告警，绝不得导致软件启动崩溃或阻塞于模态弹窗；`RealDataAnalyse` 会话级 `backend` 配置不得污染用户持久化 `QSettings`。

@@ -298,7 +298,7 @@ def _solve_package(seq,package,payload,path):
 def engine_hashes():
     import sys
     if getattr(sys,'frozen',False):
-        return {'RealDataAnalyse.exe':sha256(sys.executable)}
+        return {Path(sys.executable).name:sha256(sys.executable)}
     root=Path(__file__).parent
     return {p.name:sha256(p) for p in (Path(__file__),root/'rigid_engine'/'core.py',root/'rigid_engine'/'dual.py')}
 

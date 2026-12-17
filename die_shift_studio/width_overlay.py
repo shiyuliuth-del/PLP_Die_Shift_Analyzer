@@ -414,6 +414,8 @@ class WidthOverlay:
 
     def hover(self,event):
         w = self.w
+        if getattr(getattr(w,'navigation',None),'drag',None) is not None:
+            return
         if self.tree is None or event.inaxes is not w.ax or event.xdata is None:
             if w.canvas.toolTip():
                 w.canvas.setToolTip('')

@@ -9,6 +9,7 @@ if sys.platform!='win32':
     raise SystemExit('The Windows EXE must be built on Windows.')
 root=Path(SPECPATH)
 sys.path.insert(0,str(root))
+from die_shift_studio import __version__
 from die_shift_studio.app_icon import write_ico
 icon=Path(workpath)/'Die_Shift_Analyze.ico'
 icon.parent.mkdir(parents=True,exist_ok=True);write_ico(icon)
@@ -40,8 +41,10 @@ report=dict(input_count=len(inputs),input_bytes=sum(v['bytes'] for v in inputs),
             largest_inputs=sorted(inputs,key=lambda v:v['bytes'],reverse=True)[:30],unexpected_cuda_dlls=unexpected)
 report_path.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
 if unexpected:raise SystemExit(f'Unexpected CUDA SDK/driver DLLs: {unexpected}. Build inputs: {report_path}')
-exe=EXE(PYZ(a.pure),a.scripts,a.binaries,a.datas,[],name='Die_Shift_Analyze',icon=str(icon),
+exe_name=f'Die_Shift_Analyze_{__version__}'
+exe=EXE(PYZ(a.pure),a.scripts,a.binaries,a.datas,[],name=exe_name,icon=str(icon),
         debug=False,bootloader_ignore_signals=False,strip=False,upx=False,console=False)
-report['exe_bytes']=(Path(DISTPATH)/'Die_Shift_Analyze.exe').stat().st_size
+report['exe_name']=f'{exe_name}.exe'
+report['exe_bytes']=(Path(DISTPATH)/f'{exe_name}.exe').stat().st_size
 report_path.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
-print(f"EXE size: {report['exe_bytes'] / 2**20:.1f} MiB; build inventory: {report_path}")
+print(f"EXE ({exe_name}.exe) size: {report['exe_bytes'] / 2**20:.1f} MiB; build inventory: {report_path}")

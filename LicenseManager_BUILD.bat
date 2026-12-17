@@ -15,9 +15,20 @@ if not defined DSA_PYTHON (
 :selected
 if not defined DSA_PYTHON goto failed
 "%DSA_PYTHON%" -c "import sys" >nul 2>&1 || goto failed
+set "DSA_VER="
+for /f "usebackq delims=" %%V in (`""%DSA_PYTHON%" -m die_shift_studio.dependencies --version 2>nul"`) do set "DSA_VER=%%V"
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm --workpath "%~dp0build_admin" --distpath "%~dp0dist_admin" "%~dp0LicenseManager\LicenseManager.spec" || goto failed
-if not exist "%~dp0dist_admin\LicenseManager.exe" goto failed
-echo Ready: "%~dp0dist_admin\LicenseManager.exe"
+if defined DSA_VER (
+    if not exist "%~dp0dist_admin\LicenseManager_%DSA_VER%.exe" goto failed
+    echo Ready: "%~dp0dist_admin\LicenseManager_%DSA_VER%.exe"
+    if not defined CI pause
+    exit /b 0
+)
+set "LM_EXE="
+for /f "eol=: delims=" %%F in ('dir /b /a-d /o-d "%~dp0dist_admin\LicenseManager_V*.exe" 2^>nul') do if not defined LM_EXE set "LM_EXE=%~dp0dist_admin\%%F"
+if not defined LM_EXE if exist "%~dp0dist_admin\LicenseManager.exe" set "LM_EXE=%~dp0dist_admin\LicenseManager.exe"
+if not defined LM_EXE goto failed
+echo Ready: "%LM_EXE%"
 if not defined CI pause
 exit /b 0
 :failed

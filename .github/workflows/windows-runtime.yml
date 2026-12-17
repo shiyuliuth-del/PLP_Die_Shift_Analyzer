@@ -492,30 +492,33 @@ jobs:
         run: |
           $root = $env:DSA_CANDIDATE
           $exe = Join-Path $root 'dist'
+          $ver = (python -c "from die_shift_studio import __version__; print(__version__)").Trim()
+          $dsaExe = Join-Path $exe ("Die_Shift_Analyze_{0}.exe" -f $ver)
+          $rdaExe = Join-Path $exe ("RealDataAnalyse_{0}.exe" -f $ver)
           $env:DIE_SHIFT_SMOKE_EXAMPLES = Join-Path $env:RUNNER_TEMP 'not-a-fixture-directory'
           if ('${{ inputs.drawing_client_retry }}' -ne 'true') {
             $smoke = Join-Path $env:RUNNER_TEMP 'drawing-smoke.json'
-            $app = Start-Process "$exe\Die_Shift_Analyze.exe" -ArgumentList '--smoke-test', ('"{0}"' -f $smoke) -PassThru -Wait
+            $app = Start-Process $dsaExe -ArgumentList '--smoke-test', ('"{0}"' -f $smoke) -PassThru -Wait
             if (Test-Path $smoke) { Get-Content -LiteralPath $smoke }
             if ($app.ExitCode -ne 0 -or (Get-Content -Raw -LiteralPath $smoke | ConvertFrom-Json).status -ne 'PASS') { throw 'Die Shift Analyze startup smoke failed' }
           }
           if ('${{ inputs.measured_recovery }}' -eq 'true') {
-            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
-            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            $env:DIE_SHIFT_TEST_EXE = $dsaExe
+            $env:REALDATA_TEST_EXE = $rdaExe
             $env:SH22_BATCH_PACKAGES = '400'
             $env:SH22_BATCH_BYPASS = '1000,1000,10'
             python tests/gui_sh22_measurements.py
             exit $LASTEXITCODE
           }
           if ('${{ inputs.unicode_project }}' -eq 'true') {
-            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
-            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            $env:DIE_SHIFT_TEST_EXE = $dsaExe
+            $env:REALDATA_TEST_EXE = $rdaExe
             python tests/gui_v119_parallel_projects.py
             exit $LASTEXITCODE
           }
           if ('${{ inputs.quadrant_measured }}' -eq 'true') {
-            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
-            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            $env:DIE_SHIFT_TEST_EXE = $dsaExe
+            $env:REALDATA_TEST_EXE = $rdaExe
             $env:SH22_QUADRANTS_NO_PAUSE = '1'
             $env:SH22_QUADRANTS_BULK = '1'
             python tests/gui_sh22_quadrants.py
@@ -526,8 +529,8 @@ jobs:
             exit $LASTEXITCODE
           }
           if ('${{ inputs.measured_compression }}' -eq 'true') {
-            $env:DIE_SHIFT_TEST_EXE = Join-Path $exe 'Die_Shift_Analyze.exe'
-            $env:REALDATA_TEST_EXE = Join-Path $exe 'RealDataAnalyse.exe'
+            $env:DIE_SHIFT_TEST_EXE = $dsaExe
+            $env:REALDATA_TEST_EXE = $rdaExe
             python tests/gui_v44_process.py
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             python tests/gui_sh22_measurements.py
@@ -548,6 +551,7 @@ jobs:
           @'
           import json,os,subprocess,time
           from pathlib import Path
+          from die_shift_studio import __version__
           from RealDataAnalyse.projects import load_folder
           from RealDataAnalyse.transport import Transport
           source=Path(os.environ['DSA_CANDIDATE'])
@@ -560,7 +564,7 @@ jobs:
                        die_count=2,workers=1,measurement=case['measurement'],project=case['project'],endpoint=str(endpoint))
           config.write_text(json.dumps(payload),encoding='utf8')
           try:
-              app=source/'dist'/'RealDataAnalyse.exe'
+              app=source/'dist'/f'RealDataAnalyse_{__version__}.exe'
               process=subprocess.run([str(app),'--import-data',str(config),'--result',str(result)],timeout=180)
               outcome=json.loads(result.read_text(encoding='utf8'))
               print(outcome)

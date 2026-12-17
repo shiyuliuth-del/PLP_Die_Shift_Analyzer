@@ -436,23 +436,22 @@ class V148ComputeAndUiSpeedupTests(unittest.TestCase):
                     _wait_idle(app, win)
                     win.canvas.draw()
 
-                    # Test Navigation live pan RGBA blitting
+                    # Test Navigation live vector pan (zero blank margins)
                     xl0 = win.ax.get_xlim()
                     cx = 0.5 * (xl0[0] + xl0[1]); cy = 0.5 * sum(win.ax.get_ylim())
                     anchor = np.asarray(win.ax.transData.transform((cx, cy)))
                     win.canvas.callbacks.process('button_press_event', MouseEvent('button_press_event', win.canvas, anchor[0], anchor[1], button=MouseButton.MIDDLE))
-                    self.assertIsNotNone(win.navigation._pan_snapshot)
+                    self.assertIsNotNone(win.navigation.drag)
                     win.canvas.callbacks.process('motion_notify_event', MouseEvent('motion_notify_event', win.canvas, anchor[0] + 40, anchor[1] - 20, button=MouseButton.MIDDLE))
-                    # During live blit, xlim stays deferred until release/settle
-                    self.assertTrue(win.navigation._pan_blitted)
-                    self.assertIsNotNone(win.navigation._pan_pending_limits)
-                    self.assertEqual(win.ax.get_xlim(), xl0)
-                    # P1-5 & P1-6: pulse() must no-op while panning, and resize invalidates stale pan snapshot
+                    # V150 live vector pan updates xlim immediately to render real geometry up to every edge
+                    self.assertTrue(win.navigation._pan_dirty)
+                    self.assertFalse(np.allclose(win.ax.get_xlim(), xl0))
+                    # P1-5 & P1-6: pulse() must no-op while panning, and resize cleanly cancels pan state
                     overlay = win.reconstruction_overlay
                     with patch.object(win.scene_renderer, 'draw_feedback', side_effect=AssertionError('pulse drew during pan')):
                         overlay.pulse()
                     win.navigation._on_resize()
-                    self.assertIsNone(win.navigation._pan_snapshot)
+                    self.assertFalse(win.navigation._pan_dirty)
                     self.assertIsNone(win.navigation.drag)
 
                     # Re-test normal middle-drag pan + release commit
@@ -461,7 +460,7 @@ class V148ComputeAndUiSpeedupTests(unittest.TestCase):
                     win.canvas.callbacks.process('motion_notify_event', MouseEvent('motion_notify_event', win.canvas, anchor[0] + 40, anchor[1] - 20, button=MouseButton.MIDDLE))
                     win.canvas.callbacks.process('button_release_event', MouseEvent('button_release_event', win.canvas, anchor[0] + 40, anchor[1] - 20, button=MouseButton.MIDDLE))
                     self.assertIsNone(win.navigation.drag)
-                    self.assertIsNone(win.navigation._pan_snapshot)
+                    self.assertFalse(win.navigation._pan_dirty)
                     self.assertFalse(np.allclose(win.ax.get_xlim(), xl0))
 
                     # Test ReconstructionOverlay bounded scene cache hit & clear
