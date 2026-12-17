@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V151 RealDataAnalyse 同步关闭联动 DieWarpStudio（零残留进程）与阶段 5 深度提速
+
+基于最新 `origin/main`（V150 `91014e4`）完成全部三项用户需求：同步拉取 V150 最新主线；落地 `RealDataAnalyse` 关闭时（含 GUI `closeEvent`、CLI `main.py` 与 `atexit`）同步自动关闭联动打开及孤立接管的 `DieWarpStudio` 完整进程树（优雅 `app.shutdown` + 预拍递归快照 + 先子后父 `create_time` 校验强杀，零残留进程、零误杀手动窗口或外锁活跃批次）；通过真实版图 `cProfile` 定位并消除阶段 5（`drc_ws`、`boundary_optimizer`、`result_geometry`、`factor_vias`）全部热点（512 封装 GD55 `factor_vias` `15.44 s → 3.43 s` 提速 **4.50×**；禁用 KLayout 单核基准 `PGD181` `2.88 s → 0.55 s` 提速 **5.28×**、`sh22V33` `4.74 s → 2.15 s` 提速 **2.21×**、`GD55` 64 封装/32 唯一 `12.51 s`、`sh22` 64 封装/32 唯一 `3.39 s`）。调用独立代码审计子代理审查全部 V151 改动并闭环修复全部 11 项缺陷（6 高危 / 3 中危 / 2 低危），通过 `tools/check_contribution.py` 及 174 项单元/GUI/稳定/计划/容错/压缩回归测试（含新增 `tests/test_v151.py` 13 项专项测试）。
+
 ## V150 打包 EXE 文件名带版本号 Vxx、中键拖动无白边露馅优化与代码审计闭环
 
 基于最新 `origin/main`（V149 `9af1783`）完成全部三项用户需求：三份 `.spec` 文件（`Die_Shift_Analyze.spec`、`RealDataAnalyse/RealDataAnalyse.spec`、`LicenseManager/LicenseManager.spec`）均动态读取 `die_shift_studio.__version__` 生成 `*_Vxx.exe`，全链路更新 `die_shift_studio/dependencies.py`、`BUILD.bat`、`LicenseManager_BUILD.bat`、`DieShiftAnalyze_RUN.bat`、`RealDataAnalyze_RUN.bat`、`RealDataAnalyse/transport.py`、`RealDataAnalyse/rigid_backend.py`、`die_shift_studio/startup_config.py`、`tools/windows_acceptance.py` 与 `.github/workflows/windows-*.yml`；将 `die_shift_studio/navigation.py` 中键平移从单视口 RGBA 移位白边填充重构为直接实时矢量平移 `_draw_live_pan()` 并联动 `die_shift_studio/gui.py` 的 `flush_pan_viewport()` / `prepare_pan_viewport()` / `commit_pan_viewport()` 实现触边前同步重载零露馅白边（同步在 `CutDrag.move` 与 `WidthOverlay.hover` 短路防重绘闪烁）。调用独立只读代码审计子代理审查全部 V150 改动并闭环修复全部 9 项缺陷（1 P0 退化坐标轴与异常提交 `set_ui_interaction` 泄漏、5 P1 悬停抢绘/`cmd /c` 含括号路径引号剥离/`for /f` `eol=:`/空画布刻度未刷/退出与缩放双绘、3 P2 垂直边缘测试方向/`transport.py` 软链与冻结 `app_dir` 优先级/网格样式缓存与边框裁剪），通过 `tools/check_contribution.py` 及 41 项单元与 Qt GUI 回归测试（含新增 `tests/test_v150.py` 像素级四向边缘校验）。

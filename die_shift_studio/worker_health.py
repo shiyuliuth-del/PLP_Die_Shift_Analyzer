@@ -274,6 +274,118 @@ def terminate_process_trees(pids, *, expected_parent=None, grace_seconds=0.8, wa
         psutil.wait_procs(still_live, timeout=wait_seconds)
 
 
+def snapshot_process_tree(pids):
+    """Return {pid: create_time} for all live processes in pids and their recursive descendants."""
+    self_pid = os.getpid()
+    clean_pids = [int(p) for p in pids if p and int(p) != self_pid]
+    result = {}
+    if not clean_pids:
+        return result
+    try:
+        import psutil
+    except ImportError:
+        return result
+    for pid in clean_pids:
+        if pid in result:
+            continue
+        try:
+            root = psutil.Process(pid)
+            if not root.is_running() or root.status() == psutil.STATUS_ZOMBIE:
+                continue
+            result[root.pid] = root.create_time()
+            for child in root.children(recursive=True):
+                if child.pid == self_pid or child.pid in result:
+                    continue
+                try:
+                    if child.is_running() and child.status() != psutil.STATUS_ZOMBIE:
+                        result[child.pid] = child.create_time()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            continue
+    return result
+
+
+def terminate_tracked_pids(pid_births, *, grace_seconds=0.8, wait_seconds=2.5, birth_tol=0.05):
+    """Terminate verified (pid, create_time) processes and all descendants (leaves first), guarding PID reuse."""
+    self_pid = os.getpid()
+    items = list(pid_births.items()) if isinstance(pid_births, dict) else list(pid_births)
+    clean_items = [(int(pid), birth) for pid, birth in items if pid and int(pid) != self_pid and birth is not None]
+    if not clean_items:
+        return True
+    try:
+        import psutil
+    except ImportError:
+        for pid, _ in clean_items:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        return True
+
+    roots = []
+    targets = []
+    seen_pids = {self_pid}
+    for pid, birth in clean_items:
+        if pid in seen_pids:
+            continue
+        try:
+            root = psutil.Process(pid)
+            if not root.is_running() or root.status() == psutil.STATUS_ZOMBIE:
+                continue
+            if birth is not None and abs(root.create_time() - float(birth)) > birth_tol:
+                continue
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            continue
+        roots.append(root)
+        try:
+            descendants = root.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            descendants = []
+        for proc in list(reversed(descendants)) + [root]:
+            if proc.pid not in seen_pids:
+                seen_pids.add(proc.pid)
+                targets.append(proc)
+
+    live = []
+    for proc in targets:
+        try:
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                proc.terminate()
+                live.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if live and grace_seconds > 0:
+        _, live = psutil.wait_procs(live, timeout=grace_seconds)
+
+    for root in roots:
+        try:
+            if root.is_running() and root.status() != psutil.STATUS_ZOMBIE:
+                for extra in root.children(recursive=True):
+                    if extra.pid != self_pid and extra not in live:
+                        live.append(extra)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    still_live = []
+    for proc in live:
+        try:
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                proc.kill()
+                still_live.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    if still_live and wait_seconds > 0:
+        _, still_live = psutil.wait_procs(still_live, timeout=wait_seconds)
+    for proc in still_live:
+        try:
+            if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                return False
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    return True
+
+
 def terminate_process_tree(pid, *, expected_parent=None, grace_seconds=0.8, wait_seconds=2.5):
     """Terminate a single process and ALL its descendants (critical for PyInstaller --onefile bootloaders)."""
     if pid:
@@ -366,7 +478,13 @@ def cleanup_registered_resources():
             stop_pool(pool)
         except Exception:
             pass
-    live_procs = [p for p in procs if hasattr(p, 'is_alive') and p.is_alive() and getattr(p, 'pid', None)]
+    live_procs = [
+        p for p in procs
+        if getattr(p, 'pid', None) and (
+            (hasattr(p, 'is_alive') and p.is_alive())
+            or (hasattr(p, 'poll') and p.poll() is None)
+        )
+    ]
     if live_procs:
         try:
             terminate_process_trees(
@@ -377,7 +495,10 @@ def cleanup_registered_resources():
             pass
         for proc in live_procs:
             try:
-                proc.join(timeout=0.5)
+                if hasattr(proc, 'join'):
+                    proc.join(timeout=0.5)
+                elif hasattr(proc, 'wait'):
+                    proc.wait(timeout=0.5)
             except Exception:
                 pass
 

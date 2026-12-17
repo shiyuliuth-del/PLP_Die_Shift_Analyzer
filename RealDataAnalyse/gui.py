@@ -712,7 +712,7 @@ class Window(W.QMainWindow):
         if not on:self.update_backend_status()
 
     def execute(self, fn, callback=None, failure=None, operation='操作', count_only=False, *, base_elapsed=0.0):
-        if self.worker:
+        if self.worker or self.pending_close or getattr(self, '_closing_backends', False) or getattr(self, '_closed', False):
             return
         self.operation = operation
         self._last_stage = ''
@@ -893,6 +893,8 @@ class Window(W.QMainWindow):
         backend, app_dir = self.current_backend(), self.current_backend_dir() or None
         transport, info, launched = connect_instance(project, endpoint, stop, progress, timeout, self.conversation,
                                                      exact=exact, backend=backend, app_dir=app_dir)
+        from .transport import adopt_linked_backend
+        adopt_linked_backend(transport, info)
         if output is not None and not info.get('batch') and not info.get('running'):
             directory = Path(output).parent.parent / "Cache" / "Manual"
             directory.mkdir(parents=True, exist_ok=True)
@@ -1709,25 +1711,44 @@ class Window(W.QMainWindow):
         self.execute(run, operation='顺序执行计划任务', count_only=True)
 
     def closeEvent(self, event):
+        if getattr(self, '_closing_backends', False):
+            event.ignore()
+            return
         if self.worker:
             self.pending_close = True
             self.stop_work()
             event.ignore()
         else:
-            if self.project_root is not None:
-                try:
-                    self.persist(check_folder=False)
-                except (OSError, ValueError) as exc:
-                    self.logger.error('关闭时项目设置未保存：%s', exc)
-            self.conversation.close()
+            self.pending_close = True
+            self._closing_backends = True
             try:
-                from die_shift_studio.worker_health import cleanup_registered_resources
-                cleanup_registered_resources()
-            except Exception:
-                pass
-            self._closed = True
-            self.logger.info('GUI closed')
-            event.accept()
+                if self.project_root is not None:
+                    try:
+                        self.persist(check_folder=False)
+                    except (OSError, ValueError) as exc:
+                        self.logger.error('关闭时项目设置未保存：%s', exc)
+                try:
+                    from .transport import has_linked_backends, shutdown_linked_backends
+                    if has_linked_backends():
+                        self.progress.status('正在同步关闭联动 DieWarpStudio 进程…')
+                        app = W.QApplication.instance()
+                        if app is not None:
+                            flag = getattr(QtCore.QEventLoop, 'ProcessEventsFlag', QtCore.QEventLoop).ExcludeUserInputEvents
+                            app.processEvents(flag)
+                        shutdown_linked_backends(log=self.logger.info)
+                except Exception as exc:
+                    self.logger.warning('关闭联动 DieWarpStudio 时出现异常：%s', exc)
+                self.conversation.close()
+                try:
+                    from die_shift_studio.worker_health import cleanup_registered_resources
+                    cleanup_registered_resources()
+                except Exception:
+                    pass
+                self._closed = True
+                self.logger.info('GUI closed')
+                event.accept()
+            finally:
+                self._closing_backends = False
 
 
 def _match_backend_name(raw):

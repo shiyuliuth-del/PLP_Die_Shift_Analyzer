@@ -175,8 +175,11 @@ def _shapely_geom_min_ws(geom, dbu, *, w_ceiling_um=None, s_ceiling_um=None, sta
         return (None, None, 0.0, 0.0) if return_caps else (None, None)
 
     cos_lim = math.cos(math.radians(5.0))
-    lines = shapely.linestrings(np.stack([aa, bb], axis=1))
-    tree = shapely.STRtree(lines)
+    sx0 = np.minimum(aa[:, 0], bb[:, 0])
+    sy0 = np.minimum(aa[:, 1], bb[:, 1])
+    sx1 = np.maximum(aa[:, 0], bb[:, 0])
+    sy1 = np.maximum(aa[:, 1], bb[:, 1])
+    tree = shapely.STRtree(shapely.box(sx0, sy0, sx1, sy1))
     shapely.prepare(geom)
 
     minx, miny, maxx, maxy = geom.bounds
@@ -215,8 +218,15 @@ def _shapely_geom_min_ws(geom, dbu, *, w_ceiling_um=None, s_ceiling_um=None, sta
         cur_need_s = not s_done
         if not cur_need_w and not cur_need_s:
             break
-        pairs = tree.query(lines, predicate='dwithin', distance=d_search + dbu)
-        probe_ver = math.inf if d_search >= diag else d_search
+        # Clamp search radius to tightest finite active ceiling so box-query stays narrow.
+        eff_search = d_search
+        if (not cur_need_w or best_w is not None) and (not cur_need_s or best_s is not None):
+            active_caps = [v for need, v in ((cur_need_w, best_w), (cur_need_s, best_s)) if need and v is not None]
+            if active_caps:
+                eff_search = min(eff_search, max(active_caps))
+        r_box = eff_search + dbu
+        pairs = tree.query(shapely.box(sx0 - r_box, sy0 - r_box, sx1 + r_box, sy1 + r_box))
+        probe_ver = math.inf if eff_search >= diag else eff_search
         if pairs.shape[1]:
             ii = pairs[0]
             jj = pairs[1]
@@ -357,9 +367,11 @@ def _shapely_geom_min_ws(geom, dbu, *, w_ceiling_um=None, s_ceiling_um=None, sta
                         if got_w_here and got_s_here:
                             break
         if cur_need_w:
-            w_verified = max(w_verified, probe_ver)
+            w_cap_ver = min(probe_ver, best_w) if (not found_w and best_w is not None) else probe_ver
+            w_verified = max(w_verified, w_cap_ver)
         if cur_need_s:
-            s_verified = max(s_verified, probe_ver)
+            s_cap_ver = min(probe_ver, best_s) if (not found_s and best_s is not None) else probe_ver
+            s_verified = max(s_verified, s_cap_ver)
         w_done = (not need_w) or found_w or (best_w is not None and w_verified >= best_w)
         s_done = (not need_s) or found_s or (best_s is not None and s_verified >= best_s)
         if w_done and s_done:

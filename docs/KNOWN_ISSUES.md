@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V151 RealDataAnalyse 同步关闭联动 DieWarpStudio（零残留进程）与阶段 5 深度提速
+
+`RealDataAnalyse` 关闭时仅自动关闭由联动方式打开（`Transport.launch()` 或原启动器已退出的专用 `--measured-output` 端点）的 `DieWarpStudio` 实例；若用户在 `RealDataAnalyse` 外部手动双击打开了 `DieWarpStudio`（默认 `endpoint.json` 且无 `--measured-output`）或另一 `RealDataAnalyse` 窗口正持有 `.batch-run` 锁执行批次，关闭当前窗口会刻意保留该外部实例以免误伤。若用户直接通过 Windows 任务管理器强杀 `RealDataAnalyse_Vxx.exe`（`TerminateProcess`），操作系统本身不触发进程内 `closeEvent`/`atexit` 钩子；后续重新打开 `RealDataAnalyse` 联动到该孤立专用端点时可自动接管并在正常关闭时一并清理。在 Linux offscreen 环境下，同时于同一进程中运行 `tests/test_v149.py`（含 `MainWindow` Matplotlib Agg）与 `tests/test_v150.py`（`QApplication` 桩）时需分进程执行以避免 PyQt offscreen 跨用例销毁冲突。本轮全部 174 项回归测试、4 组真实版图阶段 5 基准与 11 项审计修复均在 Linux 环境验证通过，Windows 实机 PyInstaller `--onefile` `DieWarpStudio_Vxx.exe` 联动关闭与阶段 5 大板表现待 CI 及用户侧实机确认。
+
 ## V150 打包 EXE 文件名带版本号 Vxx、中键拖动无白边露馅优化与代码审计闭环
 
 Windows 打包产物现为 `Die_Shift_Analyze_Vxx.exe`、`RealDataAnalyse_Vxx.exe` 与 `LicenseManager_Vxx.exe`；若用户从旧版本升级并保留了旧版无版本号 `.exe`，启动脚本与 `RealDataAnalyse/transport.py` 会自动优先选用数值版本号最高的 `*_V<N>.exe`，但建议清理同目录过期旧版 `.exe` 以免混淆。`Navigation._draw_live_pan()` 在中键拖动过程中跳过坐标轴外侧刻度文本 FreeType 重排以保证亚 10 ms 帧率，外侧刻度数值会在停顿 140 ms、越过预加载 `view_bounds` 重载或松开中键时即时同步刷新。本轮全部 41 项单元与 Qt 像素级回归测试、9 项审计修复与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机 PyInstaller 打包带版本号 EXE、`.bat` 脚本含空格/括号路径启动与高 DPI 中键平移手感待 CI 及用户侧实机确认。

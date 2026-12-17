@@ -53,6 +53,17 @@ def main():
             import logging
             logging.getLogger('RealDataAnalyse').exception('自动化任务失败')
             result, code = dict(state='error', message=str(exc)), 1
+        finally:
+            try:
+                from RealDataAnalyse.transport import shutdown_linked_backends
+                shutdown_linked_backends(log=logger.info)
+            except Exception:
+                pass
+            try:
+                from die_shift_studio.worker_health import cleanup_registered_resources
+                cleanup_registered_resources()
+            except Exception:
+                pass
         if args.result:
             Path(args.result).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf8')
         return code

@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V151 RealDataAnalyse 同步关闭联动 DieWarpStudio（零残留进程）与阶段 5 深度提速
+
+`RealDataAnalyse` 关闭（含 GUI 窗口关闭、CLI 无界面运行结束及 `atexit` 退出）时，凡由本进程联动拉起（或原启动器已退出的孤立专用 `--measured-output` 端点）的 `DieWarpStudio` 实例均须同步自动关闭且不得遗留任何残留进程（含 PyInstaller `--onefile` bootloader、内层 Python 主进程及所有工作池/子孙进程）：关闭前须预拍全递归进程树 `(pid, create_time)` 快照，仅向已确认身份绑定的端点发送 `app.shutdown` 给予优雅退出窗口，超时或异常时按先子后父顺序以 `create_time` 防 PID 复用校验强杀并回收 `Popen` 句柄与归属端点；严禁关闭用户手动独立打开的 `DieWarpStudio`、异主实例或正由其他客户端持有 `.batch-run` 锁的活跃批次，`closeEvent` 期间须禁止重入并阻断 `execute()` 新建后台线程。阶段 5「图形优化与过孔整理」优化须保持几何容差、同层防碰、孔桥拓扑、过孔同形命名及 W/S 校验上界 100% 严谨等价（`_shapely_geom_min_ws` 验证上界严禁超过实际检索半径或早停上限，圆/圆弧早退须同时校验局部 3 点弦偏以不漏压非均匀采样冗余点）。
+
 ## V150 打包 EXE 文件名带版本号 Vxx、中键拖动无白边露馅优化与代码审计闭环
 
 所有 Windows PyInstaller 打包输出的可执行文件（`Die_Shift_Analyze_{__version__}.exe`、`RealDataAnalyse_{__version__}.exe`、`LicenseManager_{__version__}.exe`）文件名均须自动携带当前 `die_shift_studio.__version__` 版本号 `Vxx`；构建脚本（`BUILD.bat` / `LicenseManager_BUILD.bat`）、启动脚本（`DieShiftAnalyze_RUN.bat` / `RealDataAnalyze_RUN.bat`）、`RealDataAnalyse/transport.py` 后端自动发现、`die_shift_studio/startup_config.py` 启动配置查找、`tools/windows_acceptance.py` 及 Windows CI 均须全链路适配带版本号的 EXE（按数值版本号优先，保留旧版无版本号 EXE 与源码回退兼容，并兼容含空格/括号/`&` 的 Python 路径及防范含 `;` 的异常文件名）。中键拖动画面平移期间不得采用单视口位图移位并填充空白边缘，须实时矢量重绘视口内全部几何与动态网格并在触达或越过预加载 `view_bounds` 边界前同步重载视口几何，保证任意缩放与连续长拖零未加载白边露馅；平移期间 `CutDrag.move` 与 `WidthOverlay.hover` 须短路避免抢占重绘，未裁剪标注与坐标轴边框线须临时裁剪至 `ax.bbox` 防污染刻度区，空画布松开平移须刷新刻度，且异常/退化坐标轴绝不得令 `set_ui_interaction(True)` 永久泄漏。

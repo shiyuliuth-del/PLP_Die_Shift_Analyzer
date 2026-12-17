@@ -22,21 +22,97 @@ def _optimize_ring_chunk(grid, opt_tol_dbu, corner_angle_deg, enable_arc_uniform
 
 def _as_valid_poly(pts, is_simple):
     try:
-        poly = shapely.Polygon(pts)
-        if not is_simple and not poly.is_valid:
+        poly = shapely.polygons(pts)
+        if not is_simple and not shapely.is_valid(poly):
             poly = poly.buffer(0)
         return poly
     except shapely.GEOSException:
         return None
 
 
+def _changed_edges_bbox(before_rel, after_rel):
+    """Return tight (minx, miny, maxx, maxy) DBU bbox enclosing all edges in E(before) Δ E(after).
+
+    Because every boundary edge of (B Δ A) is a sub-segment of an edge in E(B) Δ E(A),
+    the resulting axis-aligned box strictly encloses (B Δ A) for all simple polygons with
+    matching winding orientation. Returns None when E(before) == E(after).
+    """
+    nb = len(before_rel)
+    na = len(after_rel)
+    if nb < 3 or na < 3:
+        return None
+    b_edges = np.empty((nb, 4), dtype=np.int64)
+    b_edges[:, :2] = before_rel
+    b_edges[:-1, 2:] = before_rel[1:]
+    b_edges[-1, 2:] = before_rel[0]
+    a_edges = np.empty((na, 4), dtype=np.int64)
+    a_edges[:, :2] = after_rel
+    a_edges[:-1, 2:] = after_rel[1:]
+    a_edges[-1, 2:] = after_rel[0]
+
+    edge_dt = np.dtype((np.void, 32))
+    bv = b_edges.view(edge_dt).ravel()
+    av = a_edges.view(edge_dt).ravel()
+    b_in_a = np.isin(bv, av, assume_unique=False)
+    a_in_b = np.isin(av, bv, assume_unique=False)
+    b_diff = b_edges[~b_in_a]
+    a_diff = a_edges[~a_in_b]
+    if len(b_diff) == 0 and len(a_diff) == 0:
+        return None
+    if len(b_diff) and len(a_diff):
+        pts = np.concatenate((b_diff.reshape(-1, 2), a_diff.reshape(-1, 2)), axis=0)
+    elif len(b_diff):
+        pts = b_diff.reshape(-1, 2)
+    else:
+        pts = a_diff.reshape(-1, 2)
+    return (int(pts[:, 0].min()), int(pts[:, 1].min()), int(pts[:, 0].max()), int(pts[:, 1].max()))
+
+
+def _fast_hausdorff_le(fb, fa, bound_um):
+    """O((N+M) log(N+M)) bounded Hausdorff check avoiding GEOS's O(N*M) brute-force scan."""
+    def _boundary_data(poly):
+        rings = [shapely.get_coordinates(poly.exterior)]
+        for r in poly.interiors:
+            rings.append(shapely.get_coordinates(r))
+        a_parts = [c[:-1] for c in rings if len(c) >= 2]
+        b_parts = [c[1:] for c in rings if len(c) >= 2]
+        pts = np.concatenate(a_parts, axis=0)
+        b_pts = np.concatenate(b_parts, axis=0)
+        return pts, b_pts
+
+    try:
+        pts_b, b_b = _boundary_data(fb)
+        pts_a, b_a = _boundary_data(fa)
+        # Fast O(N) exclusion of identical vertices (distance == 0).
+        pt_dt = np.dtype((np.void, 16))
+        bv = np.ascontiguousarray(pts_b, dtype=np.float64).view(pt_dt).ravel()
+        av = np.ascontiguousarray(pts_a, dtype=np.float64).view(pt_dt).ravel()
+        diff_b = pts_b[~np.isin(bv, av)]
+        diff_a = pts_a[~np.isin(av, bv)]
+        if len(diff_b):
+            segs_a = shapely.linestrings(np.stack([pts_a, b_a], axis=1))
+            tree_a = shapely.STRtree(segs_a)
+            hits_b = tree_a.query(shapely.points(diff_b), predicate='dwithin', distance=bound_um)
+            if len(np.unique(hits_b[0])) != len(diff_b):
+                return False
+        if len(diff_a):
+            segs_b = shapely.linestrings(np.stack([pts_b, b_b], axis=1))
+            tree_b = shapely.STRtree(segs_b)
+            hits_a = tree_b.query(shapely.points(diff_a), predicate='dwithin', distance=bound_um)
+            if len(np.unique(hits_a[0])) != len(diff_a):
+                return False
+        return True
+    except Exception:
+        return bool(shapely.hausdorff_distance(fb, fa) <= bound_um)
+
+
 @lru_cache(maxsize=32768)
 def _cached_optimize_rel_ring(grid, opt_tol_dbu, corner_angle_deg, enable_arc_uniform, enable_curve_uniform, raw_rel):
     """Persistent process-local cache across segments for translation-invariant ring optimization.
 
-    Returns (optimized_rel_pts, max_dev_um, is_simple_valid) without eagerly computing
-    symmetric_difference or splitting hundreds of sliver parts; exact symmetric_difference is
-    computed lazily only for the rare (<1%) polygons that have a same-layer neighbor within max_dev_um.
+    Returns (optimized_rel_pts, max_dev_um, is_simple_valid, rel_changed_bbox) without eagerly
+    computing symmetric_difference; exact symmetric_difference is computed lazily ONLY for the
+    rare polygons whose changed-edge bbox actually overlaps a same-layer neighbor.
     """
     from .boundary_optimizer import OptimizeConfig, optimize_ring
 
@@ -50,29 +126,32 @@ def _cached_optimize_rel_ring(grid, opt_tol_dbu, corner_angle_deg, enable_arc_un
     res = optimize_ring(rel, opt_tol_dbu, cfg)
     if not res.changed:
         return None
-    before = shapely.Polygon(rel.astype(np.float64) * grid)
-    after = shapely.Polygon(res.pts.astype(np.float64) * grid)
-    if before.is_valid and after.is_valid:
+    before = shapely.polygons(rel)
+    if shapely.is_valid(before):
         if res.max_offset_dbu == 0.0 and res.method == 'cleanup':
-            return res.pts, 0.0, True
-        # Safe guaranteed upper bound on Hausdorff(before, after) for dwithin screening.
-        bound_um = (float(opt_tol_dbu) + 1.5) * float(grid)
-        return res.pts, bound_um, True
-    if not before.is_valid:
-        # Support valid GDSII keyhole (hole-bridge) polygons when topology and Hausdorff bound hold.
-        try:
-            fb = before.buffer(0)
-            fa = after.buffer(0)
-            bound_um = (float(opt_tol_dbu) + 1.5) * float(grid)
-            if not (fb.is_valid and fa.is_valid and not fb.is_empty and not fa.is_empty
-                    and fb.geom_type == fa.geom_type == 'Polygon'
-                    and len(fb.interiors) == len(fa.interiors)
-                    and shapely.hausdorff_distance(fb, fa) <= bound_um):
-                return None
-            return res.pts, bound_um, False
-        except shapely.GEOSException:
+            return res.pts, 0.0, True, None
+        after = shapely.polygons(res.pts)
+        if not shapely.is_valid(after):
             return None
-    return None
+        rel_cbox = _changed_edges_bbox(rel, res.pts)
+        if rel_cbox is None:
+            return res.pts, 0.0, True, None
+        # Safe guaranteed upper bound on Hausdorff(before, after) for screening.
+        bound_um = (float(opt_tol_dbu) + 1.5) * float(grid)
+        return res.pts, bound_um, True, rel_cbox
+    # Support valid GDSII keyhole (hole-bridge) polygons when topology and Hausdorff bound hold.
+    try:
+        fb = shapely.polygons(rel.astype(np.float64) * grid).buffer(0)
+        fa = shapely.polygons(res.pts.astype(np.float64) * grid).buffer(0)
+        bound_um = (float(opt_tol_dbu) + 1.5) * float(grid)
+        if not (shapely.is_valid(fb) and shapely.is_valid(fa) and not fb.is_empty and not fa.is_empty
+                and fb.geom_type == fa.geom_type == 'Polygon'
+                and len(fb.interiors) == len(fa.interiors)
+                and _fast_hausdorff_le(fb, fa, bound_um)):
+            return None
+        return res.pts, bound_um, False, None
+    except shapely.GEOSException:
+        return None
 
 
 def settings(angle=.1, edge=False, area=1., compact=False, level=9, share_fixed_rdl=True,
@@ -338,14 +417,14 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             cached = rel_cache(rel.tobytes())
             if cached is None:
                 continue
-            rel_pts, max_dev_um, is_simple = cached
+            rel_pts, max_dev_um, is_simple, rel_cbox = cached
             points = (rel_pts + base).astype(np.float64) * grid
             if points.shape == original.shape and np.allclose(points, original, rtol=0, atol=grid * 1e-5):
                 continue
             if max_dev_um <= 0.0:
                 accepted_direct.append((i, points))
             else:
-                by_layer.setdefault(layer_key, []).append((i, base, points, max_dev_um, is_simple))
+                by_layer.setdefault(layer_key, []).append((i, base, points, max_dev_um, is_simple, rel_cbox))
 
         for i, points in accepted_direct:
             p = shapes[i]
@@ -420,13 +499,22 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
 
                     cand_ids = np.array([item[0] for item in cands], dtype=np.int64)
                     q_boxes = np.empty((len(cands), 4), dtype=np.float64)
-                    for c_pos, (owner_id, _, _, max_dev_um, _) in enumerate(cands):
-                        margin = max_dev_um + 1e-6
-                        bb = local_boxes[local_pos_map[owner_id]]
-                        q_boxes[c_pos, 0] = bb[0] - margin
-                        q_boxes[c_pos, 1] = bb[1] - margin
-                        q_boxes[c_pos, 2] = bb[2] + margin
-                        q_boxes[c_pos, 3] = bb[3] + margin
+                    for c_pos, (owner_id, base, _, max_dev_um, _, rel_cbox) in enumerate(cands):
+                        if rel_cbox is not None:
+                            bx0 = float(base[0])
+                            by0 = float(base[1])
+                            eps = 1e-6 + 0.5 * grid
+                            q_boxes[c_pos, 0] = (bx0 + rel_cbox[0]) * grid - eps
+                            q_boxes[c_pos, 1] = (by0 + rel_cbox[1]) * grid - eps
+                            q_boxes[c_pos, 2] = (bx0 + rel_cbox[2]) * grid + eps
+                            q_boxes[c_pos, 3] = (by0 + rel_cbox[3]) * grid + eps
+                        else:
+                            margin = max_dev_um + 1e-6
+                            bb = local_boxes[local_pos_map[owner_id]]
+                            q_boxes[c_pos, 0] = bb[0] - margin
+                            q_boxes[c_pos, 1] = bb[1] - margin
+                            q_boxes[c_pos, 2] = bb[2] + margin
+                            q_boxes[c_pos, 3] = bb[3] + margin
 
                     qi, ti = _bbox_overlap_pairs(q_boxes, t_boxes)
                     if len(qi):
@@ -437,6 +525,12 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                         n_local = len(local_shapes)
                         hit_t = np.unique(ti)
                         hit_q = np.unique(qi)
+                        # Map each candidate in hit_q to the exact target sub-indices overlapping its changed bbox,
+                        # so unchanged seams touching another neighbor never trigger false symmetric_difference!
+                        t_sub_map = {int(t_val): sub_i for sub_i, t_val in enumerate(hit_t.tolist())}
+                        q_allowed_t = {}
+                        for q_v, t_v in zip(qi.tolist(), ti.tolist()):
+                            q_allowed_t.setdefault(q_v, set()).add(t_sub_map[t_v])
 
                         def build_target_ring(t_idx):
                             if t_idx < n_local:
@@ -457,14 +551,13 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                         t_owners_sub = t_owner_arr[hit_t]
                         tree = shapely.STRtree(boundaries)
 
-                        # Exact set-theory screen: since (B Δ A) ⊆ (B ∪ A), if neither B nor A
-                        # intersects target ring N, (B Δ A) CANNOT intersect N! PreparedGeometry
-                        # Polygon-vs-LinearRing intersects is ~10x faster than STRtree dwithin.
+                        # Exact set-theory screen: since (B Δ A) ⊆ (B ∪ A) ∩ q_box, a neighbor N can
+                        # only intersect (B Δ A) if N overlaps q_box AND intersects B or A!
                         valid_hit_q = []
                         before_polys = []
                         after_polys = []
                         for c_pos in hit_q:
-                            owner_id, _, new_pts, _, is_s = cands[int(c_pos)]
+                            owner_id, _, new_pts, _, is_s, _ = cands[int(c_pos)]
                             bp = _as_valid_poly(shapes[owner_id].points, is_s)
                             ap = _as_valid_poly(new_pts, is_s)
                             if bp is None or ap is None:
@@ -486,9 +579,11 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                                 mask = to != qo
                                 if mask.any():
                                     for q_sub_idx, t_sub_idx in zip(pairs[0][mask].tolist(), pairs[1][mask].tolist()):
-                                        near_targets.setdefault(q_sub_idx, set()).add(t_sub_idx)
+                                        allowed = q_allowed_t.get(valid_hit_q[q_sub_idx])
+                                        if allowed is not None and t_sub_idx in allowed:
+                                            near_targets.setdefault(q_sub_idx, set()).add(t_sub_idx)
                             if near_targets:
-                                # Exact lazy symmetric_difference ONLY for pairs where B or A actually touches N!
+                                # Exact lazy symmetric_difference ONLY for pairs where B or A actually touches N inside q_box!
                                 for q_sub_idx, t_set in near_targets.items():
                                     c_pos = valid_hit_q[q_sub_idx]
                                     owner_id = cands[c_pos][0]
@@ -513,7 +608,7 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                     if ext_blocked:
                         blocked.update(ext_blocked)
 
-                for i, _, points, _, _ in surviving:
+                for i, _, points, _, _, _ in surviving:
                     if i in blocked:
                         continue
                     p = shapes[i]
@@ -601,7 +696,6 @@ def _canonical_via_shape(points, grid):
 
 def factor_vias(layout, via_layers, grid, stop, protected=(), heartbeat=None):
     """Group completely identical-shape polygons across all via layers into shared G_VIA_* sub-cells."""
-    from collections import Counter
     from hashlib import sha1
     from die_shift_studio.worker_health import tick_heartbeat
 
@@ -609,64 +703,97 @@ def factor_vias(layout, via_layers, grid, stop, protected=(), heartbeat=None):
     if not via_set:
         return 0
 
-    counts = Counter()
+    # Assign compact integer key_ids per canonical (layer, datatype, raw_bytes) so hot loops
+    # avoid hashing large vertex byte buffers 4x per polygon across 512+ packages.
+    counts = []
+    key_meta = []       # key_id -> (layer, datatype, raw_bytes, rel_ndarray)
+    canon_to_id = {}    # (layer, datatype, canon_raw_bytes) -> key_id
+    rel_cache = {}      # (layer, datatype, uncanon_rel_raw) -> (key_id, dx0, dy0) or False
     cell_entries = []
-    rel_shapes = {}
-    canon_cache = {}
     inv_grid = 1.0 / grid
+
     for cell_idx, cell in enumerate(layout.cells):
         if cell_idx % 32 == 0:
             tick_heartbeat(heartbeat)
+            if stop.is_set():
+                raise InterruptedError('已停止过孔同形归类')
         if cell.name == 'G_TEMPLATE' or cell.name.startswith('G_VIA_'):
             continue
-        entries = []
+        # Group eligible via polygons by vertex count so np.rint/int64 runs in one C batch per shape size.
+        buckets = {}
         for idx, poly in enumerate(cell.polygons):
             layer_key = (poly.layer, poly.datatype)
             if layer_key not in via_set:
                 continue
             if poly.properties or poly.repetition.size:
                 continue
-            if idx % 256 == 0 and stop.is_set():
+            if idx % 512 == 0 and stop.is_set():
                 raise InterruptedError('已停止过孔同形归类')
             pts = poly.points
             n_pts = len(pts)
             if n_pts < 3:
                 continue
-            xy = np.rint(pts * inv_grid).astype(np.int64)
-            x0, y0 = int(xy[0, 0]), int(xy[0, 1])
-            rel_raw = (xy - xy[0]).tobytes()
-            cached = canon_cache.get(rel_raw)
-            if cached is None:
-                canon = _canonical_via_shape(pts, grid)
-                if canon is None:
-                    canon_cache[rel_raw] = False
+            buckets.setdefault(n_pts, []).append((poly, layer_key, pts))
+        if not buckets:
+            continue
+
+        entries = []
+        for n_pts, items in buckets.items():
+            if len(items) >= 4:
+                arr = np.rint(np.stack([it[2] for it in items], axis=0) * inv_grid).astype(np.int64)
+                x0s = arr[:, 0, 0].tolist()
+                y0s = arr[:, 0, 1].tolist()
+                rel_arr = arr - arr[:, 0:1, :]
+                mv = memoryview(np.ascontiguousarray(rel_arr)).cast('B')
+                stride = n_pts * 16
+                raw_list = [bytes(mv[k * stride : (k + 1) * stride]) for k in range(len(items))]
+            else:
+                x0s = []
+                y0s = []
+                raw_list = []
+                for _, _, pts in items:
+                    xy = np.rint(pts * inv_grid).astype(np.int64)
+                    x0s.append(int(xy[0, 0]))
+                    y0s.append(int(xy[0, 1]))
+                    raw_list.append((xy - xy[0]).tobytes())
+
+            for (poly, layer_key, pts), x0, y0, rel_raw in zip(items, x0s, y0s, raw_list):
+                cache_k = (layer_key[0], layer_key[1], rel_raw)
+                cached = rel_cache.get(cache_k)
+                if cached is None:
+                    canon = _canonical_via_shape(pts, grid)
+                    if canon is None:
+                        rel_cache[cache_k] = False
+                        continue
+                    rel, (mx, my) = canon
+                    canon_raw = rel.tobytes()
+                    canon_k = (layer_key[0], layer_key[1], canon_raw)
+                    kid = canon_to_id.get(canon_k)
+                    if kid is None:
+                        kid = len(counts)
+                        canon_to_id[canon_k] = kid
+                        counts.append(0)
+                        key_meta.append((layer_key[0], layer_key[1], canon_raw, rel))
+                    cached = (kid, mx - x0, my - y0)
+                    rel_cache[cache_k] = cached
+                elif cached is False:
                     continue
-                rel, (mx, my) = canon
-                # Store offset relative to xy[0] so any translated copy resolves in O(1).
-                cached = (rel, rel.tobytes(), mx - x0, my - y0)
-                canon_cache[rel_raw] = cached
-            elif cached is False:
-                continue
-            rel, raw_bytes, dx0, dy0 = cached
-            origin = (x0 + dx0, y0 + dy0)
-            key = (poly.layer, poly.datatype, raw_bytes)
-            counts[key] += 1
-            if key not in rel_shapes:
-                rel_shapes[key] = rel
-            entries.append((poly, key, origin))
+                kid, dx0, dy0 = cached
+                counts[kid] += 1
+                entries.append((poly, kid, x0 + dx0, y0 + dy0))
         if entries:
             cell_entries.append((cell, entries))
 
-    shared_keys = [key for key, count in counts.items() if count >= 2]
-    if not shared_keys:
+    shared_ids = [kid for kid, cnt in enumerate(counts) if cnt >= 2]
+    if not shared_ids:
         return 0
 
     existing_names = {cell.name for cell in layout.cells}
-    via_cells = {}
-    for key in sorted(shared_keys, key=lambda k: (k[0], k[1], k[2])):
+    via_cells = [None] * len(counts)
+    for kid in sorted(shared_ids, key=lambda i: (key_meta[i][0], key_meta[i][1], key_meta[i][2])):
         if stop.is_set():
             raise InterruptedError('已停止过孔同形归类')
-        layer, datatype, raw = key
+        layer, datatype, raw, rel = key_meta[kid]
         digest = sha1(f'{layer}/{datatype}:'.encode() + raw).hexdigest()[:10]
         base_name = f'G_VIA_{layer}_{datatype}_{digest}'
         name = base_name
@@ -676,8 +803,8 @@ def factor_vias(layout, via_layers, grid, stop, protected=(), heartbeat=None):
             suffix += 1
         existing_names.add(name)
         via_cell = layout.new_cell(name)
-        via_cell.add(gdstk.Polygon(rel_shapes[key].astype(np.float64) * grid, layer=layer, datatype=datatype))
-        via_cells[key] = via_cell
+        via_cell.add(gdstk.Polygon(rel.astype(np.float64) * grid, layer=layer, datatype=datatype))
+        via_cells[kid] = via_cell
 
     for cell_idx, (cell, entries) in enumerate(cell_entries):
         if cell_idx % 32 == 0:
@@ -686,8 +813,8 @@ def factor_vias(layout, via_layers, grid, stop, protected=(), heartbeat=None):
             raise InterruptedError('已停止过孔同形归类')
         to_remove = []
         to_add = []
-        for poly, key, (ox, oy) in entries:
-            via_cell = via_cells.get(key)
+        for poly, kid, ox, oy in entries:
+            via_cell = via_cells[kid]
             if via_cell is None:
                 continue
             to_remove.append(poly)
@@ -696,7 +823,7 @@ def factor_vias(layout, via_layers, grid, stop, protected=(), heartbeat=None):
             cell.remove(*to_remove)
             cell.add(*to_add)
 
-    return len(via_cells)
+    return len(shared_ids)
 
 
 def shared_boundary_chains(identities, stop):
@@ -1200,7 +1327,7 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                         valid_cands = []
                         before_polys = []
                         after_polys = []
-                        for c_idx, (i, _, new_pts, _, is_s) in enumerate(cands):
+                        for c_idx, (i, _, new_pts, _, is_s, _) in enumerate(cands):
                             bp = _as_valid_poly(cell_shapes[i].points, is_s)
                             ap = _as_valid_poly(new_pts, is_s)
                             if bp is None or ap is None:
@@ -1237,7 +1364,7 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                     for ref, rtree in rot_trees:
                         if stop.is_set():
                             raise InterruptedError('已停止公共边界精简')
-                        for owner_id, _, new_pts, _, is_s in cands:
+                        for owner_id, _, new_pts, _, is_s, _ in cands:
                             if owner_id in blocked:
                                 continue
                             b_poly = _as_valid_poly(cell_shapes[owner_id].points, is_s)
