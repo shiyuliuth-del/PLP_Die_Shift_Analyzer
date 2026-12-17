@@ -22,6 +22,10 @@ def verify(require_klayout=False, *, build=False):
     return {"required_modules":"ready","klayout":"required" if require_klayout else "checked on demand"}
 
 if __name__=='__main__':
+    if '--version' in sys.argv[1:]:
+        from . import __version__
+        print(__version__)
+        raise SystemExit(0)
     try:print(verify(build=True))
     finally:
         native=sys.modules.get(f'{__package__}.native_backend')

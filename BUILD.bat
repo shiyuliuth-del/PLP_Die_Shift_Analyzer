@@ -15,17 +15,20 @@ if not defined DSA_PYTHON (
 :selected
 if not defined DSA_PYTHON goto failed
 "%DSA_PYTHON%" -c "import sys" >nul 2>&1 || goto failed
+set "DSA_VER="
+for /f "usebackq delims=" %%V in (`""%DSA_PYTHON%" -m die_shift_studio.dependencies --version"`) do set "DSA_VER=%%V"
+if not defined DSA_VER goto failed
 "%DSA_PYTHON%" -m die_shift_studio.dependencies || goto failed
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm "%~dp0Die_Shift_Analyze.spec" || goto failed
 "%DSA_PYTHON%" -m PyInstaller --clean --noconfirm "%~dp0RealDataAnalyse\RealDataAnalyse.spec" || goto failed
-if not exist "%~dp0dist\Die_Shift_Analyze.exe" goto failed
-if not exist "%~dp0dist\RealDataAnalyse.exe" goto failed
+if not exist "%~dp0dist\Die_Shift_Analyze_%DSA_VER%.exe" goto failed
+if not exist "%~dp0dist\RealDataAnalyse_%DSA_VER%.exe" goto failed
 "%DSA_PYTHON%" -m RealDataAnalyse.projects --install-case "%~dp0dist" || goto failed
 for %%L in (DieShiftAnalyze_RUN.bat RealDataAnalyze_RUN.bat) do (
     copy /y "%~dp0%%L" "%~dp0dist\%%L" >nul || goto failed
 )
-echo Ready: "%~dp0dist\Die_Shift_Analyze.exe"
-echo Ready: "%~dp0dist\RealDataAnalyse.exe"
+echo Ready: "%~dp0dist\Die_Shift_Analyze_%DSA_VER%.exe"
+echo Ready: "%~dp0dist\RealDataAnalyse_%DSA_VER%.exe"
 if not defined CI pause
 exit /b 0
 :failed

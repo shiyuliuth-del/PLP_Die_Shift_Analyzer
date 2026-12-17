@@ -66,7 +66,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source-root',required=True,type=Path)
     source=parser.parse_args().source_root.resolve()
-    binary=source/'dist'/'Die_Shift_Analyze.exe'
+    binary=source/'dist'/f'Die_Shift_Analyze_{__version__}.exe'
+    client_binary=source/'dist'/f'RealDataAnalyse_{__version__}.exe'
     assert (source/'dist'/'Jobs'/'GD55'/'GD55.dshift.json').is_file()
     for case in ('GD55', 'SH22'):
         for item in (source/'Jobs'/case).rglob('*'):
@@ -81,7 +82,7 @@ def main():
     assert not report['unexpected_cuda_dlls'] and report['exe_bytes']==binary.stat().st_size
     assert 0<report['exe_bytes']<256*2**20,report
     print('WINDOWS_SIZE_BYTES',report['exe_bytes'],'LARGEST_INPUTS',report['largest_inputs'][:5],flush=True)
-    with pefile.PE(str(source/'dist'/'RealDataAnalyse.exe')) as client_pe:
+    with pefile.PE(str(client_binary)) as client_pe:
         assert client_pe.OPTIONAL_HEADER.Subsystem == 2, 'RealDataAnalyse must not open a console'
     with pefile.PE(str(binary)) as pe:
         assert pe.FILE_HEADER.Machine==0x8664 and pe.OPTIONAL_HEADER.Subsystem==2,'Windows x64 GUI subsystem required'
@@ -129,8 +130,8 @@ def main():
         ipc_env=dict(os.environ,DIE_SHIFT_TEST_EXE=str(exe))
         subprocess.run([sys.executable,str(ROOT/'tests/gui_v43_process.py')],cwd=ROOT,env=ipc_env,check=True,timeout=480)
         print('FROZEN_IPC_PASS: named pipe, custom pivot, GDS, batch OAS, shutdown and invalid startup',flush=True)
-        client=install/'RealDataAnalyse.exe'
-        shutil.copy2(source/'dist'/client.name,client)
+        client=install/client_binary.name
+        shutil.copy2(client_binary,client)
         normal_launch(client,cwd,'RealDataAnalyse '+__version__)
         for launcher in LAUNCHERS:
             path=source/'dist'/launcher

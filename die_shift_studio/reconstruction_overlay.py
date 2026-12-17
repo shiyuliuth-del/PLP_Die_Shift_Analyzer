@@ -1244,6 +1244,7 @@ class CutDrag:
         self.latest=None;self._last_tick=0.;self.timer.start();overlay.highlight(picked)
         w.statusBar().showMessage('拖动共用动区边界；另一端保持不动，松开后更新所有工况。')
     def move(self,event):
+        if self.w.navigation.drag is not None:return
         if self.state is None:
             w=self.w;overlay=w.reconstruction_overlay
             if w.reconstruction_toggle.isChecked() and event.inaxes is w.ax and event.xdata is not None and not w.navigation.busy():
@@ -1256,7 +1257,6 @@ class CutDrag:
                 else:overlay.highlight(picked)
             else:overlay.clear_hover()
             return
-        if self.w.navigation.drag is not None:return
         if event.xdata is None or event.ydata is None:return
         if not self.state['moved'] and np.linalg.norm(np.array([event.x,event.y])-self.state['start'])<4:return
         self.state['moved']=True;self.state['rotated_only']=False;self.latest=np.array([event.xdata,event.ydata])

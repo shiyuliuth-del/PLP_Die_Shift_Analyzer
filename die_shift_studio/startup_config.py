@@ -8,6 +8,7 @@ their normal default state.
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import sys
 
 from .jobs import REALDATA_DIRECTORY, installation_root, resolve_project_path, stored_path
 
@@ -102,6 +103,12 @@ def _parse_bool(value, default, *, field, filename):
     return default, f'启动配置 {filename} 中 {field} 字段无效（{value!r}），已按默认状态处理。'
 
 
+_EXE_PREFIXES = {
+    'die_shift': ('die_shift_analyze', 'dieshiftanalyze', 'die_shift'),
+    'real_data': ('realdataanalyse', 'realdataanalyze', 'real_data_analyse', 'real_data_analyze'),
+}
+
+
 def find_startup_config(app, base_dir=None):
     """Return the highest-priority startup JSON file in ``base_dir``, or ``None``."""
     if app not in APP_CONFIG_NAMES:
@@ -110,7 +117,15 @@ def find_startup_config(app, base_dir=None):
         root = Path(base_dir).resolve() if base_dir is not None else installation_root()
     except OSError:
         return None
-    for name in APP_CONFIG_NAMES[app]:
+    names = list(APP_CONFIG_NAMES[app])
+    if getattr(sys, 'frozen', False):
+        exe_stem = Path(sys.executable).stem
+        low = exe_stem.casefold()
+        if exe_stem and any(low.startswith(prefix) for prefix in _EXE_PREFIXES[app]):
+            exe_cfg = f'{exe_stem}.startup.json'
+            if exe_cfg.casefold() not in {n.casefold() for n in names}:
+                names.insert(0, exe_cfg)
+    for name in names:
         candidate = root / name
         try:
             if candidate.is_file():

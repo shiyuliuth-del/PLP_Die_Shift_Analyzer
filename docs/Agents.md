@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V150 打包 EXE 文件名带版本号 Vxx、中键拖动无白边露馅优化与代码审计闭环
+
+基于最新 `origin/main`（V149 `9af1783`）完成全部三项用户需求：三份 `.spec` 文件（`Die_Shift_Analyze.spec`、`RealDataAnalyse/RealDataAnalyse.spec`、`LicenseManager/LicenseManager.spec`）均动态读取 `die_shift_studio.__version__` 生成 `*_Vxx.exe`，全链路更新 `die_shift_studio/dependencies.py`、`BUILD.bat`、`LicenseManager_BUILD.bat`、`DieShiftAnalyze_RUN.bat`、`RealDataAnalyze_RUN.bat`、`RealDataAnalyse/transport.py`、`RealDataAnalyse/rigid_backend.py`、`die_shift_studio/startup_config.py`、`tools/windows_acceptance.py` 与 `.github/workflows/windows-*.yml`；将 `die_shift_studio/navigation.py` 中键平移从单视口 RGBA 移位白边填充重构为直接实时矢量平移 `_draw_live_pan()` 并联动 `die_shift_studio/gui.py` 的 `flush_pan_viewport()` / `prepare_pan_viewport()` / `commit_pan_viewport()` 实现触边前同步重载零露馅白边（同步在 `CutDrag.move` 与 `WidthOverlay.hover` 短路防重绘闪烁）。调用独立只读代码审计子代理审查全部 V150 改动并闭环修复全部 9 项缺陷（1 P0 退化坐标轴与异常提交 `set_ui_interaction` 泄漏、5 P1 悬停抢绘/`cmd /c` 含括号路径引号剥离/`for /f` `eol=:`/空画布刻度未刷/退出与缩放双绘、3 P2 垂直边缘测试方向/`transport.py` 软链与冻结 `app_dir` 优先级/网格样式缓存与边框裁剪），通过 `tools/check_contribution.py` 及 41 项单元与 Qt GUI 回归测试（含新增 `tests/test_v150.py` 像素级四向边缘校验）。
+
 ## V149 DieShiftAnalyze 与 RealDataAnalyse 支持 EXE 同目录 JSON 配置启动自动打开工程
 
 基于最新 `origin/main`（V148 `7d766f4`）完成双软件 EXE 同目录 JSON 配置自动打开工程功能：新增 `die_shift_studio/startup_config.py` 并集成至 `die_shift_studio/gui.py`、`RealDataAnalyse/gui.py`、`RealDataAnalyse/main.py` 及双份 PyInstaller `.spec`；保证无配置文件时严格维持默认状态、实测 IPC 与批处理模式完全免疫、CLI `--project` 优先、会话级 `backend` 不覆盖 `QSettings`。调用独立只读代码审计子代理审查并闭环修复全部 11 项问题（1 P0 权限异常处理、5 P1 非模态容错/有序别名/状态栏告警持久化/CLI 路径与报错可见/目标有效性校验、5 P2 跨后端陈旧入口/Windows 路径边界/键冲突保守降级/后端别名与测试隔离），通过 `tools/check_contribution.py`、`tests/test_v149.py` 全部专项测试及 16 模块跨软件回归验证。

@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V150 打包 EXE 文件名带版本号 Vxx、中键拖动无白边露馅优化与代码审计闭环
+
+Windows 打包产物现为 `Die_Shift_Analyze_Vxx.exe`、`RealDataAnalyse_Vxx.exe` 与 `LicenseManager_Vxx.exe`；若用户从旧版本升级并保留了旧版无版本号 `.exe`，启动脚本与 `RealDataAnalyse/transport.py` 会自动优先选用数值版本号最高的 `*_V<N>.exe`，但建议清理同目录过期旧版 `.exe` 以免混淆。`Navigation._draw_live_pan()` 在中键拖动过程中跳过坐标轴外侧刻度文本 FreeType 重排以保证亚 10 ms 帧率，外侧刻度数值会在停顿 140 ms、越过预加载 `view_bounds` 重载或松开中键时即时同步刷新。本轮全部 41 项单元与 Qt 像素级回归测试、9 项审计修复与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机 PyInstaller 打包带版本号 EXE、`.bat` 脚本含空格/括号路径启动与高 DPI 中键平移手感待 CI 及用户侧实机确认。
+
 ## V149 DieShiftAnalyze 与 RealDataAnalyse 支持 EXE 同目录 JSON 配置启动自动打开工程
 
 启动配置 JSON 为纯可选部署文件，不随源码包或默认构建产物分发（缺失即保持默认空白启动状态）；单文件体积上限设为 `1 MiB`，仅支持标准 JSON（不含注释与尾逗号，兼容 Windows 记事本 UTF-8 BOM）。`RealDataAnalyse` 若在启动配置中启用默认 `"link": true` 且同目录尚未就绪对应后端程序，项目仍会正常加载至界面并在日志与状态栏提示联动失败原因（如仅需打开项目目录不立即启动后端，可配置 `"link": false`）。`tests/test_realdata_projects.py::test_escape_missing_source_and_ambiguity` 为既有历史断言差异（`jobs.py:162` 抛出 `FileNotFoundError` 而旧用例匹配 `ValueError`）。本轮双软件单元测试、真实 Qt 窗口端到端集成与 11 项审计修复均在 Linux 环境完成，Windows 实机打包 EXE 同目录放置 `startup_config.json` 与中文/盘符路径表现待 CI 及用户侧验证。

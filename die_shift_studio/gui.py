@@ -464,7 +464,8 @@ class MainWindow(W.QMainWindow):
         self.preview_tabs.addTab(self.extreme_split,'极端情况')
         info=W.QWidget();info_layout=W.QVBoxLayout(info);info_layout.setContentsMargins(2,2,2,2);info_layout.addWidget(self.state_table);self.preview_tabs.addTab(info,'信息')
         right_split.addWidget(bottom);right_split.setSizes([560,240]);self.tabs.addTab(page,'结果图形')
-        self.canvas._managed_viewport=True;self.navigation=Navigation(self.canvas,self.ax,self.show_shape_menu)
+        self.canvas._managed_viewport=True;self.canvas._pan_flush=self.flush_pan_viewport;self.canvas._pan_prepare=self.prepare_pan_viewport;self.canvas._pan_commit=self.commit_pan_viewport
+        self.navigation=Navigation(self.canvas,self.ax,self.show_shape_menu)
         self.canvas.mpl_connect('resize_event',self.resize_plot)
         self.ax.callbacks.connect('xlim_changed',self.update_die_label_visibility);self.ax.callbacks.connect('ylim_changed',self.update_die_label_visibility)
         self.ax.callbacks.connect('xlim_changed',self.queue_viewport);self.ax.callbacks.connect('ylim_changed',self.queue_viewport)
@@ -1206,7 +1207,7 @@ class MainWindow(W.QMainWindow):
     def _cancel_project_workers(self):
         from .resources import set_ui_interaction
         set_ui_interaction(False)
-        if hasattr(self,'navigation'):self.navigation.cancel()
+        if hasattr(self,'navigation'):self.navigation.cancel(commit=False)
         self.stop_animation();self._prepared_motion=None;self._prepared_package=None
         self.preview_ticket+=1;self.preview_pending=None;self.motion_pending=None;self.motion_generation+=1
         self.cancel_previews()
@@ -1712,7 +1713,7 @@ class MainWindow(W.QMainWindow):
             self.statusBar().showMessage(f"几何有效：{len(self.case['dies'])}颗芯片；运动过孔{sum(map(len,self.case['pins']))}个；固定过孔{len(self.case['fixed_via'])}个")
         except Exception as e:self.operation_error('图形校验',e,'无法确认当前图纸的连通关系。')
     def reset_plot(self):
-        if hasattr(self,'navigation'):self.navigation.cancel()
+        if hasattr(self,'navigation'):self.navigation.cancel(commit=False)
         self.stop_animation()
         if hasattr(self,'mouse_die'):self.mouse_die.exit();self.mouse_die.pending=False;self.mouse_die.full_pending=False;self.mouse_die.timer.stop();self.mouse_die.idle.stop()
         if hasattr(self,'selection'):self.selection.reset()
@@ -1731,7 +1732,7 @@ class MainWindow(W.QMainWindow):
         self.space_stamp=None
         from collections import OrderedDict
         self._path_data=None;self._path_cache=OrderedDict();self._contact_ranges=None
-        self.viewport_index=None;self._viewport_stamp=None
+        self.viewport_index=None;self._viewport_stamp=None;self.view_bounds=None
         if hasattr(self,'reconstruction_overlay'):self.reconstruction_overlay.release_artwork()
         if hasattr(self,'width_overlay'):
             self.width_overlay.rows=[];self.width_overlay.tree=None;self.width_overlay.selected=None
@@ -2369,6 +2370,26 @@ class MainWindow(W.QMainWindow):
                 self.set_view(center,height*ratio,height)
             self.update_die_label_visibility();self.canvas.draw_idle()
         finally:self._resizing=False
+    def flush_pan_viewport(self):
+        if getattr(self,'_closing',False) or self._plotting or not self.data or self.tabs.currentIndex()!=0:return
+        if self.viewport_timer.isActive():
+            self.viewport_timer.stop();self.viewport_changed(force=True)
+    def prepare_pan_viewport(self,xlim,ylim):
+        if getattr(self,'_closing',False) or self._plotting or not self.data or self.tabs.currentIndex()!=0:return False
+        if self.viewport_timer.isActive():self.viewport_timer.stop()
+        x0,x1=sorted(xlim);y0,y1=sorted(ylim)
+        vb=getattr(self,'view_bounds',None)
+        if vb is not None and vb[0]<=x0 and x1<=vb[2] and vb[1]<=y0 and y1<=vb[3]:
+            return False
+        self.ax.set_xlim(xlim,emit=False);self.ax.set_ylim(ylim,emit=False)
+        self.viewport_changed(force=True)
+        return True
+    def commit_pan_viewport(self):
+        if getattr(self,'_closing',False) or self._plotting or self.tabs.currentIndex()!=0:return
+        if self.viewport_timer.isActive():self.viewport_timer.stop()
+        if not self.data:
+            self.canvas.draw_idle();return
+        self.viewport_changed(force=True)
     def queue_viewport(self,*_):
         if not self._plotting and self.data and self.tabs.currentIndex()==0 and not self.viewport_timer.isActive():self.viewport_timer.start()
     def viewport_changed(self,force=False):
@@ -4113,7 +4134,7 @@ class MainWindow(W.QMainWindow):
             if measured.active():measured.stop(disable=True)
             if measured.running or measured.stopping:
                 event.ignore();QtCore.QTimer.singleShot(100,self.close);return
-        if hasattr(self,'navigation'):self.navigation.cancel()
+        if hasattr(self,'navigation'):self.navigation.cancel(commit=False)
         self.stop_animation();self.cut_drag.cancel(redraw=False);self.width_yield.reset();self.reconstruction_yield.reset();self.constraint_feedback.cancel()
         from .resources import set_ui_interaction
         set_ui_interaction(False)

@@ -45,7 +45,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'QA key setup failed' }
           python -m PyInstaller --clean --noconfirm Die_Shift_Analyze.spec
           if ($LASTEXITCODE -ne 0) { throw 'QA client build failed' }
-          $process = Start-Process -Wait -PassThru dist/Die_Shift_Analyze.exe -ArgumentList '--smoke-test','qa-activated.json'
+          $ver = (python -c "from die_shift_studio import __version__; print(__version__)").Trim()
+          $process = Start-Process -Wait -PassThru ("dist/Die_Shift_Analyze_{0}.exe" -f $ver) -ArgumentList '--smoke-test','qa-activated.json'
           if (Test-Path qa-hardware-valid) {
             if ($process.ExitCode -ne 0 -or -not (Test-Path qa-activated.json)) { throw 'Licensed EXE failed smoke test' }
           } else {

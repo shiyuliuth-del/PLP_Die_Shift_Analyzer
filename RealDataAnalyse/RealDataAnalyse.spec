@@ -7,6 +7,7 @@ if sys.platform != 'win32':
     raise SystemExit('Build the Windows executable on Windows.')
 root = Path(SPECPATH).parent
 sys.path.insert(0, str(root))
+from die_shift_studio import __version__
 from die_shift_studio.app_icon import write_ico
 
 icon = Path(workpath) / 'RealDataAnalyse.ico'
@@ -18,5 +19,6 @@ a = Analysis([str(root / 'RealDataAnalyse' / 'main.py')], pathex=[str(root)],
              excludes=['PyQt5' if qt == 'PyQt6' else 'PyQt6', 'PySide6', 'PySide2',
                        'cupy', 'cupyx', 'cupy_backends', 'nvidia', 'torch', 'tensorflow',
                        'matplotlib', 'scipy', 'pandas', 'klayout', 'IPython', 'pytest', 'LicenseManager'])
-exe = EXE(PYZ(a.pure), a.scripts, a.binaries, a.datas, [], name='RealDataAnalyse',
+exe_name = f'RealDataAnalyse_{__version__}'
+exe = EXE(PYZ(a.pure), a.scripts, a.binaries, a.datas, [], name=exe_name,
           icon=str(icon), debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False)
