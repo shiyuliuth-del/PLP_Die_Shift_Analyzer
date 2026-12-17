@@ -69,6 +69,8 @@ SQLite WAL/FULL保存输入摘要/源行号、任务状态、回执及事件；�
 
 自动化兼容原有入口：`python RealDataAnalyse/main.py --import-data import.json --result imported.json`，导入JSON字段为paths、database、die_count、workers及可选profile、profiles（文件绝对路径到独立映射的字典）；随后 `--run config.json --result result.json`，运行JSON字段为database、endpoint、project、output及workers、memory_mb、retries、timeout。EXE接受相同参数。这些无界面接口保持兼容已有完整路径配置。
 
+图形界面启动支持同目录 JSON 自动打开工程配置（`RealDataAnalyse.startup.json` / `RealDataAnalyze.startup.json` 或共用 `startup_config.json`，详见根目录 `docs/V149_使用说明.md`），并支持可选命令行参数 `--project <项目文件夹或工程JSON>`；未检测到配置文件时保持原有默认启动状态，无界面批处理模式忽略该配置。
+
 ## 计划任务、实时命令和输出整理（V48）
 
 “创建计划任务”保存当前设置与输入摘要，可切换项目继续添加；“计划任务”面板按添加顺序运行，显示状态、进度及开始/结束时间。冲突浅黄、无效或失败浅红、完成浅绿。同项目冲突计划顺序执行，旧结果归档Cache；已完成行不重复运行。输入变化应新建计划。跨项目队列索引位于安装目录 `Jobs/.RealDataAnalyse`。各项目的计划记录、工程快照和临时输入位于该项目的 `RealDataAnalyse/Tasks/Plans` 和 `RealDataAnalyse/Cache`。

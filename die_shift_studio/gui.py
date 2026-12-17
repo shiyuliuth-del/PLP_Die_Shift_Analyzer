@@ -1143,7 +1143,12 @@ class MainWindow(W.QMainWindow):
             if self._closing and not self._tasks:QtCore.QTimer.singleShot(0,self.close)
             if not self._tasks:
                 self.progress.hide()
-                self.statusBar().clearMessage()
+                warning=getattr(self,'_startup_warning',None)
+                if warning and self.data is None:
+                    self._startup_warning=None
+                    self.statusBar().showMessage(warning)
+                else:
+                    self.statusBar().clearMessage()
                 self.cleanup_retired_sessions()
             elif self.progress_enabled():
                 n,t=next(reversed(self._tasks.values()));self.progress.setValue(n);self.progress.setFormat(f'{n}% · '+t[:36]);self.statusBar().showMessage(t)
@@ -4081,17 +4086,26 @@ class MainWindow(W.QMainWindow):
             self.edit_history.rekey(old_cache_key,cache_id)
             self.cleanup_retired_sessions();self.refresh_cache_status()
         if progress:progress(100,'工程保存完成')
-    def load_project(self,path):
+    def load_project(self,path,*,quiet_error=False):
         try:
             from .jobs import project_drawing, resolve_project_path
-            path=resolve_project_path(path);project=normalize_project(json.loads(path.read_bytes()))
+            path=resolve_project_path(path);project=normalize_project(json.loads(path.read_text(encoding='utf-8-sig')))
             gds=project_drawing(path,project['gds_path'],project.get('sha256'))
             if self.remote_locked:
                 saved=project['overlays']
                 self.measured_output.saved_overlays={name:saved.get('footprint' if name=='probability' else name,False) for name in self.measured_output.saved_overlays}
                 project['overlays']={key:False for key in OVERLAY_DEFAULTS}
+            self._startup_warning=None
             self.load_gds(gds,project.get('top_cell'),project,project_path=path)
-        except Exception as exc:self.refresh_jobs();self.operation_error('打开工程',exc,'目标工程未成功载入。')
+        except Exception as exc:
+            self.refresh_jobs()
+            if quiet_error:
+                msg=f'启动配置自动打开工程失败，已按默认状态启动：{exc}'
+                self._startup_warning=msg
+                self.log_bus.emit(msg,'WARNING')
+                self.statusBar().showMessage(msg)
+            else:
+                self.operation_error('打开工程',exc,'目标工程未成功载入。')
     def closeEvent(self,event):
         measured=getattr(self,'measured_output',None)
         if measured and (measured.active() or measured.running or measured.stopping):
@@ -4132,6 +4146,25 @@ class MainWindow(W.QMainWindow):
         self.runtime_capture.close();event.accept()
 
 
+def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,base_dir=None):
+    """Apply CLI --project or executable-adjacent startup JSON auto-open config."""
+    if project:
+        QtCore.QTimer.singleShot(0,lambda p=project: (not getattr(window,'_closing',False)) and window.load_project(p))
+        return None
+    if measured or ipc_endpoint:
+        return None
+    from .startup_config import load_startup_config
+    cfg=load_startup_config('die_shift',base_dir=base_dir)
+    if cfg.warning:
+        window._startup_warning=cfg.warning
+        window.log_bus.emit(cfg.warning,'WARNING')
+        window.statusBar().showMessage(cfg.warning)
+    if cfg.enabled and cfg.project is not None:
+        window.log_bus.emit(f'已按启动配置 {cfg.config_path.name} 自动打开工程：{cfg.project}')
+        QtCore.QTimer.singleShot(0,lambda p=cfg.project: (not getattr(window,'_closing',False)) and window.load_project(p,quiet_error=True))
+    return cfg
+
+
 def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None):
     # NoLock branch: never block startup on license activation in either source or frozen mode.
     app=W.QApplication.instance() or W.QApplication([])
@@ -4155,7 +4188,7 @@ def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None):
                 if window.measured_output.active():window.error=MainWindow.error.__get__(window,MainWindow)
             else:QtCore.QTimer.singleShot(100,activate)
         QtCore.QTimer.singleShot(150,activate)
-    if project:QtCore.QTimer.singleShot(0,lambda:window.load_project(project))
+    apply_startup_config(window,project=project,measured=measured,ipc_endpoint=ipc_endpoint)
     code=app.exec() if hasattr(app,'exec') else app.exec_()
     QtCore.QCoreApplication.sendPostedEvents(None,getattr(QtCore.QEvent,'Type',QtCore.QEvent).DeferredDelete)
     return 1 if startup_status['failed'] else code

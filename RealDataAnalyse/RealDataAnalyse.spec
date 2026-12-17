@@ -14,7 +14,7 @@ icon.parent.mkdir(parents=True, exist_ok=True)
 write_ico(icon,green=True)
 qt = 'PyQt6' if importlib.util.find_spec('PyQt6') else 'PyQt5'
 a = Analysis([str(root / 'RealDataAnalyse' / 'main.py')], pathex=[str(root)],
-             binaries=[], datas=[], hiddenimports=['openpyxl'],
+             binaries=[], datas=[], hiddenimports=['openpyxl', 'die_shift_studio.startup_config'],
              excludes=['PyQt5' if qt == 'PyQt6' else 'PyQt6', 'PySide6', 'PySide2',
                        'cupy', 'cupyx', 'cupy_backends', 'nvidia', 'torch', 'tensorflow',
                        'matplotlib', 'scipy', 'pandas', 'klayout', 'IPython', 'pytest', 'LicenseManager'])

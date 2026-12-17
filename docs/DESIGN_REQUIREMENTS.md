@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V149 DieShiftAnalyze 与 RealDataAnalyse 支持 EXE 同目录 JSON 配置启动自动打开工程
+
+`Die_Shift_Analyze` 与 `RealDataAnalyse` 均须在交互式界面启动时检查与可执行文件同目录（源码模式为仓库根目录）的可选启动配置 JSON（优先匹配分软件 `*.startup.json`，其次匹配共用 `startup_config.json`）：未检测到配置文件、配置关闭 `"auto_open"` 或工程路径为空时，两款软件均须保持原有默认启动状态且零副作用（不得写 `QSettings`、不得报错弹窗）；检测到有效配置时自动打开指定工程。命令行 `--project` 始终优先于 JSON 配置；`Die_Shift_Analyze` 在 `--measured-output`/`--ipc-endpoint` 实测联动模式下及 `RealDataAnalyse` 在 `--run`/`--import-data`/`--run-plans` 无界面批处理模式下严禁读取启动自动打开配置。配置文件解析失败、目录无访问权限、目标不存在、工程类型不匹配或关联图纸缺失时均须安全降级为默认状态并记录非阻塞中文告警，绝不得导致软件启动崩溃或阻塞于模态弹窗；`RealDataAnalyse` 会话级 `backend` 配置不得污染用户持久化 `QSettings`。
+
 ## V148 DieShiftAnalyze 修复 DXF 自动建动静区、取消缺边框弹窗并全面提速重构与交互
 
 DXF 导入（含 KLayout 对话框与动静区 DXF 加载）面对头部声明 mm/cm/in 但实体实际按微米绘制的非 ABC 图纸时，须自动检测比例失配并建议/采用 `1 μm/单位` 与零宽闭合多段线合并模式（真实毫米图纸仍保留 `1000 μm/单位`，块引用与大文件 `> 20 MB` 均须兼顾正确性与界面响应）。勾选「重构预演」（无未提交暂存编辑时）及手动点击「重置划分」（含未勾选或旧编辑异常后）均须可靠触发自动动静区划分；「重置划分」须通过退休旧缓存组而非原地关闭后台线程可能持有的 `Reconstructor` SQLite 连接来清缓存，且取消或失败时可完整回滚 `engine` 与 `dxf_outlines`；未设置封装边框或芯片边框时，任何层叠调整、几何校验、评估、预演或重置均不得弹出 `QMessageBox.warning` 模态警告窗，仅在状态栏与日志提示（已设置边框的真实几何错误与实测 `remote_locked` 错误汇报须保留）。重构路由规划、线距测量、中键实时平移 blit 与姿态场景缓存均须保持与基线一致的物理结果、缓存一致性及界面无闪烁。
