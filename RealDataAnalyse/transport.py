@@ -1,5 +1,6 @@
 """Bounded local IPC deadlines and installation-local process recovery."""
 from concurrent.futures import Future, wait
+import atexit
 import json
 import os
 from pathlib import Path
@@ -268,6 +269,496 @@ def _clean_child_env(backend):
     return env
 
 
+class _LinkedBackendRecord:
+    """Tracks a linked DieWarpStudio backend process tree for clean shutdown on exit."""
+
+    def __init__(self, backend, endpoint, app_dir='', process=None, pid=None, create_time=None,
+                 descriptor_pid=None, descriptor_created=None, instance_id=None, launched_by_us=True):
+        self.backend = normalize_backend(backend)
+        self.endpoint = Path(endpoint).resolve()
+        self.app_dir = app_dir or ''
+        self.process = process
+        self.pid = int(pid) if pid else None
+        self.create_time = float(create_time) if create_time is not None else None
+        self.descriptor_pid = int(descriptor_pid) if descriptor_pid else None
+        self.descriptor_created = float(descriptor_created) if descriptor_created is not None else None
+        self.instance_id = instance_id or None
+        self.launched_by_us = bool(launched_by_us)
+
+
+_LINKED_LOCK = threading.Lock()
+_LINKED_BACKENDS = []
+
+
+def _proc_create_time(pid):
+    if not pid:
+        return None
+    try:
+        import psutil
+        p = psutil.Process(int(pid))
+        if p.is_running() and p.status() != psutil.STATUS_ZOMBIE:
+            return float(p.create_time())
+    except Exception:
+        pass
+    return None
+
+
+def _refresh_linked_atexit():
+    try:
+        atexit.unregister(_atexit_shutdown_linked_backends)
+    except Exception:
+        pass
+    atexit.register(_atexit_shutdown_linked_backends)
+
+
+def _atexit_shutdown_linked_backends():
+    try:
+        shutdown_linked_backends(graceful_timeout=5.0, force_timeout=2.0)
+    except Exception:
+        pass
+
+
+def _pid_in_tree(pid, root_pid):
+    if not pid or not root_pid:
+        return False
+    if int(pid) == int(root_pid):
+        return True
+    try:
+        import psutil
+        cur = psutil.Process(int(pid))
+        for _ in range(4):
+            cur = cur.parent()
+            if cur is None:
+                return False
+            if cur.pid == int(root_pid):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _record_matches_transport(rec, transport):
+    proc = getattr(transport, 'process', None)
+    if proc is not None:
+        if rec.process is proc:
+            return True
+        if rec.pid is not None:
+            return rec.pid == proc.pid
+    desc = getattr(transport, 'descriptor', None) or {}
+    inst = desc.get('instance_id') or getattr(transport, 'expected_instance', None)
+    if inst and rec.instance_id:
+        return inst == rec.instance_id
+    dpid = desc.get('pid')
+    if dpid and rec.descriptor_pid:
+        if int(dpid) != rec.descriptor_pid:
+            return False
+        dbirth = desc.get('process_created')
+        if dbirth is not None and rec.descriptor_created is not None:
+            return abs(float(dbirth) - rec.descriptor_created) <= 0.05
+        return True
+    # Only bind by endpoint when the record has not yet learned its descriptor/instance identity,
+    # AND (if rec.pid is known) the descriptor belongs to rec.pid's process tree.
+    if rec.descriptor_pid is None and rec.instance_id is None and rec.endpoint == Path(transport.endpoint).resolve():
+        if rec.pid is None:
+            return proc is None
+        if dpid:
+            return _pid_in_tree(dpid, rec.pid)
+        return proc is None
+    return False
+
+
+def register_linked_backend(transport, *, launched=True, info=None, boot_pid=None, boot_birth=None):
+    """Register a linked DieWarpStudio backend so RealDataAnalyse closes it cleanly on exit."""
+    if transport is None or normalize_backend(getattr(transport, 'backend', None)) != BACKEND_DIE_WARP:
+        return None
+    proc = getattr(transport, 'process', None)
+    pid = proc.pid if proc is not None else (int(boot_pid) if boot_pid else None)
+    birth = _proc_create_time(pid) if (proc is not None and pid) else (float(boot_birth) if boot_birth is not None else None)
+    if pid is not None and birth is None and (proc is None or proc.poll() is not None):
+        pid = None
+    desc = getattr(transport, 'descriptor', None) or {}
+    dpid = desc.get('pid')
+    dbirth = desc.get('process_created')
+    if dpid and dbirth is None:
+        dbirth = _proc_create_time(dpid)
+    if dpid is not None and dbirth is None:
+        dpid = None
+    inst_id = (info or {}).get('instance_id') or desc.get('instance_id') or getattr(transport, 'expected_instance', None)
+    endpoint = Path(transport.endpoint).resolve()
+    if pid is None and dpid is None and inst_id is None:
+        return None
+    with _LINKED_LOCK:
+        for rec in _LINKED_BACKENDS:
+            same_proc = proc is not None and (rec.process is proc or (rec.pid is not None and rec.pid == pid))
+            same_boot = proc is None and pid is not None and rec.pid == pid and (
+                birth is None or rec.create_time is None or abs(rec.create_time - birth) <= 0.05
+            )
+            same_desc = dpid is not None and rec.descriptor_pid == int(dpid) and (
+                dbirth is None or rec.descriptor_created is None or abs(rec.descriptor_created - float(dbirth)) <= 0.05
+            )
+            same_inst = inst_id is not None and rec.instance_id == inst_id
+            if same_proc or same_boot or same_desc or same_inst:
+                if proc is not None:
+                    rec.process = proc
+                if pid is not None and birth is not None:
+                    rec.pid = int(pid)
+                    rec.create_time = float(birth)
+                if dpid is not None and dbirth is not None:
+                    rec.descriptor_pid = int(dpid)
+                    rec.descriptor_created = float(dbirth)
+                if inst_id:
+                    rec.instance_id = inst_id
+                if launched:
+                    rec.launched_by_us = True
+                _refresh_linked_atexit()
+                return rec
+        rec = _LinkedBackendRecord(
+            backend=transport.backend,
+            endpoint=endpoint,
+            app_dir=getattr(transport, 'app_dir', '') or '',
+            process=proc,
+            pid=pid,
+            create_time=birth,
+            descriptor_pid=dpid,
+            descriptor_created=dbirth,
+            instance_id=inst_id,
+            launched_by_us=launched,
+        )
+        _LINKED_BACKENDS.append(rec)
+        _refresh_linked_atexit()
+        return rec
+
+
+def update_linked_backend(transport, info=None):
+    """Refresh descriptor PID / instance_id on an already-tracked linked DieWarpStudio record."""
+    if transport is None or normalize_backend(getattr(transport, 'backend', None)) != BACKEND_DIE_WARP:
+        return False
+    desc = getattr(transport, 'descriptor', None) or {}
+    dpid = desc.get('pid')
+    dbirth = desc.get('process_created')
+    if dpid and dbirth is None:
+        dbirth = _proc_create_time(dpid)
+    if dpid is not None and dbirth is None:
+        dpid = None
+    inst_id = (info or {}).get('instance_id') or desc.get('instance_id') or getattr(transport, 'expected_instance', None)
+    with _LINKED_LOCK:
+        for rec in _LINKED_BACKENDS:
+            if _record_matches_transport(rec, transport):
+                if transport.process is not None and rec.process is None:
+                    pbirth = _proc_create_time(transport.process.pid)
+                    if pbirth is not None or transport.process.poll() is None:
+                        rec.process = transport.process
+                        rec.pid = transport.process.pid
+                        if pbirth is not None:
+                            rec.create_time = pbirth
+                if dpid is not None and dbirth is not None:
+                    rec.descriptor_pid = int(dpid)
+                    rec.descriptor_created = float(dbirth)
+                if inst_id:
+                    rec.instance_id = inst_id
+                return True
+    return False
+
+
+def _orphaned_linked_diewarp_root(endpoint, dpid):
+    """If dpid is a dedicated --measured-output DieWarpStudio whose launcher is dead/us, return (root_pid, root_birth)."""
+    name = Path(endpoint).name
+    if not (name.startswith('endpoint-project-') or name.startswith('endpoint-plan-')):
+        return None
+    if not dpid:
+        return None
+    try:
+        import psutil
+        proc = psutil.Process(int(dpid))
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return None
+        args = proc.cmdline() or []
+        if '--measured-output' not in args or '--ipc-endpoint' not in args:
+            return None
+        try:
+            ep_idx = args.index('--ipc-endpoint') + 1
+            if Path(args[ep_idx]).resolve() != Path(endpoint).resolve():
+                return None
+        except (IndexError, OSError):
+            return None
+        # Walk up past a PyInstaller --onefile bootloader with the same executable name
+        # so we capture BOTH the bootloader PID and check the real launcher above it.
+        self_pid = os.getpid()
+        cur = proc
+        cur_name = (proc.name() or '').casefold()
+        for _ in range(3):
+            parent = cur.parent()
+            if parent is None:
+                return (cur.pid, float(cur.create_time()))
+            if parent.pid == self_pid:
+                return (cur.pid, float(cur.create_time()))
+            if not parent.is_running() or parent.status() == psutil.STATUS_ZOMBIE:
+                return (cur.pid, float(cur.create_time()))
+            pname = (parent.name() or '').casefold()
+            if pname == cur_name:
+                cur = parent
+                continue
+            pcmd = ' '.join(parent.cmdline() or ()).casefold()
+            if 'realdataanalyse' in pname or 'realdataanalyse' in pcmd:
+                return None
+            return (cur.pid, float(cur.create_time()))
+        return (cur.pid, float(cur.create_time()))
+    except Exception:
+        return None
+
+
+def adopt_linked_backend(transport, info=None):
+    """Update tracked DieWarpStudio metadata, or adopt an orphaned dedicated --measured-output instance."""
+    if transport is None or normalize_backend(getattr(transport, 'backend', None)) != BACKEND_DIE_WARP:
+        return False
+    if update_linked_backend(transport, info):
+        return True
+    if getattr(transport, 'process', None) is not None:
+        register_linked_backend(transport, launched=True, info=info)
+        return True
+    desc = getattr(transport, 'descriptor', None) or {}
+    if not desc and Path(transport.endpoint).is_file():
+        try:
+            desc = json.loads(Path(transport.endpoint).read_text(encoding='utf8'))
+            transport.descriptor = desc
+        except (OSError, ValueError):
+            desc = {}
+    dpid = desc.get('pid') or (transport.starting[0] if getattr(transport, 'starting', None) else None)
+    root = _orphaned_linked_diewarp_root(transport.endpoint, dpid)
+    if root is not None:
+        boot_pid, boot_birth = root
+        register_linked_backend(transport, launched=False, info=info, boot_pid=boot_pid, boot_birth=boot_birth)
+        return True
+    return False
+
+
+def unregister_linked_backend(transport):
+    """Remove a backend record once its process is confirmed dead (e.g. after recycle)."""
+    if transport is None:
+        return
+    with _LINKED_LOCK:
+        _LINKED_BACKENDS[:] = [rec for rec in _LINKED_BACKENDS if not _record_matches_transport(rec, transport)]
+
+
+def has_linked_backends():
+    with _LINKED_LOCK:
+        return bool(_LINKED_BACKENDS)
+
+
+def _refresh_record_descriptor(rec):
+    if not rec.endpoint.is_file():
+        return
+    try:
+        desc = json.loads(rec.endpoint.read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return
+    dpid = desc.get('pid')
+    if not dpid:
+        return
+    # Only bind a descriptor that matches our instance_id or belongs to our spawned process tree.
+    if rec.instance_id and desc.get('instance_id') and desc.get('instance_id') != rec.instance_id:
+        return
+    if rec.descriptor_pid is None:
+        if rec.pid is not None:
+            try:
+                import psutil
+                cur = psutil.Process(int(dpid))
+                matched = (cur.pid == rec.pid)
+                for _ in range(3):
+                    if matched:
+                        break
+                    cur = cur.parent()
+                    if cur is None:
+                        break
+                    if cur.pid == rec.pid:
+                        matched = True
+                if not matched:
+                    return
+            except Exception:
+                return
+        rec.descriptor_pid = int(dpid)
+        if 'process_created' in desc:
+            rec.descriptor_created = float(desc['process_created'])
+        else:
+            rec.descriptor_created = _proc_create_time(dpid)
+    if not rec.instance_id and desc.get('instance_id'):
+        rec.instance_id = desc.get('instance_id')
+
+
+def _pid_still_alive(pid, birth, birth_tol=0.05):
+    if not pid or int(pid) == os.getpid() or birth is None:
+        return False
+    try:
+        import psutil
+        p = psutil.Process(int(pid))
+        if not p.is_running() or p.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if abs(p.create_time() - float(birth)) > birth_tol:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _record_live_pids(rec, tracked_descendants):
+    """Return {pid: create_time} of all currently live processes belonging to rec (including orphans)."""
+    from die_shift_studio.worker_health import snapshot_process_tree
+    roots = []
+    proc_exited = rec.process is not None and rec.process.poll() is not None
+    if rec.pid and not proc_exited:
+        if rec.create_time is None and rec.process is not None:
+            rec.create_time = _proc_create_time(rec.pid)
+        if _pid_still_alive(rec.pid, rec.create_time):
+            roots.append(rec.pid)
+            tracked_descendants.setdefault(rec.pid, rec.create_time)
+    if rec.descriptor_pid and _pid_still_alive(rec.descriptor_pid, rec.descriptor_created):
+        roots.append(rec.descriptor_pid)
+        tracked_descendants.setdefault(rec.descriptor_pid, rec.descriptor_created)
+    if roots:
+        snap = snapshot_process_tree(roots)
+        for p, bt in snap.items():
+            tracked_descendants.setdefault(p, bt)
+    live = {}
+    for p, bt in list(tracked_descendants.items()):
+        if _pid_still_alive(p, bt):
+            live[p] = bt
+    return live
+
+
+def shutdown_linked_backends(*, graceful_timeout=8.0, force_timeout=3.0, log=None):
+    """Synchronously close all linked DieWarpStudio instances and guarantee zero residual processes."""
+    from die_shift_studio.worker_health import is_lock_held, terminate_tracked_pids
+
+    with _LINKED_LOCK:
+        records = list(_LINKED_BACKENDS)
+        _LINKED_BACKENDS.clear()
+
+    summary = dict(total=len(records), graceful=0, forced=0, skipped=0, remaining=0)
+    if not records:
+        return summary
+
+    active = []
+    for rec in records:
+        _refresh_record_descriptor(rec)
+        tracked = {}
+        live = _record_live_pids(rec, tracked)
+        if not live:
+            if rec.process is not None and rec.process.poll() is None:
+                try:
+                    rec.process.wait(timeout=0.2)
+                except Exception:
+                    pass
+            summary['graceful'] += 1
+            continue
+        # Never disturb an active batch currently owned by another running RealDataAnalyse process.
+        if is_lock_held(str(rec.endpoint) + '.batch-run'):
+            if log:
+                log(f'跳过关闭 {rec.backend}（{rec.endpoint.name}）：检测到其他客户端正在执行批次')
+            summary['skipped'] += 1
+            continue
+        active.append((rec, tracked))
+
+    if not active:
+        return summary
+
+    any_ipc_sent = False
+    for rec, tracked in active:
+        if log:
+            log(f'正在同步关闭联动 {rec.backend}（PID={rec.descriptor_pid or rec.pid}）')
+        # Only send IPC if endpoint has been positively bound to this record (never signal a foreign instance).
+        if not rec.endpoint.is_file() or (rec.descriptor_pid is None and rec.instance_id is None):
+            continue
+        t = Transport(rec.endpoint, timeout=2.5, expected_instance=rec.instance_id,
+                      backend=rec.backend, app_dir=rec.app_dir)
+        info = None
+        try:
+            info = t.request('info', retries=0)['result']
+        except Exception:
+            info = None
+        if info is not None:
+            if rec.instance_id and info.get('instance_id') and info.get('instance_id') != rec.instance_id:
+                continue
+            if not rec.instance_id and rec.descriptor_pid is not None:
+                if (t.descriptor or {}).get('pid') != rec.descriptor_pid:
+                    continue
+            if info.get('batch') or info.get('running'):
+                try:
+                    t.request('compute.cancel', retries=0)
+                    time.sleep(0.2)
+                except Exception:
+                    pass
+        elif not rec.instance_id and rec.descriptor_pid is not None:
+            try:
+                disk_desc = t.read_descriptor()
+                if disk_desc.get('pid') != rec.descriptor_pid:
+                    continue
+            except Exception:
+                continue
+        try:
+            t.request('app.shutdown', retries=0)
+            any_ipc_sent = True
+        except (EOFError, ConnectionResetError, BrokenPipeError):
+            # Server may close the socket immediately upon accepting app.shutdown.
+            any_ipc_sent = True
+        except Exception:
+            if info is not None and not rec.endpoint.is_file():
+                any_ipc_sent = True
+
+    # Wait for graceful exit of BOTH inner Python and PyInstaller bootloader + worker children.
+    wait_budget = float(graceful_timeout) if any_ipc_sent else min(0.5, float(graceful_timeout))
+    deadline = time.monotonic() + max(0.0, wait_budget)
+    while time.monotonic() < deadline:
+        still_any = False
+        for rec, tracked in active:
+            if _record_live_pids(rec, tracked):
+                still_any = True
+        if not still_any:
+            break
+        time.sleep(0.1)
+
+    # Guarantee zero residual processes: force-terminate any surviving roots or orphaned descendants.
+    for rec, tracked in active:
+        live = _record_live_pids(rec, tracked)
+        if not live:
+            summary['graceful'] += 1
+        else:
+            if log:
+                log(f'联动 {rec.backend} 未在宽限期内完全退出，正在强制清理残留进程树（{sorted(live)}）')
+            terminate_tracked_pids(live, grace_seconds=0.8, wait_seconds=force_timeout)
+            if rec.process is not None and rec.process.poll() is None:
+                try:
+                    rec.process.kill()
+                except OSError:
+                    pass
+            summary['forced'] += 1
+        if rec.process is not None:
+            try:
+                rec.process.wait(timeout=1.5)
+            except Exception:
+                pass
+        leftover = _record_live_pids(rec, tracked)
+        summary['remaining'] += len(leftover)
+        # Remove stale endpoint descriptor only if it positively belonged to our now-dead instance.
+        if not leftover and rec.endpoint.is_file():
+            try:
+                desc = json.loads(rec.endpoint.read_text(encoding='utf8'))
+                desc_inst = desc.get('instance_id')
+                same_inst = rec.instance_id is not None and desc_inst == rec.instance_id
+                no_inst_conflict = not (rec.instance_id and desc_inst and desc_inst != rec.instance_id)
+                same_dpid = (
+                    rec.descriptor_pid is not None
+                    and desc.get('pid') == rec.descriptor_pid
+                    and rec.descriptor_created is not None
+                    and 'process_created' in desc
+                    and abs(float(desc['process_created']) - rec.descriptor_created) <= 0.05
+                )
+                if same_inst or (same_dpid and no_inst_conflict):
+                    rec.endpoint.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
+    return summary
+
+
 class Transport:
     def __init__(self, endpoint, timeout=15, capacity=128, trace=None, expected_instance=None,
                  backend=BACKEND_DIE_SHIFT, app_dir=None):
@@ -306,6 +797,8 @@ class Transport:
                 if self.expected_instance and descriptor.get('instance_id') != self.expected_instance:
                     raise RuntimeError('IPC实例已更换，请重新连接；未向新实例发送指令')
                 self.descriptor = descriptor
+                if self.backend == BACKEND_DIE_WARP:
+                    update_linked_backend(self)
                 if self.trace:
                     self.trace.record('send', self.endpoint, dict(id=request_id, command=command, args=args or {}, instance=descriptor.get('instance_id')))
                 response = call(self.endpoint, command, args, self.timeout, request_id, descriptor)
@@ -421,6 +914,8 @@ class Transport:
             raise RuntimeError(f'{self.backend} 进程仍在；等待安全恢复，不重复启动或强杀')
         self.expected_instance = None
         self.starting = None
+        self.descriptor = None
+        self._cached_descriptor = None
         app = sibling_app(self.backend, self.app_dir or None).resolve()
         project = Path(project).resolve()
         if not project.is_file():
@@ -436,6 +931,8 @@ class Transport:
             with (logs / 'RealDataAnalyse-child.log').open('ab') as stream:
                 self.process = subprocess.Popen(command, cwd=app.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        if self.backend == BACKEND_DIE_WARP:
+            register_linked_backend(self, launched=True)
         if self.trace:
             self.trace.record('lifecycle', self.endpoint, dict(action='launch', pid=self.process.pid, project=str(project), program=str(app), backend=self.backend))
         return self.process.pid
@@ -449,10 +946,23 @@ class Transport:
         except (OSError, EOFError, TimeoutError, json.JSONDecodeError, RemoteError):
             requested = False
         if not requested and allow_terminate_idle_child and self.process is not None and self.process.poll() is None:
-            if self.owns_descriptor() or not self.endpoint.exists():
+            owns = self.owns_descriptor()
+            if owns or not self.endpoint.exists():
                 try:
-                    from die_shift_studio.worker_health import terminate_process_tree
-                    terminate_process_tree(self.process.pid, grace_seconds=0.8, wait_seconds=2.5)
+                    from die_shift_studio.worker_health import terminate_tracked_pids
+                    kill_map = {}
+                    pbirth = _proc_create_time(self.process.pid)
+                    if pbirth is not None:
+                        kill_map[self.process.pid] = pbirth
+                    if owns and self.descriptor and self.descriptor.get('pid'):
+                        dpid = int(self.descriptor['pid'])
+                        dbirth = self.descriptor.get('process_created')
+                        if dbirth is None:
+                            dbirth = _proc_create_time(dpid)
+                        if dbirth is not None:
+                            kill_map[dpid] = float(dbirth)
+                    if kill_map:
+                        terminate_tracked_pids(kill_map, grace_seconds=0.8, wait_seconds=2.5)
                     try:
                         self.process.wait(timeout=2)
                     except Exception:
@@ -461,10 +971,15 @@ class Transport:
                 except OSError:
                     requested = False
         if not requested:
-            return not self.alive()
+            dead = not self.alive()
+            if dead and self.backend == BACKEND_DIE_WARP:
+                unregister_linked_backend(self)
+            return dead
         until = time.monotonic() + timeout
         while time.monotonic() < until:
             if not self.alive():
+                if self.backend == BACKEND_DIE_WARP:
+                    unregister_linked_backend(self)
                 self.process = None
                 self.starting = None
                 self.descriptor = None

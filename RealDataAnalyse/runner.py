@@ -482,6 +482,8 @@ class Runner:
             if isinstance(t, Transport):
                 t.endpoint.parent.mkdir(parents=True, exist_ok=True)
                 with Lease(str(t.endpoint) + '.startup'):
+                    if self.stop.is_set():
+                        raise InterruptedError(stop_reason(self.stop))
                     if not t.alive() and not t.find_starting(self.project):
                         t.launch(self.project)
                         if self.on_launch:
@@ -501,6 +503,9 @@ class Runner:
         if not identity:
             raise ValueError('可靠批量恢复需要V44或以上服务；旧版可用手动命令调试')
         self._is_diewarp = info.get('backend') == BACKEND_DIE_WARP
+        if self._is_diewarp and isinstance(t, Transport):
+            from .transport import adopt_linked_backend
+            adopt_linked_backend(t, info)
         if info['die_count'] != self.ledger.get('die_count'):
             raise ValueError('Excel DIE数量与冻结工程不符')
         nominal = self.ledger.get('nominal_geometry')

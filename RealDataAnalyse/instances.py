@@ -6,7 +6,10 @@ from pathlib import Path
 import time
 
 from .storage import Lease
-from .transport import BACKEND_DIE_SHIFT, BackendMismatch, Transport, default_endpoint, normalize_backend
+from .transport import (
+    BACKEND_DIE_SHIFT, BackendMismatch, Transport, default_endpoint,
+    normalize_backend, update_linked_backend,
+)
 
 
 def project_endpoint(project, backend=BACKEND_DIE_SHIFT):
@@ -50,6 +53,7 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
             raise ValueError('IPC入口属于其他工程，未发送切换或计算指令')
         if project_matches(info, project) and info.get('ready'):
             transport.expected_instance = info.get('instance_id')
+            update_linked_backend(transport, info)
             return info
         if info.get('last_error'):
             raise RuntimeError(str(info['last_error']))
@@ -139,6 +143,8 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
         if transport.find_starting(project):
             return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
+        if stop.is_set():
+            raise InterruptedError('已停止连接工程')
         transport.launch(project)
         if on_launch: on_launch(transport)
         info = prepare(transport, project, stop, progress, timeout, on_launch)

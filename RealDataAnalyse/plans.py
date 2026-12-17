@@ -438,6 +438,9 @@ class PlanRunner:
                     if transport.process is not None and transport.process.poll() is None:
                         transport.process.wait(timeout=max(.1,end-time.monotonic()))
                     if transport.alive():raise RuntimeError('自动实例尚未安全退出，计划队列停止，未强杀进程')
+                    from .transport import BACKEND_DIE_WARP, unregister_linked_backend
+                    if getattr(transport, 'backend', None) == BACKEND_DIE_WARP:
+                        unregister_linked_backend(transport)
                 elif transport.alive():
                     raise RuntimeError('自动实例启动或归属未确认，计划队列停止，未发送关闭指令')
 

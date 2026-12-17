@@ -220,8 +220,7 @@ def _rdp_indices_with_dev(points: np.ndarray, tolerance: float) -> Tuple[np.ndar
     n = len(p)
     if n <= 2:
         return np.arange(n, dtype=np.int64), 0.0
-    xs = p[:, 0].tolist()
-    ys = p[:, 1].tolist()
+    xs = ys = None
     px_arr = p[:, 0]
     py_arr = p[:, 1]
     keep = [False] * n
@@ -235,12 +234,15 @@ def _rdp_indices_with_dev(points: np.ndarray, tolerance: float) -> Tuple[np.ndar
         span = j - i
         if span <= 1:
             continue
-        ax = xs[i]
-        ay = ys[i]
-        dx = xs[j] - ax
-        dy = ys[j] - ay
-        denom = dx * dx + dy * dy
         if span <= 64:
+            if xs is None:
+                xs = px_arr.tolist()
+                ys = py_arr.tolist()
+            ax = xs[i]
+            ay = ys[i]
+            dx = xs[j] - ax
+            dy = ys[j] - ay
+            denom = dx * dx + dy * dy
             # Fast zero-allocation scalar path using perpendicular cross-product when 0 < dot < denom.
             best_d2 = -1.0
             best_idx = i + 1
@@ -277,6 +279,11 @@ def _rdp_indices_with_dev(points: np.ndarray, tolerance: float) -> Tuple[np.ndar
             elif best_d2 > max_kept_d2:
                 max_kept_d2 = best_d2
         else:
+            ax = float(px_arr[i])
+            ay = float(py_arr[i])
+            dx = float(px_arr[j]) - ax
+            dy = float(py_arr[j]) - ay
+            denom = dx * dx + dy * dy
             qx = px_arr[i + 1 : j] - ax
             qy = py_arr[i + 1 : j] - ay
             if denom <= 0.0:
@@ -296,7 +303,7 @@ def _rdp_indices_with_dev(points: np.ndarray, tolerance: float) -> Tuple[np.ndar
                 stack.append((mid, j))
             elif best_d2 > max_kept_d2:
                 max_kept_d2 = best_d2
-    return np.flatnonzero(keep).astype(np.int64), max_kept_d2
+    return np.array([idx for idx, flag in enumerate(keep) if flag], dtype=np.int64), max_kept_d2
 
 
 def _rdp_indices(points: np.ndarray, tolerance: float) -> np.ndarray:
@@ -413,27 +420,28 @@ def _duplicate_vertex_mask(pts: np.ndarray) -> np.ndarray:
     if n <= 3:
         return np.zeros(n, dtype=bool)
     arr = np.ascontiguousarray(pts, dtype=np.int64)
-    # 1D structured void view avoids NumPy's slow generic axis=0 unique path (8x-10x faster).
-    packed = arr.view(np.dtype((np.void, arr.dtype.itemsize * 2))).ravel()
-    if n <= 64:
-        order = np.argsort(packed)
-        sp = packed[order]
-        dups = sp[1:] == sp[:-1]
-        if not dups.any():
-            return np.zeros(n, dtype=bool)
-        mask = np.zeros(n, dtype=bool)
-        idx = np.flatnonzero(dups)
-        mask[order[idx]] = True
-        mask[order[idx + 1]] = True
-        return mask
-    _, inv, counts = np.unique(packed, return_inverse=True, return_counts=True)
-    if len(counts) < n:
-        return counts[inv] > 1
-    return np.zeros(n, dtype=bool)
+    lo = int(arr.min())
+    hi = int(arr.max())
+    if lo >= -2147483648 and hi <= 2147483647:
+        # 1D int64 bit-pack sort is ~5x faster than structured np.void sort.
+        packed = (arr[:, 0] << 32) | (arr[:, 1] & 0xFFFFFFFF)
+    else:
+        packed = arr.view(np.dtype((np.void, arr.dtype.itemsize * 2))).ravel()
+    order = np.argsort(packed)
+    sp = packed[order]
+    dups = sp[1:] == sp[:-1]
+    if not dups.any():
+        return np.zeros(n, dtype=bool)
+    mask = np.zeros(n, dtype=bool)
+    idx = np.flatnonzero(dups)
+    mask[order[idx]] = True
+    mask[order[idx + 1]] = True
+    return mask
 
 
 def _corner_mask(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float,
-                 *, theta: Optional[np.ndarray] = None, lengths: Optional[np.ndarray] = None) -> np.ndarray:
+                 *, theta: Optional[np.ndarray] = None, lengths: Optional[np.ndarray] = None,
+                 dup_mask: Optional[np.ndarray] = None) -> np.ndarray:
     n = len(pts)
     if n <= 3:
         return np.ones(n, dtype=bool)
@@ -442,7 +450,7 @@ def _corner_mask(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float,
     corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
     min_adjacent = np.minimum(_shift_right_1d(lengths), lengths)
     short_corner = max(3.0, 1.5 * tol_dbu)
-    mask = _duplicate_vertex_mask(pts)
+    mask = dup_mask.copy() if dup_mask is not None else _duplicate_vertex_mask(pts)
     candidates = np.flatnonzero(theta >= corner_rad)
     if not len(candidates):
         return mask
@@ -518,7 +526,9 @@ def _prune_straight_keys(pts: np.ndarray, keys: np.ndarray, tol_dbu: float, corn
     return np.array(cur, dtype=np.int64)
 
 
-def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float = 20.0) -> np.ndarray:
+def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float = 20.0,
+                      *, metrics: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+                      dup_mask: Optional[np.ndarray] = None) -> np.ndarray:
     p = _as_int_points(pts)
     n = len(p)
     if n <= 4:
@@ -526,7 +536,7 @@ def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float =
     if tol_dbu <= 0:
         tol_dbu = 1.0
 
-    theta, phi, lengths = turn_metrics(p)
+    theta, phi, lengths = metrics if metrics is not None else turn_metrics(p)
     corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
     tiny_edge = 2.0
     prev_lengths = _shift_right_1d(lengths)
@@ -612,7 +622,7 @@ def detect_key_points(pts: np.ndarray, tol_dbu: float, corner_angle_deg: float =
                 keys.add(int(reduced_map[significant[k]]))
 
     if len(keys) >= 3:
-        full_corners = corner_mask | _duplicate_vertex_mask(p)
+        full_corners = corner_mask | (dup_mask if dup_mask is not None else _duplicate_vertex_mask(p))
         pruned = _prune_straight_keys(p, np.array(sorted(keys), dtype=np.int64), tol_dbu, corner_angle_deg,
                                       corners=full_corners)
         keys = {int(k) for k in pruned.tolist()}
@@ -662,15 +672,17 @@ def _dedupe_open(chain: np.ndarray) -> np.ndarray:
     return chain[keep]
 
 
-def _uniform_resample(chain: np.ndarray, segments: int) -> np.ndarray:
+def _uniform_resample(chain: np.ndarray, segments: int, *, return_indices: bool = False):
     p = chain.astype(np.float64)
     if len(chain) < 2 or segments < 1:
-        return chain.copy()
+        res = chain.copy()
+        return (res, np.arange(len(res), dtype=np.int64)) if return_indices else res
     lengths = np.linalg.norm(np.diff(p, axis=0), axis=1)
     cumulative = np.concatenate([[0.0], np.cumsum(lengths)])
     total = float(cumulative[-1])
     if total <= 0.0:
-        return chain.copy()
+        res = chain.copy()
+        return (res, np.arange(len(res), dtype=np.int64)) if return_indices else res
     s = np.arange(1, segments, dtype=np.float64) / float(segments) * total
     idx = np.clip(np.searchsorted(cumulative, s, side='right') - 1, 0, len(lengths) - 1)
     denom = lengths[idx]
@@ -681,6 +693,13 @@ def _uniform_resample(chain: np.ndarray, segments: int) -> np.ndarray:
     out[-1] = chain[-1]
     if segments > 1:
         out[1:-1] = np.rint(source).astype(np.int64)
+    if return_indices:
+        orig_idx = np.empty(segments + 1, dtype=np.int64)
+        orig_idx[0] = 0
+        orig_idx[-1] = len(chain) - 1
+        if segments > 1:
+            orig_idx[1:-1] = idx
+        return out, orig_idx
     return out
 
 
@@ -779,6 +798,91 @@ def _fit_circle_scalar(points: np.ndarray) -> Optional[Tuple[float, float, float
     return float(centre[0]), float(centre[1]), float(radius), float(radial.max())
 
 
+def _local_monotone_dev2(orig_x: list, orig_y: list, orig_u: np.ndarray,
+                         cand_x: list, cand_y: list, cand_u: np.ndarray,
+                         limit2: float) -> Tuple[float, np.ndarray]:
+    """O(n + m) upper-bound bidirectional deviation between two chains monotone along parameter u in [0, 1].
+
+    Because checking 3 local segments around the matched parameter u is an upper bound on global
+    min distance to the polyline, returning d2 <= limit2 is mathematically guaranteed safe (zero
+    false positives). Also returns mapped original indices for each candidate vertex.
+    """
+    n = len(orig_x)
+    m = len(cand_x)
+    n_seg = n - 1
+    m_seg = m - 1
+    max_d2 = 0.0
+    # 1. orig -> cand
+    c_pos = np.clip(np.searchsorted(cand_u, orig_u, side='right') - 1, 0, m_seg - 1).tolist()
+    for k in range(n):
+        px = orig_x[k]
+        py = orig_y[k]
+        s0 = c_pos[k]
+        lo_s = s0 - 1 if s0 > 0 else 0
+        hi_s = s0 + 2 if s0 + 1 < m_seg else m_seg
+        best = float('inf')
+        for s in range(lo_s, hi_s):
+            ax = cand_x[s]; ay = cand_y[s]
+            dx = cand_x[s + 1] - ax; dy = cand_y[s + 1] - ay
+            den = dx * dx + dy * dy
+            qx = px - ax; qy = py - ay
+            if den <= 0.0:
+                d = qx * qx + qy * qy
+            else:
+                dot = qx * dx + qy * dy
+                if dot <= 0.0:
+                    d = qx * qx + qy * qy
+                elif dot >= den:
+                    rx = qx - dx; ry = qy - dy
+                    d = rx * rx + ry * ry
+                else:
+                    c = qx * dy - qy * dx
+                    d = (c * c) / den
+            if d < best:
+                best = d
+        if best > max_d2:
+            max_d2 = best
+            if max_d2 > limit2:
+                return max_d2, np.empty(0, dtype=np.int64)
+    # 2. cand -> orig
+    o_idx = np.clip(np.searchsorted(orig_u, cand_u, side='right') - 1, 0, n_seg - 1)
+    o_pos = o_idx.tolist()
+    for q in range(m):
+        px = cand_x[q]
+        py = cand_y[q]
+        s0 = o_pos[q]
+        lo_s = s0 - 1 if s0 > 0 else 0
+        hi_s = s0 + 2 if s0 + 1 < n_seg else n_seg
+        best = float('inf')
+        for s in range(lo_s, hi_s):
+            ax = orig_x[s]; ay = orig_y[s]
+            dx = orig_x[s + 1] - ax; dy = orig_y[s + 1] - ay
+            den = dx * dx + dy * dy
+            qx = px - ax; qy = py - ay
+            if den <= 0.0:
+                d = qx * qx + qy * qy
+            else:
+                dot = qx * dx + qy * dy
+                if dot <= 0.0:
+                    d = qx * qx + qy * qy
+                elif dot >= den:
+                    rx = qx - dx; ry = qy - dy
+                    d = rx * rx + ry * ry
+                else:
+                    c = qx * dy - qy * dx
+                    d = (c * c) / den
+            if d < best:
+                best = d
+        if best > max_d2:
+            max_d2 = best
+            if max_d2 > limit2:
+                return max_d2, np.empty(0, dtype=np.int64)
+    mapped = o_idx.astype(np.int64, copy=True)
+    mapped[0] = 0
+    mapped[-1] = n - 1
+    return max_d2, mapped
+
+
 def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
     n = len(chain)
     if n < 4 or tol_dbu <= 0:
@@ -799,6 +903,7 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
         start_angle = prev_ang
         sweep = 0.0
         sign = 0
+        cum_ang = [0.0] * n
         for k in range(1, n):
             ang = math.atan2(ys[k] - cy, xs[k] - cx)
             diff = (ang - prev_ang + math.pi) % TWO_PI - math.pi
@@ -816,7 +921,11 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
             else:
                 return None
             sweep += diff
+            cum_ang[k] = sweep
+        orig_u = np.array(cum_ang, dtype=np.float64)
     else:
+        xs = chain[:, 0].tolist()
+        ys = chain[:, 1].tolist()
         raw = np.arctan2(chain[:, 1].astype(np.float64) - cy, chain[:, 0].astype(np.float64) - cx)
         diffs = (np.diff(raw) + math.pi) % TWO_PI - math.pi
         if len(diffs) == 0:
@@ -825,10 +934,30 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
             return None
         if np.any(np.abs(diffs) >= math.pi - 1e-6):
             return None
-        sweep = float(diffs.sum())
+        orig_u = np.empty(n, dtype=np.float64)
+        orig_u[0] = 0.0
+        np.cumsum(diffs, out=orig_u[1:])
+        sweep = float(orig_u[-1])
         start_angle = float(raw[0])
     if not (1e-6 < abs(sweep) < TWO_PI - 1e-9):
         return None
+
+    # Exact geometric lower-bound early exit: ONLY short-circuit if BOTH the global chord count
+    # AND every local 3-point chord deviation exceed tol_dbu (so non-uniformly sampled arcs with
+    # clustered redundant vertices still fall through to RDP/uniform simplification!).
+    eps_opt = tol_dbu + max_fit_error + 1e-6
+    if eps_opt < radius:
+        step_opt = 2.0 * math.acos(max(-1.0, 1.0 - eps_opt / radius))
+        if math.isfinite(step_opt) and step_opt > 1e-12:
+            if max(2, int(math.ceil(abs(sweep) / step_opt))) + 1 >= n:
+                tol2_chk = tol_dbu * tol_dbu
+                all_local_strict = True
+                for k in range(1, n - 1):
+                    if _point_to_seg_scalar_dist2(xs[k], ys[k], xs[k - 1], ys[k - 1], xs[k + 1], ys[k + 1]) <= tol2_chk:
+                        all_local_strict = False
+                        break
+                if all_local_strict:
+                    return ChainResult(chain.copy(), False, 0.0, 'kept')
 
     eps_eff = max(tol_dbu - max_fit_error - 0.75, 0.25 * tol_dbu)
     ratio = min(1.0, max(-1.0, 1.0 - eps_eff / radius))
@@ -839,19 +968,36 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
     if segments + 1 > n:
         return None
 
+    orig_u = orig_u / sweep
+    orig_u[0] = 0.0
+    orig_u[-1] = 1.0
     limit2 = (tol_dbu + 1e-9) ** 2
     for _ in range(3):
         if segments + 1 > n:
             break
-        ts = np.arange(1, segments, dtype=np.float64) / float(segments)
-        angles = start_angle + ts * sweep
+        ts_full = np.linspace(0.0, 1.0, segments + 1, dtype=np.float64)
+        angles = start_angle + ts_full[1:-1] * sweep
         candidate = np.empty((segments + 1, 2), dtype=np.int64)
         candidate[0] = chain[0]
         candidate[-1] = chain[-1]
         candidate[1:-1, 0] = np.rint(cx + radius * np.cos(angles)).astype(np.int64)
         candidate[1:-1, 1] = np.rint(cy + radius * np.sin(angles)).astype(np.int64)
-        candidate = _dedupe_open(candidate)
+        if len(candidate) > 1:
+            keep = np.ones(len(candidate), dtype=bool)
+            keep[1:] = np.any(candidate[1:] != candidate[:-1], axis=1)
+            if not keep.all():
+                candidate = candidate[keep]
+                cand_u = ts_full[keep]
+            else:
+                cand_u = ts_full
+        else:
+            cand_u = ts_full
         if len(candidate) >= 2:
+            dev2, mapped_idx = _local_monotone_dev2(
+                xs, ys, orig_u, candidate[:, 0].tolist(), candidate[:, 1].tolist(), cand_u, limit2,
+            )
+            if dev2 <= limit2:
+                return ChainResult(candidate, True, math.sqrt(dev2), 'arc', orig_indices=mapped_idx)
             dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
             if dev2 <= limit2:
                 return ChainResult(candidate, True, math.sqrt(dev2), 'arc')
@@ -967,12 +1113,12 @@ def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool,
                 if prev_fail_ratio > 16.0 and cand_seg < int(math.ceil(segments * 1.5)):
                     continue
                 seen.add(cand_seg)
-                candidate = _uniform_resample(chain, cand_seg)
+                candidate, cand_orig_idx = _uniform_resample(chain, cand_seg, return_indices=True)
                 if len(candidate) < 3:
                     continue
                 dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
                 if dev2 <= limit2:
-                    return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform')
+                    return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform', orig_indices=cand_orig_idx)
                 prev_fail_ratio = dev2 / max(limit2, 1e-18)
     simplified = chain[rdp_keep]
     if 2 <= len(simplified) < n:
@@ -997,7 +1143,8 @@ def optimize_chain(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig) ->
         pf = p.astype(np.float64)
         dmax2 = float(_point_to_seg_dist2(pf[1:-1], pf[0, 0], pf[0, 1], pf[-1, 0], pf[-1, 1]).max(initial=0.0))
     if dmax2 <= tol_dbu * tol_dbu:
-        return ChainResult(np.array([p[0], p[-1]], dtype=np.int64), True, math.sqrt(dmax2), 'straight')
+        return ChainResult(np.array([p[0], p[-1]], dtype=np.int64), True, math.sqrt(dmax2), 'straight',
+                           orig_indices=np.array([0, n - 1], dtype=np.int64))
     if config.enable_arc_uniform:
         arc = _optimize_arc(p, tol_dbu)
         if arc is not None:
@@ -1085,7 +1232,8 @@ def _assemble_ring_with_origins(chains: List[np.ndarray], chain_results: List[Ch
 
 
 def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned: np.ndarray,
-                            tol_dbu: float, corner_angle_deg: float) -> Tuple[np.ndarray, bool, float]:
+                            tol_dbu: float, corner_angle_deg: float,
+                            *, dup_mask: Optional[np.ndarray] = None) -> Tuple[np.ndarray, bool, float]:
     """Collapse any remaining collinear or near-collinear straight/diagonal runs within tol_dbu of orig_cleaned."""
     if len(ring) <= 3 or tol_dbu <= 0:
         return ring, False, 0.0
@@ -1100,6 +1248,7 @@ def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned
             break
         ring = ring[~remove]
         orig_pos = orig_pos[~remove]
+        dup_mask = None
         changed = True
     if len(ring) <= 3:
         return ring, changed, 0.0
@@ -1109,29 +1258,53 @@ def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned
     corner_rad = math.radians(min(179.999, max(0.0, float(corner_angle_deg))))
     min_adjacent = np.minimum(_shift_right_1d(lengths), lengths)
     short_corner = max(3.0, 1.5 * tol_dbu)
-    if np.all((theta >= corner_rad) & (min_adjacent >= short_corner)):
+    definite_corners = (theta >= corner_rad) & (min_adjacent >= short_corner)
+    if definite_corners.all():
+        return ring, changed, 0.0
+
+    # Vectorized 3-point chord screen: the inner loop's first probe (j = i + 2) breaks
+    # immediately whenever dist2(ring[k], chord(ring[k-1], ring[k+1])) > lookahead_tol2,
+    # and Step 3 wrap-around uses tol2 < lookahead_tol2. If NO non-corner vertex passes,
+    # zero vertices can collapse — skip all list conversions, corner_mask & loop overhead!
+    tol2 = float(tol_dbu) * float(tol_dbu)
+    lookahead_tol2 = 4.0 * tol2
+    ring_f = ring.astype(np.float64)
+    non_corner = np.flatnonzero(~definite_corners)
+    m = len(ring)
+    p_prev = ring_f[(non_corner - 1) % m]
+    p_curr = ring_f[non_corner]
+    p_next = ring_f[(non_corner + 1) % m]
+    dx = p_next[:, 0] - p_prev[:, 0]
+    dy = p_next[:, 1] - p_prev[:, 1]
+    denom = dx * dx + dy * dy
+    qx = p_curr[:, 0] - p_prev[:, 0]
+    qy = p_curr[:, 1] - p_prev[:, 1]
+    dot3 = qx * dx + qy * dy
+    safe_den = np.where(denom > 0.0, denom, 1.0)
+    t3 = np.clip(dot3 / safe_den, 0.0, 1.0)
+    t3 = np.where(denom > 0.0, t3, 0.0)
+    rx = qx - t3 * dx
+    ry = qy - t3 * dy
+    if not np.any((rx * rx + ry * ry) <= lookahead_tol2):
         return ring, changed, 0.0
 
     anchor = int(np.argmax(theta))
     if anchor:
         ring = np.concatenate((ring[anchor:], ring[:anchor]), axis=0)
+        ring_f = np.concatenate((ring_f[anchor:], ring_f[:anchor]), axis=0)
         orig_pos = np.concatenate((orig_pos[anchor:], orig_pos[:anchor]), axis=0)
         theta = np.concatenate((theta[anchor:], theta[:anchor]))
         lengths = np.concatenate((lengths[anchor:], lengths[:anchor]))
+        if dup_mask is not None:
+            dup_mask = np.concatenate((dup_mask[anchor:], dup_mask[:anchor]))
 
-    corners = _corner_mask(ring, tol_dbu, corner_angle_deg, theta=theta, lengths=lengths)
+    corners = _corner_mask(ring, tol_dbu, corner_angle_deg, theta=theta, lengths=lengths, dup_mask=dup_mask)
     c_list = corners.tolist()
-    orig_f = orig_cleaned.astype(np.float64)
-    oxs = orig_f[:, 0].tolist()
-    oys = orig_f[:, 1].tolist()
-    ring_f = ring.astype(np.float64)
+    orig_f = oxs = oys = None
     rxs = ring_f[:, 0].tolist()
     rys = ring_f[:, 1].tolist()
     op_list = orig_pos.tolist()
     n_orig = len(orig_cleaned)
-    m = len(ring)
-    tol2 = float(tol_dbu) * float(tol_dbu)
-    lookahead_tol2 = 4.0 * tol2
     max_dev2 = 0.0
 
     out_indices = []
@@ -1176,19 +1349,24 @@ def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned
 
         best_j = i + 1
         best_d2 = 0.0
-        oi = op_list[i]
-        # Verify the maximal straight candidate against orig_cleaned (shrink only if needed).
-        for try_j in range(cand_j, i + 1, -1):
-            j_mod = try_j % m
-            oj = op_list[j_mod]
-            span = (oj - oi) % n_orig
-            if span == 0 or span >= n_orig - 1:
-                continue
-            d2_orig = _max_seg_dist2_cyclic(oxs, oys, n_orig, oi, oj, ax, ay, rxs[j_mod], rys[j_mod], pf=orig_f)
-            if d2_orig <= tol2:
-                best_j = try_j
-                best_d2 = d2_orig
-                break
+        if cand_j > i + 1:
+            if orig_f is None:
+                orig_f = orig_cleaned.astype(np.float64)
+                oxs = orig_f[:, 0].tolist()
+                oys = orig_f[:, 1].tolist()
+            oi = op_list[i]
+            # Verify the maximal straight candidate against orig_cleaned (shrink only if needed).
+            for try_j in range(cand_j, i + 1, -1):
+                j_mod = try_j % m
+                oj = op_list[j_mod]
+                span = (oj - oi) % n_orig
+                if span == 0 or span >= n_orig - 1:
+                    continue
+                d2_orig = _max_seg_dist2_cyclic(oxs, oys, n_orig, oi, oj, ax, ay, rxs[j_mod], rys[j_mod], pf=orig_f)
+                if d2_orig <= tol2:
+                    best_j = try_j
+                    best_d2 = d2_orig
+                    break
         if best_j > i + 1:
             changed = True
             if best_d2 > max_dev2:
@@ -1207,6 +1385,10 @@ def _collapse_straight_runs(ring: np.ndarray, orig_pos: np.ndarray, orig_cleaned
         o_first = int(out_pos[1])
         span = (o_first - o_last) % n_orig
         if 0 < span < n_orig - 1:
+            if orig_f is None:
+                orig_f = orig_cleaned.astype(np.float64)
+                oxs = orig_f[:, 0].tolist()
+                oys = orig_f[:, 1].tolist()
             d2_wrap = _max_seg_dist2_cyclic(
                 oxs, oys, n_orig, o_last, o_first,
                 float(out_ring[-1, 0]), float(out_ring[-1, 1]),
@@ -1253,18 +1435,51 @@ def optimize_ring(pts: np.ndarray, tol_dbu: float, config: Optional[OptimizeConf
             return RingResult(cleaned + base, cleanup_changed, n0, len(cleaned), 0.0,
                               'cleanup' if cleanup_changed else 'unchanged')
 
-        keys = detect_key_points(cleaned, tol_dbu, cfg.corner_angle_deg)
+        metrics = turn_metrics(cleaned)
+        theta_c, phi_c, lens_c = metrics
+        corner_rad_c = math.radians(min(179.999, max(0.0, float(cfg.corner_angle_deg))))
+        dup_mask_cleaned = _duplicate_vertex_mask(cleaned)
+        # Fast exit for already-minimal smooth circular vias/pads (e.g., uniform 32-gon circles):
+        # all turns monotone and < corner_rad, no duplicate vertices, fits a circle whose optimistic
+        # full-circle chord count >= len(cleaned) AND every local 3-point chord dev > tol_dbu.
+        if (len(cleaned) >= 8 and not dup_mask_cleaned.any()
+                and float(theta_c.max()) < corner_rad_c
+                and (np.all(phi_c > 1e-7) or np.all(phi_c < -1e-7))):
+            fitted_full = _fit_circle_scalar(cleaned)
+            if fitted_full is not None:
+                _, _, rad_f, err_f = fitted_full
+                if tol_dbu < rad_f < 1e9 and err_f <= 0.45 * tol_dbu:
+                    eps_opt = tol_dbu + err_f + 1e-6
+                    if eps_opt < rad_f:
+                        step_opt = 2.0 * math.acos(max(-1.0, 1.0 - eps_opt / rad_f))
+                        if math.isfinite(step_opt) and step_opt > 1e-12:
+                            if int(math.ceil(TWO_PI / step_opt)) >= len(cleaned):
+                                cf = cleaned.astype(np.float64)
+                                p_pr = np.empty_like(cf); p_pr[0] = cf[-1]; p_pr[1:] = cf[:-1]
+                                p_nx = np.empty_like(cf); p_nx[:-1] = cf[1:]; p_nx[-1] = cf[0]
+                                dx_f = p_nx[:, 0] - p_pr[:, 0]; dy_f = p_nx[:, 1] - p_pr[:, 1]
+                                den_f = dx_f * dx_f + dy_f * dy_f
+                                qx_f = cf[:, 0] - p_pr[:, 0]; qy_f = cf[:, 1] - p_pr[:, 1]
+                                t_f = np.clip((qx_f * dx_f + qy_f * dy_f) / np.where(den_f > 0.0, den_f, 1.0), 0.0, 1.0)
+                                t_f = np.where(den_f > 0.0, t_f, 0.0)
+                                rx_f = qx_f - t_f * dx_f; ry_f = qy_f - t_f * dy_f
+                                if np.all((rx_f * rx_f + ry_f * ry_f) > tol_dbu * tol_dbu):
+                                    if cleanup_changed:
+                                        return RingResult(cleaned + base, True, n0, len(cleaned), 0.0, 'cleanup')
+                                    return RingResult(original.copy(), False, n0, n0, 0.0, 'unchanged')
+
+        keys = detect_key_points(cleaned, tol_dbu, cfg.corner_angle_deg,
+                                 metrics=metrics, dup_mask=dup_mask_cleaned)
         if len(keys) == len(cleaned):
             # Fast exit: if every vertex is a long-edge sharp corner, no diagonal collapse is possible.
-            theta_c, _, lens_c = turn_metrics(cleaned)
-            corner_rad_c = math.radians(min(179.999, max(0.0, float(cfg.corner_angle_deg))))
             short_c = max(3.0, 1.5 * tol_dbu)
             if np.all((theta_c >= corner_rad_c) & (np.minimum(_shift_right_1d(lens_c), lens_c) >= short_c)):
                 if cleanup_changed:
                     return RingResult(cleaned + base, True, n0, len(cleaned), 0.0, 'cleanup')
                 return RingResult(original.copy(), False, n0, n0, 0.0, 'unchanged')
             collapsed, col_changed, col_dev = _collapse_straight_runs(
-                cleaned, np.arange(len(cleaned), dtype=np.int64), cleaned, tol_dbu, cfg.corner_angle_deg
+                cleaned, np.arange(len(cleaned), dtype=np.int64), cleaned, tol_dbu, cfg.corner_angle_deg,
+                dup_mask=dup_mask_cleaned,
             )
             if col_changed and len(collapsed) >= 3:
                 original_area = _signed_area2(work)
@@ -1277,9 +1492,18 @@ def optimize_ring(pts: np.ndarray, tol_dbu: float, config: Optional[OptimizeConf
 
         chains = split_chains(cleaned, keys)
         results = [optimize_chain(chain, tol_dbu, cfg) for chain in chains]
-        ring, orig_pos = _assemble_ring_with_origins(chains, results, keys, len(cleaned))
-        ring, post_changed, post_dev = _collapse_straight_runs(ring, orig_pos, cleaned, tol_dbu, cfg.corner_angle_deg)
-        if not any(r.changed for r in results) and not post_changed:
+        any_chain_changed = any(r.changed for r in results)
+        if any_chain_changed:
+            ring, orig_pos = _assemble_ring_with_origins(chains, results, keys, len(cleaned))
+            ring_dup = None
+        else:
+            ring = cleaned
+            orig_pos = np.arange(len(cleaned), dtype=np.int64)
+            ring_dup = dup_mask_cleaned
+        ring, post_changed, post_dev = _collapse_straight_runs(
+            ring, orig_pos, cleaned, tol_dbu, cfg.corner_angle_deg, dup_mask=ring_dup,
+        )
+        if not any_chain_changed and not post_changed:
             if cleanup_changed:
                 return RingResult(cleaned + base, True, n0, len(cleaned), 0.0, 'cleanup')
             return RingResult(original.copy(), False, n0, n0, 0.0, 'unchanged')
