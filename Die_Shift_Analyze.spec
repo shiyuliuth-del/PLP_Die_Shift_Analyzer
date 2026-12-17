@@ -17,7 +17,7 @@ data=collect_data_files('scipy.stats',includes=['_sobol_direction_numbers.npz'])
 data.extend(collect_data_files('ezdxf'))
 data.extend((str(root/'die_shift_studio'/name),'die_shift_studio') for name in ('native_ops.py','klayout_worker.py','cuda_kernels.ptx'))
 binaries=collect_dynamic_libs('gdstk')
-hidden=['matplotlib.backends.backend_qtagg','scipy.special._ufuncs','shapely.lib','die_shift_studio.native_ui','die_shift_studio.network_ui','die_shift_studio.dxf_straighten','die_shift_studio.drc_cuts']
+hidden=['matplotlib.backends.backend_qtagg','scipy.special._ufuncs','shapely.lib','die_shift_studio.native_ui','die_shift_studio.network_ui','die_shift_studio.dxf_straighten','die_shift_studio.drc_cuts','die_shift_studio.startup_config']
 if not importlib.util.find_spec('klayout'):
     raise SystemExit('The Windows build requires klayout.db in the build environment.')
 else:

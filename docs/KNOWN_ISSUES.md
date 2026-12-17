@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V149 DieShiftAnalyze 与 RealDataAnalyse 支持 EXE 同目录 JSON 配置启动自动打开工程
+
+启动配置 JSON 为纯可选部署文件，不随源码包或默认构建产物分发（缺失即保持默认空白启动状态）；单文件体积上限设为 `1 MiB`，仅支持标准 JSON（不含注释与尾逗号，兼容 Windows 记事本 UTF-8 BOM）。`RealDataAnalyse` 若在启动配置中启用默认 `"link": true` 且同目录尚未就绪对应后端程序，项目仍会正常加载至界面并在日志与状态栏提示联动失败原因（如仅需打开项目目录不立即启动后端，可配置 `"link": false`）。`tests/test_realdata_projects.py::test_escape_missing_source_and_ambiguity` 为既有历史断言差异（`jobs.py:162` 抛出 `FileNotFoundError` 而旧用例匹配 `ValueError`）。本轮双软件单元测试、真实 Qt 窗口端到端集成与 11 项审计修复均在 Linux 环境完成，Windows 实机打包 EXE 同目录放置 `startup_config.json` 与中文/盘符路径表现待 CI 及用户侧验证。
+
 ## V148 DieShiftAnalyze 修复 DXF 自动建动静区、取消缺边框弹窗并全面提速重构与交互
 
 DXF 比例失配自动识别仅在头部单位 `> 1 μm` 且按头单位换算跨度超过 `1 m`（`> 1,000,000 μm`）同时原始跨度处于微米封装尺度（`100～1,000,000`）时触发，对极大文件（`> 20 MB`）在导入对话框中改为轻量头部 `$EXTMIN`/`$EXTMAX` 流式扫描以避免阻塞主线程；用户仍可在导入对话框随时覆写实际比例。`Navigation` 中键实时平移 blit 在单次连续拖动超出视口 65% 或停顿超过 140 ms 时自动触发一次完整矢量重绘以刷新屏外铜与坐标刻度；在非 Agg 或无缓冲后端下平滑回退原始同步重绘。`tests/test_v114_branch_and_yield.py` 中 1 项依赖旧版 `Jobs/SH22/SH22.dshift.json` 的断言（`48 != 47`）及 `tests/test_branch_integration.py` 中 2 项旧授权弹窗断言为 V146/V147 既有历史用例。本轮 179 项回归测试、16 项代码审计修复、SH22/A12 基准与 `P0BJ87PQ0001.dxf` 端到端核验均在 Linux 环境完成，Windows 实机高 DPI 显示器中键平移手感与打包 EXE 待 CI 及用户侧确认。

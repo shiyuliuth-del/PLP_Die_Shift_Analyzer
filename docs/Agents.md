@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V149 DieShiftAnalyze 与 RealDataAnalyse 支持 EXE 同目录 JSON 配置启动自动打开工程
+
+基于最新 `origin/main`（V148 `7d766f4`）完成双软件 EXE 同目录 JSON 配置自动打开工程功能：新增 `die_shift_studio/startup_config.py` 并集成至 `die_shift_studio/gui.py`、`RealDataAnalyse/gui.py`、`RealDataAnalyse/main.py` 及双份 PyInstaller `.spec`；保证无配置文件时严格维持默认状态、实测 IPC 与批处理模式完全免疫、CLI `--project` 优先、会话级 `backend` 不覆盖 `QSettings`。调用独立只读代码审计子代理审查并闭环修复全部 11 项问题（1 P0 权限异常处理、5 P1 非模态容错/有序别名/状态栏告警持久化/CLI 路径与报错可见/目标有效性校验、5 P2 跨后端陈旧入口/Windows 路径边界/键冲突保守降级/后端别名与测试隔离），通过 `tools/check_contribution.py`、`tests/test_v149.py` 全部专项测试及 16 模块跨软件回归验证。
+
 ## V148 DieShiftAnalyze 修复 DXF 自动建动静区、取消缺边框弹窗并全面提速重构与交互
 
 基于最新 `origin/main`（V147 `9fdf5ba`，完整合入并行 RealDataAnalyse 窗口发布的 V147 改动）完成全部用户需求（仅改动 `die_shift_studio/` 与 `tests/test_v148.py`）：定位并修复 `P0BJ87PQ0001.dxf` 因 `$INSUNITS=4` 与零宽闭合线默认模式导致被放大至 2.48 m 且无法自动建立动静区的根因，同时修通勾选「重构预演」与手动点击「重置划分」触发自动动静区划分的全路径（含 `update_connector_segments` 防 `KeyError` 与失败回滚防死锁）；落地未设置封装边框或芯片边框零模态弹窗提示；深度优化重构路由（`RoutePlan` 失败缓存/半平面单切快路径、`build_source` 分层惰性规划）、`spacing()` 批量向量化及 UI 交互（中键平移实时 RGBA blit、`ReconstructionOverlay` 8 槽场景缓存、`DistanceMinorLocator` 缓存与空轴标签优化，SH22 冷启动 1.95×、`spacing` 4.87×、切姿态 1.74×、中键平移 8.71×；A12 冷启动 2.05×、中键平移 8.82×；`dxf_input.load` 39.7×）。调用独立只读代码审计子代理审查全部修改并闭环修复全部 16 项问题（1 P0 / 9 P1 / 6 P2），通过 `tools/check_contribution.py`、`P0BJ87PQ0001.dxf` 端到端实测、SH22/A12 一致性校验及 34 模块 179 项回归测试（含新增 `tests/test_v148.py` 11 项专项测试）。

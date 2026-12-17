@@ -25,6 +25,7 @@ def main():
     operation.add_argument('--import-data', help='Excel导入配置JSON（paths/database/die_count/workers/profile）')
     operation.add_argument('--run-plans', help='按顺序执行计划任务数据库')
     parser.add_argument('--result', help='无界面运行结果JSON')
+    parser.add_argument('--project', help='启动界面时自动打开的项目文件夹或工程JSON')
     args = parser.parse_args()
     if args.run or args.import_data or args.run_plans:
         try:
@@ -57,7 +58,7 @@ def main():
         return code
     # NoLock branch: skip all license and MachineID checks in both source and frozen modes.
     from RealDataAnalyse.gui import launch
-    return launch()
+    return launch(project=args.project) if args.project else launch()
 
 
 if __name__ == '__main__':

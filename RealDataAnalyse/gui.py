@@ -234,6 +234,7 @@ class Window(W.QMainWindow):
         self.worker = None
         self.completion_dialog = None
         self.pending_close = False
+        self._closed = False
         self.page = 0
         self.project_root = None
         self.measurement = None
@@ -1724,15 +1725,92 @@ class Window(W.QMainWindow):
                 cleanup_registered_resources()
             except Exception:
                 pass
+            self._closed = True
             self.logger.info('GUI closed')
             event.accept()
 
 
-def launch():
+def _match_backend_name(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = ''.join(ch for ch in raw.strip() if ch not in ' _-').casefold()
+    for name in BACKENDS:
+        if ''.join(ch for ch in name if ch not in ' _-').casefold() == cleaned:
+            return name
+    return None
+
+
+def _is_foreign_default_endpoint(endpoint_text, backend):
+    text = str(endpoint_text or '').strip()
+    if not text:
+        return False
+    try:
+        parent = Path(text).expanduser().resolve().parent
+    except OSError:
+        return False
+    return any(default_endpoint(other).parent == parent for other in BACKENDS if other != backend)
+
+
+def apply_startup_config(window, *, project=None, base_dir=None):
+    """Apply CLI --project or executable-adjacent startup JSON auto-open config."""
+    root = base_dir if base_dir is not None else installation()
+    if project:
+        from die_shift_studio.startup_config import resolve_startup_folder
+        target = resolve_startup_folder(str(project), base_dir=root, allow_cwd=True)
+        if target is None:
+            msg = f'启动参数指定的项目文件夹不存在，已按默认状态启动：{project}'
+            window.logger.warning('%s', msg)
+            window.log(msg)
+            window.progress.status(msg)
+            return None
+        QtCore.QTimer.singleShot(
+            0,
+            lambda p=str(target): (not window.pending_close and not getattr(window, '_closed', False))
+            and window.open_folder(p),
+        )
+        return None
+    from die_shift_studio.startup_config import load_startup_config
+    cfg = load_startup_config('real_data', base_dir=root)
+    if cfg.warning:
+        window.logger.warning('%s', cfg.warning)
+        window.log(cfg.warning)
+        window.progress.status(cfg.warning)
+    if cfg.enabled and cfg.project is not None:
+        if cfg.backend:
+            matched = _match_backend_name(cfg.backend)
+            if matched is not None:
+                if window.backend_combo.currentText() != matched:
+                    # Apply session-local backend override without overwriting saved QSettings.
+                    window.backend_combo.blockSignals(True)
+                    window.backend_combo.setCurrentText(matched)
+                    window.backend_combo.blockSignals(False)
+                    window.endpoint.setText(str(default_endpoint(matched)))
+                    window.connect_button.setStyleSheet('')
+                    window.start_button.setStyleSheet('')
+                    window.update_backend_status()
+                elif _is_foreign_default_endpoint(window.endpoint.text(), matched):
+                    window.endpoint.setText(str(default_endpoint(matched)))
+                    window.update_backend_status()
+            else:
+                warn = f'启动配置 {cfg.config_path.name} 中 backend={cfg.backend!r} 无效，继续使用当前后端。'
+                window.logger.warning('%s', warn)
+                window.log(warn)
+        window.logger.info('Auto-opening project from %s: %s (link=%s)', cfg.config_path, cfg.project, cfg.link)
+        window.log(f'已按启动配置 {cfg.config_path.name} 自动打开项目：{cfg.project}')
+        QtCore.QTimer.singleShot(
+            0,
+            lambda p=str(cfg.project), lnk=cfg.link: (not window.pending_close and not getattr(window, '_closed', False))
+            and window.open_folder(p, link=lnk),
+        )
+    return cfg
+
+
+def launch(project=None):
     app = W.QApplication.instance() or W.QApplication([])
     app.setApplicationName('RealDataAnalyse')
     from die_shift_studio.app_icon import window_icon
     app.setWindowIcon(window_icon(green=True))
     window = Window()
     window.show()
+    apply_startup_config(window, project=project)
     return app.exec() if hasattr(app, 'exec') else app.exec_()
