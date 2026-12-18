@@ -1,9 +1,12 @@
-"""Translate bridged template polygons for backends that require simple contours."""
+"""Translate bridged template polygons and merge multi-file templates into final OAS."""
+from collections import deque
+import math
 import os
 from pathlib import Path
 import tempfile
+import uuid
 
-from .storage import sha256
+from .storage import atomic_replace, sha256
 
 
 def compatible_template(path, digest, cache, stop):
@@ -76,3 +79,234 @@ def compatible_template(path, digest, cache, stop):
     finally:
         Path(scratch).unlink(missing_ok=True)
     return str(target), normalized, restore
+
+
+def _prune_unreachable_cells(lib, keep_tops):
+    """Remove all cells in ``lib`` not reachable from ``keep_tops``."""
+    import gdstk
+
+    keep_ids = {id(c) for c in keep_tops}
+    by_name = {c.name: c for c in lib.cells}
+    queue = deque(keep_tops)
+    while queue:
+        cur = queue.popleft()
+        for ref in cur.references:
+            target = ref.cell if isinstance(ref.cell, gdstk.Cell) else by_name.get(ref.cell_name)
+            if target is not None and id(target) not in keep_ids:
+                keep_ids.add(id(target))
+                queue.append(target)
+    dead = [c for c in list(lib.cells) if id(c) not in keep_ids]
+    if dead:
+        lib.remove(*dead)
+    return len(dead)
+
+
+def merge_templates_into_oas(
+    base_oas,
+    template_paths=(),
+    destination=None,
+    stop=None,
+    *,
+    omit_package_cells=(),
+    replace_package_cells=(),
+    flatten_packages=False,
+    level=3,
+    compact=False,
+    on_progress=None,
+):
+    """Strip omitted ERROR/FAIL packages and/or hierarchically merge GDS/OAS templates into final OAS.
+
+    - When ``omit_package_cells`` is non-empty (``不输出失效封装``), drops references matching those
+      package cell names from ``TopCell`` and prunes their unreferenced cells/subcells so those
+      package slots remain completely empty in the output OAS.
+    - When ``template_paths`` is non-empty, preserves full cell hierarchies (including large prior-run
+      panel OAS files) without flattening, guarantees zero cell-name collisions via ``G_TPL<k>_``
+      prefixes, and when ``replace_package_cells`` is provided (Supplement Mode), drops stale
+      references matching those package cell names from template top-level cells and prunes their
+      unreferenced stale subcells.
+    """
+    import gdstk
+
+    templates = [Path(p).resolve() for p in (template_paths or ()) if p]
+    omit_set = {str(name) for name in (omit_package_cells or ()) if name}
+    if not templates and not omit_set and not flatten_packages:
+        return dict(merged_templates=0, replaced_packages=0, omitted_packages=0)
+    if stop is not None and stop.is_set():
+        raise InterruptedError('已停止整理最终 OAS 图纸')
+
+    base_path = Path(base_oas).resolve()
+    dest_path = Path(destination or base_path).resolve()
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    out_lib = gdstk.read_oas(str(base_path))
+    tops = out_lib.top_level()
+    out_top = next((c for c in tops if c.name == 'TopCell'), None)
+    if out_top is None:
+        if len(tops) == 1:
+            out_top = tops[0]
+        else:
+            out_top = out_lib.new_cell('TopCell')
+            for cell in tops:
+                out_top.add(gdstk.Reference(cell))
+
+    omitted_total = 0
+    if omit_set:
+        if on_progress:
+            on_progress(f'正在从最终 OAS 剔除 {len(omit_set)} 个失效封装（不输出失效封装）')
+        stale_out = [ref for ref in list(out_top.references) if ref.cell_name in omit_set]
+        if stale_out:
+            out_top.remove(*stale_out)
+            omitted_total = len(stale_out)
+        _prune_unreachable_cells(out_lib, [out_top])
+
+    if flatten_packages:
+        pkg_refs = [
+            ref for ref in list(out_top.references)
+            if not ref.cell_name.startswith('G_')
+        ]
+        for ref in pkg_refs:
+            child = ref.cell if isinstance(ref.cell, gdstk.Cell) else None
+            simple_translate = (
+                child is not None
+                and not ref.rotation
+                and not ref.x_reflection
+                and (ref.magnification is None or abs(float(ref.magnification) - 1.0) <= 1e-12)
+                and (ref.repetition is None or ref.repetition.size <= 1)
+            )
+            if simple_translate:
+                ox, oy = float(ref.origin[0]), float(ref.origin[1])
+                for poly in child.polygons:
+                    out_top.add(poly.copy().translate(ox, oy))
+                for path_obj in child.paths:
+                    out_top.add(path_obj.copy().translate(ox, oy))
+                for label in child.labels:
+                    clone = label.copy()
+                    clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
+                    out_top.add(clone)
+                for link in child.references:
+                    clone = link.copy()
+                    clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
+                    out_top.add(clone)
+            else:
+                out_top.add(*ref.get_polygons(apply_repetitions=True, include_paths=True))
+                out_top.add(*ref.get_labels(apply_repetitions=True))
+            out_top.remove(ref)
+        if pkg_refs:
+            _prune_unreachable_cells(out_lib, [out_top])
+
+    used_names = {cell.name for cell in out_lib.cells}
+    merged_layer_names = dict(out_lib.layer_names)
+    replace_set = {str(name) for name in (replace_package_cells or ()) if name}
+    replaced_total = 0
+    unmatched_flat_templates = []
+
+    def _unique_name(preferred, prefix):
+        if preferred not in used_names:
+            used_names.add(preferred)
+            return preferred
+        candidate = f'{prefix}_{preferred}'
+        if candidate not in used_names:
+            used_names.add(candidate)
+            return candidate
+        seq = 1
+        while f'{candidate}_{seq}' in used_names:
+            seq += 1
+        final = f'{candidate}_{seq}'
+        used_names.add(final)
+        return final
+
+    for idx, tpl_path in enumerate(templates):
+        if stop is not None and stop.is_set():
+            raise InterruptedError('已停止合并模板图纸')
+        if not tpl_path.is_file():
+            raise FileNotFoundError(f'模板图纸不存在：{tpl_path}')
+        if tpl_path.suffix.lower() not in ('.gds', '.oas', '.oasis'):
+            raise ValueError(f'不支持的模板图纸格式：{tpl_path.name}')
+        if on_progress:
+            on_progress(f'正在合并模板图纸 {idx + 1}/{len(templates)}：{tpl_path.name}')
+
+        reader = gdstk.read_gds if tpl_path.suffix.lower() == '.gds' else gdstk.read_oas
+        # Load natively rescaled into out_lib.unit to preserve full float64 precision across unit differences (e.g. mm -> um).
+        tpl_lib = reader(str(tpl_path), unit=out_lib.unit)
+        tpl_tops = tpl_lib.top_level()
+        if not tpl_tops:
+            raise ValueError(f'模板图纸没有顶层单元：{tpl_path.name}')
+        if tpl_lib.precision and math.isfinite(tpl_lib.precision) and tpl_lib.precision > 0:
+            out_lib.precision = max(1e-12, min(out_lib.precision, float(tpl_lib.precision)))
+        for key, names in tpl_lib.layer_names.items():
+            merged_layer_names.setdefault(key, names)
+
+        # In Supplement Mode, strip stale references to packages that are being replaced.
+        tpl_replaced = 0
+        if replace_set:
+            for tpl_top in tpl_tops:
+                stale_refs = [ref for ref in list(tpl_top.references) if ref.cell_name in replace_set]
+                if stale_refs:
+                    tpl_top.remove(*stale_refs)
+                    tpl_replaced += len(stale_refs)
+            replaced_total += tpl_replaced
+            if tpl_replaced == 0 and any(t.name == 'TopCell' and t.polygons and not any(r.cell_name.startswith('Package_') for r in t.references) for t in tpl_tops):
+                unmatched_flat_templates.append(tpl_path.name)
+
+        # Collect only reachable non-top cells from surviving references so pruned stale packages are omitted.
+        top_ids = {id(c) for c in tpl_tops}
+        by_name = {c.name: c for c in tpl_lib.cells}
+        reachable = []
+        seen_ids = set(top_ids)
+        queue = deque(tpl_tops)
+        while queue:
+            cur = queue.popleft()
+            for ref in cur.references:
+                target_cell = ref.cell if isinstance(ref.cell, gdstk.Cell) else by_name.get(ref.cell_name)
+                if target_cell is None or id(target_cell) in seen_ids:
+                    continue
+                seen_ids.add(id(target_cell))
+                reachable.append(target_cell)
+                queue.append(target_cell)
+
+        prefix = f'G_TPL{idx + 1}'
+        for cell in reachable:
+            if cell.name in used_names:
+                cell.name = _unique_name(cell.name, prefix)
+            else:
+                used_names.add(cell.name)
+            out_lib.add(cell)
+
+        for tpl_top in tpl_tops:
+            for ref in tpl_top.references:
+                out_top.add(ref.copy())
+            has_direct = bool(tpl_top.polygons or tpl_top.paths or tpl_top.labels)
+            if has_direct:
+                preferred = 'G_TEMPLATE' if idx == 0 and 'G_TEMPLATE' not in used_names else f'G_TEMPLATE_{idx + 1}'
+                wrapper = out_lib.new_cell(_unique_name(preferred, prefix))
+                for poly in tpl_top.polygons:
+                    wrapper.add(poly.copy())
+                for path_obj in tpl_top.paths:
+                    wrapper.add(path_obj.copy())
+                for label in tpl_top.labels:
+                    wrapper.add(label.copy())
+                out_top.add(gdstk.Reference(wrapper))
+
+    out_lib.layer_names = merged_layer_names
+    tmp_path = dest_path.parent / f'.merge-tpl-{uuid.uuid4().hex}.oas'
+    try:
+        if stop is not None and stop.is_set():
+            raise InterruptedError('已停止整理最终 OAS 图纸')
+        out_lib.write_oas(
+            str(tmp_path),
+            compression_level=max(0, min(9, int(level))),
+            detect_rectangles=bool(compact),
+            detect_trapezoids=False,
+            validation=None,
+        )
+        if not tmp_path.is_file() or tmp_path.stat().st_size <= 0:
+            raise ValueError('整理后的最终 OAS 文件缺失或为空')
+        atomic_replace(tmp_path, dest_path, stop)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return dict(
+        merged_templates=len(templates),
+        replaced_packages=replaced_total,
+        omitted_packages=omitted_total,
+        unmatched_flat_templates=unmatched_flat_templates,
+    )

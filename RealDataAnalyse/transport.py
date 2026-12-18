@@ -20,10 +20,52 @@ BACKEND_DIE_SHIFT = 'DieShiftAnalyze'
 BACKEND_DIE_WARP = 'DieWarpStudio'
 BACKEND_LAYER = 'LayerCompensation'
 BACKENDS = (BACKEND_DIE_SHIFT, BACKEND_DIE_WARP, BACKEND_LAYER)
+BACKEND_DISPLAY_ORDER = (BACKEND_DIE_SHIFT, BACKEND_LAYER, BACKEND_DIE_WARP)
+BACKEND_DISPLAY_NAMES = {
+    BACKEND_DIE_SHIFT: '[方案一]DieShiftAnalyze',
+    BACKEND_LAYER: '[方案二]DieShiftMethod',
+    BACKEND_DIE_WARP: '[方案三]DieWarpStudio',
+}
+
+_BACKEND_ALIAS_MAP = {
+    'dieshiftanalyze': BACKEND_DIE_SHIFT,
+    '方案一dieshiftanalyze': BACKEND_DIE_SHIFT,
+    '[方案一]dieshiftanalyze': BACKEND_DIE_SHIFT,
+    '【方案一】dieshiftanalyze': BACKEND_DIE_SHIFT,
+    'layercompensation': BACKEND_LAYER,
+    'dieshiftmethod': BACKEND_LAYER,
+    'dieshiftmethod2': BACKEND_LAYER,
+    '方案二dieshiftmethod': BACKEND_LAYER,
+    '[方案二]dieshiftmethod': BACKEND_LAYER,
+    '【方案二】dieshiftmethod': BACKEND_LAYER,
+    '方案二layercompensation': BACKEND_LAYER,
+    '[方案二]layercompensation': BACKEND_LAYER,
+    'diewarpstudio': BACKEND_DIE_WARP,
+    '方案三diewarpstudio': BACKEND_DIE_WARP,
+    '[方案三]diewarpstudio': BACKEND_DIE_WARP,
+    '【方案三】diewarpstudio': BACKEND_DIE_WARP,
+}
+
+
+def match_backend_name(raw):
+    """Resolve canonical backend ID from canonical ID, display name, or alias; returns None if unrecognized."""
+    if not isinstance(raw, str):
+        return None
+    if raw in BACKENDS:
+        return raw
+    cleaned = ''.join(ch for ch in raw.strip() if ch not in ' \t_-').casefold()
+    if cleaned in _BACKEND_ALIAS_MAP:
+        return _BACKEND_ALIAS_MAP[cleaned]
+    stripped = cleaned.replace('[', '').replace(']', '').replace('【', '').replace('】', '')
+    return _BACKEND_ALIAS_MAP.get(stripped)
 
 
 def normalize_backend(backend=None):
-    return backend if backend in BACKENDS else BACKEND_DIE_SHIFT
+    return match_backend_name(backend) or BACKEND_DIE_SHIFT
+
+
+def backend_display_name(backend=None):
+    return BACKEND_DISPLAY_NAMES[normalize_backend(backend)]
 
 
 def installation():
@@ -164,7 +206,7 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
         if backend == BACKEND_DIE_WARP:
             roots = (base, base / 'dist', base / 'DieWarpStudio')
         elif backend == BACKEND_LAYER:
-            roots = (base, base / 'dist', base / 'LayerCompensation')
+            roots = (base, base / 'dist', base / 'LayerCompensation', base / 'DieShiftMethod', base / 'RE_gds_analysis')
         else:
             roots = (base, base / 'dist')
         has_sub = backend in (BACKEND_DIE_WARP, BACKEND_LAYER) and (base / backend).is_dir()
@@ -191,16 +233,18 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
                 app = _resolve_in_folder(root, backend, frozen, allow_main=not (has_sub and root == base))
                 if app is not None:
                     return app
-        raise FileNotFoundError(f'在所选目录中未找到 {backend} 程序（需要 {" / ".join(names)}）：{base}')
+        raise FileNotFoundError(f'在所选目录中未找到 {backend_display_name(backend)} 程序（需要 {" / ".join(names)}）：{base}')
     root = installation()
     if backend == BACKEND_LAYER:
-        for folder in (root / 'LayerCompensation', root.parent / 'LayerCompensation'):
+        for folder in (root / 'LayerCompensation', root.parent / 'LayerCompensation',
+                       root / 'DieShiftMethod', root.parent / 'DieShiftMethod',
+                       root.parent / 'DieShiftMethod2' / 'RE_gds_analysis'):
             if not folder.is_dir():
                 continue
             app = _resolve_in_folder(folder, backend, frozen)
             if app is not None:
                 return app
-        raise FileNotFoundError('未找到 LayerCompensation。请点击「选择程序目录」指定分层服务所在文件夹')
+        raise FileNotFoundError(f'未找到 {backend_display_name(backend)}。请点击「选择程序目录」指定分层服务所在文件夹')
     if backend == BACKEND_DIE_WARP:
         roots = (root, root / 'DieWarpStudio', root.parent / 'DieWarpStudio')
         for folder in roots:
@@ -210,11 +254,11 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
             app = _resolve_in_folder(folder, backend, frozen, allow_main=(folder != root))
             if app is not None:
                 return app
-        raise FileNotFoundError('未找到 DieWarpStudio 程序；请点击「选择程序目录」手动指定 DieWarpStudio 所在目录')
+        raise FileNotFoundError(f'未找到 {backend_display_name(backend)} 程序；请点击「选择程序目录」手动指定 {backend_display_name(backend)} 所在目录')
     app = _resolve_in_folder(root, backend, frozen)
     if app is not None:
         return app
-    raise FileNotFoundError(f'未找到同目录程序（需要 {" / ".join(names)}）；请点击「选择程序目录」手动指定 {backend} 所在目录')
+    raise FileNotFoundError(f'未找到同目录程序（需要 {" / ".join(names)}）；请点击「选择程序目录」手动指定 {backend_display_name(backend)} 所在目录')
 
 
 def sibling_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
@@ -384,7 +428,7 @@ def _record_matches_transport(rec, transport):
 
 def register_linked_backend(transport, *, launched=True, info=None, boot_pid=None, boot_birth=None):
     """Register any linked backend (DieShiftAnalyze / DieWarpStudio / LayerCompensation) so RealDataAnalyse closes it cleanly on exit."""
-    if transport is None:
+    if transport is None or not isinstance(getattr(transport, 'endpoint', None), (str, os.PathLike)):
         return None
     backend = normalize_backend(getattr(transport, 'backend', None))
     proc = getattr(transport, 'process', None)
@@ -451,7 +495,7 @@ def register_linked_backend(transport, *, launched=True, info=None, boot_pid=Non
 
 def update_linked_backend(transport, info=None):
     """Refresh descriptor PID / instance_id on an already-tracked linked backend record."""
-    if transport is None:
+    if transport is None or not isinstance(getattr(transport, 'endpoint', None), (str, os.PathLike)):
         return False
     desc = getattr(transport, 'descriptor', None) or {}
     dpid = desc.get('pid')
@@ -543,7 +587,7 @@ _orphaned_linked_diewarp_root = _orphaned_linked_backend_root
 
 def adopt_linked_backend(transport, info=None):
     """Update tracked backend metadata, or adopt an orphaned dedicated --measured-output instance."""
-    if transport is None:
+    if transport is None or not isinstance(getattr(transport, 'endpoint', None), (str, os.PathLike)):
         return False
     if update_linked_backend(transport, info):
         return True
@@ -568,7 +612,7 @@ def adopt_linked_backend(transport, info=None):
 
 def unregister_linked_backend(transport):
     """Remove a backend record once its process is confirmed dead (e.g. after recycle)."""
-    if transport is None:
+    if transport is None or not isinstance(getattr(transport, 'endpoint', None), (str, os.PathLike)):
         return
     with _LINKED_LOCK:
         _LINKED_BACKENDS[:] = [rec for rec in _LINKED_BACKENDS if not _record_matches_transport(rec, transport)]
@@ -579,10 +623,11 @@ def has_linked_backends():
         return bool(_LINKED_BACKENDS)
 
 
-def linked_backend_names():
+def linked_backend_names(*, display=False):
     """Return ordered unique names of currently tracked linked backends."""
     with _LINKED_LOCK:
-        return list(dict.fromkeys(rec.backend for rec in _LINKED_BACKENDS))
+        names = list(dict.fromkeys(rec.backend for rec in _LINKED_BACKENDS))
+    return [backend_display_name(name) for name in names] if display else names
 
 
 def _refresh_record_descriptor(rec):
@@ -693,7 +738,7 @@ def shutdown_linked_backends(*, graceful_timeout=10.0, force_timeout=3.0, log=No
         # Never disturb an active batch currently owned by another running RealDataAnalyse process.
         if is_lock_held(str(rec.endpoint) + '.batch-run'):
             if log:
-                log(f'跳过关闭 {rec.backend}（{rec.endpoint.name}）：检测到其他客户端正在执行批次')
+                log(f'跳过关闭 {backend_display_name(rec.backend)}（{rec.endpoint.name}）：检测到其他客户端正在执行批次')
             summary['skipped'] += 1
             continue
         active.append((rec, tracked))
@@ -705,7 +750,7 @@ def shutdown_linked_backends(*, graceful_timeout=10.0, force_timeout=3.0, log=No
     to_wait = []
     for rec, tracked in active:
         if log:
-            log(f'正在同步关闭联动 {rec.backend}（PID={rec.descriptor_pid or rec.pid}）')
+            log(f'正在同步关闭联动 {backend_display_name(rec.backend)}（PID={rec.descriptor_pid or rec.pid}）')
         # Only send IPC if endpoint has been positively bound to this record (never signal a foreign instance).
         if not rec.endpoint.is_file() or (rec.descriptor_pid is None and rec.instance_id is None):
             to_wait.append((rec, tracked))
@@ -728,7 +773,7 @@ def shutdown_linked_backends(*, graceful_timeout=10.0, force_timeout=3.0, log=No
             if info.get('batch') or info.get('running') or info.get('sealing_tasks'):
                 if not rec.launched_by_us:
                     if log:
-                        log(f'跳过关闭接管实例 {rec.backend}（{rec.endpoint.name}）：检测到正在执行活动任务')
+                        log(f'跳过关闭接管实例 {backend_display_name(rec.backend)}（{rec.endpoint.name}）：检测到正在执行活动任务')
                     summary['skipped'] += 1
                     continue
                 try:
@@ -778,7 +823,7 @@ def shutdown_linked_backends(*, graceful_timeout=10.0, force_timeout=3.0, log=No
             summary['graceful'] += 1
         else:
             if log:
-                log(f'联动 {rec.backend} 未在宽限期内完全退出，正在强制清理残留进程树（{sorted(live)}）')
+                log(f'联动 {backend_display_name(rec.backend)} 未在宽限期内完全退出，正在强制清理残留进程树（{sorted(live)}）')
             terminate_tracked_pids(live, grace_seconds=0.8, wait_seconds=force_timeout)
             if rec.process is not None and rec.process.poll() is None:
                 try:
@@ -889,7 +934,7 @@ class Transport:
                     if command == 'info':
                         actual = response['result'].get('backend') or BACKEND_DIE_SHIFT
                         if actual != self.backend:
-                            raise BackendMismatch(f'IPC入口属于 {actual}，当前选择的是 {self.backend}')
+                            raise BackendMismatch(f'IPC入口属于 {backend_display_name(actual)}，当前选择的是 {backend_display_name(self.backend)}')
                     return response
                 if response.get('error', {}).get('type') != 'Busy' or attempt == retries:
                     raise RemoteError(response)
@@ -965,7 +1010,7 @@ class Transport:
 
     def launch(self, project):
         if self.alive():
-            raise RuntimeError(f'{self.backend} 进程仍在；等待安全恢复，不重复启动或强杀')
+            raise RuntimeError(f'{backend_display_name(self.backend)} 进程仍在；等待安全恢复，不重复启动或强杀')
         self.expected_instance = None
         self.starting = None
         self.descriptor = None

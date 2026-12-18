@@ -15,6 +15,107 @@ from .storage import GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace
 from .instances import connect
 
 
+def compensation_excel_path(output_path):
+    """Return the companion Scheme 2 compensation Excel path placed in Output/ next to the final OAS."""
+    out = Path(output_path)
+    return out.with_name(f'{out.stem}_compensation.xlsx')
+
+
+def _csv_cell_value(text):
+    if text is None:
+        return None
+    s = str(text)
+    if s == '':
+        return None
+    stripped = s.strip()
+    low = stripped.casefold()
+    if low == 'true':
+        return True
+    if low == 'false':
+        return False
+    # Preserve leading-zero text IDs (e.g. "000123") as strings instead of stripping zeros via int().
+    digits = stripped[1:] if stripped.startswith(('-', '+')) else stripped
+    if digits.isdigit():
+        if len(digits) > 1 and digits.startswith('0'):
+            return s
+        return int(stripped)
+    try:
+        val = float(stripped)
+        import math
+        if math.isfinite(val):
+            return val
+    except ValueError:
+        pass
+    return s
+
+
+def publish_compensation_xlsx(output_path, source_xlsx, source_csv, stop, *, cache=None, owner='', log=None):
+    """Publish ``Output/<stem>_compensation.xlsx`` from backend xlsx or legacy csv with lock fallback."""
+    import csv
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+
+    target = compensation_excel_path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_file() and cache is not None and owner:
+        history_dir = Path(cache) / 'History' / owner
+        history_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            archive_file(target, history_dir / target.name, stop)
+        except OSError:
+            pass
+    tmp_path = target.parent / f'.comp-{uuid.uuid4().hex}.xlsx'
+    final_target = target
+    try:
+        if source_xlsx and Path(source_xlsx).is_file():
+            shutil.copy2(source_xlsx, tmp_path)
+        elif source_csv and Path(source_csv).is_file():
+            book = Workbook(write_only=True)
+            sheet = book.create_sheet(title='compensation')
+            try:
+                with Path(source_csv).open('r', encoding='utf-8-sig', newline='') as stream:
+                    for row_idx, raw in enumerate(csv.reader(stream)):
+                        if row_idx == 0:
+                            cells = []
+                            for val in raw:
+                                c = WriteOnlyCell(sheet, value=str(val))
+                                c.data_type = 's'
+                                cells.append(c)
+                            sheet.append(cells)
+                        else:
+                            row_cells = []
+                            for val in raw:
+                                parsed = _csv_cell_value(val)
+                                if isinstance(parsed, str) and parsed.startswith('='):
+                                    c = WriteOnlyCell(sheet, value=parsed)
+                                    c.data_type = 's'
+                                    row_cells.append(c)
+                                else:
+                                    row_cells.append(parsed)
+                            sheet.append(row_cells)
+                book.save(tmp_path)
+            finally:
+                book.close()
+        else:
+            return None
+        if final_target.is_symlink() or (final_target.exists() and not final_target.is_file()):
+            fallback = target.with_name(f'{Path(output_path).stem}_compensation_{time.strftime("%Y%m%d_%H%M%S")}_{uuid.uuid4().hex[:6]}.xlsx')
+            if log:
+                log(f'目标补偿 Excel 路径被异常占用，已改存为：{fallback.name}', 'WARNING')
+            final_target = fallback
+        try:
+            atomic_replace(tmp_path, final_target, None, replace_fn=os.replace, attempts=6)
+        except OSError as exc:
+            fallback = target.with_name(f'{Path(output_path).stem}_compensation_{time.strftime("%Y%m%d_%H%M%S")}_{uuid.uuid4().hex[:6]}.xlsx')
+            atomic_replace(tmp_path, fallback, None, replace_fn=os.replace, attempts=4)
+            if log:
+                log(f'{target.name} 正被占用，方案二补偿表已改存为 {fallback.name}（{exc}）', 'WARNING')
+            final_target = fallback
+        return final_target
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def publish_panel(stage, output, source_report, stop):
     """Publish the stable report and restore its predecessor on OAS failure."""
     folder = output.parent / (output.stem + '_reports')
@@ -61,12 +162,16 @@ def publish_panel(stage, output, source_report, stop):
 class LayerRunner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0, retries=3, timeout=0,
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
-                 expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), **unused):
+                 expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
+                 templates=None, omit_error_packages=False, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
         self.bypass = bypass_limits if all(bypass_limits) else None
         self.skip = skip_drc_limits if all(skip_drc_limits) else None
+        if type(omit_error_packages) is not bool:
+            raise ValueError('不输出失效封装须为布尔值')
+        self.omit_error_packages = omit_error_packages
         self.database = Path(database).resolve()
         self.project = str(Path(project).resolve())
         raw_output = Path(output)
@@ -85,8 +190,23 @@ class LayerRunner:
         self.trace = trace
         self.app_dir = app_dir
         self.on_launch = on_launch
-        self.template = str(Path(template).resolve()) if template else None
-        self.template_sha = expected_template_sha256
+        self.templates = []
+        self.template = None
+        self.template_sha = expected_template_sha256 if isinstance(expected_template_sha256, str) else None
+        self.expected_template_digests = (
+            {str(Path(k).resolve()): v for k, v in expected_template_sha256.items()}
+            if isinstance(expected_template_sha256, dict) else {}
+        )
+        raw_templates = templates if templates is not None else template
+        if raw_templates:
+            from .projects import template_files
+            resolved = template_files(Path(self.project).parent, raw_templates)
+            for tpath in resolved:
+                if Path(tpath) == self.output:
+                    raise ValueError('输出不得覆盖模板图纸')
+            self.templates = [str(p) for p in resolved]
+            if len(self.templates) == 1:
+                self.template = self.templates[0]
         self.ledger = None
         self._elapsed_base = 0.0
         self._run_started = None
@@ -265,8 +385,9 @@ class LayerRunner:
                                             on_launch=self.on_launch)
                 self.transport = t
                 self.endpoint = str(t.endpoint)
-                from .transport import adopt_linked_backend
-                adopt_linked_backend(t, info)
+                from .transport import Transport, adopt_linked_backend
+                if isinstance(t, Transport):
+                    adopt_linked_backend(t, info)
                 if not info.get('capabilities', {}).get('native_layer_cells'):
                     raise ValueError('请重启分层补偿外部服务以启用分层 Cell 整板输出')
                 if info['die_count'] != ledger.get('die_count'):
@@ -281,6 +402,7 @@ class LayerRunner:
                     raise ValueError('外部服务已有活动任务')
                 if self.output.exists() and not self.output.is_file():
                     raise ValueError('目标输出路径已被同名文件夹占用')
+                ledger.set('server_info', info)
                 previous = file_stamp(self.output) if self.output.is_file() else None
                 ledger.set('layer_native', dict(run_id=owner, session_identity=info['session_identity'],
                                                 output=str(self.output), output_mode='per_layer_cells'))
@@ -294,14 +416,25 @@ class LayerRunner:
                     args['nominal_bypass'] = True
                 if self.skip and info['capabilities'].get('allow_drc_skip'):
                     args['allow_drc_skip'] = True
-                if self.template:
-                    root = Path(self.project).parent
-                    if not Path(self.template).is_relative_to(root):
+                supplement_meta = ledger.get('supplement')
+                is_supplement = isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
+                post_merge_templates = len(self.templates) >= 2 or (bool(self.templates) and is_supplement)
+                active_single_template = None if post_merge_templates else self.template
+                template_digests = {}
+                root = Path(self.project).parent
+                for tpath in self.templates:
+                    if not Path(tpath).is_relative_to(root):
                         raise ValueError('模板须位于项目文件夹内')
-                    digest = sha256(self.template, self.stop)
-                    if self.template_sha and digest != self.template_sha:
-                        raise ValueError('模板已改变')
-                    args.update(template_path=self.template, template_sha256=digest)
+                    tdig = sha256(tpath, self.stop)
+                    exp = self.expected_template_digests.get(tpath)
+                    if exp is None and len(self.templates) == 1:
+                        exp = self.template_sha
+                    if exp and tdig != exp:
+                        raise ValueError(f'模板已改变：{Path(tpath).name}')
+                    template_digests[tpath] = tdig
+                digest = template_digests.get(active_single_template) if active_single_template else None
+                if active_single_template:
+                    args.update(template_path=active_single_template, template_sha256=digest)
                 t.request('output.configure', dict(output_directory=str(directory), max_threads=self.workers,
                                                    max_memory_mb=self.memory_mb), stop=self.stop)
                 begin = t.request('batch.begin', args, stop=self.stop)['result']
@@ -324,6 +457,8 @@ class LayerRunner:
                 def calculate(raw):
                     nonlocal local
                     payload = json.loads(raw)
+                    payload.pop('scheme2_compensation', None)
+                    payload.pop('rigid_base', None)
                     from .runner import apply_thresholds
                     nominal, skip = apply_thresholds(payload, self.bypass, self.skip, False)
                     if (nominal and 'nominal_bypass' in fallback) or (skip and 'allow_drc_skip' in fallback):
@@ -421,6 +556,7 @@ class LayerRunner:
                     self.set_stage(4, '生成整板分层 Cell 图纸', f'正在写出 {total} 封装分层 Cell OAS')
                     remote_count = total - (len(local.rows) if local else 0)
                     receipt = None
+                    report_xlsx_source = None
                     if remote_count:
                         answer = t.request('batch.end', dict(batch_id=batch), stop=self.stop)
                         receipt = t.wait_task(answer['task_id'], self.stop, self.timeout)
@@ -430,13 +566,52 @@ class LayerRunner:
                         if stage.parent != directory or receipt.get('segmented_output') is not False:
                             raise ValueError('整板输出路径或模式不符')
                         report_source = Path(receipt['compensation_report'])
+                        if receipt.get('compensation_report_xlsx'):
+                            report_xlsx_source = Path(receipt['compensation_report_xlsx'])
                     else:
                         self.cancel_owned(owner)
                     if local:
                         self.phase(f'正在合入内置算法处理的 {len(local.rows)} 个封装与分层记录', stage_fraction=0.6)
-                        if self.template and sha256(self.template,self.stop) != digest:
+                        if active_single_template and sha256(active_single_template, self.stop) != digest:
                             raise ValueError('分层补偿期间模板已改变，请重新创建任务')
-                        stage, report_source = local.combine(receipt, self.template)
+                        stage, report_source = local.combine(receipt, active_single_template)
+                        report_xlsx_source = None
+                    from .excel import ERROR_FILTER_WHERE
+                    omit_cells = (
+                        [row[0] for row in ledger.db.execute(f'select cell from packages where {ERROR_FILTER_WHERE} order by seq')]
+                        if self.omit_error_packages else []
+                    )
+                    post_templates = list(self.templates) if post_merge_templates else []
+                    replace_cells = (
+                        [row[0] for row in ledger.db.execute('select cell from packages order by seq')]
+                        if (is_supplement and post_templates) else []
+                    )
+                    if omit_cells or post_templates:
+                        for tpath in post_templates:
+                            if sha256(tpath, self.stop) != template_digests[tpath]:
+                                raise ValueError(f'分层补偿期间模板已改变（{Path(tpath).name}），请重新创建任务')
+                        from .backend_template import merge_templates_into_oas
+                        merged_stage = stage.with_name('FinalLayer.oas')
+                        post_stats = merge_templates_into_oas(
+                            stage,
+                            post_templates,
+                            merged_stage,
+                            self.stop,
+                            omit_package_cells=omit_cells,
+                            replace_package_cells=replace_cells,
+                            level=0,
+                            compact=False,
+                            on_progress=self.phase,
+                        )
+                        stage = merged_stage
+                        if post_stats['omitted_packages']:
+                            self.note(f'已按「不输出失效封装」从最终 OAS 留空 {post_stats["omitted_packages"]} 个 ERROR/FAIL 封装')
+                        if post_stats['merged_templates']:
+                            extra = f'（自动替换旧失败封装 {post_stats["replaced_packages"]} 个）' if post_stats['replaced_packages'] else ''
+                            self.note(f'已合并 {post_stats["merged_templates"]} 份模板图纸至最终 OAS{extra}')
+                        if post_stats.get('unmatched_flat_templates'):
+                            names = '、'.join(post_stats['unmatched_flat_templates'])
+                            self.note(f'模板 {names} 为展平顶层图纸，未找到可替换的独立封装 Cell', 'WARNING')
                     self.phase('整板分层 Cell 图纸已生成并校验通过', stage_fraction=1.0)
                 except BaseException:
                     abort.set()
@@ -491,6 +666,14 @@ class LayerRunner:
                         error_excel, error_rows = export_error_excel(ledger, self.output, log=self.note)
                     except Exception as exc:
                         self.note(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                    comp_excel = None
+                    try:
+                        comp_excel = publish_compensation_xlsx(
+                            self.output, report_xlsx_source, report_source, self.stop,
+                            cache=cache, owner=owner, log=self.note,
+                        )
+                    except Exception as exc:
+                        self.note(f'自动导出方案二补偿 Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
                     for key_name, value in dict(
                         state='completed', failed_packages=failed, issue_packages=failed,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
@@ -499,6 +682,7 @@ class LayerRunner:
                         ledger.set(key_name, value)
                     ledger.set('layer_native_output', dict(
                         output=str(self.output), compensation_report=str(report), output_mode='per_layer_cells',
+                        compensation_excel=str(comp_excel) if comp_excel is not None else '',
                         error_excel=str(error_excel) if error_excel is not None else '',
                         error_excel_rows=error_rows,
                     ))
@@ -507,6 +691,8 @@ class LayerRunner:
                     self.note('完成报告\n' + completion_text(stats))
                     if error_excel is not None:
                         self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
+                    if comp_excel is not None:
+                        self.note(f'方案二补偿报告 Excel 已输出：{comp_excel}')
                     self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存', stage_fraction=1.0)
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
@@ -522,6 +708,7 @@ class LayerRunner:
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',
+                        compensation_excel=str(comp_excel) if comp_excel is not None else '',
                         error_excel=str(error_excel) if error_excel is not None else '',
                     )
             finally:
@@ -633,7 +820,7 @@ class LocalThresholds:
 
         report = self.directory/'combined.csv'
         direction = -1 if self.settings.get('input_angle_direction','ccw') == 'ccw' else 1
-        fields = ['cell','status','body','dx_um','dy_um','rotation_deg_input_convention']
+        fields = ['cell','panel_x_um','panel_y_um','status','body','dx_um','dy_um','rotation_deg_input_convention']
         with report.open('w', encoding='utf-8-sig', newline='') as stream:
             writer = csv.writer(stream)
             if receipt:

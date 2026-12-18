@@ -305,11 +305,14 @@ def engine_hashes():
 
 class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
-                 bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,**kwargs):
+                 bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
+                 omit_error_packages=False,**kwargs):
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
         self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
         self.progress=progress; self.workers=min(8,workers or min(4,os.cpu_count() or 1))
-        self.template=template;self.create_cells=create_cells
+        self.template=template;self.templates=templates;self.create_cells=create_cells
+        if type(omit_error_packages) is not bool:raise ValueError('不输出失效封装须为布尔值')
+        self.omit_error_packages=omit_error_packages
         if self.output.suffix.lower()!='.oas':raise ValueError('制造图纸输出须为 .oas')
         if any(bypass_limits) or any(skip_drc_limits):raise ValueError('分层补偿逐封装完整校核，不支持原图直出或跳过校核阈值')
 
@@ -317,7 +320,10 @@ class RigidRunner:
         settings,doc,base = load_config(self.project)
         self.output.parent.mkdir(parents=True,exist_ok=True)
         if self.output in (Path(doc.path),Path(self.project),self.database):raise ValueError('输出不能覆盖输入文件')
-        if self.template and Path(self.template).resolve()==self.output:raise ValueError('输出不能覆盖模板')
+        from .projects import template_files
+        raw_templates = self.templates if self.templates is not None else self.template
+        resolved_templates = template_files(Path(self.project).parent, raw_templates) if raw_templates else []
+        if any(Path(p).resolve()==self.output for p in resolved_templates):raise ValueError('输出不能覆盖模板')
         cache=Path(self.project).parent/'RealDataAnalyse'/'Cache'/'LayerCompensation'
         cache.mkdir(parents=True,exist_ok=True)
         with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),GlobalRunQueue(stop=self.stop,progress=self.progress),closing(Ledger(self.database)) as ledger:
@@ -377,30 +383,45 @@ class RigidRunner:
                 results.sort(key=lambda r:r['seq'])
                 self.progress('校验并合成大板 OAS 与补偿明细')
                 lib=gdstk.Library(unit=1e-6,precision=max(1e-12,doc.grid_um*1e-6));panel=lib.new_cell('LAYER_COMPENSATED_PANEL')
+                emitted_count = 0
                 for record in results:
+                    if self.omit_error_packages and not record['feasible']:
+                        continue
                     sub=gdstk.read_oas(stage/f'{record["seq"]}.oas')
                     cell=sub.top_level()[0];lib.add(*sub.cells)
                     panel.add(gdstk.Reference(cell,origin=record['position_um']))
-                if self.template:
-                    from .projects import template_file
-                    path=template_file(Path(self.project).parent,self.template)
-                    template_lib=(gdstk.read_gds if path.suffix.lower()=='.gds' else gdstk.read_oas)(path)
-                    scale=template_lib.unit*1e6
-                    existing={c.name for c in lib.cells}
-                    # Rename template cells consistently; references keep their object identity.
-                    for i,cell in enumerate(template_lib.cells):
-                        name=f'TEMPLATE_{i:06d}'
-                        if name in existing:raise ValueError('模板 Cell 名称冲突')
-                        cell.name=name
-                    lib.add(*template_lib.cells)
-                    for cell in template_lib.top_level():panel.add(gdstk.Reference(cell,magnification=scale))
-                    snapshot['template_sha256']=sha256(path,self.stop)
+                    emitted_count += 1
+                if resolved_templates:
+                    if len(resolved_templates) == 1 and not ledger.get('supplement'):
+                        path=resolved_templates[0]
+                        template_lib=(gdstk.read_gds if path.suffix.lower()=='.gds' else gdstk.read_oas)(path)
+                        scale=template_lib.unit*1e6
+                        existing={c.name for c in lib.cells}
+                        # Rename template cells consistently; references keep their object identity.
+                        for i,cell in enumerate(template_lib.cells):
+                            name=f'TEMPLATE_{i:06d}'
+                            if name in existing:raise ValueError('模板 Cell 名称冲突')
+                            cell.name=name
+                        lib.add(*template_lib.cells)
+                        for cell in template_lib.top_level():panel.add(gdstk.Reference(cell,magnification=scale))
+                        snapshot['template_sha256']=sha256(path,self.stop)
                 staged=stage/'panel.oas';lib.write_oas(staged,validation='crc32')
-                verified=gdstk.read_oas(staged)
-                if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
-                    raise ValueError('输出 OAS 顶层验证失败')
-                if len([r for r in verified.top_level()[0].references if r.cell_name.startswith('Package_')])!=len(results):
-                    raise ValueError('输出 OAS 封装数量验证失败')
+                if resolved_templates and (len(resolved_templates) > 1 or ledger.get('supplement')):
+                    from .backend_template import merge_templates_into_oas
+                    replace_cells = [r['cell'] for r in results] if ledger.get('supplement') else []
+                    merged_staged = stage / 'panel_merged.oas'
+                    merge_templates_into_oas(
+                        staged, resolved_templates, merged_staged, self.stop,
+                        replace_package_cells=replace_cells, level=0, compact=False,
+                    )
+                    staged = merged_staged
+                    snapshot['template_digests'] = {str(p): sha256(p, self.stop) for p in resolved_templates}
+                else:
+                    verified=gdstk.read_oas(staged)
+                    if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
+                        raise ValueError('输出 OAS 顶层验证失败')
+                    if len([r for r in verified.top_level()[0].references if r.cell_name.startswith('Package_')])!=emitted_count:
+                        raise ValueError('输出 OAS 封装数量验证失败')
                 if sha256(doc.path,self.stop)!=snapshot['source_sha256'] or sha256(self.project,self.stop)!=snapshot['project_sha256']:
                     raise ValueError('计算过程中输入图纸或工程发生变化，未发布结果')
                 # Unique reports are published before the final atomic OAS replacement.

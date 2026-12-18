@@ -18,10 +18,10 @@ from .excel import import_files
 from .measurements import skips_failed_measurements
 from . import quadrants
 from .instances import connect
-from .projects import inside, template_file
+from .projects import format_templates_text, inside, split_template_spec, template_file, template_files
 from .runner import Runner, nominal_limits
 from .storage import Lease, completion_text, file_matches, sha256, configure_logging
-from .transport import default_endpoint
+from .transport import Transport, default_endpoint, normalize_backend
 
 TERMINAL = ('completed', 'error')
 
@@ -38,7 +38,8 @@ def capture(config, stop):
         project = inside(root, config['project'])
         snapshot['engineering'] = json.loads(project.read_bytes())
         from .projects import resolve_project_source
-        is_diewarp = isinstance(controls, dict) and controls.get('backend') == 'DieWarpStudio'
+        backend_id = normalize_backend(controls.get('backend')) if isinstance(controls, dict) else 'DieShiftAnalyze'
+        is_diewarp = backend_id == 'DieWarpStudio'
         source = resolve_project_source(root, project, snapshot['engineering'], allow_external=is_diewarp)
         paths = [source, *(Path(p['path']).resolve() for p in config['files'] if p['enabled'])]
         measurement = snapshot.get('measurement') or {}
@@ -46,15 +47,16 @@ def capture(config, stop):
             _, _, coordinate_paths, _ = quadrants.selected_tables(
                 inside(root, measurement['root']), paths[1:], snapshot['controls']['dies'])
             paths.extend(coordinate_paths)
-        if isinstance(controls, dict) and controls.get('backend') == 'LayerCompensation':
+        if backend_id == 'LayerCompensation':
             from .rigid_backend import config_path,load_config
             layer_settings,document,_ = load_config(project)
             paths.extend([config_path(project),Path(document.path)])
             snapshot['layer_compensation'] = layer_settings
-        template = template_file(root,config.get('template'))
-        if template:
-            snapshot['template'] = str(template)
-            paths.append(template)
+        templates = template_files(root, config.get('templates') if config.get('templates') else config.get('template'))
+        if templates:
+            snapshot['templates'] = [str(p) for p in templates]
+            snapshot['template'] = format_templates_text(templates)
+            paths.extend(templates)
         for path in dict.fromkeys(paths):
             if not (is_diewarp and path == source):
                 inside(root, path)
@@ -88,6 +90,8 @@ def validate(snapshot, output, check_hash=False, stop=None):
         raise ValueError('启用忽略DRC须为布尔值')
     if type(controls.get('create_cells',True)) is not bool:
         raise ValueError('结果自动建Cell须为布尔值')
+    if type(controls.get('omit_error_packages', False)) is not bool:
+        raise ValueError('不输出失效封装须为布尔值')
     if controls.get('compress_output') and controls.get('result_options') is not None:
         from .result_geometry import settings
         settings(**controls['result_options'])
@@ -100,10 +104,15 @@ def validate(snapshot, output, check_hash=False, stop=None):
         raise ValueError('任务资源参数超出范围')
     selected = [p for p in snapshot['files'] if p['enabled']]
     measurement = snapshot.get('measurement')
+    supplement = snapshot.get('supplement')
     if len({p['path'] for p in selected}) != len(selected):
         raise ValueError('测量文件不得重复')
     suffixes = ('.xlsx',)
-    if measurement:
+    if supplement:
+        suffixes = ('.xlsx', '.csv')
+        if not selected:
+            raise ValueError('补充模式计划至少需选择一份输出 Excel 文件')
+    elif measurement:
         from .measurements import SUFFIXES
         excel = inside(root, measurement['root'])
         if measurement.get('format') == quadrants.FORMAT:
@@ -118,9 +127,10 @@ def validate(snapshot, output, check_hash=False, stop=None):
     for item in selected:
         if Path(item['path']).suffix.lower() not in suffixes:
             raise ValueError('测量文件格式与导入模式不符')
-        profile = snapshot['profile'] if snapshot.get('shared_mapping', True) else item.get('profile', snapshot['profile'])
-        if not profile.get('sheet') or not isinstance(profile.get('columns'), dict) or type(profile.get('header_row')) is not int or profile['header_row'] < 1:
-            raise ValueError('工作表、表头行或列映射缺失')
+        if not supplement:
+            profile = snapshot['profile'] if snapshot.get('shared_mapping', True) else item.get('profile', snapshot['profile'])
+            if not profile.get('sheet') or not isinstance(profile.get('columns'), dict) or type(profile.get('header_row')) is not int or profile['header_row'] < 1:
+                raise ValueError('工作表、表头行或列映射缺失')
     if not snapshot.get('engineering') or not snapshot.get('inputs'):
         raise ValueError('没有完整的工程/输入快照')
     for item in snapshot['inputs']:
@@ -360,15 +370,19 @@ class PlanRunner:
                     configure_logging(workspace)
                     if self.trace: self.trace.set_root(workspace)
                     return Runner(database, meta['config']['endpoint'], meta['config']['project'], row['output'],
-                                  stop=self.stop, trace=self.trace, template=snapshot.get('template'), progress=report,
+                                  stop=self.stop, trace=self.trace, template=snapshot.get('template'),
+                                  templates=snapshot.get('templates') or None, progress=report,
                                   bypass_limits=limits, skip_drc_limits=skip_drc_limits,
                                   create_cells=controls.get('create_cells',True),
-                                  result_options=controls.get('result_options'), compress_output=controls.get('compress_output')).run()
+                                  omit_error_packages=controls.get('omit_error_packages', False),
+                                  result_options=controls.get('result_options'), compress_output=controls.get('compress_output'),
+                                  backend=normalize_backend(controls.get('backend', 'DieShiftAnalyze')),
+                                  app_dir=controls.get('backend_dir') or None).run()
             validate(snapshot, row['output'], check_hash=True, stop=self.stop)
             project = materialize(row, self.stop)
             configure_logging(workspace)
             if self.trace: self.trace.set_root(workspace)
-            backend = controls.get('backend', 'DieShiftAnalyze')
+            backend = normalize_backend(controls.get('backend', 'DieShiftAnalyze'))
             backend_dir = controls.get('backend_dir') or None
             endpoint = default_endpoint(backend).parent/('endpoint-plan-'+plan_id+'.json')
             def launched_callback(value):
@@ -383,8 +397,9 @@ class PlanRunner:
                 transport, info, launched = connect(project, endpoint, self.stop, lambda message: report(message,15,10),
                                                      controls['timeout'], self.trace, exact=True, on_launch=launched_callback,
                                                      backend=backend, app_dir=backend_dir)
-                from .transport import adopt_linked_backend
-                adopt_linked_backend(transport, info)
+                if isinstance(transport, Transport):
+                    from .transport import adopt_linked_backend
+                    adopt_linked_backend(transport, info)
                 if launched or transport.owns_descriptor(owned_pid, owned_birth):
                     owned = info['instance_id']; self.plans.update(plan_id, owned_instance=owned)
                 return info
@@ -392,13 +407,14 @@ class PlanRunner:
                 selected = [item for item in snapshot['files'] if item['enabled']]
                 profiles = None if snapshot.get('shared_mapping',True) else {item['path']: item.get('profile',snapshot['profile']) for item in selected}
                 measurement = snapshot.get('measurement')
+                supplement = snapshot.get('supplement')
                 geometry = None
-                if measurement:
+                if measurement or supplement:
                     from .measurements import nominal_geometry
                     geometry = nominal_geometry(connect_plan())
                 import_files([item['path'] for item in selected], database, controls['dies'], controls['workers'], self.stop,
                              lambda message: report(message,0,15), snapshot['profile'], profiles,
-                             measurement=measurement, geometry=geometry,
+                             measurement=measurement, geometry=geometry, supplement=supplement,
                              skip_failed_measurements=skips_failed_measurements(controls))
             with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as db:
                 batch_owner = json.loads(db.execute("select value from meta where key='run_id'").fetchone()[0])
@@ -411,11 +427,18 @@ class PlanRunner:
                 raise ValueError('Excel在计划校验与导入之间发生变化；请重新创建计划')
             if transport is None:
                 connect_plan()
+            tpl_list = snapshot.get('templates') or split_template_spec(snapshot.get('template'))
+            tpl_expected = (
+                {p: expected[p] for p in tpl_list if p in expected}
+                if len(tpl_list) > 1
+                else expected.get(tpl_list[0]) if len(tpl_list) == 1 else None
+            )
             return Runner(database, endpoint, project, row['output'], controls['workers'], controls['memory'], controls['retries'],
                    controls['timeout'], self.stop, report, transport=transport, trace=self.trace,
                    bypass_limits=limits, skip_drc_limits=skip_drc_limits, on_launch=launched_callback,
                    create_cells=controls.get('create_cells',True),result_options=controls.get('result_options'), compress_output=controls.get('compress_output'),
-                   template=snapshot.get('template'), expected_template_sha256=expected.get(snapshot.get('template')),
+                   omit_error_packages=controls.get('omit_error_packages', False),
+                   template=snapshot.get('template'), templates=tpl_list or None, expected_template_sha256=tpl_expected,
                    backend=backend, app_dir=backend_dir).run()
         finally:
             if transport is not None and (owned or owned_pid):
