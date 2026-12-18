@@ -107,7 +107,7 @@ def check(root):
             args['app_dir'] = backend_dir
         outcome = client('--run', args)
         assert outcome['state'] == 'completed' and verify_crc(output), outcome
-        assert list(output.parent.iterdir()) == [output]
+        assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, f'{output.stem}_ERROR.xlsx'])
         with closing(sqlite3.connect(database)) as db:
             committed = dict(db.execute("select seq,task from packages where state in ('committed','committed_with_issues')"))
         assert len(committed) == len(subset) and all(committed[seq] == task for seq, task in saved.items())

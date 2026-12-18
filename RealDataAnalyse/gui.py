@@ -11,7 +11,18 @@ import time
 from die_shift_studio.jobs import REALDATA_DIRECTORY
 from die_shift_studio.qt_compat import QtCore, QtGui, QtWidgets as W, Signal
 from . import __version__
-from .excel import DEFAULT_PROFILE, HEADERS, import_files
+from .excel import (
+    DEFAULT_PROFILE,
+    ERROR_FILTER_WHERE,
+    HEADERS,
+    TASK_TABLE_HEADERS,
+    format_die_pose,
+    format_package_coord,
+    format_task_table_row,
+    import_files,
+    layer_result_text,
+    package_center_offset,
+)
 from . import quadrants
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
 from .projects import load_folder, reload_folder_files, save_folder, inside, copy_excel, copy_inputs, template_file
@@ -24,38 +35,6 @@ from .widgets import table_frame, ConversationColors
 from .plans import Plans, PlanRunner, capture as capture_plan
 from .plan_ui import PlanPanel
 
-
-def layer_result_text(receipt,state,angle_direction='ccw'):
-    """Readable status and detail for the measured rigid-layer result table."""
-    passed=receipt['feasible']
-    published=state in ('committed','committed_with_issues')
-    retained=receipt.get('retained_failed_geometry') is True
-    status=('已输出（达标）' if passed else ('已输出（未达标候选）' if retained else '已输出 FAIL 标记')) if published else ('已计算（达标）' if passed else '已计算（未达标）')
-    ports,edges=receipt.get('bad_ports',0),receipt.get('bad_edges',0)
-    summary=('全部达标' if passed else f'孔口未达标 {ports} 处 · 边距未达标 {edges} 处')
-    if passed and not receipt.get('skip_drc') and not receipt.get('use_nominal'):
-        summary+=f' · 最小 overlap {receipt["min_actual_um"]:.3f} μm · 最小边距 {receipt["min_edge_um"]:.3f} μm'
-    details=[summary]
-    if not passed:
-        details.append('当前搜索未找到全部达标方案，不代表数学上证明无解。')
-        if retained:details.append('保留搜索到的最接近候选完整图形，并标注 FAIL / ERROR。')
-        else:details.append('该历史封装仅输出 FAIL 标记，不输出制造铜皮。' if published else '该历史任务最终只保留 FAIL 标记。')
-    if receipt.get('use_nominal'):
-        status='已输出（原图直出，未检查）' if published else '已计算（原图直出，未检查）'
-        summary='原图直出；未校核实际偏移下的 overlap / 边距。';details=[summary]
-    elif receipt.get('skip_drc') and not receipt.get('failed_packages'):
-        status = '已输出（已补偿，未查 DRC）' if published else '已计算（已补偿，未查 DRC）'
-        summary = '保留实测姿态和分层补偿，按阈值跳过普通 DRC。'
-        details = [summary]
-    direction=-1 if angle_direction=='ccw' else 1
-    details.append('\n各层补偿（角度与测量输入方向一致）：')
-    for name,p in sorted(receipt.get('poses',{}).items()):
-        details.append(f'{name}：dx={p["dx"]:g} μm，dy={p["dy"]:g} μm，dθ={direction*p["angle"]:g}°'+('（禁用补偿）' if p.get('disabled') else ''))
-    for r in receipt.get('issues',[]):
-        details.append(f'{r["port"]} #{r["via_index"]+1}：实际 overlap {r["actual"]:.3f} μm / min {r["minimum"]:.3f} μm'+('；未完整包围' if not r.get('inside') else ''))
-    for e in receipt.get('edge_issues',[]):
-        details.append(f'{e["body"]}：实际边距 {e["gap"]:.3f} μm'+('；铜皮出框' if not e.get('inside') else ''))
-    return status,summary,'\n'.join(details)
 
 COMMANDS = {
     'ping': {}, 'info': {}, 'app.start': {}, 'project.open': {'path': ''},
@@ -465,7 +444,7 @@ class Window(W.QMainWindow):
             controls.addWidget(widget)
         task_layout.addLayout(controls)
         self.table = W.QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(['封装ID', '坐标', 'Cell', '各DIE偏移（μm / °）', '状态', '计算结果/问题摘要'])
+        self.table.setHorizontalHeaderLabels(list(TASK_TABLE_HEADERS))
         self.table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers if hasattr(W.QAbstractItemView, 'EditTrigger') else W.QAbstractItemView.NoEditTriggers)
         self.table.horizontalHeader().setStretchLastSection(True)
         for col, width in enumerate((120, 150, 160, 280, 140)):
@@ -1516,19 +1495,11 @@ class Window(W.QMainWindow):
 
     @staticmethod
     def _package_center_offset(meta):
-        bounds = (meta.get('nominal_geometry') or {}).get('board_bounds_um') or (meta.get('server_info') or {}).get('board_bounds_um')
-        if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
-            return (float(bounds[2]) - float(bounds[0])) / 2.0, (float(bounds[3]) - float(bounds[1])) / 2.0
-        return 0.0, 0.0
+        return package_center_offset(meta)
 
     @staticmethod
     def _format_coord(payload_data, offset):
-        pos = payload_data.get('position_um')
-        if not isinstance(pos, (list, tuple)) or len(pos) != 2:
-            return ''
-        cx = round(float(pos[0]) + offset[0], 3)
-        cy = round(float(pos[1]) + offset[1], 3)
-        return f'({cx:g},{cy:g})'
+        return format_package_coord(payload_data, offset)
 
     def refresh_visible_tasks(self):
         if self.task_tab.isVisible():
@@ -1565,14 +1536,7 @@ class Window(W.QMainWindow):
                         f"where {where} order by seq limit 200 offset ?",
                         (self.page * 200,)).fetchall()
                 elif filter_mode == 'error':
-                    where = (
-                        "state in ('computed_with_issues','saved_with_issues','committed_with_issues') "
-                        "or (json_valid(result) and ("
-                        "coalesce(json_extract(result,'$.drc_count'),0)>0 "
-                        "or coalesce(json_extract(result,'$.connection_failure_count'),0)>0 "
-                        "or coalesce(json_extract(result,'$.failed_packages'),0)>0 "
-                        "or json_extract(result,'$.feasible')=0))"
-                    )
+                    where = ERROR_FILTER_WHERE
                     count = db.execute(f'select count(*) from packages where {where}').fetchone()[0]
                     self.page = min(self.page, max(0, (count - 1) // 200))
                     rows = db.execute(
@@ -1598,33 +1562,9 @@ class Window(W.QMainWindow):
             for i, row in enumerate(rows):
                 if i < len(previous) and previous[i] == row:
                     continue
-                seq, package, cell, state, result, payload = row
-                raw_state=state;detail=None;layer_pass=None
-                payload_data = json.loads(payload)
-                coord = self._format_coord(payload_data, center_offset)
-                poses = payload_data.get('dies', [])
-                lines = [self.die_text(pose, names) for pose in poses]
-                preview = '; '.join(lines[:20]) + (f' … 共{len(lines)}颗DIE，双击展开' if len(lines)>20 else '')
-                state={'pending':'待计算','computed':'已计算','computed_with_issues':'已计算（含问题）','saved_with_issues':'已封存（含问题）',
-                       'saved':'已封存','committed_with_issues':'已输出（含问题）','committed':'已输出'}.get(state,state)
-                try:
-                    receipt=json.loads(result)
-                    if isinstance(receipt,dict) and 'feasible' in receipt and 'bad_ports' in receipt:
-                        angle_direction=(meta.get('layer_compensation') or {}).get('settings',{}).get('input_angle_direction','ccw')
-                        state,result,detail=layer_result_text(receipt,raw_state,angle_direction)
-                        layer_pass=None if receipt.get('skip_drc') or receipt.get('use_nominal') else receipt['feasible']
-                    elif isinstance(receipt,dict) and receipt.get('skip_drc') and receipt.get('output_mode')=='per_layer_cells':
-                        result = '已按实测姿态补偿，跳过普通 DRC'
-                    elif isinstance(receipt,dict) and receipt.get('use_nominal'):
-                        result = '原图直出 · 共享名义封装Cell'
-                    elif isinstance(receipt,dict) and ('drc_count' in receipt or receipt.get('connection_failure_count')):
-                        serious = receipt.get('error2_rectangles', 0)
-                        ordinary = receipt.get('error_rectangles', 0) - serious
-                        drc = '普通DRC已跳过' if receipt.get('skip_drc') else f'DRC {receipt.get("drc_count",0)}项'
-                        result = (f'{drc} · 连接失败 {receipt.get("connection_failure_count",0)}项 · '
-                                  f'ERROR矩形 {ordinary}个 · ERROR2矩形 {serious}个 · FAIL封装 {receipt.get("failed_packages",0)}个'
-                                  + ('。问题位置已移除，正常部分已保留。' if receipt.get('partial_output') else ''))
-                except (ValueError,TypeError):pass
+                _, package, coord, cell, preview, state, result, detail, lines, layer_pass = format_task_table_row(
+                    row, meta, center_offset, full_dies=False,
+                )
                 for j, value in enumerate((package, coord, cell, preview, state, result)):
                     item = W.QTableWidgetItem(str(value)[:4000])
                     item.setToolTip(('\n'.join(lines) if j==3 else str(value))[:16000])
@@ -1649,12 +1589,7 @@ class Window(W.QMainWindow):
 
     @staticmethod
     def die_text(pose, names=()):
-        die = pose['die']
-        label = names[die-1] if 0 < die <= len(names) else f'DIE{die}'
-        text = f'{label}: ΔX={pose["dx_um"]:g} μm, ΔY={pose["dy_um"]:g} μm, θ={pose["angle_deg"]:g}°'
-        if 'rotation_center_um' in pose:
-            text += f', 中心={pose["rotation_center_um"]} μm'
-        return text
+        return format_die_pose(pose, names)
 
     def show_dies(self, row, column):
         if column not in (3,5) or not self.table.item(row,column):return

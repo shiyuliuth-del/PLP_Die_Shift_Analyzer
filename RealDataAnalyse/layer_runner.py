@@ -476,6 +476,21 @@ class LayerRunner:
                     finished = True
                     with ledger.db:
                         ledger.db.execute("update packages set state=case when state='computed_with_issues' then 'committed_with_issues' else 'committed' end")
+                    error_excel = None
+                    error_rows = 0
+                    try:
+                        from .excel import error_excel_path, export_error_excel
+                        prev_excel = error_excel_path(self.output)
+                        if prev_excel.is_file():
+                            history_dir = cache / 'History' / owner
+                            history_dir.mkdir(parents=True, exist_ok=True)
+                            try:
+                                archive_file(prev_excel, history_dir / prev_excel.name, self.stop)
+                            except OSError:
+                                pass
+                        error_excel, error_rows = export_error_excel(ledger, self.output, log=self.note)
+                    except Exception as exc:
+                        self.note(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
                     for key_name, value in dict(
                         state='completed', failed_packages=failed, issue_packages=failed,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
@@ -484,10 +499,14 @@ class LayerRunner:
                         ledger.set(key_name, value)
                     ledger.set('layer_native_output', dict(
                         output=str(self.output), compensation_report=str(report), output_mode='per_layer_cells',
+                        error_excel=str(error_excel) if error_excel is not None else '',
+                        error_excel_rows=error_rows,
                     ))
                     stats = ledger.completion_counts()
                     from .storage import completion_text
                     self.note('完成报告\n' + completion_text(stats))
+                    if error_excel is not None:
+                        self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
                     self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存', stage_fraction=1.0)
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
@@ -503,6 +522,7 @@ class LayerRunner:
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',
+                        error_excel=str(error_excel) if error_excel is not None else '',
                     )
             finally:
                 try:

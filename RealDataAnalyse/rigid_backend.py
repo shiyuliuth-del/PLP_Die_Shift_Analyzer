@@ -434,10 +434,30 @@ class RigidRunner:
                     except OSError:pass
                 with ledger.db:
                     ledger.db.execute("update packages set state=case when state='computed' then 'committed' else 'committed_with_issues' end")
+                error_excel = None
+                error_rows = 0
+                try:
+                    from .excel import error_excel_path, export_error_excel
+                    prev_excel = error_excel_path(self.output)
+                    if prev_excel.is_file():
+                        history = cache / 'History'; history.mkdir(exist_ok=True)
+                        try:
+                            shutil.copy2(prev_excel, history / (self.output.stem + '_ERROR_' + run_id[:10] + '.xlsx'))
+                        except OSError:
+                            pass
+                    error_excel, error_rows = export_error_excel(
+                        ledger, self.output, log=lambda msg, level='INFO': self.progress(msg),
+                    )
+                except Exception as exc:
+                    self.progress(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{exc}')
                 ledger.set('failed_packages',failed);ledger.set('state','completed')
-                ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir)))
+                ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
+                                          error_excel=str(error_excel) if error_excel is not None else '',
+                                          error_excel_rows=error_rows))
                 ledger.set('display_progress',[len(results),failed])
                 self.progress(dict(current=len(results),total=len(results),package_count=True,published=True,failed_packages=failed))
-                self.progress(f'已保存：{self.output}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}')
+                self.progress(f'已保存：{self.output}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}'
+                              + (f'；ERROR 表：{error_excel}（{error_rows} 行）' if error_excel is not None else ''))
                 return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
-                            failed_packages=failed,passed_packages=len(results)-failed)
+                            failed_packages=failed,passed_packages=len(results)-failed,
+                            error_excel=str(error_excel) if error_excel is not None else '')

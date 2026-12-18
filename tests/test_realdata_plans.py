@@ -43,7 +43,7 @@ class Contracts(unittest.TestCase):
         (output/'old.lock').write_bytes(b'0')
         (output/'old-cache').mkdir(); (output/'old-cache/data').write_bytes(b'data')
         runner=self.runner(); runner.run()
-        self.assertEqual([p.name for p in output.iterdir()],['final.oas'])
+        self.assertEqual(sorted(p.name for p in output.iterdir()),['final.oas','final_ERROR.xlsx'])
         self.assertFalse(Path(str(runner.database)+'.lock').exists())
         with closing(Ledger(runner.database)) as ledger:
             record=ledger.get('publish')
@@ -63,7 +63,7 @@ class Contracts(unittest.TestCase):
         count=runner.transport.begin_count
         runner.run()
         self.assertEqual(runner.transport.begin_count,count)
-        self.assertEqual([p.name for p in runner.output.parent.iterdir()],['final.oas'])
+        self.assertEqual(sorted(p.name for p in runner.output.parent.iterdir()),['final.oas','final_ERROR.xlsx'])
 
     def test_completion_report_counts_unique_dies_per_committed_package(self):
         from die_shift_studio.measured_issues import write
