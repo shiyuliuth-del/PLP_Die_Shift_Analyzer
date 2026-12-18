@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix='rda-plans-process-') as name:
         row=plans.get(plan_id);output=Path(row['output'])
         assert row['status']=='completed' and row['progress']==100,row
         assert previous_end<=row['started']<=row['ended'];previous_end=row['ended']
-        assert list(output.parent.iterdir())==[output],list(output.parent.iterdir())
+        assert sorted(p.name for p in output.parent.iterdir())==sorted([output.name,f'{output.stem}_ERROR.xlsx']),list(output.parent.iterdir())
         assert verify_crc(output)
         layout=gdstk.read_oas(output);top=layout.top_level()[0]
         assert top.name=='TopCell'

@@ -1808,6 +1808,16 @@ class Runner:
                     )
         with ledger.db:
             ledger.db.execute("update packages set state=case when state in ('computed_with_issues','saved_with_issues','committed_with_issues') then 'committed_with_issues' else 'committed' end")
+        error_excel = None
+        error_rows = 0
+        try:
+            from .excel import export_error_excel
+            error_excel, error_rows = export_error_excel(ledger, self.output, log=self.note)
+            record['error_excel'] = str(error_excel)
+            record['error_excel_rows'] = error_rows
+            ledger.set('publish', record)
+        except Exception as exc:
+            self.note(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
         ledger.set('recovery_limits', None)
         ledger.set('elapsed_seconds', self._current_elapsed())
         ledger.set('state', 'completed')
@@ -1819,6 +1829,8 @@ class Runner:
         nominal=ledger.get('nominal_packages',0)
         self.set_stage(8, '本轮任务完成', f'共 {ledger.get("count")} 封装 · 最终 OAS 已保存')
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}')
+        if error_excel is not None:
+            self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
         serious = ledger.get('error2_rectangles', 0)
         ordinary = ledger.get('error_rectangles', 0) - serious
         ws_note = (f' · 整面最窄 W/S:{self.min_width_um:.2f}/{self.min_spacing_um:.2f} μm'
@@ -1832,6 +1844,7 @@ class Runner:
         stats = ledger.completion_counts()
         self.note('完成报告\n' + completion_text(stats))
         return {'state': 'completed', 'output': str(self.output), 'chip_summary': stats,
+                'error_excel': (ledger.get('publish') or {}).get('error_excel', ''),
                 'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
                 **{key: ledger.get(key, 0) for key in (
                     'issue_packages', 'error_rectangles', 'error2_rectangles', 'failed_packages')}}

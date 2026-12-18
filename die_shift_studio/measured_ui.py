@@ -293,17 +293,18 @@ class MeasuredOutput(QtCore.QObject):
             self.ready=self.session is not None
             if not self.active():
                 if self.render_engine:self.render_engine.close();self.render_engine=None
-                w.remote_locked=False
-                if not w._closing:w.set_runtime_recording(True)
-                w.current_frame=None;w.shown_states=None;w.manual_states=None;w.active_preview=None;w.engine=None
-                for name,enabled in getattr(self,'saved_overlays',{}).items():
-                    widget=w.overlay_widget(name);widget.blockSignals(True);widget.setChecked(enabled);widget.blockSignals(False)
-                if not getattr(w,'_closing',False) and w.data is not None:
-                    w.plot_layout(preserve=True);w.request_preview()
-                    w.statusBar().showMessage('实测输出已关闭，恢复工程参数和零偏移预览。')
-                if hasattr(w,'cache_status_timer') and not getattr(w,'_closing',False):w.cache_status_timer.start()
-                self.timer.setInterval(75)
-                self.apply_lock(force=True);w.task_control.button.hide();w.task_control.button.setEnabled(True)
+                if not getattr(w,'_closing',False):
+                    w.remote_locked=False
+                    w.set_runtime_recording(True)
+                    w.current_frame=None;w.shown_states=None;w.manual_states=None;w.active_preview=None;w.engine=None
+                    for name,enabled in getattr(self,'saved_overlays',{}).items():
+                        widget=w.overlay_widget(name);widget.blockSignals(True);widget.setChecked(enabled);widget.blockSignals(False)
+                    if w.data is not None:
+                        w.plot_layout(preserve=True);w.request_preview()
+                        w.statusBar().showMessage('实测输出已关闭，恢复工程参数和零偏移预览。')
+                    if hasattr(w,'cache_status_timer'):w.cache_status_timer.start()
+                    self.timer.setInterval(75)
+                    self.apply_lock(force=True);w.task_control.button.hide();w.task_control.button.setEnabled(True)
         if self.active():
             self.apply_lock()
             desired=250 if self.batch else 75
@@ -400,7 +401,7 @@ class MeasuredOutput(QtCore.QObject):
         if not self.active():raise RuntimeError('实测输出已关闭，不接受新的遥控命令')
         if command=='compute.cancel':self.stop();return dict(status='completed',result={'cancellation_requested':True,'running':list(self.running)})
         if command=='app.shutdown':
-            w._closing=True;self.stop(disable=True);QtCore.QTimer.singleShot(100,w.close);return dict(status='completed',result={'shutdown_requested':True})
+            w._closing=True;w._close_skip_autosave=True;self.stop(disable=True);QtCore.QTimer.singleShot(100,w.close);return dict(status='completed',result={'shutdown_requested':True})
         if self.stopping:raise RuntimeError('取消尚未完成，请等待running清空')
         if command in ('project.open','project.close'):
             if self.running or self.batch or self.transition:raise RuntimeError('请先取消或结束当前任务')

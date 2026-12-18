@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V153 DieShiftAnalyze 关闭时自动保存未保存工程与 RealDataAnalyse 全后端自动输出 Output ERROR Excel
+
+基于最新 `origin/main`（V152 `a3d1ecf`，完整合入并列窗口 V151/V152 改动）完成两项用户需求：(1) `die_shift_studio/project_autosave.py` 新增 `save_on_close()` 并在 `gui.py:closeEvent()` 尾声接入，覆盖打开的命名工程未保存设置改动、暂存编辑、`area_changed()` 改动及完整未保存评估结果的关闭自动保存，同时严格隔离未命名图纸、无变更工程与 `measured_ui.py` 实测联动退出；(2) `RealDataAnalyse/excel.py` 抽出与 `gui.py` 共用的 `ERROR_FILTER_WHERE`、`format_task_table_row()` 与流式低内存 `export_error_excel()` 并全量接入 `Runner.publish()`、`LayerRunner.run()` 与 `RigidRunner.run()`，完整流程结束后自动在 `Output/` 输出 `<输出名>_ERROR.xlsx`（0 行输出空表头 Excel）。调用独立只读代码审计子代理（`V153 Code Auditor`）审查全量变更并闭环修复全部 12 项缺陷（2 P0 / 5 P1 / 5 P2），通过 `tools/check_contribution.py` 及 38 项精简高速回归测试（含新增 `tests/test_v153.py` 9 项专项测试，覆盖全部 4 套后端与关闭自动保存边界）。
+
 ## V152 RealDataAnalyse 全部三个后端联动软件（DieShiftAnalyze / DieWarpStudio / LayerCompensation（DieShiftMethod））同步自动关闭
 
 基于最新 `origin/main`（V151 `fe2dbdd`）将 V151 的联动同步关闭与零残留进程树清理机制全面扩展至另外两个后端软件 `DieShiftAnalyze` 与 `LayerCompensation`（`DieShiftMethod` / `RE_gds_analysis`）：统一 `transport.py`、`runner.py`、`layer_runner.py`、`excel.py`、`plans.py` 与 `gui.py` 全链路注册/接管/注销与同步关闭逻辑，同步排查并修复源码模式 `python3` 父进程防误判为 PyInstaller bootloader、活动接管实例（含 `sealing_tasks`）防误杀保护、PID `create_time` 防复用校验，以及 `LayerCompensation` 优先发现 `layer_compensation_service.py` 与 `DieShiftMethod` 别名映射。通过 `tools/check_contribution.py` 及 181 项单元/GUI/稳定/计划/容错/分层/压缩回归测试（含新增 `tests/test_v152.py` 7 项专项测试，验证全部三个后端同时同步关闭零残留进程）。

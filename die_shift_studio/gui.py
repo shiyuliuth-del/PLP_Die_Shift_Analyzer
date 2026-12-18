@@ -1434,7 +1434,7 @@ class MainWindow(W.QMainWindow):
             return
         from .area_filter import canonical_project
         project=canonical_project(self.data,self.project_settings())
-        self.load_gds(self.data.path,self.data.top_name,project,self.project_path)
+        self.load_gds(self.data.path,self.data.top_name,project,self.project_path,preserve_autosave=True)
     def open_gds(self):
         path,_=W.QFileDialog.getOpenFileName(self,'打开图纸','','图纸 (*.gds *.gdsii *.GDS *.oas *.oasis *.OAS *.dxf *.DXF);;GDS/OASIS (*.gds *.gdsii *.GDS *.oas *.oasis *.OAS);;DXF (*.dxf *.DXF)')
         if not path:return
@@ -1442,7 +1442,7 @@ class MainWindow(W.QMainWindow):
             from .drawing_input import open_dxf
             open_dxf(self,path)
         else:self.load_gds(path)
-    def load_gds(self,path,top=None,project=None,project_path=None,*,source_metadata=None,layer_role_hints=None):
+    def load_gds(self,path,top=None,project=None,project_path=None,*,source_metadata=None,layer_role_hints=None,preserve_autosave=False):
         from .resources import progress_slice,cancel_check
         self._cancel_project_workers()
         self.exit_region_mode();current_area=self.fields['minimum_area_um2'].value();current_edge=self.fields['minimum_edge_um'].value()
@@ -1485,7 +1485,7 @@ class MainWindow(W.QMainWindow):
                 if self.remote_locked or getattr(self,'requested_measured',False):
                     self.error('工程须明确指定top_cell；当前有多个顶层：'+', '.join(data['top_names'][:20]));return
                 name,ok=W.QInputDialog.getItem(self,'选择顶层Cell','待评估顶层：',data['top_names'],0,False)
-                if ok:QtCore.QTimer.singleShot(10,lambda:self.load_gds(path,name,project,project_path,source_metadata=source_metadata,layer_role_hints=layer_role_hints))
+                if ok:QtCore.QTimer.singleShot(10,lambda:self.load_gds(path,name,project,project_path,source_metadata=source_metadata,layer_role_hints=layer_role_hints,preserve_autosave=preserve_autosave))
                 return
             report=getattr(data,'reconcile_report',None)
             if report is not None:
@@ -1496,10 +1496,17 @@ class MainWindow(W.QMainWindow):
             elif settings and settings.get('sha256') and settings['sha256']!=data.sha256:
                 self.error('GDS已改变，请重新设置图层。');settings=None
             settings=getattr(data,'restored_project',settings)
-            self.autosave.reset()
+            prev_auto_path=self.autosave.path if preserve_autosave else None
+            prev_auto_base=self.autosave.baseline if preserve_autosave else None
+            if not preserve_autosave:self.autosave.reset()
             self.set_data(data,settings,project_path=project_path)
             self.project_path=Path(project_path).resolve() if settings and project_path else None
-            if self.project_path is not None:self.autosave.saved(self.project_path)
+            if self.project_path is not None:
+                if preserve_autosave and prev_auto_path==self.project_path and prev_auto_base is not None:
+                    self.autosave.path=prev_auto_path;self.autosave.baseline=prev_auto_base
+                    self.autosave.changed(major=True)
+                else:
+                    self.autosave.saved(self.project_path)
             self.refresh_jobs()
         self.start_worker(read_and_prepare,accepted,operation='打开工程或图纸')
     def set_data(self,data,project=None,project_path=None,*,request_analysis=True):
@@ -4077,8 +4084,11 @@ class MainWindow(W.QMainWindow):
         if autosave:
             from .project_results import identity
             if self.view_settings.save_project_results:
-                old=json.loads(path.read_bytes()).get('saved_results')
-                if old and old.get('identity')==identity(self):project['saved_results']=old
+                try:
+                    raw_old=json.loads(path.read_text(encoding='utf-8-sig'))
+                    old=raw_old.get('saved_results') if isinstance(raw_old,dict) else None
+                    if isinstance(old,dict) and old.get('identity')==identity(self):project['saved_results']=old
+                except (OSError,UnicodeError,ValueError,TypeError,AttributeError):pass
         elif self.remote_locked:
             # Measured poses can override the rotation centres without editing
             # engineering parameters. Never save that frame as a matching normal
@@ -4129,26 +4139,42 @@ class MainWindow(W.QMainWindow):
                 self.operation_error('打开工程',exc,'目标工程未成功载入。')
     def closeEvent(self,event):
         measured=getattr(self,'measured_output',None)
+        if (self.remote_locked or getattr(self,'requested_measured',False)
+                or (measured and (measured.active() or measured.running or measured.stopping))):
+            self._close_skip_autosave=True
         if measured and (measured.active() or measured.running or measured.stopping):
             self._closing=True
             if measured.active():measured.stop(disable=True)
             if measured.running or measured.stopping:
                 event.ignore();QtCore.QTimer.singleShot(100,self.close);return
         if hasattr(self,'navigation'):self.navigation.cancel(commit=False)
-        self.stop_animation();self.cut_drag.cancel(redraw=False);self.width_yield.reset();self.reconstruction_yield.reset();self.constraint_feedback.cancel()
+        self.stop_animation();self.cut_drag.cancel(redraw=False);self.constraint_feedback.cancel()
         from .resources import set_ui_interaction
         set_ui_interaction(False)
         if hasattr(self,'mouse_die'):self.mouse_die.pending=False;self.mouse_die.full_pending=False;self.mouse_die.timer.stop();self.mouse_die.idle.stop()
         running=[w for w in self.findChildren(Worker) if w.isRunning()]
+        yield_controllers=(self.width_yield,self.reconstruction_yield)
+        yield_running=any(getattr(c,'worker',None) is not None for c in yield_controllers)
+        yield_incomplete=any(getattr(c,'worker',None) is not None or c.pending is not None or c.timer.isActive() for c in yield_controllers)
         # The physical thread may have returned before Qt delivers its queued
         # finished handlers. Keep their QObject parent alive through delivery.
-        if running or self._tasks or self.reconstruction_yield.worker is not None:
+        if running or self._tasks or yield_running:
             self._closing=True
+            if yield_incomplete or self.preview_pending or self.motion_pending or self._tasks:
+                self._close_results_incomplete=True
+            for c in yield_controllers:
+                c.timer.stop()
+                if getattr(c,'worker',None) is not None:
+                    c.worker.cancelled.set()
             if not self._tasks:QtCore.QTimer.singleShot(10,self.close)
             self.preview_pending=None;self.preview_ticket+=1;self.motion_pending=None;self.motion_generation+=1;self.coverage_timer.stop();self._coverage_pending=False
             for w in running:w.cancelled.set()
             event.ignore();return
         self._closing=True;self._queued_node_edit=None
+        if getattr(self,'_reconstruction_edit',None) is not None:
+            self.rollback_reconstruction_edit('',cancelled=True)
+        self.autosave.save_on_close()
+        self.width_yield.reset();self.reconstruction_yield.reset()
         self.autosave.reset()
         for timer in (self.cache_status_timer,self.viewport_timer,self.coverage_timer,self.issue_navigation,self.runtime_timer):timer.stop()
         W.QApplication.instance().removeEventFilter(self.wheel_filter)

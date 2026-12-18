@@ -62,7 +62,7 @@ class ErrorContracts(unittest.TestCase):
    import gdstk
    lib=gdstk.read_oas(result['output']);self.assertEqual(len(lib.top_level()[0].references),3)
    self.assertEqual(len(lib.top_level()[0].get_polygons(layer=65535,datatype=0)),1)
-   self.assertEqual(list((root/'Output').iterdir()),[root/'Output/final.oas'])
+   self.assertEqual(sorted(p.name for p in (root/'Output').iterdir()),['final.oas','final_ERROR.xlsx'])
  def test_unconfirmed_failure_or_missing_markers_never_masquerades_as_success(self):
   base=dict(cell='P',fixed_rdl_drc_checked=True,connection_failure_count=1,drc_count=1,partial_output=True,omitted_region_count=1,error_rectangles=1,failed_packages=1,failure_layer=dict(name='FAIL',layer=65534,datatype=0))
   Runner.validate_pose(base,'P')
@@ -96,7 +96,7 @@ class ErrorContracts(unittest.TestCase):
     self.assertTrue(ledger.db.execute("select 1 from events where message like '%等待后补算未封存封装%'").fetchone())
    import gdstk
    self.assertEqual(len(gdstk.read_oas(out).top_level()[0].references),3)
-   self.assertEqual(list(out.parent.iterdir()),[out])
+   self.assertEqual(sorted(p.name for p in out.parent.iterdir()),[out.name,f'{out.stem}_ERROR.xlsx'])
    self.assertTrue(any(p.is_file() and p.read_bytes()==b'previous verified output' for p in (root/'Cache'/'History').rglob('*')))
 
  def test_memory_retry_reduces_actual_lanes_not_requested_limit(self):

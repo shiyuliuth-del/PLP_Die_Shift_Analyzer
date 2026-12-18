@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V153 DieShiftAnalyze 关闭时自动保存未保存工程与 RealDataAnalyse 全后端自动输出 Output ERROR Excel
+
+DieShiftAnalyze 关闭自动保存仅针对已打开且磁盘文件仍在的命名工程（`.dshift.json`）；未命名图纸（直接打开 GDS/DXF 未曾保存为工程）关闭时不弹命名框也不静默新建工程；实测联动 IPC 模式（`--measured-output` / `app.shutdown`）关闭时刻意跳过自动保存以防覆写快照或叠加层。RealDataAnalyse 流程结束后在 `Output/` 生成 `<输出名>_ERROR.xlsx`，若该 Excel 正被外部软件（如 Microsoft Excel）独占打开，则自动改存为带时间戳的 `<输出名>_ERROR_<时间戳>.xlsx` 并在日志告警，不影响已发布的最终 OAS。`tests/test_realdata_errors.py::test_plan_warning_message_preserves_numeric_progress` 存在 V152 合入的既有 Mock 端点适配问题（`Mock` 无 `endpoint` 路径属性）。本轮 38 项回归测试、12 项审计修复与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机打开/关闭与 Microsoft Excel 打开生成表格的体验待 CI 及用户侧实机确认。
+
 ## V152 RealDataAnalyse 全部三个后端联动软件（DieShiftAnalyze / DieWarpStudio / LayerCompensation（DieShiftMethod））同步自动关闭
 
 `RealDataAnalyse` 现已对 `DieShiftAnalyze`、`DieWarpStudio` 与 `LayerCompensation`（`DieShiftMethod`）全部三个后端统一启用关闭时同步自动关闭与零残留进程树清理；与 V151 保持一致，对用户手动独立打开的外部窗口（默认 `endpoint.json` 且无 `--measured-output`）、另一存活 `RealDataAnalyse` 窗口拉起的实例、持有 `.batch-run` 外锁或回报活跃 `batch`/`running`/`sealing_tasks` 的非本进程启动接管实例均刻意保留以免误伤。若通过 Windows 任务管理器强杀 `RealDataAnalyse_Vxx.exe`（`TerminateProcess`），操作系统不触发进程内 `closeEvent`/`atexit` 钩子，但下次重新打开 `RealDataAnalyse` 联动到该孤立专用端点时可自动接管并在正常关闭时清理。本轮全部 181 项回归测试与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机下三后端打包 EXE 同步联动关闭表现待 CI 及用户侧实机确认。

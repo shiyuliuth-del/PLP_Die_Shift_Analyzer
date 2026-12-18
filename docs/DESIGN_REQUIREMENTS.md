@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V153 DieShiftAnalyze 关闭时自动保存未保存工程与 RealDataAnalyse 全后端自动输出 Output ERROR Excel
+
+关闭 `Die Shift Analyze` 窗口时，若当前已打开现有命名工程且存在尚未保存的设置变动（含修改最小面积/边长、聚焦数值框未失焦文本与暂存删除/节点编辑）或已全部完成且尚未落盘（或 `.dsresults` 侧车缺失）的评估结果，须自动执行工程保存（不受定时 `autosave_enabled` 开关关闭影响）；未打开命名工程、无未保存改动以及 `RealDataAnalyse` 实测联动/IPC 托管退出（`--measured-output` / `remote_locked` / `app.shutdown`）严禁写盘，关闭前须先回滚未校验重构编辑且不因挂起良率任务而覆写或抹除有效 `saved_results`，任何磁盘异常不得阻止窗口正常关闭。`RealDataAnalyse` 任一计算后端（`DieShiftAnalyze`、`DieWarpStudio`、`LayerCompensation`、`RigidRunner` 及计划队列）在完整流程发布最终 OAS 结束后，均须自动在 `Output/` 目录输出配套 `<输出名>_ERROR.xlsx`，内容须与「任务运行」表勾选「筛选ERROR」后的全部行逐单元格一致（覆盖全部页而非仅前 200 行，流式低内存写出、显式文本单元格防公式注入、被占用时自动改名回退而不影响已发布 OAS）；若 0 行匹配则仍须输出含表头的空 Excel。
+
 ## V152 RealDataAnalyse 全部三个后端联动软件（DieShiftAnalyze / DieWarpStudio / LayerCompensation（DieShiftMethod））同步自动关闭
 
 `RealDataAnalyse` 关闭（含 GUI 窗口关闭、CLI 无界面运行结束及 `atexit` 退出）时的同步自动关闭与零残留进程树清理合同须统一覆盖全部三个后端——`DieShiftAnalyze`、`DieWarpStudio` 与 `LayerCompensation`（`DieShiftMethod` / `RE_gds_analysis`）：凡经由本进程联动拉起（含项目载入、启动按钮、实测导入、批量计算、`LayerRunner`、计划队列与回收重启）或原启动器已退出的孤立专用 `--measured-output` 端点，均须预拍完整进程树（含 bootloader、内层 Python 及工作池子孙进程）、同步发送 `app.shutdown` 并在宽限期内等待全进程退出，超时或遇父退子留顽固进程按先子后父、`create_time` 防 PID 复用校验强杀并安全清理归属端点；严禁关闭用户手动打开的外部后端窗口（默认 `endpoint.json` 无 `--measured-output`）、另一存活 `RealDataAnalyse`（含源码 `python3` 模式）启动的实例、持有 `.batch-run` 外锁的活跃批次或回报活跃 `batch`/`running`/`sealing_tasks` 的非本进程启动接管实例。`BACKEND_LAYER` 解析脚本入口时须优先匹配 `layer_compensation_service.py` 并回退 `main.py`（打包态仍优先版本化 EXE）。

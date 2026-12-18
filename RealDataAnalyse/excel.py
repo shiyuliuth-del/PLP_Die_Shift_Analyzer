@@ -5,6 +5,7 @@ import json
 import logging
 import math
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import time
@@ -383,3 +384,301 @@ def generate_example(folder, count=24, die_count=3, pitch=(12000., 12000.)):
         book.close()
         outputs.append(str(path))
     return outputs
+
+
+TASK_TABLE_HEADERS = ('封装ID', '坐标', 'Cell', '各DIE偏移（μm / °）', '状态', '计算结果/问题摘要')
+ERROR_EXCEL_HEADERS = ('序号', *TASK_TABLE_HEADERS)
+
+ERROR_FILTER_WHERE = (
+    "state in ('computed_with_issues','sealing_with_issues','saved_with_issues','committed_with_issues') "
+    "or (json_valid(result) and ("
+    "coalesce(json_extract(result,'$.drc_count'),0)>0 "
+    "or coalesce(json_extract(result,'$.connection_failure_count'),0)>0 "
+    "or coalesce(json_extract(result,'$.failed_packages'),0)>0 "
+    "or json_extract(result,'$.feasible')=0))"
+)
+
+_PACKAGE_STATE_LABELS = {
+    'pending': '待计算',
+    'computed': '已计算',
+    'computed_with_issues': '已计算（含问题）',
+    'sealing': '封存中',
+    'sealing_with_issues': '封存中（含问题）',
+    'saved_with_issues': '已封存（含问题）',
+    'saved': '已封存',
+    'committed_with_issues': '已输出（含问题）',
+    'committed': '已输出',
+}
+
+_ILLEGAL_XLSX_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def package_center_offset(meta):
+    bounds = (meta.get('nominal_geometry') or {}).get('board_bounds_um') or (meta.get('server_info') or {}).get('board_bounds_um')
+    if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+        return (float(bounds[2]) - float(bounds[0])) / 2.0, (float(bounds[3]) - float(bounds[1])) / 2.0
+    return 0.0, 0.0
+
+
+def format_package_coord(payload_data, offset):
+    pos = payload_data.get('position_um')
+    if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+        return ''
+    try:
+        cx = round(float(pos[0]) + offset[0], 3)
+        cy = round(float(pos[1]) + offset[1], 3)
+    except (TypeError, ValueError):
+        return ''
+    return f'({cx:g},{cy:g})'
+
+
+def format_die_pose(pose, names=()):
+    die = pose.get('die')
+    if isinstance(die, int) and not isinstance(die, bool) and 0 < die <= len(names):
+        label = names[die - 1]
+    else:
+        label = f'DIE{die}'
+    def _num(key):
+        val = pose.get(key)
+        try:
+            return f'{float(val):g}'
+        except (TypeError, ValueError):
+            return '' if val is None else str(val)
+    text = f'{label}: ΔX={_num("dx_um")} μm, ΔY={_num("dy_um")} μm, θ={_num("angle_deg")}°'
+    if 'rotation_center_um' in pose:
+        text += f', 中心={pose["rotation_center_um"]} μm'
+    return text
+
+
+def layer_result_text(receipt, state, angle_direction='ccw'):
+    """Readable status and detail for the measured rigid-layer result table."""
+    passed = receipt['feasible']
+    published = state in ('committed', 'committed_with_issues')
+    retained = receipt.get('retained_failed_geometry') is True
+    status = (
+        ('已输出（达标）' if passed else ('已输出（未达标候选）' if retained else '已输出 FAIL 标记'))
+        if published else
+        ('已计算（达标）' if passed else '已计算（未达标）')
+    )
+    ports, edges = receipt.get('bad_ports', 0), receipt.get('bad_edges', 0)
+    summary = '全部达标' if passed else f'孔口未达标 {ports} 处 · 边距未达标 {edges} 处'
+    min_actual = receipt.get('min_actual_um')
+    min_edge = receipt.get('min_edge_um')
+    if passed and not receipt.get('skip_drc') and not receipt.get('use_nominal') and min_actual is not None and min_edge is not None:
+        summary += f' · 最小 overlap {float(min_actual):.3f} μm · 最小边距 {float(min_edge):.3f} μm'
+    details = [summary]
+    if not passed:
+        details.append('当前搜索未找到全部达标方案，不代表数学上证明无解。')
+        if retained:
+            details.append('保留搜索到的最接近候选完整图形，并标注 FAIL / ERROR。')
+        else:
+            details.append('该历史封装仅输出 FAIL 标记，不输出制造铜皮。' if published else '该历史任务最终只保留 FAIL 标记。')
+    if receipt.get('use_nominal'):
+        status = '已输出（原图直出，未检查）' if published else '已计算（原图直出，未检查）'
+        summary = '原图直出；未校核实际偏移下的 overlap / 边距。'
+        details = [summary]
+    elif receipt.get('skip_drc') and not receipt.get('failed_packages'):
+        status = '已输出（已补偿，未查 DRC）' if published else '已计算（已补偿，未查 DRC）'
+        summary = '保留实测姿态和分层补偿，按阈值跳过普通 DRC。'
+        details = [summary]
+    direction = -1 if angle_direction == 'ccw' else 1
+    details.append('\n各层补偿（角度与测量输入方向一致）：')
+    poses_map = receipt.get('poses') if isinstance(receipt.get('poses'), dict) else {}
+    for name, p in sorted(poses_map.items()):
+        if isinstance(p, dict):
+            details.append(f'{name}：dx={p.get("dx", 0):g} μm，dy={p.get("dy", 0):g} μm，dθ={direction*p.get("angle", 0):g}°' + ('（禁用补偿）' if p.get('disabled') else ''))
+    for r in (receipt.get('issues') or ()):
+        if isinstance(r, dict):
+            details.append(f'{r.get("port", "")} #{int(r.get("via_index", 0))+1}：实际 overlap {float(r.get("actual", 0)):.3f} μm / min {float(r.get("minimum", 0)):.3f} μm' + ('；未完整包围' if not r.get('inside') else ''))
+    for e in (receipt.get('edge_issues') or ()):
+        if isinstance(e, dict):
+            details.append(f'{e.get("body", "")}：实际边距 {float(e.get("gap", 0)):.3f} μm' + ('；铜皮出框' if not e.get('inside') else ''))
+    return status, summary, '\n'.join(details)
+
+
+def format_task_table_row(row, meta, center_offset, *, full_dies=False):
+    """Format one ``packages`` row identically for both GUI task table and ERROR Excel export."""
+    seq, package, cell, state, result, payload = row
+    raw_state = state
+    detail = None
+    layer_pass = None
+    try:
+        payload_data = json.loads(payload) if payload else {}
+        if not isinstance(payload_data, dict):
+            payload_data = {}
+    except (ValueError, TypeError):
+        payload_data = {}
+    coord = format_package_coord(payload_data, center_offset)
+    names = tuple(meta.get('die_names') or ())
+    raw_poses = payload_data.get('dies')
+    poses = raw_poses if isinstance(raw_poses, list) else []
+    lines = [format_die_pose(pose, names) for pose in poses if isinstance(pose, dict) and 'die' in pose]
+    if full_dies:
+        dies_text = '; '.join(lines)
+    else:
+        dies_text = '; '.join(lines[:20]) + (f' … 共{len(lines)}颗DIE，双击展开' if len(lines) > 20 else '')
+    state_text = _PACKAGE_STATE_LABELS.get(state, state)
+    summary = result
+    try:
+        receipt = json.loads(result) if isinstance(result, str) and result else None
+        if isinstance(receipt, dict) and 'feasible' in receipt and 'bad_ports' in receipt:
+            layer_cfg = meta.get('layer_compensation')
+            layer_settings = layer_cfg.get('settings') if isinstance(layer_cfg, dict) and isinstance(layer_cfg.get('settings'), dict) else {}
+            angle_direction = layer_settings.get('input_angle_direction', 'ccw')
+            state_text, summary, detail = layer_result_text(receipt, raw_state, angle_direction)
+            layer_pass = None if receipt.get('skip_drc') or receipt.get('use_nominal') else receipt['feasible']
+        elif isinstance(receipt, dict) and receipt.get('skip_drc') and receipt.get('output_mode') == 'per_layer_cells':
+            summary = '已按实测姿态补偿，跳过普通 DRC'
+        elif isinstance(receipt, dict) and receipt.get('use_nominal'):
+            summary = '原图直出 · 共享名义封装Cell'
+        elif isinstance(receipt, dict) and ('drc_count' in receipt or receipt.get('connection_failure_count')):
+            serious = receipt.get('error2_rectangles', 0)
+            ordinary = receipt.get('error_rectangles', 0) - serious
+            drc = '普通DRC已跳过' if receipt.get('skip_drc') else f'DRC {receipt.get("drc_count", 0)}项'
+            summary = (
+                f'{drc} · 连接失败 {receipt.get("connection_failure_count", 0)}项 · '
+                f'ERROR矩形 {ordinary}个 · ERROR2矩形 {serious}个 · FAIL封装 {receipt.get("failed_packages", 0)}个'
+                + ('。问题位置已移除，正常部分已保留。' if receipt.get('partial_output') else '')
+            )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return seq, package, coord, cell, dies_text, state_text, summary, detail, lines, layer_pass
+
+
+def error_excel_path(output_path):
+    """Return the companion ERROR-table Excel path placed in Output/ next to the final OAS."""
+    out = Path(output_path)
+    return out.with_name(f'{out.stem}_ERROR.xlsx')
+
+
+def _clean_excel_text(value, max_len=32000):
+    if value is None:
+        return ''
+    text = _ILLEGAL_XLSX_RE.sub('', str(value))
+    if len(text) > max_len:
+        return text[:max_len] + '…'
+    return text
+
+
+def _text_cell(sheet, WriteOnlyCell, value):
+    cell = WriteOnlyCell(sheet, value=_clean_excel_text(value))
+    cell.data_type = 's'
+    return cell
+
+
+def _seq_cell(sheet, WriteOnlyCell, value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value) if value.is_integer() else value
+    return _text_cell(sheet, WriteOnlyCell, value)
+
+
+def export_error_excel(source, output_path, *, log=None):
+    """Export all rows matching the GUI '筛选ERROR' filter to ``Output/<stem>_ERROR.xlsx``.
+
+    Works across all backends (DieShiftAnalyze, DieWarpStudio, LayerCompensation, RigidRunner).
+    Uses streaming ``Workbook(write_only=True)`` to stay low-memory on large panels.
+    When zero rows match, writes a valid empty Excel workbook (headers only, 0 data rows).
+    Returns ``(written_path, row_count)``.
+    """
+    import os
+    import uuid
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from .storage import atomic_replace
+
+    target = error_excel_path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    own_db = not hasattr(source, 'db')
+    if own_db:
+        db = sqlite3.connect(Path(source).resolve().as_uri() + '?mode=ro', uri=True, timeout=5.0)
+    else:
+        db = source.db
+
+    try:
+        meta = {
+            k: json.loads(v)
+            for k, v in db.execute(
+                "select key,value from meta where key in "
+                "('die_names','layer_compensation','nominal_geometry','server_info')"
+            )
+        }
+        center_offset = package_center_offset(meta)
+        total_rows = int(db.execute(f'select count(*) from packages where {ERROR_FILTER_WHERE}').fetchone()[0])
+
+        book = Workbook(write_only=True)
+        sheet = book.create_sheet(title='ERROR')
+        sheet.freeze_panes = 'A2'
+        for col, width in zip('ABCDEFG', (10, 22, 20, 22, 52, 20, 56)):
+            sheet.column_dimensions[col].width = width
+        if total_rows > 0:
+            sheet.auto_filter.ref = f'A1:G{total_rows + 1}'
+
+        header_font = Font(name='Calibri', color='FFFFFF', bold=True)
+        header_fill = PatternFill('solid', fgColor='24476A')
+        header_align = Alignment(vertical='center', wrap_text=True)
+        header_cells = []
+        for title in ERROR_EXCEL_HEADERS:
+            cell_obj = WriteOnlyCell(sheet, value=title)
+            cell_obj.data_type = 's'
+            cell_obj.font = header_font
+            cell_obj.fill = header_fill
+            cell_obj.alignment = header_align
+            header_cells.append(cell_obj)
+        sheet.append(header_cells)
+
+        row_count = 0
+        cursor = db.execute(
+            "select seq,package,cell,state,coalesce(result,task,''),payload from packages "
+            f"where {ERROR_FILTER_WHERE} order by seq"
+        )
+        with closing(cursor):
+            for raw in cursor:
+                seq, package, coord, cell_name, dies_text, state_text, summary, _, _, _ = format_task_table_row(
+                    raw, meta, center_offset, full_dies=True,
+                )
+                sheet.append([
+                    _seq_cell(sheet, WriteOnlyCell, seq),
+                    _text_cell(sheet, WriteOnlyCell, package),
+                    _text_cell(sheet, WriteOnlyCell, coord),
+                    _text_cell(sheet, WriteOnlyCell, cell_name),
+                    _text_cell(sheet, WriteOnlyCell, dies_text),
+                    _text_cell(sheet, WriteOnlyCell, state_text),
+                    _text_cell(sheet, WriteOnlyCell, summary),
+                ])
+                row_count += 1
+
+        tmp_path = target.parent / f'.error-{uuid.uuid4().hex}.xlsx'
+        final_target = target
+        try:
+            book.save(tmp_path)
+            book.close()
+            if final_target.is_symlink() or (final_target.exists() and not final_target.is_file()):
+                fallback = target.with_name(f'{Path(output_path).stem}_ERROR_{time.strftime("%Y%m%d_%H%M%S")}_{uuid.uuid4().hex[:6]}.xlsx')
+                if log:
+                    log(f'目标 ERROR Excel 路径被异常占用，已改存为：{fallback.name}', 'WARNING')
+                final_target = fallback
+            try:
+                atomic_replace(tmp_path, final_target, None, replace_fn=os.replace, attempts=6)
+            except OSError as exc:
+                fallback = target.with_name(f'{Path(output_path).stem}_ERROR_{time.strftime("%Y%m%d_%H%M%S")}_{uuid.uuid4().hex[:6]}.xlsx')
+                atomic_replace(tmp_path, fallback, None, replace_fn=os.replace, attempts=4)
+                if log:
+                    log(f'{target.name} 正被占用，ERROR 筛选表已改存为 {fallback.name}（{exc}）', 'WARNING')
+                final_target = fallback
+        finally:
+            try:
+                book.close()
+            except Exception:
+                pass
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return final_target, row_count
+    finally:
+        if own_db:
+            db.close()

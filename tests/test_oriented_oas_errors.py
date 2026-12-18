@@ -107,7 +107,7 @@ class OrientedMarkers(unittest.TestCase):
    with closing(Ledger(database)) as ledger:
     for row in ledger.db.execute('select result from packages'):
      self.assertEqual(json.loads(row[0])['drc_issues'][0],marker)
-   self.assertEqual(list((root/'Output').iterdir()),[root/'Output'/'final.oas'])
+   self.assertEqual(sorted(p.name for p in (root/'Output').iterdir()),['final.oas','final_ERROR.xlsx'])
 
 
 class MarkerGridAngle(unittest.TestCase):
