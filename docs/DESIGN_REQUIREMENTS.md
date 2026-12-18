@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V154 RealDataAnalyse 方案一/二/三后端命名、补充运行模式（含方案二→方案三刚体基准 IPC）、多模板合并与「不输出失效封装」
+
+`RealDataAnalyse` 面向用户的全部计算后端名称须统一显示为 `[方案一]DieShiftAnalyze`、`[方案二]DieShiftMethod`、`[方案三]DieWarpStudio`，同时内部协议 ID、持久化配置与启动配置须保持对历史 ID 及别名的完全兼容。当项目 `Excel/` 文件夹中存在上一轮 RealDataAnalyse 输出的 `*_ERROR.xlsx`（或 `[方案二]DieShiftMethod` 在 `Output/` 同步直接生成的 `*_ERROR.xlsx` + `*_compensation.xlsx`）时，须自动切换为补充运行模式，仅对 `ERROR` / `FAIL` 封装以当前参数和后端重算，并自动合并 `Template/` 中全部图纸同时剔除被补充封装的旧失败 Cell；当上一轮为方案二且补充轮选用 `[方案三]DieWarpStudio` 时，须按精确 SE(2) 刚体基准（`T_base^{-1} ∘ T_DIE_i`）计算并经版本化 IPC（`rigid_base_mode` + `rigid_base`）下发，并在批前强校验 `info.capabilities.rigid_base_compensation`（缺失时明确报错引导接入，严禁静默丢弃基准，规范见 `docs/DIEWARP_SCHEME2_BASE_IPC.md`）。`Output/*_ERROR.xlsx` 的大板坐标与 DIE 偏移须采用固定小数位输出以杜绝 `≥ 100,000 μm` 截断，且须兼容旧版截断/原点导出的表格。`Template/` 中存在多个 `.oas`/`.gds`/`.oasis` 文件时须全部自动发现并无冲突、跨单位保精度合并至最终 OAS。任务运行区须提供默认不勾选的「不输出失效封装」复选框；勾选后全后端（含 `Runner`、`LayerRunner`、`RigidRunner`、`PlanRunner` 及 `create_cells=False` 组合）须在最终 OAS 中留空全部 `ERROR`/`FAIL` 封装并保留有效封装及共享 `G_*` Cell，同时保持任务表、账本与 `Output/` Excel 记录完整。
+
 ## V153 DieShiftAnalyze 关闭时自动保存未保存工程与 RealDataAnalyse 全后端自动输出 Output ERROR Excel
 
 关闭 `Die Shift Analyze` 窗口时，若当前已打开现有命名工程且存在尚未保存的设置变动（含修改最小面积/边长、聚焦数值框未失焦文本与暂存删除/节点编辑）或已全部完成且尚未落盘（或 `.dsresults` 侧车缺失）的评估结果，须自动执行工程保存（不受定时 `autosave_enabled` 开关关闭影响）；未打开命名工程、无未保存改动以及 `RealDataAnalyse` 实测联动/IPC 托管退出（`--measured-output` / `remote_locked` / `app.shutdown`）严禁写盘，关闭前须先回滚未校验重构编辑且不因挂起良率任务而覆写或抹除有效 `saved_results`，任何磁盘异常不得阻止窗口正常关闭。`RealDataAnalyse` 任一计算后端（`DieShiftAnalyze`、`DieWarpStudio`、`LayerCompensation`、`RigidRunner` 及计划队列）在完整流程发布最终 OAS 结束后，均须自动在 `Output/` 目录输出配套 `<输出名>_ERROR.xlsx`，内容须与「任务运行」表勾选「筛选ERROR」后的全部行逐单元格一致（覆盖全部页而非仅前 200 行，流式低内存写出、显式文本单元格防公式注入、被占用时自动改名回退而不影响已发布 OAS）；若 0 行匹配则仍须输出含表头的空 Excel。

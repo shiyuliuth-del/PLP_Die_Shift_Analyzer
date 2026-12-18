@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V154 RealDataAnalyse 方案一/二/三后端命名、补充运行模式（含方案二→方案三刚体基准 IPC）、多模板合并与「不输出失效封装」
+
+基于最新 `origin/main`（V153 `fb9e687`，参考同级仓库 `DieShiftMethod2` V5 `1abec19` 补偿报告格式与 `DieWarpStudio` V29 `5fbb158` IPC 结构）完成全部 5 项用户需求：统一三大后端方案名（`[方案一]DieShiftAnalyze` / `[方案二]DieShiftMethod` / `[方案三]DieWarpStudio`）；落地补充运行模式、`LayerRunner` 直接输出 `Output/*_compensation.xlsx` 与精确 SE(2) 方案二 → 方案三 `rigid_base` IPC 接口（同步输出 `docs/DIEWARP_SCHEME2_BASE_IPC.md` 与本地工作区副本）；实现 `Template/` 多图纸跨单位无冲突自动合并及补充模式旧失败 Cell 替换；新增默认不勾选的「不输出失效封装」复选框并打通全后端及计划队列。调用独立只读代码审计子代理（`V154 Code Auditor`）审查全量变更并闭环修复全部 12 项缺陷（4 P0 / 5 P1 / 2 P2 + 1 项 Mock 回归，含 `result_geometry.rewrite` 提前展平、`gdstk.Reference.repetition.size <= 1` 保护 `G_COMMON`、510 mm 大板坐标精度、`LayerRunner` `server_info`、mm→μm 模板精度与 `DIE101` 位置映射等），通过 `tools/check_contribution.py` 及 196 项回归测试（含新增 `tests/test_v154.py` 6 项专项与审计回归测试）。
+
 ## V153 DieShiftAnalyze 关闭时自动保存未保存工程与 RealDataAnalyse 全后端自动输出 Output ERROR Excel
 
 基于最新 `origin/main`（V152 `a3d1ecf`，完整合入并列窗口 V151/V152 改动）完成两项用户需求：(1) `die_shift_studio/project_autosave.py` 新增 `save_on_close()` 并在 `gui.py:closeEvent()` 尾声接入，覆盖打开的命名工程未保存设置改动、暂存编辑、`area_changed()` 改动及完整未保存评估结果的关闭自动保存，同时严格隔离未命名图纸、无变更工程与 `measured_ui.py` 实测联动退出；(2) `RealDataAnalyse/excel.py` 抽出与 `gui.py` 共用的 `ERROR_FILTER_WHERE`、`format_task_table_row()` 与流式低内存 `export_error_excel()` 并全量接入 `Runner.publish()`、`LayerRunner.run()` 与 `RigidRunner.run()`，完整流程结束后自动在 `Output/` 输出 `<输出名>_ERROR.xlsx`（0 行输出空表头 Excel）。调用独立只读代码审计子代理（`V153 Code Auditor`）审查全量变更并闭环修复全部 12 项缺陷（2 P0 / 5 P1 / 5 P2），通过 `tools/check_contribution.py` 及 38 项精简高速回归测试（含新增 `tests/test_v153.py` 9 项专项测试，覆盖全部 4 套后端与关闭自动保存边界）。

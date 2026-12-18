@@ -25,10 +25,32 @@ from .excel import (
 )
 from . import quadrants
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
-from .projects import load_folder, reload_folder_files, save_folder, inside, copy_excel, copy_inputs, template_file
+from .projects import (
+    copy_excel,
+    copy_inputs,
+    discover_templates,
+    format_templates_text,
+    inside,
+    load_folder,
+    reload_folder_files,
+    save_folder,
+    template_file,
+    template_files,
+)
 from .runner import Runner, nominal_limits
 from .storage import Ledger, configure_logging, read_task_metadata
-from .transport import BACKENDS, BACKEND_DIE_SHIFT, Transport, default_endpoint, installation, normalize_backend, resolve_app
+from .transport import (
+    BACKENDS,
+    BACKEND_DIE_SHIFT,
+    BACKEND_DISPLAY_ORDER,
+    Transport,
+    backend_display_name,
+    default_endpoint,
+    installation,
+    match_backend_name,
+    normalize_backend,
+    resolve_app,
+)
 from .conversation import Conversation
 from .instances import connect as connect_instance, project_matches
 from .widgets import table_frame, ConversationColors
@@ -50,6 +72,23 @@ COMMANDS = {
     'task.issues': {'task_id': '', 'offset': 0, 'limit': 128},
     'compute.cancel': {}, 'app.shutdown': {},
 }
+
+
+class _BackendComboBox(W.QComboBox):
+    """QComboBox displaying Scheme 1/2/3 labels while remaining compatible with canonical backend IDs."""
+
+    def setCurrentText(self, text):
+        canonical = match_backend_name(text)
+        super().setCurrentText(backend_display_name(canonical) if canonical else str(text))
+
+    def findText(self, text, *args, **kwargs):
+        idx = super().findText(text, *args, **kwargs)
+        if idx >= 0:
+            return idx
+        canonical = match_backend_name(text)
+        if canonical:
+            return super().findText(backend_display_name(canonical), *args, **kwargs)
+        return -1
 
 
 class Worker(QtCore.QThread):
@@ -240,14 +279,15 @@ class Window(W.QMainWindow):
         connection = W.QGroupBox('连接与工程')
         form = W.QFormLayout(connection)
         backend_row = W.QHBoxLayout()
-        self.backend_combo = W.QComboBox()
-        self.backend_combo.addItems(list(BACKENDS))
+        self.backend_combo = _BackendComboBox()
+        for backend_id in BACKEND_DISPLAY_ORDER:
+            self.backend_combo.addItem(backend_display_name(backend_id), backend_id)
         saved_backend = normalize_backend(os.environ.get('RDA_BACKEND') or self.settings.value('backend/selected', BACKEND_DIE_SHIFT))
         self.backend_combo.setCurrentText(saved_backend)
         self.backend_dir_label = W.QLabel()
         self.backend_dir_label.setMinimumWidth(180)
         self.backend_dir_button = W.QPushButton('选择程序目录')
-        self.backend_dir_button.setToolTip('手动选择当前所选后端程序所在目录（包含主程序 .exe 或 main.py）')
+        self.backend_dir_button.setToolTip('手动选择当前所选后端程序所在目录（包含主程序 .exe / main.py / layer_compensation_service.py）')
         backend_row.addWidget(self.backend_combo)
         backend_row.addWidget(self.backend_dir_label, 1)
         backend_row.addWidget(self.backend_dir_button)
@@ -314,6 +354,12 @@ class Window(W.QMainWindow):
         row.addWidget(self.remove_files)
         row.addStretch()
         excel_files.addLayout(row)
+        self.supplement = None
+        self.supplement_label = W.QLabel()
+        self.supplement_label.setWordWrap(True)
+        self.supplement_label.setStyleSheet('QLabel { color: #0b5394; background: #e8f1fb; padding: 4px 8px; border-radius: 3px; }')
+        self.supplement_label.hide()
+        excel_files.addWidget(self.supplement_label)
         self.file_view = W.QTableWidget(0, 2)
         self.file_view.setHorizontalHeaderLabels(['使用', 'Excel文件（相对于项目文件夹）'])
         self.file_view.setColumnWidth(0, 55)
@@ -347,8 +393,9 @@ class Window(W.QMainWindow):
         profile_layout.addWidget(self.profile_frame)
         self.mark_section, marks = self.input_section(batch_layout, 'Mark信息', True)
         mark_form = W.QFormLayout()
-        self.template = self.path_row(mark_form, '模板图纸', '', '*.gds *.oas *.oasis', 'template', on_pick=self.select_template)
+        self.template = self.path_row(mark_form, '模板图纸', '', '*.gds *.oas *.oasis', 'template', on_pick=self.select_template, multi=True)
         self.template.setClearButtonEnabled(True)
+        self.template.setToolTip('支持单个或多个 GDS/OAS 模板（Template 文件夹内所有 GDS/OAS 会自动以分号分隔载入并合并至最终 OAS）')
         marks.addLayout(mark_form)
         self.mark_table = W.QTableWidget(0, 4)
         self.mark_table.setHorizontalHeaderLabels(['Mark名称', '形状', 'X (μm)', 'Y (μm)'])
@@ -365,6 +412,9 @@ class Window(W.QMainWindow):
         self.ignore_measurement_failure = W.QCheckBox('忽略测量失败')
         self.ignore_measurement_failure.setEnabled(False)
         self.ignore_measurement_failure.setToolTip('勾选时跳过有芯片测量失败的封装。不勾选时采用失败行填写的 X/Y 偏移与旋转角。')
+        self.omit_error_packages = W.QCheckBox('不输出失效封装')
+        self.omit_error_packages.setChecked(False)
+        self.omit_error_packages.setToolTip('勾选后，存在 ERROR 或 FAIL 的封装直接不输出到最终结果 OAS 中（该封装位留空），任务表与 *_ERROR.xlsx 仍完整保留记录。')
         self.create_cells = W.QCheckBox('结果自动建Cell')
         self.create_cells.setToolTip('勾选时每个封装建一个 Cell，并在其中引用已压缩的公共图形。关闭时直接输出到结果顶层。')
         self.compress_output = W.QCheckBox('结果图纸压缩')
@@ -375,6 +425,7 @@ class Window(W.QMainWindow):
         self.optimize_drawing.setToolTip('勾选后按边界关键点保真、斜线两点化与圆弧/曲线均匀化算法优化多边形边界，减小最终图纸体积。')
         task_options = W.QHBoxLayout()
         task_options.addWidget(self.ignore_measurement_failure)
+        task_options.addWidget(self.omit_error_packages)
         task_options.addWidget(self.create_cells)
         task_options.addWidget(self.compress_output)
         self.native_output_label = W.QLabel('按封装 / 物理层建立 Cell · 引用保存偏移与旋转 · 整板一次输出')
@@ -596,12 +647,19 @@ class Window(W.QMainWindow):
         ]
         return enabled, fields
 
-    def path_row(self, form, label, default, pattern, key, save=False, readonly=False, on_pick=None):
+    def path_row(self, form, label, default, pattern, key, save=False, readonly=False, on_pick=None, multi=False):
         row = W.QHBoxLayout()
         edit = W.QLineEdit(str(self.settings.value(key, default) if key == 'endpoint' else default))
         edit.setReadOnly(readonly)
         button = W.QPushButton('浏览…')
         def browse():
+            if multi and not save:
+                start = str(self.project_root / REALDATA_DIRECTORY / 'Template') if self.project_root is not None else ''
+                paths, _ = W.QFileDialog.getOpenFileNames(self, label, start, f'文件 ({pattern});;所有文件 (*)')
+                if paths:
+                    if on_pick: on_pick(paths)
+                    else: edit.setText('; '.join(paths))
+                return
             dialog = W.QFileDialog.getSaveFileName if save else W.QFileDialog.getOpenFileName
             path, _ = dialog(self, label, edit.text(), f'文件 ({pattern});;所有文件 (*)')
             if path:
@@ -682,10 +740,10 @@ class Window(W.QMainWindow):
                        self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
-                       *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets, self.bypass_enabled, self.skip_drc_enabled, self.create_cells, self.compress_output):
+                       *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets, self.bypass_enabled, self.skip_drc_enabled, self.omit_error_packages, self.create_cells, self.compress_output):
             widget.setEnabled(not on)
         self.sync_bypass_fields()
-        self.dies.setEnabled(not on and not self.measurement)
+        self.dies.setEnabled(not on and not self.measurement and not self.supplement)
         self.ignore_measurement_failure.setEnabled(not on and bool(self.measurement))
         self.stop_button.setEnabled(on)
         if not on:self.update_backend_status()
@@ -772,7 +830,7 @@ class Window(W.QMainWindow):
             self.dies.setValue(info['die_count'])
 
     def current_backend(self):
-        return normalize_backend(self.backend_combo.currentText())
+        return normalize_backend(self.backend_combo.currentData() or self.backend_combo.currentText())
 
     def current_backend_dir(self, backend=None):
         name = normalize_backend(backend or self.current_backend())
@@ -812,9 +870,10 @@ class Window(W.QMainWindow):
         for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(not local and self.worker is None)
         self.layer_settings_button.setVisible(False)
         self.backend_dir_button.setVisible(not local)
-        for widget in (self.bypass_enabled,self.skip_drc_enabled,self.create_cells,self.compress_output):
+        for widget in (self.bypass_enabled,self.skip_drc_enabled,self.omit_error_packages,self.create_cells,self.compress_output):
             widget.setEnabled(not local and self.worker is None)
         self.sync_bypass_fields()
+        self.update_supplement_banner()
         native = backend == 'LayerCompensation'
         for widget in (self.create_cells, self.compress_output):
             if widget is not None:
@@ -823,11 +882,12 @@ class Window(W.QMainWindow):
         self.run_button.setText('运行 / 重新计算整板' if native else '运行 / 继续补算')
         self.show_geometry_options()
         saved_dir = self.current_backend_dir(backend)
+        display_name = backend_display_name(backend)
         try:
             app = resolve_app(backend, saved_dir or None)
         except FileNotFoundError:
-            self.backend_dir_label.setText(f'未自动找到 {backend}，请点击「选择程序目录」')
-            self.backend_dir_label.setToolTip(saved_dir or f'未找到 {backend} 主程序')
+            self.backend_dir_label.setText(f'未自动找到 {display_name}，请点击「选择程序目录」')
+            self.backend_dir_label.setToolTip(saved_dir or f'未找到 {display_name} 主程序')
             self.backend_dir_label.setStyleSheet('QLabel { color: #b33630; }')
         else:
             source = '手动目录' if saved_dir else '自动发现'
@@ -835,8 +895,35 @@ class Window(W.QMainWindow):
             self.backend_dir_label.setToolTip(str(app))
             self.backend_dir_label.setStyleSheet('QLabel { color: #237844; }')
 
+    def update_supplement_banner(self):
+        if not getattr(self, 'supplement_label', None):
+            return
+        supp = getattr(self, 'supplement', None)
+        if not supp:
+            self.supplement_label.hide()
+            return
+        err_names = [Path(p).name for p in supp.get('error_files', ())]
+        comp_names = [Path(p).name for p in supp.get('compensation_files', ())]
+        backend = self.current_backend()
+        if comp_names and backend == 'DieWarpStudio':
+            self.supplement_label.setText(
+                f'补充运行模式（方案二→方案三）：已识别 {", ".join(err_names + comp_names)}，'
+                '将以方案二最接近理想刚体位置为基础在 [方案三]DieWarpStudio 中进行扭曲变形，并自动合并 Template 图纸。'
+            )
+        elif comp_names:
+            self.supplement_label.setText(
+                f'补充运行模式：已识别 {", ".join(err_names + comp_names)}，'
+                f'将使用 {backend_display_name(backend)} 仅补充计算其中 ERROR/FAIL 封装，并自动合并 Template 图纸。'
+            )
+        else:
+            self.supplement_label.setText(
+                f'补充运行模式：已识别 {", ".join(err_names)}，'
+                f'将使用 {backend_display_name(backend)} 仅补充计算其中 ERROR/FAIL 封装，并自动合并 Template 图纸。'
+            )
+        self.supplement_label.show()
+
     def on_backend_changed(self, text):
-        backend = normalize_backend(text)
+        backend = normalize_backend(self.backend_combo.currentData() or text)
         self.settings.setValue('backend/selected', backend)
         self.endpoint.setText(str(default_endpoint(backend)))
         self.connect_button.setStyleSheet('')
@@ -845,8 +932,9 @@ class Window(W.QMainWindow):
 
     def select_backend_dir(self):
         backend = self.current_backend()
+        display_name = backend_display_name(backend)
         start_dir = self.current_backend_dir(backend) or str(installation().parent)
-        chosen = W.QFileDialog.getExistingDirectory(self, f'选择 {backend} 程序目录', start_dir)
+        chosen = W.QFileDialog.getExistingDirectory(self, f'选择 {display_name} 程序目录', start_dir)
         if not chosen:
             return
         try:
@@ -859,7 +947,7 @@ class Window(W.QMainWindow):
         self.connect_button.setStyleSheet('')
         self.start_button.setStyleSheet('')
         self.update_backend_status()
-        self.log(f'已设置 {backend} 程序目录：{app.parent}（IPC入口已刷新为 {self.endpoint.text()}）')
+        self.log(f'已设置 {display_name} 程序目录：{app.parent}（IPC入口已刷新为 {self.endpoint.text()}）')
 
     def connect_server(self):
         endpoint = self.endpoint.text()
@@ -957,6 +1045,7 @@ class Window(W.QMainWindow):
                         config['resume_options'] = frozen.get('result_options')
                         config['resume_create_cells'] = frozen.get('create_cells',True)
                         config['resume_compress_output'] = frozen.get('compress_output',False)
+                        config['resume_omit_error_packages'] = frozen.get('omit_error_packages', False)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     self.logger.warning('读取任务恢复信息失败：%s', exc)
             if link:
@@ -972,6 +1061,7 @@ class Window(W.QMainWindow):
             accepted = True
             self.project_root = Path(config['folder'])
             self.measurement = config.get('measurement')
+            self.supplement = config.get('supplement')
             self.excluded_excel = set(map(Path,config['excluded_excel']))
             self.folder.setText(config['folder'])
             self.folder_status(True)
@@ -1004,10 +1094,13 @@ class Window(W.QMainWindow):
             self.skip_drc_enabled.setChecked(config['controls'].get('skip_drc_enabled') is True)
             self.ignore_measurement_failure.setChecked(config.get('resume_skip_failed',
                                                                  config['controls'].get('skip_failed_measurements',False) is True))
+            self.omit_error_packages.setChecked(config.get('resume_omit_error_packages',
+                                                           config['controls'].get('omit_error_packages', False) is True))
             self.create_cells.setChecked(config.get('resume_create_cells',
                                                      config['controls'].get('create_cells') is True))
             self.compress_output.setChecked(config.get('resume_compress_output',
                                                         config['controls'].get('compress_output',True) is True))
+            self.update_supplement_banner()
             resuming = config.get('resume_options') is not None
             options = config.get('resume_options') if resuming else config['controls'].get('result_options', {})
             self.optimize_drawing.setChecked(options.get('optimize_drawing', False if resuming else True))
@@ -1140,6 +1233,7 @@ class Window(W.QMainWindow):
                 'skip_drc_limits':[field.value() for field in self.skip_drc_limits],
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
                 'skip_failed_measurements':self.ignore_measurement_failure.isChecked(),
+                'omit_error_packages':self.omit_error_packages.isChecked(),
                 'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked(),
                 'result_options':self.geometry_options(),
                 'backend':self.current_backend(), 'backend_dir':self.current_backend_dir()}
@@ -1156,15 +1250,30 @@ class Window(W.QMainWindow):
                     measurement=self.measurement, excluded_excel=self.excluded_excel)
         return files, profile
 
-    def select_template(self,path):
+    def select_template(self, paths):
         if self.project_root is None:
             self.log('请先选择项目文件夹')
             return
         root = self.project_root
+        picked = [paths] if isinstance(paths, (str, Path)) else list(paths)
+        existing_text = self.template.text().strip()
         def copy(stop, progress):
-            target, = copy_inputs(root,[path],stop,'Template',('.gds','.oas','.oasis'))
-            return str(template_file(root,target))
-        self.execute(copy,self.template.setText,operation='复制项目模板图纸')
+            targets = copy_inputs(root, picked, stop, 'Template', ('.gds', '.oas', '.oasis'))
+            current = []
+            if existing_text:
+                try:
+                    current = template_files(root, existing_text)
+                except ValueError:
+                    current = []
+            for t in targets:
+                tp = template_file(root, t)
+                if tp not in current:
+                    current.append(tp)
+            for tp in discover_templates(root):
+                if tp not in current:
+                    current.append(tp)
+            return format_templates_text(current)
+        self.execute(copy, self.template.setText, operation='复制项目模板图纸')
 
     def reload_excel_files(self):
         if self.worker:
@@ -1177,30 +1286,54 @@ class Window(W.QMainWindow):
         previous_measurement = copy.deepcopy(self.measurement)
 
         def scan(stop, progress):
-            progress(dict(text='重新读取项目文件夹中的 Excel 文件…', current=0, total=1))
+            progress(dict(text='重新读取项目文件夹中的 Excel 与模板文件…', current=0, total=1))
             return reload_folder_files(root, previous_files=previous_files, previous_measurement=previous_measurement)
 
         def done(refreshed):
             old_measurement = bool(self.measurement)
             self.measurement = refreshed['measurement']
+            self.supplement = refreshed.get('supplement')
             self.excluded_excel = set()
             self.file_profiles = {entry['path']: copy.deepcopy(entry['profile'])
                                   for entry in refreshed['files'] if 'profile' in entry}
             if bool(self.measurement) != old_measurement:
                 self.shared_profile = copy.deepcopy(refreshed['default_profile'])
                 self.set_profile(self.shared_profile)
-            if self.measurement and refreshed['die_count']:
+            if (self.measurement or self.supplement) and refreshed['die_count']:
                 self.dies.setValue(int(refreshed['die_count']))
-            self.dies.setEnabled(not self.measurement)
+            self.dies.setEnabled(not self.measurement and not self.supplement)
             self.ignore_measurement_failure.setEnabled(bool(self.measurement))
             self.set_files(refreshed['files'])
+            self.template.setText(refreshed.get('template', ''))
+            self.update_supplement_banner()
             try:
                 self.persist()
             except (OSError, ValueError) as exc:
                 self.log(exc)
-            self.log(f'已重新读取项目 Excel 文件：共 {len(refreshed["files"])} 个')
+            mode_tag = '（补充运行模式）' if self.supplement else ''
+            tpl_tag = f'，模板 {len(refreshed.get("templates") or ())} 个' if refreshed.get('templates') else ''
+            self.log(f'已重新读取项目文件{mode_tag}：Excel {len(refreshed["files"])} 个{tpl_tag}')
 
         self.execute(scan, done, operation='重新读取Excel文件')
+
+    def _refresh_supplement_from_entries(self, entries):
+        from .supplement import classify_supplement_table
+        error_files = []
+        comp_files = []
+        for entry in entries:
+            if not entry.get('enabled', True):
+                continue
+            kind = classify_supplement_table(entry['path'])
+            if kind == 'error':
+                error_files.append(entry['path'])
+            elif kind == 'compensation':
+                comp_files.append(entry['path'])
+        if error_files or comp_files:
+            self.supplement = dict(mode='supplement', error_files=error_files, compensation_files=comp_files)
+        else:
+            self.supplement = None
+        self.dies.setEnabled(self.worker is None and not self.measurement and not self.supplement)
+        self.update_supplement_banner()
 
     def select_files(self):
         if self.project_root is None:
@@ -1209,8 +1342,8 @@ class Window(W.QMainWindow):
         if self.measurement and self.measurement.get('format') == quadrants.FORMAT:
             self.log('四象限测量按项目目录发现，请将全部设备原始文件放入同一数据目录后重新选择项目')
             return
-        pattern = '测量表 (*.xlsx *.csv)' if self.measurement else 'Excel (*.xlsx)'
-        files, _ = W.QFileDialog.getOpenFileNames(self, '添加各DIE测量表', str(self.project_root), pattern)
+        pattern = '测量表 (*.xlsx *.csv)' if self.measurement else 'Excel / 补偿表 (*.xlsx *.csv)'
+        files, _ = W.QFileDialog.getOpenFileNames(self, '添加各DIE测量表或补充输出Excel', str(self.project_root), pattern)
         if not files:
             return
         entries = self.file_entries()
@@ -1222,6 +1355,7 @@ class Window(W.QMainWindow):
                     entries.append(dict(path=path, enabled=True))
                     existing.add(path)
             self.set_files(entries)
+            self._refresh_supplement_from_entries(entries)
             self.persist()
         root = self.project_root
         if self.measurement:
@@ -1232,7 +1366,7 @@ class Window(W.QMainWindow):
             destination = (Path(self.measurement['root']) / name).relative_to(root / REALDATA_DIRECTORY)
             add = lambda stop, progress: copy_inputs(root, files, stop, destination, SUFFIXES)
         else:
-            add = lambda stop, progress: copy_excel(root, files, stop)
+            add = lambda stop, progress: copy_inputs(root, files, stop, 'Excel', ('.xlsx', '.csv'))
         self.execute(add, done, operation='添加Excel')
 
     def delete_files(self):
@@ -1240,6 +1374,7 @@ class Window(W.QMainWindow):
         for row in sorted({index.row() for index in self.file_view.selectedIndexes()}, reverse=True):
             self.excluded_excel.add(Path(entries[row]['path']))
             self.file_view.removeRow(row)
+        self._refresh_supplement_from_entries(self.file_entries())
         try:
             self.persist()
         except ValueError as exc:
@@ -1269,17 +1404,25 @@ class Window(W.QMainWindow):
             for warning in value.get('warnings', ()):
                 self.log_view.appendPlainText('导入警告 · ' + warning)
             self.persist()
-        project, measurement = self.project.text(), self.measurement
+        project, measurement, supplement = self.project.text(), self.measurement, self.supplement
         skip_failed = self.ignore_measurement_failure.isChecked()
         endpoint, timeout = self.endpoint.text(), self.timeout.value()
+        backend, app_dir = self.current_backend(), self.current_backend_dir() or None
         def prepare(stop, progress):
+            from .supplement import classify_supplement_table
+            eff_supplement = supplement
+            if not eff_supplement and any(classify_supplement_table(p) is not None for p in files):
+                eff_supplement = dict(mode='supplement')
             geometry = None
-            if measurement:
+            info = None
+            if measurement or eff_supplement:
                 info = self.linked_project(endpoint, project, stop, progress, timeout, str(output))
                 geometry = nominal_geometry(info)
             result = import_files(files, target, dies, workers, stop, progress, profile, profiles,
-                                  measurement=measurement, geometry=geometry, skip_failed_measurements=skip_failed)
-            if measurement:
+                                  measurement=measurement, project=project, endpoint=endpoint,
+                                  geometry=geometry, supplement=eff_supplement,
+                                  skip_failed_measurements=skip_failed, backend=backend, app_dir=app_dir)
+            if info is not None:
                 result['info'] = info
             return result
         self.execute(prepare, done, operation='校验Excel并创建任务')
@@ -1295,6 +1438,7 @@ class Window(W.QMainWindow):
                       retries=self.retries.value(), timeout=self.timeout.value(),
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
+                      omit_error_packages=self.omit_error_packages.isChecked(),
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
@@ -1313,7 +1457,11 @@ class Window(W.QMainWindow):
             ms = saved_ws[1] if isinstance(saved_ws, list) and len(saved_ws) == 2 else None
             progress(dict(current=completed, total=meta.get('count',0), package_count=True, published=False,
                           failed_packages=failed, error_packages=errors, min_width_um=mw, min_spacing_um=ms))
-            if (selected != sorted(p['path'] for p in meta.get('sources', [])) or profile != meta.get('profile')
+            is_supp_task = bool(isinstance(meta.get('supplement'), dict) and meta['supplement'].get('mode') == 'supplement')
+            if is_supp_task:
+                if selected != sorted(p['path'] for p in meta.get('sources', [])) or self_die != meta.get('die_count'):
+                    raise ValueError('补充模式所选 Excel 或 DIE 数量与任务记录不符，请先创建新任务')
+            elif (selected != sorted(p['path'] for p in meta.get('sources', [])) or profile != meta.get('profile')
                     or profiles != meta.get('profiles', {}) or self_die != meta.get('die_count')
                     or measurement != meta.get('measurement')
                     or (measurement and skip_failed != skips_failed_measurements(meta))):
@@ -1332,12 +1480,17 @@ class Window(W.QMainWindow):
                     kwargs['endpoint'] = frozen['endpoint']
                 if meta.get('state') != 'completed':
                     kwargs['create_cells'] = frozen.get('create_cells', True)
+                    kwargs['omit_error_packages'] = frozen.get('omit_error_packages', False)
                     kwargs['compress_output'] = frozen.get('compress_output')
                     if 'result_options' in frozen:
                         kwargs['result_options'] = frozen['result_options']
                     kwargs['bypass_limits'] = frozen.get('bypass_limits', (0, 0, 0))
                     kwargs['skip_drc_limits'] = frozen.get('skip_drc_limits', (0, 0, 0))
-                    kwargs['template'] = frozen.get('template', '')
+                    if 'templates' in frozen:
+                        kwargs['templates'] = frozen['templates']
+                        kwargs['template'] = format_templates_text(frozen['templates'])
+                    else:
+                        kwargs['template'] = frozen.get('template', '')
                 elif 'compress_output' not in frozen and not kwargs['compress_output']:
                     kwargs['compress_output'] = None
             return Runner(**kwargs, stop=stop, progress=progress, trace=self.conversation).run()
@@ -1367,8 +1520,11 @@ class Window(W.QMainWindow):
             self.completion_path.setText(value['output'])
             if self.current_backend() == 'LayerCompensation':
                 total=value.get('chip_summary',{}).get('packages',0);failed=value.get('failed_packages',0)
-                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-failed)} / FAIL {failed}\n'
-                    '未达标封装保留搜索到的最接近补偿方案，并标注 FAIL / ERROR。')
+                if kwargs.get('omit_error_packages'):
+                    detail_line = '未达标封装已按「不输出失效封装」在最终 OAS 中留空（详见 *_ERROR.xlsx 与 *_compensation.xlsx）。'
+                else:
+                    detail_line = '未达标封装保留搜索到的最接近补偿方案，并标注 FAIL / ERROR。'
+                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-failed)} / FAIL {failed}\n{detail_line}')
             else:self.completion_summary.setText('最终 OAS 已保存')
             self.completion_dialog.show()
         prior_elapsed = 0.0
@@ -1625,7 +1781,7 @@ class Window(W.QMainWindow):
         entries = self.file_entries()
         config = dict(folder=str(self.project_root) if self.project_root else '', project=self.project.text(),
                       files=entries, template=self.template.text().strip(), profile=copy.deepcopy(self.shared_profile), shared_mapping=self.mapping_mode,
-                      measurement=self.measurement,
+                      measurement=self.measurement, supplement=self.supplement,
                       controls=self.controls())
         def create(stop,progress):
             progress(dict(text='保存计划快照 · 校验输入摘要',current=0,total=1))
@@ -1665,7 +1821,7 @@ class Window(W.QMainWindow):
                 try:
                     from .transport import has_linked_backends, linked_backend_names, shutdown_linked_backends
                     if has_linked_backends():
-                        names = '、'.join(linked_backend_names()) or '联动后端'
+                        names = '、'.join(linked_backend_names(display=True)) or '联动后端'
                         self.progress.status(f'正在同步关闭联动后端进程（{names}）…')
                         app = W.QApplication.instance()
                         if app is not None:
@@ -1688,15 +1844,7 @@ class Window(W.QMainWindow):
 
 
 def _match_backend_name(raw):
-    if not isinstance(raw, str):
-        return None
-    cleaned = ''.join(ch for ch in raw.strip() if ch not in ' _-').casefold()
-    if cleaned in ('dieshiftmethod', 'dieshiftmethod2'):
-        return 'LayerCompensation'
-    for name in BACKENDS:
-        if ''.join(ch for ch in name if ch not in ' _-').casefold() == cleaned:
-            return name
-    return None
+    return match_backend_name(raw)
 
 
 def _is_foreign_default_endpoint(endpoint_text, backend):
@@ -1738,7 +1886,7 @@ def apply_startup_config(window, *, project=None, base_dir=None):
         if cfg.backend:
             matched = _match_backend_name(cfg.backend)
             if matched is not None:
-                if window.backend_combo.currentText() != matched:
+                if window.current_backend() != matched:
                     # Apply session-local backend override without overwriting saved QSettings.
                     window.backend_combo.blockSignals(True)
                     window.backend_combo.setCurrentText(matched)

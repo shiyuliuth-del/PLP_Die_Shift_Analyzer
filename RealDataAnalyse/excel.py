@@ -121,7 +121,7 @@ def import_summary(board, accepted, skipped, substituted):
 
 def import_files(paths, database, die_count, workers, stop, progress=lambda _: None, profile=None, profiles=None,
                  measurement=None, project=None, endpoint=None, geometry=None, ignore_measurement_failure=None,
-                 *, skip_failed_measurements=None, backend='DieShiftAnalyze', app_dir=None):
+                 *, skip_failed_measurements=None, backend='DieShiftAnalyze', app_dir=None, supplement=None):
     """Build a new journal atomically; errors never create a runnable partial run."""
     profile = profile or DEFAULT_PROFILE
     if ignore_measurement_failure is not None and type(ignore_measurement_failure) is not bool:
@@ -139,6 +139,75 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         raise ValueError('独立列映射包含未选择的Excel')
     if not isinstance(profile, dict):
         raise ValueError('共用列映射须为对象')
+
+    # Detect Supplement Mode (explicit flag or Output ERROR/compensation tables in paths).
+    from .supplement import build_supplement_packages, classify_supplement_table
+    supp_kinds = [classify_supplement_table(p) for p in paths]
+    is_supplement = bool(supplement) or (bool(paths) and any(k is not None for k in supp_kinds))
+    if is_supplement:
+        if len(set(paths)) != len(paths) or not paths:
+            raise ValueError('补充模式文件不得重复或为空')
+        if geometry is None and project:
+            from .instances import connect
+            from .measurements import nominal_geometry
+            from .transport import adopt_linked_backend, default_endpoint
+            t, info, _ = connect(project, endpoint or default_endpoint(backend), stop, progress,
+                                 backend=backend, app_dir=app_dir)
+            adopt_linked_backend(t, info)
+            geometry = nominal_geometry(info)
+        if geometry is not None and die_count and len(geometry.get('centers_um') or ()) != die_count:
+            # Allow die_count from Excel to be checked against drawing centers when project has exact count.
+            if geometry.get('centers_um'):
+                die_count = len(geometry['centers_um'])
+        database = Path(database).resolve()
+        if database.exists():
+            raise ValueError('新任务数据库已存在，请选择新名称或使用继续任务')
+        database.parent.mkdir(parents=True, exist_ok=True)
+        task_root = next((parent.parent for parent in database.parents if parent.name == 'Tasks'), database.parent)
+        cache = task_root / 'Cache' / 'Imports'
+        cache.mkdir(parents=True, exist_ok=True)
+        built = build_supplement_packages(paths, die_count, geometry=geometry, stop=stop, progress=progress)
+        from die_shift_studio.worker_health import SafeTemporaryDirectory
+        with SafeTemporaryDirectory(prefix='.rda-import-', dir=cache) as temp:
+            stage = Path(temp) / 'run.sqlite'
+            ledger = Ledger(stage)
+            try:
+                with ledger.db:
+                    ledger.db.executemany(
+                        'insert into packages(seq,package,cell,payload) values(?,?,?,?)',
+                        [(seq, pkg, cell, dumps(payload)) for seq, pkg, cell, payload in built['packages']],
+                    )
+                if geometry is not None:
+                    ledger.set('nominal_geometry', geometry)
+                if built['die_names']:
+                    ledger.set('die_names', built['die_names'])
+                ledger.set('supplement', built['supplement'])
+                ledger.set('sources', sorted(built['sources'], key=lambda x: x['path']))
+                ledger.set('profile', profile)
+                ledger.set('profiles', profiles)
+                ledger.set('die_count', built['die_count'])
+                ledger.set('count', len(built['packages']))
+                ledger.set('state', 'imported')
+                comp_tag = '（含方案二补偿基底信息）' if built['supplement']['has_compensation_report'] else ''
+                summary = f'补充运行模式导入完成：共 {len(built["packages"])} 个待补充 ERROR/FAIL 封装 · {built["die_count"]} DIE{comp_tag}'
+                ledger.event(summary)
+                ledger.db.execute('pragma wal_checkpoint(TRUNCATE)')
+            finally:
+                ledger.close()
+            if stop.is_set():
+                raise InterruptedError('已停止导入；未发布任务数据库')
+            __import__('os').link(stage, database)
+        seq = len(built['packages'])
+        progress(dict(text=summary, import_summary=True, current=seq, total=seq))
+        progress(dict(text=summary, current=seq, total=seq))
+        return dict(
+            packages=seq,
+            dies=built['die_count'],
+            database=str(database),
+            supplement=built['supplement'],
+            warnings=[],
+        )
+
     for current in [profiles.get(str(path), profile) for path in paths]:
         if not isinstance(current, dict) or type(current.get('header_row')) is not int or current['header_row'] < 1:
             raise ValueError('表头行号须为正整数')
@@ -420,16 +489,27 @@ def package_center_offset(meta):
     return 0.0, 0.0
 
 
+def _format_fixed_num(value, decimals=6):
+    """Format finite float with fixed decimal precision (never truncating >=1e6 via %g)."""
+    num = round(float(value), decimals)
+    if not math.isfinite(num):
+        return str(value)
+    text = f'{num:.{decimals}f}'.rstrip('0').rstrip('.')
+    return '0' if text in ('', '-0') else text
+
+
 def format_package_coord(payload_data, offset):
     pos = payload_data.get('position_um')
     if not isinstance(pos, (list, tuple)) or len(pos) != 2:
         return ''
     try:
-        cx = round(float(pos[0]) + offset[0], 3)
-        cy = round(float(pos[1]) + offset[1], 3)
+        cx = float(pos[0]) + offset[0]
+        cy = float(pos[1]) + offset[1]
     except (TypeError, ValueError):
         return ''
-    return f'({cx:g},{cy:g})'
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        return ''
+    return f'({_format_fixed_num(cx, 3)},{_format_fixed_num(cy, 3)})'
 
 
 def format_die_pose(pose, names=()):
@@ -441,7 +521,7 @@ def format_die_pose(pose, names=()):
     def _num(key):
         val = pose.get(key)
         try:
-            return f'{float(val):g}'
+            return _format_fixed_num(val, 6)
         except (TypeError, ValueError):
             return '' if val is None else str(val)
     text = f'{label}: ΔX={_num("dx_um")} μm, ΔY={_num("dy_um")} μm, θ={_num("angle_deg")}°'

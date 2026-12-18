@@ -10,6 +10,7 @@ from die_shift_studio.jobs import REALDATA_DIRECTORY, atomic_save, project_drawi
 from .excel import DEFAULT_PROFILE
 from .measurements import HEADINGS, folders, measurement_root, table_file
 from .storage import sha256
+from .supplement import discover_supplement_files, parse_compensation_report, parse_error_excel
 from . import quadrants
 from .re_project_format import is_project as is_layer_project
 
@@ -78,6 +79,93 @@ def relocated_setting(root, value):
     return inside(root, path.name)
 
 
+def _infer_supplement_die_count(supp_info):
+    for path in supp_info.get('error_files', ()):
+        try:
+            return parse_error_excel(path)['die_count']
+        except Exception:
+            continue
+    for path in supp_info.get('compensation_files', ()):
+        try:
+            cnt = parse_compensation_report(path).get('die_count')
+            if cnt:
+                return cnt
+        except Exception:
+            continue
+    return None
+
+
+def discover_templates(root):
+    """Return sorted deduplicated GDS/OAS template files inside project Template folders."""
+    root = Path(root).resolve()
+    workspace = inside(root, REALDATA_DIRECTORY)
+    template_dirs = []
+    ws_tpl = workspace / 'Template'
+    if ws_tpl.is_dir():
+        template_dirs.append(ws_tpl)
+    if root.is_dir():
+        for entry in sorted(root.iterdir()):
+            if entry.is_dir() and entry.name.casefold() == 'template' and entry.resolve() != ws_tpl.resolve():
+                template_dirs.append(entry)
+    found = []
+    seen = set()
+    for folder in template_dirs:
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and not path.name.startswith('.') and path.suffix.lower() in ('.gds', '.oas', '.oasis'):
+                resolved = template_file(root, path)
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(resolved)
+    return found
+
+
+def split_template_spec(value):
+    """Split a template specification (None, str, ';'-joined str, or sequence) into raw path items."""
+    if not value:
+        return []
+    if isinstance(value, Path):
+        return [str(value)]
+    if isinstance(value, str):
+        return [part.strip() for part in value.replace('；', ';').split(';') if part.strip()]
+    if isinstance(value, (list, tuple)):
+        items = []
+        for entry in value:
+            items.extend(split_template_spec(entry))
+        return items
+    raise ValueError(f'模板图纸参数类型无效：{type(value).__name__}')
+
+
+def template_files(root, value):
+    """Resolve one or more template GDS/OAS files (or a Template directory) inside ``root``."""
+    raw_items = split_template_spec(value)
+    resolved = []
+    seen = set()
+    for item in raw_items:
+        candidate = inside(root, item)
+        if candidate.is_dir():
+            for child in sorted(candidate.iterdir()):
+                if child.is_file() and not child.name.startswith('.') and child.suffix.lower() in ('.gds', '.oas', '.oasis'):
+                    tpath = template_file(root, child)
+                    if tpath not in seen:
+                        seen.add(tpath)
+                        resolved.append(tpath)
+        else:
+            tpath = template_file(root, item)
+            if tpath not in seen:
+                seen.add(tpath)
+                resolved.append(tpath)
+    return resolved
+
+
+def format_templates_text(paths):
+    items = [str(p) for p in paths if p]
+    if not items:
+        return ''
+    if len(items) == 1:
+        return items[0]
+    return '; '.join(items)
+
+
 def load_folder(folder, backend='DieShiftAnalyze'):
     from .transport import BACKEND_DIE_WARP, normalize_backend
     backend = normalize_backend(backend)
@@ -140,54 +228,94 @@ def load_folder(folder, backend='DieShiftAnalyze'):
             atomic_save(project, repaired)
     for key in ('template', 'database', 'output'):
         if saved.get(key):
-            saved[key] = str(relocated_setting(root, saved[key]))
+            if key == 'template':
+                saved[key] = format_templates_text(relocated_setting(root, part) for part in split_template_spec(saved[key]))
+            else:
+                saved[key] = str(relocated_setting(root, saved[key]))
+    if isinstance(saved.get('templates'), list):
+        saved['templates'] = [str(relocated_setting(root, item)) for item in saved['templates'] if item]
     workspace = provision_project(root)
     files = [dict(item, path=str(relocated_setting(root, item['path']))) for item in saved.get('files', ())]
     known = {inside(root,item['path']) for item in files}
     excluded = {relocated_setting(root,path) for path in saved.get('excluded_excel',[])}
     excel = workspace / 'Excel'
-    panel = quadrants.discover(root, workspace)
+    legacy_excel = inside(root, 'Excel')
+    supp_dirs = [excel]
+    if legacy_excel.is_dir():
+        supp_dirs.append(legacy_excel)
+    supp_found = discover_supplement_files(supp_dirs, excluded=excluded)
+    supplement = None
     die_folders = []
-    if panel is not None:
-        _, tables = quadrants.inputs(panel)
-        measurement = dict(saved.get('measurement') or {}, root=str(panel), format=quadrants.FORMAT)
-        primary = [path.resolve() for (q, _), path in tables.items() if q]
-        files_by_path = {inside(root, item['path']): item for item in files}
-        files = [files_by_path.get(path, dict(path=str(path), enabled=True)) for path in primary]
-        die_count = len({chip for q, chip in tables if q})
-        legacy_excel = inside(root, 'Excel')
-    else:
-        die_root = measurement_root(excel)
-        die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+    if supp_found['error_files'] or supp_found['compensation_files']:
+        supplement = dict(
+            mode='supplement',
+            error_files=list(supp_found['error_files']),
+            compensation_files=list(supp_found['compensation_files']),
+        )
         measurement = None
-        if die_folders:
-            measurement = dict(saved.get('measurement') or {}, root=str(die_root))
-            measurement.pop('format', None)
-            files = [item for item in files if inside(root, item['path']).parent in die_folders]
-            known = {inside(root, item['path']) for item in files}
-        legacy_excel = inside(root, 'Excel')
-        directories = [excel]
-        legacy_selection = any(path.parent == legacy_excel for path in known)
-        if legacy_excel.is_dir() and (manifest.parent == root or legacy_selection):
-            directories.append(legacy_excel)
-        elif not had_workspace and 'files' not in saved and not manifest.is_file():
-            directories.append(legacy_excel if legacy_excel.is_dir() else root)
-        for directory in die_folders or directories:
-            for path in sorted(directory.iterdir()):
-                if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
-                    path = inside(directory,path)
-                    if path not in known and path not in excluded:
-                        files.append(dict(path=str(path),enabled=True))
-                        known.add(path)
-        die_count = len(die_folders)
-    template = template_file(root,saved.get('template'))
-    if 'template' not in saved:
-        template_dirs = {workspace / 'Template'}
-        template_dirs.update(path for path in root.iterdir() if path.is_dir() and path.name.casefold() == 'template')
-        templates = [path for folder in template_dirs for path in folder.iterdir()
-                     if path.is_file() and path.suffix.lower() in ('.gds', '.oas', '.oasis')]
-        if len(templates) == 1:
-            template = template_file(root, templates[0])
+        prev_by_path = {inside(root, item['path']): item for item in files}
+        supp_paths = [Path(p) for p in (*supp_found['error_files'], *supp_found['compensation_files'])]
+        files = []
+        for sp in supp_paths:
+            prev = prev_by_path.get(sp)
+            files.append(dict(path=str(sp), enabled=bool(prev.get('enabled', True)) if prev else True))
+        inferred_dies = _infer_supplement_die_count(supp_found)
+        die_count = inferred_dies or int(saved.get('controls', {}).get('dies', 0) or 0)
+    else:
+        panel = quadrants.discover(root, workspace)
+        if panel is not None:
+            _, tables = quadrants.inputs(panel)
+            measurement = dict(saved.get('measurement') or {}, root=str(panel), format=quadrants.FORMAT)
+            primary = [path.resolve() for (q, _), path in tables.items() if q]
+            files_by_path = {inside(root, item['path']): item for item in files}
+            files = [files_by_path.get(path, dict(path=str(path), enabled=True)) for path in primary]
+            die_count = len({chip for q, chip in tables if q})
+        else:
+            die_root = measurement_root(excel)
+            die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+            measurement = None
+            if die_folders:
+                measurement = dict(saved.get('measurement') or {}, root=str(die_root))
+                measurement.pop('format', None)
+                files = [item for item in files if inside(root, item['path']).parent in die_folders]
+                known = {inside(root, item['path']) for item in files}
+            directories = [excel]
+            legacy_selection = any(path.parent == legacy_excel for path in known)
+            if legacy_excel.is_dir() and (manifest.parent == root or legacy_selection):
+                directories.append(legacy_excel)
+            elif not had_workspace and 'files' not in saved and not manifest.is_file():
+                directories.append(legacy_excel if legacy_excel.is_dir() else root)
+            for directory in die_folders or directories:
+                for path in sorted(directory.iterdir()):
+                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
+                        path = inside(directory,path)
+                        if path not in known and path not in excluded:
+                            files.append(dict(path=str(path),enabled=True))
+                            known.add(path)
+            die_count = len(die_folders)
+    saved_templates = []
+    raw_saved_tpl = saved.get('templates') if 'templates' in saved else saved.get('template')
+    if raw_saved_tpl:
+        for item in split_template_spec(raw_saved_tpl):
+            try:
+                tpath = template_file(root, item)
+            except ValueError:
+                continue
+            if tpath and tpath not in saved_templates:
+                saved_templates.append(tpath)
+    discovered_templates = discover_templates(root)
+    if saved_templates:
+        templates = list(saved_templates)
+        for tpath in discovered_templates:
+            if tpath not in templates:
+                templates.append(tpath)
+    elif 'template' not in saved and 'templates' not in saved:
+        templates = discovered_templates
+    elif len(discovered_templates) >= 1 and supplement is not None:
+        templates = discovered_templates
+    else:
+        templates = []
+    template = format_templates_text(templates)
     normalized = []
     for item in files:
         path = inside(root, item['path'])
@@ -203,20 +331,20 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         database = inside(workspace, 'Tasks/measurements.sqlite')
         output = inside(workspace, Path('Output') / f'{root.name}.oas')
     controls = dict(saved.get('controls', {}))
-    if measurement:
+    if measurement or (supplement and die_count):
         controls['dies'] = die_count
     default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
     profile = copy.deepcopy(saved.get('profile', default_profile))
     if not measurement or not set(profile['columns']).intersection(HEADINGS):
         profile = copy.deepcopy(default_profile if measurement else profile)
     return dict(folder=str(root), workspace=str(workspace), project=str(project), files=normalized,
-                template=str(template) if template else '', database=str(database), output=str(output),
+                template=template, templates=[str(p) for p in templates], database=str(database), output=str(output),
                 profile=profile, controls=controls, shared_mapping=bool(saved.get('shared_mapping', True)),
-                measurement=measurement, excluded_excel=sorted(map(str,excluded)))
+                measurement=measurement, supplement=supplement, excluded_excel=sorted(map(str,excluded)))
 
 
 def reload_folder_files(folder, previous_files=(), previous_measurement=None):
-    """Rescan the project folder on disk and refresh Excel / measurement files cleanly."""
+    """Rescan the project folder on disk and refresh Excel / measurement / supplement / template files cleanly."""
     root = Path(folder).resolve()
     if not root.is_dir():
         raise ValueError('请选择已有项目文件夹')
@@ -230,61 +358,85 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
         except ValueError:
             continue
 
-    panel = quadrants.discover(root, workspace)
+    supp_dirs = [excel]
+    if legacy_excel.is_dir():
+        supp_dirs.append(legacy_excel)
+    supp_found = discover_supplement_files(supp_dirs)
+    supplement = None
     die_folders = []
-    if panel is not None:
-        _, tables = quadrants.inputs(panel)
-        measurement = dict(previous_measurement or {}, root=str(panel), format=quadrants.FORMAT)
-        primary = [path.resolve() for (q, _), path in tables.items() if q]
-        files = []
-        for path in primary:
-            prev = prev_by_path.get(path)
-            entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
-            if prev and 'profile' in prev:
-                entry['profile'] = copy.deepcopy(prev['profile'])
-            files.append(entry)
-        die_count = len({chip for q, chip in tables if q})
-    else:
-        die_root = measurement_root(excel)
-        die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+    if supp_found['error_files'] or supp_found['compensation_files']:
+        supplement = dict(
+            mode='supplement',
+            error_files=list(supp_found['error_files']),
+            compensation_files=list(supp_found['compensation_files']),
+        )
         measurement = None
-        if die_folders:
-            measurement = dict(previous_measurement or {}, root=str(die_root))
-            measurement.pop('format', None)
-            scan_dirs = die_folders
-        else:
-            scan_dirs = [excel]
-            if legacy_excel.is_dir():
-                scan_dirs.append(legacy_excel)
-        discovered = []
-        seen = set()
-        for directory in scan_dirs:
-            if not directory.is_dir():
-                continue
-            for path in sorted(directory.iterdir()):
-                if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
-                    resolved = inside(directory, path)
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        discovered.append(resolved)
-        if not discovered and not measurement:
-            for path in sorted(root.iterdir()):
-                if table_file(path) and path.suffix.lower() == '.xlsx':
-                    resolved = inside(root, path)
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        discovered.append(resolved)
         files = []
-        for path in discovered:
-            prev = prev_by_path.get(path)
-            entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
-            if prev and 'profile' in prev:
-                entry['profile'] = copy.deepcopy(prev['profile'])
-            files.append(entry)
-        die_count = len(die_folders)
+        for raw_path in (*supp_found['error_files'], *supp_found['compensation_files']):
+            sp = Path(raw_path).resolve()
+            prev = prev_by_path.get(sp)
+            files.append(dict(path=str(sp), enabled=bool(prev.get('enabled', True)) if prev else True))
+        die_count = _infer_supplement_die_count(supp_found) or 0
+    else:
+        panel = quadrants.discover(root, workspace)
+        if panel is not None:
+            _, tables = quadrants.inputs(panel)
+            measurement = dict(previous_measurement or {}, root=str(panel), format=quadrants.FORMAT)
+            primary = [path.resolve() for (q, _), path in tables.items() if q]
+            files = []
+            for path in primary:
+                prev = prev_by_path.get(path)
+                entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
+                if prev and 'profile' in prev:
+                    entry['profile'] = copy.deepcopy(prev['profile'])
+                files.append(entry)
+            die_count = len({chip for q, chip in tables if q})
+        else:
+            die_root = measurement_root(excel)
+            die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+            measurement = None
+            if die_folders:
+                measurement = dict(previous_measurement or {}, root=str(die_root))
+                measurement.pop('format', None)
+                scan_dirs = die_folders
+            else:
+                scan_dirs = [excel]
+                if legacy_excel.is_dir():
+                    scan_dirs.append(legacy_excel)
+            discovered = []
+            seen = set()
+            for directory in scan_dirs:
+                if not directory.is_dir():
+                    continue
+                for path in sorted(directory.iterdir()):
+                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
+                        resolved = inside(directory, path)
+                        if resolved not in seen:
+                            seen.add(resolved)
+                            discovered.append(resolved)
+            if not discovered and not measurement:
+                for path in sorted(root.iterdir()):
+                    if table_file(path) and path.suffix.lower() == '.xlsx':
+                        resolved = inside(root, path)
+                        if resolved not in seen:
+                            seen.add(resolved)
+                            discovered.append(resolved)
+            files = []
+            for path in discovered:
+                prev = prev_by_path.get(path)
+                entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
+                if prev and 'profile' in prev:
+                    entry['profile'] = copy.deepcopy(prev['profile'])
+                files.append(entry)
+            die_count = len(die_folders)
 
+    templates = discover_templates(root)
     default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
-    return dict(files=files, measurement=measurement, die_count=die_count, default_profile=copy.deepcopy(default_profile))
+    return dict(
+        files=files, measurement=measurement, supplement=supplement, die_count=die_count,
+        default_profile=copy.deepcopy(default_profile),
+        template=format_templates_text(templates), templates=[str(p) for p in templates],
+    )
 
 
 def save_folder(folder, project, files, database, output, profile, controls, shared_mapping=True, template=None,
@@ -295,8 +447,12 @@ def save_folder(folder, project, files, database, output, profile, controls, sha
         return inside(root, path).relative_to(root).as_posix()
     payload = dict(schema=1, project=relative(project), files=[dict(path=relative(p['path']), enabled=p['enabled'], **({'profile': p['profile']} if 'profile' in p else {})) for p in files],
                    database=relative(database), output=relative(output), profile=profile, controls=controls, shared_mapping=shared_mapping)
-    if template:
-        payload['template'] = relative(template_file(root,template))
+    resolved_templates = template_files(root, template) if template else []
+    if len(resolved_templates) == 1:
+        payload['template'] = relative(resolved_templates[0])
+    elif len(resolved_templates) > 1:
+        payload['templates'] = [relative(p) for p in resolved_templates]
+        payload['template'] = '; '.join(payload['templates'])
     if measurement:
         payload['measurement'] = {key: value for key, value in measurement.items() if key != 'root'}
     selected = {inside(root,item['path']) for item in files}

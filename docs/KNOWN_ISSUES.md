@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V154 RealDataAnalyse 方案一/二/三后端命名、补充运行模式（含方案二→方案三刚体基准 IPC）、多模板合并与「不输出失效封装」
+
+当补充运行模式采用「上一轮 `[方案二]DieShiftMethod` 补偿报告 → 补充轮 `[方案三]DieWarpStudio`」工作流时，`RealDataAnalyse` 侧已完成全部 SE(2) 刚体基准计算、IPC 下发与能力校验，但需在 `DieWarpStudio` 侧按 `docs/DIEWARP_SCHEME2_BASE_IPC.md`（已同步复制至工作区根 `DIEWARP_SCHEME2_BASE_IPC.md`）接入 `capabilities.rigid_base_compensation = True` 与 `rigid_base` 消费后方可端到端运行（未接入的旧版 `DieWarpStudio` 会在批前明确提示接入指引而不会静默退化）。若上一轮结果 OAS 在输出时未勾选「结果自动建Cell」且未勾选「不输出失效封装」（全部封装已展平至顶层 `TopCell`），放入 `Template/` 作为补充模式模板合并时无法按 Cell 名自动删去旧失败封装图形，系统会给出明确警告提示（建议首轮勾选「结果自动建Cell」或「不输出失效封装」）。原 V153 遗留的 `tests/test_realdata_errors.py::test_plan_warning_message_preserves_numeric_progress` Mock 端点适配问题已在 V154 同步修复。本轮全部 196 项回归测试（含 `tests/test_v154.py` 6 项专项与审计回归）、12 项审计修复与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机打包 EXE、多模板大板合并及与接入新协议后的 `DieWarpStudio` 联调待 CI 及用户侧实机确认。
+
 ## V153 DieShiftAnalyze 关闭时自动保存未保存工程与 RealDataAnalyse 全后端自动输出 Output ERROR Excel
 
 DieShiftAnalyze 关闭自动保存仅针对已打开且磁盘文件仍在的命名工程（`.dshift.json`）；未命名图纸（直接打开 GDS/DXF 未曾保存为工程）关闭时不弹命名框也不静默新建工程；实测联动 IPC 模式（`--measured-output` / `app.shutdown`）关闭时刻意跳过自动保存以防覆写快照或叠加层。RealDataAnalyse 流程结束后在 `Output/` 生成 `<输出名>_ERROR.xlsx`，若该 Excel 正被外部软件（如 Microsoft Excel）独占打开，则自动改存为带时间戳的 `<输出名>_ERROR_<时间戳>.xlsx` 并在日志告警，不影响已发布的最终 OAS。`tests/test_realdata_errors.py::test_plan_warning_message_preserves_numeric_progress` 存在 V152 合入的既有 Mock 端点适配问题（`Mock` 无 `endpoint` 路径属性）。本轮 38 项回归测试、12 项审计修复与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机打开/关闭与 Microsoft Excel 打开生成表格的体验待 CI 及用户侧实机确认。

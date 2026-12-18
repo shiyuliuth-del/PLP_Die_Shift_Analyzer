@@ -22,7 +22,7 @@ from .storage import (
     GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, completion_text, copy_and_sha256,
     default_queue_lock_path, dumps, file_matches, file_stamp, is_lock_held, sha256,
 )
-from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, stop_reason
+from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, normalize_backend, stop_reason
 
 DEFAULT_SHARD_LIMIT = 512
 
@@ -225,7 +225,7 @@ class _BackgroundPolisher:
 
 class Runner:
     def __new__(cls,*args,**kwargs):
-        if cls is Runner and kwargs.get('backend') == 'LayerCompensation':
+        if cls is Runner and normalize_backend(kwargs.get('backend')) == 'LayerCompensation':
             from .layer_runner import LayerRunner
             from inspect import signature
             bound = signature(cls.__init__).bind(None,*args,**kwargs)
@@ -237,7 +237,9 @@ class Runner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0,
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
-                 create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None):
+                 create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
+                 templates=None, omit_error_packages=False):
+        backend = normalize_backend(backend)
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
         if self.output.suffix.lower() != '.oas' or self.output.is_symlink():
@@ -246,20 +248,34 @@ class Runner:
         self.managed_output = self.output.parent.name.lower() == 'output'
         self.cache = self.output.parent.parent / 'Cache' if self.managed_output else self.output.parent / 'Cache'
         self.project = str(Path(project).resolve())
+        self.templates = []
         self.template = None
-        self.template_sha256 = expected_template_sha256
+        self.template_sha256 = expected_template_sha256 if isinstance(expected_template_sha256, str) else None
+        self.expected_template_digests = (
+            {str(Path(k).resolve()): v for k, v in expected_template_sha256.items()}
+            if isinstance(expected_template_sha256, dict) else {}
+        )
+        self.template_digests = {}
         self.backend_template = None
         self.backend_template_sha256 = None
         self._warp_template = None
-        if template:
+        self._post_merge_templates = False
+        raw_templates = templates if templates is not None else template
+        if raw_templates:
             from die_shift_studio.jobs import REALDATA_DIRECTORY
-            from .projects import template_file
+            from .projects import template_files
             root = self.output.parent.parent if self.managed_output else Path(self.project).parent
             if self.managed_output and root.name == REALDATA_DIRECTORY and root != Path(self.project).parent:
                 root = root.parent
-            self.template = str(template_file(root, template))
-            if Path(self.template) == self.output:
-                raise ValueError('输出不得覆盖模板图纸')
+            resolved = template_files(root, raw_templates)
+            for tpath in resolved:
+                if Path(tpath) == self.output:
+                    raise ValueError('输出不得覆盖模板图纸')
+            self.templates = [str(p) for p in resolved]
+            if len(self.templates) == 1:
+                self.template = self.templates[0]
+            elif len(self.templates) > 1:
+                self._post_merge_templates = True
         self.endpoint = str(Path(endpoint).resolve())
         if not 0 <= workers <= 64 or (memory_mb != 0 and not 128 <= memory_mb <= 1048576) or not 0 <= retries <= 10 or timeout < 0:
             raise ValueError('并发、内存、重试或超时设置超出范围')
@@ -271,12 +287,15 @@ class Runner:
         if type(create_cells) is not bool:
             raise ValueError('结果自动建Cell须为布尔值')
         self.create_cells = create_cells
+        if type(omit_error_packages) is not bool:
+            raise ValueError('不输出失效封装须为布尔值')
+        self.omit_error_packages = omit_error_packages
         if compress_output is not None and type(compress_output) is not bool:
             raise ValueError('结果图纸压缩须为布尔值')
         self.compress_output = compress_output
         from .result_geometry import settings
         self.result_options = settings(**(result_options or {})) if compress_output else None
-        self.backend_cells = self.create_cells or bool(self.result_options)
+        self.backend_cells = self.create_cells or bool(self.result_options) or self.omit_error_packages
 
         self.on_launch = on_launch
         self.stop = stop if stop is not None else threading.Event()
@@ -284,6 +303,11 @@ class Runner:
         self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
                                                 backend=backend, app_dir=app_dir)
         self._is_diewarp = getattr(self.transport, 'backend', backend) == BACKEND_DIE_WARP
+        self._is_supplement = False
+        self._supplement_meta = None
+        self._has_scheme2_base = False
+        self._rigid_base_enabled = False
+        self._rigid_base_geom = None
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -506,6 +530,19 @@ class Runner:
         if isinstance(t, Transport):
             from .transport import adopt_linked_backend
             adopt_linked_backend(t, info)
+        if self._is_diewarp and self._has_scheme2_base:
+            caps = info.get('capabilities') or {}
+            if not caps.get('rigid_base_compensation'):
+                raise ValueError(
+                    '当前连接的 [方案三]DieWarpStudio 尚未接入方案二刚体基底补偿接口'
+                    '（info.capabilities.rigid_base_compensation != true）。'
+                    '请参考 docs/DIEWARP_SCHEME2_BASE_IPC.md 完成 DieWarpStudio 侧接入后重试，'
+                    '或仅在 Excel 文件夹保留 *_ERROR.xlsx 以普通补充模式运行。'
+                )
+            self._rigid_base_enabled = True
+            from .measurements import nominal_geometry
+            geom = nominal_geometry(info)
+            self._rigid_base_geom = (geom.get('board_bounds_um'), geom.get('centers_um'))
         if info['die_count'] != self.ledger.get('die_count'):
             raise ValueError('Excel DIE数量与冻结工程不符')
         nominal = self.ledger.get('nominal_geometry')
@@ -672,16 +709,31 @@ class Runner:
             raise InterruptedError(stop_reason(abort, '批次已中止，停止提交'))
         key = uuid.uuid5(uuid.UUID(self.run_id), f'{attempt}:{seq}').hex
         stop = abort
-        use_nominal, skip_drc = apply_thresholds(payload, self.bypass_limits, self.skip_drc_limits, self.production)
-        if getattr(self, '_center_translation', False):
-            payload['translation_at_die_center'] = True
-            payload['dies'] = [{key: value for key, value in pose.items() if key != 'rotation_center_um'}
-                               for pose in payload['dies']]
+        rpc_payload = dict(payload)
+        scheme2_comp = rpc_payload.pop('scheme2_compensation', None)
+        if self._is_diewarp and self._rigid_base_enabled:
+            if 'rigid_base' not in rpc_payload and scheme2_comp is not None and self._rigid_base_geom is not None:
+                from .supplement import compute_scheme2_rigid_base
+                rpc_payload['rigid_base'] = compute_scheme2_rigid_base(
+                    rpc_payload['dies'], scheme2_comp, self._rigid_base_geom[0], self._rigid_base_geom[1],
+                )
+        else:
+            rpc_payload.pop('rigid_base', None)
+        use_nominal, skip_drc = apply_thresholds(
+            rpc_payload,
+            None if rpc_payload.get('rigid_base') else self.bypass_limits,
+            self.skip_drc_limits,
+            self.production,
+        )
+        if getattr(self, '_center_translation', False) and not any('rotation_center_um' in pose for pose in rpc_payload['dies']):
+            rpc_payload['translation_at_die_center'] = True
+            rpc_payload['dies'] = [{key: value for key, value in pose.items() if key != 'rotation_center_um'}
+                                   for pose in rpc_payload['dies']]
         # SQLite belongs to coordinator; worker receives immutable data only.
         with submit_slots if submit_slots is not None else nullcontext():
             if stop.is_set():
                 raise InterruptedError(stop_reason(stop, '批次已中止，停止提交'))
-            response = self.batch_request('batch.submit', dict(payload, batch_id=batch), key, stop)
+            response = self.batch_request('batch.submit', dict(rpc_payload, batch_id=batch), key, stop)
         if response.get('status') != 'accepted':
             raise RemoteError(response)
         task = response['task_id']
@@ -932,6 +984,8 @@ class Runner:
             request['nominal_bypass'] = True
         if self.skip_drc_limits:
             request['allow_drc_skip'] = True
+        if is_diewarp and self._rigid_base_enabled:
+            request['rigid_base_mode'] = 'scheme2_best_candidate'
         self.backend_template, self.backend_template_sha256 = self.template, self.template_sha256
         if self.template and is_diewarp:
             self.backend_template, self.backend_template_sha256, _ = self.warp_template()
@@ -939,7 +993,7 @@ class Runner:
             request.update(template_path=self.backend_template,template_sha256=self.backend_template_sha256)
         begin = self.batch_request('batch.begin', request, uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, self.stop)['result']
         batch = begin['batch_id']
-        self._center_translation = self.production and begin.get('translation_at_die_center') is True
+        self._center_translation = (self.production or self._is_supplement) and begin.get('translation_at_die_center') is True
         actual_threads = int(begin.get('threads') or begin.get('workers') or 1)
         lanes = max(1, min(self.workers or 64, actual_threads))
         self.actual_lanes = lanes
@@ -1238,8 +1292,9 @@ class Runner:
         w_traps = False if multi_segment else None
         ws_layers = tuple(tuple(pair) for pair in geometry.get('ws_rdl_layers', ()))
         ws_ceiling = self._current_ws() if ws_layers else (None, None)
+        keep_cells = bool(self.create_cells or self.omit_error_packages)
         return (stage, target, self.result_options, geometry['warp'], geometry['layers'],
-                geometry['bounds'], self.create_cells, segment['receipt'], geometry.get('via_layers', ()),
+                geometry['bounds'], keep_cells, segment['receipt'], geometry.get('via_layers', ()),
                 w_level, w_traps, ws_layers, ws_ceiling)
 
     def _polish_worker_count(self, job_count, largest_bytes):
@@ -1276,7 +1331,7 @@ class Runner:
 
         def accepted(index, target, digest):
             segment = segments[index]
-            receipt = dict(segment['receipt'], create_cells=self.create_cells,
+            receipt = dict(segment['receipt'], create_cells=bool(self.create_cells or self.omit_error_packages),
                            path=str(target), bytes=target.stat().st_size)
             receipt.pop('unique_geometry_cells', None)
             result[index] = dict(segment, stage=str(target), sha256=digest, receipt=receipt)
@@ -1561,6 +1616,60 @@ class Runner:
             self.note(f'后台流式合图中断（{self._error_brief(exc)}），将改用已校验分段重新合并；封存封装无损失', 'WARNING')
         return None
 
+    def _postprocess_final_stage(self, stage, digest, receipt):
+        """Apply optional omit_error_packages stripping and/or multi-template hierarchical merge."""
+        from .excel import ERROR_FILTER_WHERE
+        omit_cells = []
+        if self.omit_error_packages:
+            omit_cells = [
+                row[0]
+                for row in self.ledger.db.execute(f'select cell from packages where {ERROR_FILTER_WHERE} order by seq')
+            ]
+        post_templates = list(self.templates) if self._post_merge_templates else []
+        replace_cells = (
+            [row[0] for row in self.ledger.db.execute('select cell from packages order by seq')]
+            if (self._is_supplement and post_templates)
+            else []
+        )
+        need_flatten = bool(self.omit_error_packages and not self.create_cells)
+        if not omit_cells and not post_templates and not need_flatten:
+            return stage, digest, receipt
+        for tpath in post_templates:
+            expected = self.template_digests.get(tpath)
+            if expected and sha256(tpath, self.stop) != expected:
+                raise ValueError(f'合并期间模板图纸发生变化：{Path(tpath).name}，请重新创建任务')
+        from .backend_template import merge_templates_into_oas
+        options = self.result_options or {}
+        compact = bool(options.get('compact'))
+        level = options.get('level', 6) if compact else 3
+        final_stage = Path(stage).with_name('FinalPost.oas')
+        stats = merge_templates_into_oas(
+            stage,
+            post_templates,
+            final_stage,
+            self.stop,
+            omit_package_cells=omit_cells,
+            replace_package_cells=replace_cells,
+            flatten_packages=need_flatten,
+            level=level,
+            compact=compact,
+            on_progress=self.phase,
+        )
+        digest = file_stamp(final_stage)
+        self._remember_digest(final_stage, digest)
+        receipt = dict(receipt, path=str(final_stage), bytes=final_stage.stat().st_size, create_cells=self.create_cells)
+        if stats['omitted_packages']:
+            receipt['omitted_error_packages'] = stats['omitted_packages']
+            self.note(f'已按「不输出失效封装」从最终 OAS 留空 {stats["omitted_packages"]} 个 ERROR/FAIL 封装')
+        if stats['merged_templates']:
+            receipt['merged_templates'] = stats['merged_templates']
+            extra = f'（自动替换旧失败封装 {stats["replaced_packages"]} 个）' if stats['replaced_packages'] else ''
+            self.note(f'已合并 {stats["merged_templates"]} 份模板图纸至最终 OAS{extra}')
+        if stats.get('unmatched_flat_templates'):
+            names = '、'.join(stats['unmatched_flat_templates'])
+            self.note(f'模板 {names} 为展平顶层图纸，未找到可替换的独立封装 Cell（请确认首轮输出是否已勾选「不输出失效封装」或「结果自动建Cell」）', 'WARNING')
+        return final_stage, digest, receipt
+
     def publish_segments(self, *, premerged_stage=None):
         ledger = self.ledger
         segments = ledger.get('sealed_segments', [])
@@ -1585,6 +1694,7 @@ class Runner:
             if template_text:
                 receipt['template_sha256'] = self.template_sha256
             receipt.pop('unique_geometry_cells', None)
+            stage, digest, receipt = self._postprocess_final_stage(stage, digest, receipt)
             self.validate_failure_receipt(receipt)
             ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
             self.publish()
@@ -1677,6 +1787,7 @@ class Runner:
         else:
             self.phase('单段无需合并 · 已保存就绪', stage_fraction=1.0)
         self._drain_ws_threads()
+        stage, digest, receipt = self._postprocess_final_stage(stage, digest, receipt)
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
         self.publish()
@@ -1890,9 +2001,24 @@ class Runner:
                         pass  # Service validates the actual source before compute.
                     if any(path.resolve().is_relative_to(self.output.parent) for path in protected):
                         raise ValueError('输入或任务记录位于Output内；请移至项目输入目录后创建任务')
+                supplement_meta = ledger.get('supplement')
+                self._supplement_meta = (
+                    supplement_meta
+                    if isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
+                    else None
+                )
+                self._is_supplement = self._supplement_meta is not None
+                self._has_scheme2_base = bool(
+                    self._is_supplement and self._supplement_meta.get('has_compensation_report')
+                )
+                self._post_merge_templates = len(self.templates) >= 2 or (bool(self.templates) and self._is_supplement)
+                if self._post_merge_templates:
+                    self.template = None
                 config = dict(endpoint=self.endpoint, project=self.project, output=str(self.output))
                 if not self.create_cells:
                     config['create_cells'] = False
+                if self.omit_error_packages:
+                    config['omit_error_packages'] = True
                 if self.compress_output is not None:
                     config['compress_output'] = self.compress_output
                 if self.bypass_limits:
@@ -1903,11 +2029,25 @@ class Runner:
                     if self.production and not ledger.get('measured_max_available'):
                         raise ValueError('旧实测任务缺少原始偏移摘要，请重新创建任务后使用忽略DRC')
                     config['skip_drc_limits'] = self.skip_drc_limits
-                if self.template:
+                if self._post_merge_templates:
+                    digests = {}
+                    for tpath in self.templates:
+                        digest = sha256(tpath, self.stop)
+                        expected = self.expected_template_digests.get(tpath)
+                        if expected is None and len(self.templates) == 1:
+                            expected = self.template_sha256
+                        if expected is not None and digest != expected:
+                            raise ValueError(f'模板图纸内容已改变（{Path(tpath).name}），请重新创建任务')
+                        digests[tpath] = digest
+                    self.template_digests = digests
+                    config.update(templates=list(self.templates), template_digests=dict(digests))
+                elif self.template:
                     digest = sha256(self.template,self.stop)
-                    if self.template_sha256 is not None and digest!=self.template_sha256:
+                    expected = self.template_sha256 or self.expected_template_digests.get(self.template)
+                    if expected is not None and digest != expected:
                         raise ValueError('模板图纸内容已改变，请重新创建任务')
                     self.template_sha256 = digest
+                    self.template_digests = {self.template: digest}
                     config.update(template=self.template,template_sha256=digest)
                 previous = ledger.get('config')
                 if self.result_options and (not previous or 'result_options' in previous):
@@ -1915,7 +2055,7 @@ class Runner:
                 elif previous and self.result_options:
                     # A resumed V112 task keeps its original geometry policy.
                     self.result_options = None
-                    self.backend_cells = self.create_cells
+                    self.backend_cells = self.create_cells or self.omit_error_packages
                 if previous and previous != config:
                     raise ValueError('继续任务须使用原入口、工程、输出路径、阈值和结果图纸设置')
                 if not ledger.get('config'):
