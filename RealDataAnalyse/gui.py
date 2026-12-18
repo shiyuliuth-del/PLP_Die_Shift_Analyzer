@@ -1728,16 +1728,17 @@ class Window(W.QMainWindow):
                     except (OSError, ValueError) as exc:
                         self.logger.error('关闭时项目设置未保存：%s', exc)
                 try:
-                    from .transport import has_linked_backends, shutdown_linked_backends
+                    from .transport import has_linked_backends, linked_backend_names, shutdown_linked_backends
                     if has_linked_backends():
-                        self.progress.status('正在同步关闭联动 DieWarpStudio 进程…')
+                        names = '、'.join(linked_backend_names()) or '联动后端'
+                        self.progress.status(f'正在同步关闭联动后端进程（{names}）…')
                         app = W.QApplication.instance()
                         if app is not None:
                             flag = getattr(QtCore.QEventLoop, 'ProcessEventsFlag', QtCore.QEventLoop).ExcludeUserInputEvents
                             app.processEvents(flag)
                         shutdown_linked_backends(log=self.logger.info)
                 except Exception as exc:
-                    self.logger.warning('关闭联动 DieWarpStudio 时出现异常：%s', exc)
+                    self.logger.warning('关闭联动后端进程时出现异常：%s', exc)
                 self.conversation.close()
                 try:
                     from die_shift_studio.worker_health import cleanup_registered_resources
@@ -1755,6 +1756,8 @@ def _match_backend_name(raw):
     if not isinstance(raw, str):
         return None
     cleaned = ''.join(ch for ch in raw.strip() if ch not in ' _-').casefold()
+    if cleaned in ('dieshiftmethod', 'dieshiftmethod2'):
+        return 'LayerCompensation'
     for name in BACKENDS:
         if ''.join(ch for ch in name if ch not in ' _-').casefold() == cleaned:
             return name

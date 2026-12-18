@@ -383,6 +383,8 @@ class PlanRunner:
                 transport, info, launched = connect(project, endpoint, self.stop, lambda message: report(message,15,10),
                                                      controls['timeout'], self.trace, exact=True, on_launch=launched_callback,
                                                      backend=backend, app_dir=backend_dir)
+                from .transport import adopt_linked_backend
+                adopt_linked_backend(transport, info)
                 if launched or transport.owns_descriptor(owned_pid, owned_birth):
                     owned = info['instance_id']; self.plans.update(plan_id, owned_instance=owned)
                 return info
@@ -438,11 +440,13 @@ class PlanRunner:
                     if transport.process is not None and transport.process.poll() is None:
                         transport.process.wait(timeout=max(.1,end-time.monotonic()))
                     if transport.alive():raise RuntimeError('自动实例尚未安全退出，计划队列停止，未强杀进程')
-                    from .transport import BACKEND_DIE_WARP, unregister_linked_backend
-                    if getattr(transport, 'backend', None) == BACKEND_DIE_WARP:
-                        unregister_linked_backend(transport)
+                    from .transport import unregister_linked_backend
+                    unregister_linked_backend(transport)
                 elif transport.alive():
                     raise RuntimeError('自动实例启动或归属未确认，计划队列停止，未发送关闭指令')
+                else:
+                    from .transport import unregister_linked_backend
+                    unregister_linked_backend(transport)
 
     def reconcile_archives(self, row):
         from .storage import Ledger

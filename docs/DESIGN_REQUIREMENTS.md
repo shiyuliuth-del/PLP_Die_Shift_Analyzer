@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V152 RealDataAnalyse 全部三个后端联动软件（DieShiftAnalyze / DieWarpStudio / LayerCompensation（DieShiftMethod））同步自动关闭
+
+`RealDataAnalyse` 关闭（含 GUI 窗口关闭、CLI 无界面运行结束及 `atexit` 退出）时的同步自动关闭与零残留进程树清理合同须统一覆盖全部三个后端——`DieShiftAnalyze`、`DieWarpStudio` 与 `LayerCompensation`（`DieShiftMethod` / `RE_gds_analysis`）：凡经由本进程联动拉起（含项目载入、启动按钮、实测导入、批量计算、`LayerRunner`、计划队列与回收重启）或原启动器已退出的孤立专用 `--measured-output` 端点，均须预拍完整进程树（含 bootloader、内层 Python 及工作池子孙进程）、同步发送 `app.shutdown` 并在宽限期内等待全进程退出，超时或遇父退子留顽固进程按先子后父、`create_time` 防 PID 复用校验强杀并安全清理归属端点；严禁关闭用户手动打开的外部后端窗口（默认 `endpoint.json` 无 `--measured-output`）、另一存活 `RealDataAnalyse`（含源码 `python3` 模式）启动的实例、持有 `.batch-run` 外锁的活跃批次或回报活跃 `batch`/`running`/`sealing_tasks` 的非本进程启动接管实例。`BACKEND_LAYER` 解析脚本入口时须优先匹配 `layer_compensation_service.py` 并回退 `main.py`（打包态仍优先版本化 EXE）。
+
 ## V151 RealDataAnalyse 同步关闭联动 DieWarpStudio（零残留进程）与阶段 5 深度提速
 
 `RealDataAnalyse` 关闭（含 GUI 窗口关闭、CLI 无界面运行结束及 `atexit` 退出）时，凡由本进程联动拉起（或原启动器已退出的孤立专用 `--measured-output` 端点）的 `DieWarpStudio` 实例均须同步自动关闭且不得遗留任何残留进程（含 PyInstaller `--onefile` bootloader、内层 Python 主进程及所有工作池/子孙进程）：关闭前须预拍全递归进程树 `(pid, create_time)` 快照，仅向已确认身份绑定的端点发送 `app.shutdown` 给予优雅退出窗口，超时或异常时按先子后父顺序以 `create_time` 防 PID 复用校验强杀并回收 `Popen` 句柄与归属端点；严禁关闭用户手动独立打开的 `DieWarpStudio`、异主实例或正由其他客户端持有 `.batch-run` 锁的活跃批次，`closeEvent` 期间须禁止重入并阻断 `execute()` 新建后台线程。阶段 5「图形优化与过孔整理」优化须保持几何容差、同层防碰、孔桥拓扑、过孔同形命名及 W/S 校验上界 100% 严谨等价（`_shapely_geom_min_ws` 验证上界严禁超过实际检索半径或早停上限，圆/圆弧早退须同时校验局部 3 点弦偏以不漏压非均匀采样冗余点）。

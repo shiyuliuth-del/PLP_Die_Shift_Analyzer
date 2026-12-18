@@ -223,6 +223,9 @@ class LayerRunner:
                                     proc.wait(timeout=2)
                                 except Exception:
                                     pass
+                            if not self.transport.alive():
+                                from .transport import unregister_linked_backend
+                                unregister_linked_backend(self.transport)
                 self.workers = max(1, (self.workers or 4) // 2)
                 self.phase(f'{exc}，整板未提交。已自动回收后端并降级到 {self.workers} 路，'
                            f'准备第 {attempt+1}/{self.retries} 次整板重试')
@@ -262,6 +265,8 @@ class LayerRunner:
                                             on_launch=self.on_launch)
                 self.transport = t
                 self.endpoint = str(t.endpoint)
+                from .transport import adopt_linked_backend
+                adopt_linked_backend(t, info)
                 if not info.get('capabilities', {}).get('native_layer_cells'):
                     raise ValueError('请重启分层补偿外部服务以启用分层 Cell 整板输出')
                 if info['die_count'] != ledger.get('die_count'):

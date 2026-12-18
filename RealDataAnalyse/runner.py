@@ -503,7 +503,7 @@ class Runner:
         if not identity:
             raise ValueError('可靠批量恢复需要V44或以上服务；旧版可用手动命令调试')
         self._is_diewarp = info.get('backend') == BACKEND_DIE_WARP
-        if self._is_diewarp and isinstance(t, Transport):
+        if isinstance(t, Transport):
             from .transport import adopt_linked_backend
             adopt_linked_backend(t, info)
         if info['die_count'] != self.ledger.get('die_count'):
@@ -643,6 +643,9 @@ class Runner:
                             t.endpoint.unlink(missing_ok=True)
                         except OSError:
                             pass
+                        if not t.alive():
+                            from .transport import unregister_linked_backend
+                            unregister_linked_backend(t)
                         return True
                     return not t.alive()
                 run_id = self.ledger.get('run_id') if self.ledger else None

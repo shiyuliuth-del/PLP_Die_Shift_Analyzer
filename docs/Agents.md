@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V152 RealDataAnalyse 全部三个后端联动软件（DieShiftAnalyze / DieWarpStudio / LayerCompensation（DieShiftMethod））同步自动关闭
+
+基于最新 `origin/main`（V151 `fe2dbdd`）将 V151 的联动同步关闭与零残留进程树清理机制全面扩展至另外两个后端软件 `DieShiftAnalyze` 与 `LayerCompensation`（`DieShiftMethod` / `RE_gds_analysis`）：统一 `transport.py`、`runner.py`、`layer_runner.py`、`excel.py`、`plans.py` 与 `gui.py` 全链路注册/接管/注销与同步关闭逻辑，同步排查并修复源码模式 `python3` 父进程防误判为 PyInstaller bootloader、活动接管实例（含 `sealing_tasks`）防误杀保护、PID `create_time` 防复用校验，以及 `LayerCompensation` 优先发现 `layer_compensation_service.py` 与 `DieShiftMethod` 别名映射。通过 `tools/check_contribution.py` 及 181 项单元/GUI/稳定/计划/容错/分层/压缩回归测试（含新增 `tests/test_v152.py` 7 项专项测试，验证全部三个后端同时同步关闭零残留进程）。
+
 ## V151 RealDataAnalyse 同步关闭联动 DieWarpStudio（零残留进程）与阶段 5 深度提速
 
 基于最新 `origin/main`（V150 `91014e4`）完成全部三项用户需求：同步拉取 V150 最新主线；落地 `RealDataAnalyse` 关闭时（含 GUI `closeEvent`、CLI `main.py` 与 `atexit`）同步自动关闭联动打开及孤立接管的 `DieWarpStudio` 完整进程树（优雅 `app.shutdown` + 预拍递归快照 + 先子后父 `create_time` 校验强杀，零残留进程、零误杀手动窗口或外锁活跃批次）；通过真实版图 `cProfile` 定位并消除阶段 5（`drc_ws`、`boundary_optimizer`、`result_geometry`、`factor_vias`）全部热点（512 封装 GD55 `factor_vias` `15.44 s → 3.43 s` 提速 **4.50×**；禁用 KLayout 单核基准 `PGD181` `2.88 s → 0.55 s` 提速 **5.28×**、`sh22V33` `4.74 s → 2.15 s` 提速 **2.21×**、`GD55` 64 封装/32 唯一 `12.51 s`、`sh22` 64 封装/32 唯一 `3.39 s`）。调用独立代码审计子代理审查全部 V151 改动并闭环修复全部 11 项缺陷（6 高危 / 3 中危 / 2 低危），通过 `tools/check_contribution.py` 及 174 项单元/GUI/稳定/计划/容错/压缩回归测试（含新增 `tests/test_v151.py` 13 项专项测试）。

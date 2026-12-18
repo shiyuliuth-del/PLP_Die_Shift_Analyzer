@@ -174,11 +174,12 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
             raise ValueError('坐标比例与匹配容差须为正数')
         if geometry is None:
             from .instances import connect
-            from .transport import default_endpoint
+            from .transport import adopt_linked_backend, default_endpoint
             if not project:
                 raise ValueError('生产导入须指定预演工程')
-            _, info, _ = connect(project, endpoint or default_endpoint(backend), stop, progress,
+            t, info, _ = connect(project, endpoint or default_endpoint(backend), stop, progress,
                                  backend=backend, app_dir=app_dir)
+            adopt_linked_backend(t, info)
             geometry = nominal_geometry(info)
         if len(geometry['centers_um']) != die_count:
             raise ValueError('芯片目录数量与图纸中的芯片边框数量不一致')
