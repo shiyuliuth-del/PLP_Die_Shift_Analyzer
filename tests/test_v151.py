@@ -188,9 +188,9 @@ class V151DieWarpShutdownTests(unittest.TestCase):
     def test_safety_guards_skip_active_foreign_batch_and_manual_diewarp(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. DieShiftAnalyze is not registered into linked DieWarpStudio shutdown list
-            t_dsa = Transport(root / 'endpoint-dsa.json', backend=BACKEND_DIE_SHIFT)
-            self.assertIsNone(register_linked_backend(t_dsa, launched=True))
+            # 1. Transport without live process/descriptor/instance_id is ignored safely
+            t_empty = Transport(root / 'endpoint-dsa.json', backend=BACKEND_DIE_SHIFT)
+            self.assertIsNone(register_linked_backend(t_empty, launched=True))
             self.assertFalse(has_linked_backends())
 
             # 2. Manually opened DieWarpStudio (default endpoint.json, no --measured-output) is NOT adopted

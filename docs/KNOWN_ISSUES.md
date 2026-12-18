@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V152 RealDataAnalyse 全部三个后端联动软件（DieShiftAnalyze / DieWarpStudio / LayerCompensation（DieShiftMethod））同步自动关闭
+
+`RealDataAnalyse` 现已对 `DieShiftAnalyze`、`DieWarpStudio` 与 `LayerCompensation`（`DieShiftMethod`）全部三个后端统一启用关闭时同步自动关闭与零残留进程树清理；与 V151 保持一致，对用户手动独立打开的外部窗口（默认 `endpoint.json` 且无 `--measured-output`）、另一存活 `RealDataAnalyse` 窗口拉起的实例、持有 `.batch-run` 外锁或回报活跃 `batch`/`running`/`sealing_tasks` 的非本进程启动接管实例均刻意保留以免误伤。若通过 Windows 任务管理器强杀 `RealDataAnalyse_Vxx.exe`（`TerminateProcess`），操作系统不触发进程内 `closeEvent`/`atexit` 钩子，但下次重新打开 `RealDataAnalyse` 联动到该孤立专用端点时可自动接管并在正常关闭时清理。本轮全部 181 项回归测试与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机下三后端打包 EXE 同步联动关闭表现待 CI 及用户侧实机确认。
+
 ## V151 RealDataAnalyse 同步关闭联动 DieWarpStudio（零残留进程）与阶段 5 深度提速
 
 `RealDataAnalyse` 关闭时仅自动关闭由联动方式打开（`Transport.launch()` 或原启动器已退出的专用 `--measured-output` 端点）的 `DieWarpStudio` 实例；若用户在 `RealDataAnalyse` 外部手动双击打开了 `DieWarpStudio`（默认 `endpoint.json` 且无 `--measured-output`）或另一 `RealDataAnalyse` 窗口正持有 `.batch-run` 锁执行批次，关闭当前窗口会刻意保留该外部实例以免误伤。若用户直接通过 Windows 任务管理器强杀 `RealDataAnalyse_Vxx.exe`（`TerminateProcess`），操作系统本身不触发进程内 `closeEvent`/`atexit` 钩子；后续重新打开 `RealDataAnalyse` 联动到该孤立专用端点时可自动接管并在正常关闭时一并清理。在 Linux offscreen 环境下，同时于同一进程中运行 `tests/test_v149.py`（含 `MainWindow` Matplotlib Agg）与 `tests/test_v150.py`（`QApplication` 桩）时需分进程执行以避免 PyQt offscreen 跨用例销毁冲突。本轮全部 174 项回归测试、4 组真实版图阶段 5 基准与 11 项审计修复均在 Linux 环境验证通过，Windows 实机 PyInstaller `--onefile` `DieWarpStudio_Vxx.exe` 联动关闭与阶段 5 大板表现待 CI 及用户侧实机确认。
