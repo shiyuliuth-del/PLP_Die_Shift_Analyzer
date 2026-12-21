@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V155 RealDataAnalyse 支持方案二打包程序 `DieShiftMethod_V*.exe` 自动发现、联动运行与 `.dmethod.json` 项目兼容
+
+`DieShiftMethod_V*.exe` 须内置 `--measured-output` / `--ipc-endpoint` 无界面 IPC 启动分发（对应 `DieShiftMethod2` V6/V7 的 `main.py` 入口）；若目录中仅放置不含 IPC 分发的极早期纯 GUI `DieShiftMethod.exe`，仍需选择含 `layer_compensation_service.py` 或 `LayerCompensation_V*.exe` 的目录。本轮全部自动化回归测试（含 Linux 环境下直接面向 `DieShiftMethod2/RE_gds_analysis/main.py` 入口的真实 IPC 握手与零残留退出验证）及 `tools/check_contribution.py` 均已通过，Windows 实机放置真实打包产物 `DieShiftMethod_V*.exe` 联动实测待用户侧确认。
+
 ## V154 RealDataAnalyse 方案一/二/三后端命名、补充运行模式（含方案二→方案三刚体基准 IPC）、多模板合并与「不输出失效封装」
 
 当补充运行模式采用「上一轮 `[方案二]DieShiftMethod` 补偿报告 → 补充轮 `[方案三]DieWarpStudio`」工作流时，`RealDataAnalyse` 侧已完成全部 SE(2) 刚体基准计算、IPC 下发与能力校验，但需在 `DieWarpStudio` 侧按 `docs/DIEWARP_SCHEME2_BASE_IPC.md`（已同步复制至工作区根 `DIEWARP_SCHEME2_BASE_IPC.md`）接入 `capabilities.rigid_base_compensation = True` 与 `rigid_base` 消费后方可端到端运行（未接入的旧版 `DieWarpStudio` 会在批前明确提示接入指引而不会静默退化）。若上一轮结果 OAS 在输出时未勾选「结果自动建Cell」且未勾选「不输出失效封装」（全部封装已展平至顶层 `TopCell`），放入 `Template/` 作为补充模式模板合并时无法按 Cell 名自动删去旧失败封装图形，系统会给出明确警告提示（建议首轮勾选「结果自动建Cell」或「不输出失效封装」）。原 V153 遗留的 `tests/test_realdata_errors.py::test_plan_warning_message_preserves_numeric_progress` Mock 端点适配问题已在 V154 同步修复。本轮全部 196 项回归测试（含 `tests/test_v154.py` 6 项专项与审计回归）、12 项审计修复与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机打包 EXE、多模板大板合并及与接入新协议后的 `DieWarpStudio` 联调待 CI 及用户侧实机确认。

@@ -891,7 +891,7 @@ class Window(W.QMainWindow):
             self.backend_dir_label.setStyleSheet('QLabel { color: #b33630; }')
         else:
             source = '手动目录' if saved_dir else '自动发现'
-            self.backend_dir_label.setText(f'{source}：{app.parent}')
+            self.backend_dir_label.setText(f'{source}：{app.name} · {app.parent}')
             self.backend_dir_label.setToolTip(str(app))
             self.backend_dir_label.setStyleSheet('QLabel { color: #237844; }')
 
@@ -947,7 +947,7 @@ class Window(W.QMainWindow):
         self.connect_button.setStyleSheet('')
         self.start_button.setStyleSheet('')
         self.update_backend_status()
-        self.log(f'已设置 {display_name} 程序目录：{app.parent}（IPC入口已刷新为 {self.endpoint.text()}）')
+        self.log(f'已设置 {display_name} 程序目录：{app.parent}（程序：{app.name}，IPC入口已刷新为 {self.endpoint.text()}）')
 
     def connect_server(self):
         endpoint = self.endpoint.text()

@@ -8,7 +8,7 @@ import time
 from .storage import Lease
 from .transport import (
     BACKEND_DIE_SHIFT, BackendMismatch, Transport, default_endpoint,
-    normalize_backend, update_linked_backend,
+    match_backend_name, normalize_backend, update_linked_backend,
 )
 
 
@@ -118,7 +118,7 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             if endpoint == preferred:
                 break
         elif (not info.get('project') and not info.get('batch') and not info.get('running')
-              and info.get('backend') in ('DieWarpStudio', 'LayerCompensation') and exact):
+              and (match_backend_name(info.get('backend')) in ('DieWarpStudio', 'LayerCompensation')) and exact):
             idle_matches.append((transport, info))
         elif exact and info.get('project'):
             raise ValueError('指定IPC入口属于其他工程，未发送指令')

@@ -54,7 +54,7 @@ _PROJECT_KEYS = ('project', 'project_path', 'project_folder', 'folder', 'path')
 _LINK_KEYS = ('link', 'auto_link')
 _BACKEND_KEYS = ('backend',)
 _RDA_SETTINGS_FILE = 'realdataanalyse.project.json'
-_RDA_PROJECT_SUFFIXES = ('.dshift.json', '.dwarp.json', '.re_gds.json')
+_RDA_PROJECT_SUFFIXES = ('.dshift.json', '.dwarp.json', '.dmethod.json', '.re_gds.json')
 
 
 @dataclass(frozen=True)
