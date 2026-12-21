@@ -186,7 +186,7 @@ class V155DieShiftMethodExeTests(unittest.TestCase):
 
             # GUI displays exact matched executable filename (DieShiftMethod_V7.exe)
             app = W.QApplication.instance() or W.QApplication([])
-            win = Window(plan_path=root / 'plans.sqlite')
+            win = Window()
             try:
                 win.settings.remove('backend')
                 with patch('RealDataAnalyse.transport.sys.frozen', True, create=True):

@@ -169,17 +169,11 @@ jobs:
           Copy-Item public_key.pem "$source\public_key.pem"
           "DSA_TEST_SOURCE=$source" >> $env:GITHUB_ENV
           "DIE_SHIFT_PYTHON=$py" >> $env:GITHUB_ENV
-      - name: Verify ordered plans, output isolation and bounded IPC conversation
+      - name: Verify output isolation and bounded IPC conversation
         if: ${{ inputs.resume_v55_tail != true && inputs.resume_v53_tail != true && inputs.resume_v52_client != true && inputs.resume_v52_tail != true && inputs.resume_v51 != true && inputs.resume_v50 != true && inputs.resume_v50_tail != true }}
         shell: cmd
         run: |
           set PYTHONPATH=.;tests
-          "%DIE_SHIFT_PYTHON%" -m unittest discover -s tests -p test_realdata_plans.py -v
-          if errorlevel 1 exit /b 1
-          "%DIE_SHIFT_PYTHON%" tests/gui_realdata_plans.py
-          if errorlevel 1 exit /b 1
-          "%DIE_SHIFT_PYTHON%" tests/gui_realdata_plans_process.py
-          if errorlevel 1 exit /b 1
           "%DIE_SHIFT_PYTHON%" tests/gui_realdata_instances.py
       - name: Verify partial measured output, ERROR layer and expanded GD55
         if: ${{ inputs.resume_v55_tail != true && inputs.resume_v53_tail != true && inputs.resume_v52_client != true && inputs.resume_v52_tail != true && inputs.resume_v51 != true && inputs.resume_v50 != true && inputs.resume_v50_tail != true }}
@@ -463,7 +457,7 @@ jobs:
       - name: Verify template encoding and Unicode project with the source programs
         if: inputs.unicode_project
         run: |
-          python -m unittest -q test_oas_template test_v113_compression test_realdata_plans test_v102_backend.RealDataBackendTests.test_resolve_app_auto_and_manual_dir test_v102_backend.RealDataBackendTests.test_gui_backend_dropdown_and_directory_persistence test_v102_backend.RealDataBackendTests.test_load_folder_diewarp_only_json_and_external_gds
+          python -m unittest -q test_oas_template test_v113_compression test_v102_backend.RealDataBackendTests.test_resolve_app_auto_and_manual_dir test_v102_backend.RealDataBackendTests.test_gui_backend_dropdown_and_directory_persistence test_v102_backend.RealDataBackendTests.test_load_folder_diewarp_only_json_and_external_gds
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/gui_v119_parallel_projects.py
       - name: Build the two user programs from the candidate source archive

@@ -162,7 +162,6 @@ def main():
             print(f'FROZEN_REALDATA_CYCLE_PASS {iteration+1}/1',flush=True)
         print('FROZEN_REALDATA_PASS: both sibling EXEs, one fresh two-lot cycle, named pipe, Excel join, OAS and sibling restart',flush=True)
         gd55_env=dict(paired_env,REALDATA_TEST_CASE=str(source/'Jobs/GD55'))
-        subprocess.run([sys.executable,str(ROOT/'tests/gui_realdata_plans_process.py')],cwd=ROOT,env=gd55_env,check=True,timeout=900)
         subprocess.run([sys.executable,str(ROOT/'tests/gui_realdata_instances.py')],cwd=ROOT,env=gd55_env,check=True,timeout=600)
         subprocess.run([sys.executable,str(ROOT/'tests/gui_realdata_errors.py')],cwd=ROOT,env=gd55_env,check=True,timeout=2400)
         print('FROZEN_GD55_XLSX_PASS: actual packaged Excel parser, paired EXEs and bundled case',flush=True)

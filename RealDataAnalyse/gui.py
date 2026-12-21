@@ -42,7 +42,9 @@ from .storage import Ledger, configure_logging, read_task_metadata
 from .transport import (
     BACKENDS,
     BACKEND_DIE_SHIFT,
+    BACKEND_DIE_WARP,
     BACKEND_DISPLAY_ORDER,
+    BACKEND_LAYER,
     Transport,
     backend_display_name,
     default_endpoint,
@@ -53,9 +55,30 @@ from .transport import (
 )
 from .conversation import Conversation
 from .instances import connect as connect_instance, project_matches
-from .widgets import table_frame, ConversationColors
-from .plans import Plans, PlanRunner, capture as capture_plan
-from .plan_ui import PlanPanel
+from .widgets import table_frame, ConversationColors, LoadingOverlay
+
+
+def _launched_from_workbench():
+    """Detect whether RealDataAnalyse was launched by DieShiftWorkbench."""
+    if any(
+        (os.environ.get(key) or '').strip()
+        for key in ('PLP_WF_WORKSPACE', 'PLP_WF_NODE_ID', 'PLP_WF_TOOL_KEY', 'PLP_WF_STARTUP_CONFIG', 'DIE_SHIFT_WORKBENCH')
+    ):
+        return True
+    try:
+        import psutil
+        cur = psutil.Process(os.getpid())
+        for _ in range(3):
+            parent = cur.parent()
+            if parent is None:
+                break
+            pname = (parent.name() or '').casefold()
+            if 'dieshiftworkbench' in pname or 'plp_workflow' in pname:
+                return True
+            cur = parent
+    except Exception:
+        pass
+    return False
 
 
 COMMANDS = {
@@ -243,7 +266,7 @@ class ProgressBar(W.QProgressBar):
 
 
 class Window(W.QMainWindow):
-    def __init__(self, plan_path=None):
+    def __init__(self):
         super().__init__()
         from die_shift_studio.app_icon import window_icon
         self.setWindowIcon(window_icon(green=True))
@@ -253,6 +276,14 @@ class Window(W.QMainWindow):
         self.completion_dialog = None
         self.pending_close = False
         self._closed = False
+        self._backend_spinner_active = False
+        self._backend_spinner_depth = 0
+        self._create_cells_by_backend = {
+            BACKEND_DIE_SHIFT: False,
+            BACKEND_DIE_WARP: False,
+            BACKEND_LAYER: False,
+        }
+        self._syncing_create_cells = False
         self.page = 0
         self.project_root = None
         self.measurement = None
@@ -271,8 +302,6 @@ class Window(W.QMainWindow):
         self.conversation = Conversation(message_limit=4000, display=False)
         self.conversation.set_root(installation())
         self.bindings = {}
-        self.plan_store = Plans(plan_path or installation()/'Jobs'/'.RealDataAnalyse'/'plans.sqlite')
-        self.plan_panel = None
         base = W.QWidget()
         self.setCentralWidget(base)
         layout = W.QVBoxLayout(base)
@@ -314,10 +343,8 @@ class Window(W.QMainWindow):
         buttons = W.QHBoxLayout()
         self.connect_button = W.QPushButton('连接状态')
         self.start_button = W.QPushButton('启动预演软件')
-        self.plans_button = W.QPushButton('计划任务')
         buttons.addWidget(self.connect_button)
         buttons.addWidget(self.start_button)
-        buttons.addWidget(self.plans_button)
         form.addRow(buttons)
         controls = W.QHBoxLayout()
         self.dies = self.spin(controls, 'DIE数量', 1, 10000, 3)
@@ -416,7 +443,8 @@ class Window(W.QMainWindow):
         self.omit_error_packages.setChecked(False)
         self.omit_error_packages.setToolTip('勾选后，存在 ERROR 或 FAIL 的封装直接不输出到最终结果 OAS 中（该封装位留空），任务表与 *_ERROR.xlsx 仍完整保留记录。')
         self.create_cells = W.QCheckBox('结果自动建Cell')
-        self.create_cells.setToolTip('勾选时每个封装建一个 Cell，并在其中引用已压缩的公共图形。关闭时直接输出到结果顶层。')
+        self.create_cells.setChecked(False)
+        self.create_cells.setToolTip('勾选时每个封装建一个 Cell，并在其中引用已压缩或共享的公共图形。关闭时直接输出到结果顶层。')
         self.compress_output = W.QCheckBox('结果图纸压缩')
         self.compress_output.setChecked(True)
         self.compress_output.setToolTip('G_COMMON 仅存放固定过孔和封装静止图形，不在公共 Cell 中拆分固定 RDL；所有过孔层中完全相同形状的过孔会自动归类嵌套为共享 Cell。')
@@ -428,8 +456,6 @@ class Window(W.QMainWindow):
         task_options.addWidget(self.omit_error_packages)
         task_options.addWidget(self.create_cells)
         task_options.addWidget(self.compress_output)
-        self.native_output_label = W.QLabel('按封装 / 物理层建立 Cell · 引用保存偏移与旋转 · 整板一次输出')
-        task_options.addWidget(self.native_output_label)
         self.encoding = W.QCheckBox('紧凑编码')
         self.encoding.setChecked(True)
         self.level = W.QSpinBox()
@@ -474,24 +500,29 @@ class Window(W.QMainWindow):
         opt_params.addStretch()
         task_layout.addWidget(self.optimize_params_row)
         self.optimize_param_widgets = (self.opt_tolerance, self.opt_corner_angle, self.opt_arc_uniform, self.opt_curve_uniform)
+        def _record_create_cells(checked):
+            if not self._syncing_create_cells:
+                self._create_cells_by_backend[self.current_backend()] = bool(checked)
+        self.create_cells.toggled.connect(_record_create_cells)
         def show_options():
-            enabled = self.compress_output.isChecked() and self.current_backend() != 'LayerCompensation'
-            for widget in self.geometry_widgets:
-                widget.setVisible(enabled)
+            native = self.current_backend() == 'LayerCompensation'
+            geom_enabled = self.compress_output.isChecked() and not native
+            self.optimize_drawing.setVisible(geom_enabled)
+            self.optimize_params_row.setVisible(geom_enabled and self.optimize_drawing.isChecked())
+            encoding_visible = native or self.compress_output.isChecked()
+            self.encoding.setVisible(encoding_visible)
             for widget in (level_label, self.level):
-                widget.setVisible(enabled and self.encoding.isChecked())
-            self.optimize_params_row.setVisible(enabled and self.optimize_drawing.isChecked())
+                widget.setVisible(encoding_visible and self.encoding.isChecked())
         for toggle in (self.compress_output, self.encoding, self.optimize_drawing):
             toggle.toggled.connect(show_options)
         self.show_geometry_options = show_options
         show_options()
         controls = W.QHBoxLayout()
         self.import_button = W.QPushButton('创建任务')
-        self.create_plan_button = W.QPushButton('创建计划任务')
         self.run_button = W.QPushButton('运行 / 继续补算')
         self.stop_button = W.QPushButton('安全停止')
         self.stop_button.setEnabled(False)
-        for widget in (self.import_button, self.create_plan_button, self.run_button, self.stop_button):
+        for widget in (self.import_button, self.run_button, self.stop_button):
             controls.addWidget(widget)
         task_layout.addLayout(controls)
         self.table = W.QTableWidget(0, 6)
@@ -576,6 +607,7 @@ class Window(W.QMainWindow):
         self.update_backend_status()
         self.mapping_shared.toggled.connect(self.toggle_mapping)
         self.file_view.currentCellChanged.connect(self.select_mapping)
+        self.file_view.itemChanged.connect(self._on_file_item_changed)
         self.folder_button.clicked.connect(self.select_folder)
         self.connect_button.clicked.connect(self.connect_server)
         self.start_button.clicked.connect(self.start_server)
@@ -586,13 +618,14 @@ class Window(W.QMainWindow):
         self.run_button.clicked.connect(self.do_run)
         self.stop_button.clicked.connect(self.stop_work)
         self.send_button.clicked.connect(self.send)
-        self.plans_button.clicked.connect(self.show_plans)
-        self.create_plan_button.clicked.connect(self.create_plan)
         self.command.currentTextChanged.connect(self.command_changed)
         prev.clicked.connect(lambda: self.change_page(-1))
         nxt.clicked.connect(lambda: self.change_page(1))
         self.filter_fail.toggled.connect(lambda checked: self.toggle_table_filter('fail', checked))
         self.filter_error.toggled.connect(lambda checked: self.toggle_table_filter('error', checked))
+        self.loading_overlay = LoadingOverlay(self, on_cancel=self.stop_work)
+        if _launched_from_workbench():
+            tabs.setCurrentWidget(self.task_tab)
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.refresh_visible_tasks)
@@ -685,8 +718,43 @@ class Window(W.QMainWindow):
         layout.addWidget(spin)
         return spin
 
+    def show_backend_spinner(self, message, *, cancellable=True):
+        if getattr(self, '_closed', False):
+            return
+        self._backend_spinner_depth = getattr(self, '_backend_spinner_depth', 0) + 1
+        self._backend_spinner_active = True
+        self.busy(True)
+        if not cancellable:
+            self.stop_button.setEnabled(False)
+        if getattr(self, 'loading_overlay', None) is not None:
+            self.loading_overlay.start(message, cancellable=cancellable)
+
+    def hide_backend_spinner(self, *, force=False):
+        if force:
+            self._backend_spinner_depth = 0
+        else:
+            self._backend_spinner_depth = max(0, getattr(self, '_backend_spinner_depth', 0) - 1)
+            if self._backend_spinner_depth > 0:
+                return
+        was_active = getattr(self, '_backend_spinner_active', False)
+        self._backend_spinner_active = False
+        if getattr(self, 'loading_overlay', None) is not None:
+            self.loading_overlay.stop()
+        if was_active and self.worker is None and not getattr(self, '_closing_backends', False):
+            self.busy(False)
+
     def log(self, message):
         if isinstance(message, dict):
+            if 'backend_busy' in message:
+                state = message.get('backend_busy')
+                if state:
+                    self.show_backend_spinner(
+                        message.get('text') or '正在处理后端软件，请稍候…',
+                        cancellable=(state != 'closing'),
+                    )
+                else:
+                    self.hide_backend_spinner()
+                return
             if message.get('import_summary'):
                 self.log_view.appendPlainText(time.strftime('%H:%M:%S ') + message['text'])
                 self.logger.info('%s', message['text'])
@@ -736,17 +804,20 @@ class Window(W.QMainWindow):
                 field.setEnabled(check.isEnabled() and check.isChecked())
 
     def busy(self, on):
+        locked = bool(on or getattr(self, '_backend_spinner_active', False))
         for widget in (self.backend_combo, self.backend_dir_button, self.layer_settings_button, self.connect_button, self.start_button, self.reload_excel_button, self.add_files, self.remove_files,
-                       self.folder, self.folder_button, self.import_button, self.create_plan_button, self.run_button, self.send_button,
+                       self.folder, self.folder_button, self.import_button, self.run_button, self.send_button,
+                       self.command, self.args, self.wait_check,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
                        *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets, self.bypass_enabled, self.skip_drc_enabled, self.omit_error_packages, self.create_cells, self.compress_output):
-            widget.setEnabled(not on)
+            widget.setEnabled(not locked)
         self.sync_bypass_fields()
-        self.dies.setEnabled(not on and not self.measurement and not self.supplement)
-        self.ignore_measurement_failure.setEnabled(not on and bool(self.measurement))
-        self.stop_button.setEnabled(on)
-        if not on:self.update_backend_status()
+        self.dies.setEnabled(not locked and not self.measurement and not self.supplement)
+        self.ignore_measurement_failure.setEnabled(not locked and bool(self.measurement))
+        self.stop_button.setEnabled(locked and not getattr(self, '_closing_backends', False))
+        if not locked:
+            self.update_backend_status()
 
     def execute(self, fn, callback=None, failure=None, operation='操作', count_only=False, *, base_elapsed=0.0):
         if self.worker or self.pending_close or getattr(self, '_closing_backends', False) or getattr(self, '_closed', False):
@@ -774,11 +845,6 @@ class Window(W.QMainWindow):
                 detail = self.progress.detail if self.progress.detail.startswith(('完成 ·', '导入完成 ·')) else operation + '完成'
                 if count_only:
                     self.progress.failed = isinstance(value, dict) and value.get('state') == 'completed_with_errors'
-                elif isinstance(value, dict) and value.get('state') == 'paused':
-                    self.progress.status('计划任务已暂停')
-                elif isinstance(value, dict) and value.get('state') == 'completed_with_errors':
-                    self.progress.failed = True
-                    self.progress.status(f'计划处理结束 · 完成{value["completed"]} · 失败{value["failed"]} · 跳过{value["skipped"]}', 100, 100)
                 else:
                     self.progress.status(detail, 100, 100)
             except Exception as exc:
@@ -803,6 +869,7 @@ class Window(W.QMainWindow):
         def finished():
             self.progress.finish()
             self.worker = None
+            self.hide_backend_spinner(force=True)
             self.busy(False)
             self.refresh()
             worker.deleteLater()
@@ -867,18 +934,17 @@ class Window(W.QMainWindow):
         self.start_button.setText('读取分层图纸' if local else '启动预演软件')
         self.connect_button.setText('检查工程' if local else '连接状态')
         self.tabs.setTabEnabled(2,not local)
-        for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(not local and self.worker is None)
+        editable = not local and self.worker is None and not getattr(self, '_backend_spinner_active', False)
+        for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(editable)
         self.layer_settings_button.setVisible(False)
         self.backend_dir_button.setVisible(not local)
         for widget in (self.bypass_enabled,self.skip_drc_enabled,self.omit_error_packages,self.create_cells,self.compress_output):
-            widget.setEnabled(not local and self.worker is None)
+            widget.setEnabled(editable)
         self.sync_bypass_fields()
         self.update_supplement_banner()
         native = backend == 'LayerCompensation'
-        for widget in (self.create_cells, self.compress_output):
-            if widget is not None:
-                widget.setVisible(not native)
-        self.native_output_label.setVisible(native)
+        self.create_cells.setVisible(True)
+        self.compress_output.setVisible(not native)
         self.run_button.setText('运行 / 重新计算整板' if native else '运行 / 继续补算')
         self.show_geometry_options()
         saved_dir = self.current_backend_dir(backend)
@@ -904,23 +970,32 @@ class Window(W.QMainWindow):
             return
         err_names = [Path(p).name for p in supp.get('error_files', ())]
         comp_names = [Path(p).name for p in supp.get('compensation_files', ())]
+        auto_dis = [Path(p).name for p in supp.get('auto_disabled', ())]
+        dis_note = f'（已自动取消勾选多余表格：{", ".join(auto_dis)}）' if auto_dis else ''
         backend = self.current_backend()
         if comp_names and backend == 'DieWarpStudio':
             self.supplement_label.setText(
                 f'补充运行模式（方案二→方案三）：已识别 {", ".join(err_names + comp_names)}，'
-                '将以方案二最接近理想刚体位置为基础在 [方案三]DieWarpStudio 中进行扭曲变形，并自动合并 Template 图纸。'
+                f'将以方案二最接近理想刚体位置为基础在 [方案三]DieWarpStudio 中进行扭曲变形，并自动合并 Template 图纸。{dis_note}'
             )
         elif comp_names:
             self.supplement_label.setText(
                 f'补充运行模式：已识别 {", ".join(err_names + comp_names)}，'
-                f'将使用 {backend_display_name(backend)} 仅补充计算其中 ERROR/FAIL 封装，并自动合并 Template 图纸。'
+                f'将使用 {backend_display_name(backend)} 仅补充计算其中 ERROR/FAIL 封装，并自动合并 Template 图纸。{dis_note}'
             )
         else:
             self.supplement_label.setText(
                 f'补充运行模式：已识别 {", ".join(err_names)}，'
-                f'将使用 {backend_display_name(backend)} 仅补充计算其中 ERROR/FAIL 封装，并自动合并 Template 图纸。'
+                f'将使用 {backend_display_name(backend)} 仅补充计算其中 ERROR/FAIL 封装，并自动合并 Template 图纸。{dis_note}'
             )
         self.supplement_label.show()
+
+    def _sync_create_cells_for_backend(self, backend):
+        self._syncing_create_cells = True
+        try:
+            self.create_cells.setChecked(bool(self._create_cells_by_backend.get(normalize_backend(backend), False)))
+        finally:
+            self._syncing_create_cells = False
 
     def on_backend_changed(self, text):
         backend = normalize_backend(self.backend_combo.currentData() or text)
@@ -928,6 +1003,7 @@ class Window(W.QMainWindow):
         self.endpoint.setText(str(default_endpoint(backend)))
         self.connect_button.setStyleSheet('')
         self.start_button.setStyleSheet('')
+        self._sync_create_cells_for_backend(backend)
         self.update_backend_status()
 
     def select_backend_dir(self):
@@ -958,15 +1034,19 @@ class Window(W.QMainWindow):
 
     def linked_project(self, endpoint, project, stop, progress, timeout, output=None, *, exact=False):
         backend, app_dir = self.current_backend(), self.current_backend_dir() or None
-        transport, info, launched = connect_instance(project, endpoint, stop, progress, timeout, self.conversation,
-                                                     exact=exact, backend=backend, app_dir=app_dir)
-        from .transport import adopt_linked_backend
-        adopt_linked_backend(transport, info)
-        if output is not None and not info.get('batch') and not info.get('running'):
-            directory = Path(output).parent.parent / "Cache" / "Manual"
-            directory.mkdir(parents=True, exist_ok=True)
-            transport.request('output.configure', {'output_directory': str(directory)}, stop=stop)
-        return dict(info, endpoint=str(transport.endpoint))
+        progress(dict(backend_busy='starting', text=f'正在启动并连接 {backend_display_name(backend)}，请稍候…'))
+        try:
+            transport, info, launched = connect_instance(project, endpoint, stop, progress, timeout, self.conversation,
+                                                         exact=exact, backend=backend, app_dir=app_dir)
+            from .transport import adopt_linked_backend
+            adopt_linked_backend(transport, info)
+            if output is not None and not info.get('batch') and not info.get('running'):
+                directory = Path(output).parent.parent / "Cache" / "Manual"
+                directory.mkdir(parents=True, exist_ok=True)
+                transport.request('output.configure', {'output_directory': str(directory)}, stop=stop)
+            return dict(info, endpoint=str(transport.endpoint))
+        finally:
+            progress(dict(backend_busy=None))
 
     def start_server(self):
         try:
@@ -1098,9 +1178,18 @@ class Window(W.QMainWindow):
                                                            config['controls'].get('omit_error_packages', False) is True))
             self.create_cells.setChecked(config.get('resume_create_cells',
                                                      config['controls'].get('create_cells') is True))
+            self._create_cells_by_backend = {
+                BACKEND_DIE_SHIFT: False,
+                BACKEND_DIE_WARP: False,
+                BACKEND_LAYER: False,
+            }
+            self._create_cells_by_backend[self.current_backend()] = self.create_cells.isChecked()
             self.compress_output.setChecked(config.get('resume_compress_output',
                                                         config['controls'].get('compress_output',True) is True))
             self.update_supplement_banner()
+            if self.supplement and self.supplement.get('auto_disabled'):
+                names = '、'.join(Path(p).name for p in self.supplement['auto_disabled'])
+                self.log(f'补充运行模式已自动取消勾选多余表格：{names}')
             resuming = config.get('resume_options') is not None
             options = config.get('resume_options') if resuming else config['controls'].get('result_options', {})
             self.optimize_drawing.setChecked(options.get('optimize_drawing', False if resuming else True))
@@ -1313,11 +1402,29 @@ class Window(W.QMainWindow):
             mode_tag = '（补充运行模式）' if self.supplement else ''
             tpl_tag = f'，模板 {len(refreshed.get("templates") or ())} 个' if refreshed.get('templates') else ''
             self.log(f'已重新读取项目文件{mode_tag}：Excel {len(refreshed["files"])} 个{tpl_tag}')
+            if self.supplement and self.supplement.get('auto_disabled'):
+                names = '、'.join(Path(p).name for p in self.supplement['auto_disabled'])
+                self.log(f'补充运行模式已自动取消勾选多余表格：{names}')
 
         self.execute(scan, done, operation='重新读取Excel文件')
 
-    def _refresh_supplement_from_entries(self, entries):
-        from .supplement import classify_supplement_table
+    def _on_file_item_changed(self, item):
+        if item is None or item.column() != 0 or self.measurement:
+            return
+        self._refresh_supplement_from_entries(self.file_entries(), auto_dedup=False)
+
+    def _refresh_supplement_from_entries(self, entries, *, auto_dedup=True):
+        if self.measurement:
+            return entries
+        from .supplement import classify_supplement_table, deduplicate_supplement_entries
+        auto_disabled = []
+        if auto_dedup:
+            deduped, auto_disabled = deduplicate_supplement_entries(entries)
+            if auto_disabled:
+                entries = deduped
+                self.set_files(entries)
+                names = '、'.join(Path(p).name for p in auto_disabled)
+                self.log(f'补充运行模式已自动取消勾选多余表格：{names}')
         error_files = []
         comp_files = []
         for entry in entries:
@@ -1329,11 +1436,22 @@ class Window(W.QMainWindow):
             elif kind == 'compensation':
                 comp_files.append(entry['path'])
         if error_files or comp_files:
-            self.supplement = dict(mode='supplement', error_files=error_files, compensation_files=comp_files)
+            self.supplement = dict(
+                mode='supplement',
+                error_files=error_files,
+                compensation_files=comp_files,
+                auto_disabled=auto_disabled,
+            )
         else:
             self.supplement = None
-        self.dies.setEnabled(self.worker is None and not self.measurement and not self.supplement)
+        self.dies.setEnabled(
+            self.worker is None
+            and not getattr(self, '_backend_spinner_active', False)
+            and not self.measurement
+            and not self.supplement
+        )
         self.update_supplement_banner()
+        return entries
 
     def select_files(self):
         if self.project_root is None:
@@ -1443,7 +1561,11 @@ class Window(W.QMainWindow):
                       result_options=self.geometry_options(),
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
         if self.current_backend() == 'LayerCompensation':
-            kwargs.update(create_cells=True, compress_output=None, result_options=None)
+            kwargs.update(
+                create_cells=self.create_cells.isChecked(),
+                compress_output=None,
+                result_options=dict(compact=self.encoding.isChecked(), level=self.level.value()),
+            )
         entries = self.file_entries()
         selected = sorted(p['path'] for p in entries if p['enabled'])
         profile = copy.deepcopy(self.shared_profile)
@@ -1607,10 +1729,18 @@ class Window(W.QMainWindow):
                 if not project_matches(info, expected_project) and not (command == 'project.open' and not info.get('project')):
                     raise ValueError('实例工程已变化，未发送命令')
                 t.expected_instance = info.get('instance_id')
-            response = t.request(command, args, stop=stop)
-            if should_wait and response.get('task_id'):
-                response = dict(response, completed_result=t.wait_task(response['task_id'], stop, timeout, progress=progress))
-            return response
+            busy_kind = 'starting' if command == 'app.start' else ('closing' if command == 'app.shutdown' else None)
+            if busy_kind:
+                action_label = '启动' if busy_kind == 'starting' else '关闭'
+                progress(dict(backend_busy=busy_kind, text=f'正在{action_label} {backend_display_name(backend)}，请稍候…'))
+            try:
+                response = t.request(command, args, stop=stop)
+                if should_wait and response.get('task_id'):
+                    response = dict(response, completed_result=t.wait_task(response['task_id'], stop, timeout, progress=progress))
+                return response
+            finally:
+                if busy_kind:
+                    progress(dict(backend_busy=None))
         def done(response):
             if command == 'project.open':
                 self.project.setText(args['path'])
@@ -1773,34 +1903,6 @@ class Window(W.QMainWindow):
         lines = self.conversation.drain(80)
         if lines:self.conversation_view.appendPlainText('\n'.join(lines))
 
-    def show_plans(self):
-        if self.plan_panel is None:self.plan_panel = PlanPanel(self,self.plan_store)
-        self.plan_panel.show(); self.plan_panel.raise_(); self.plan_panel.refresh()
-
-    def create_plan(self):
-        entries = self.file_entries()
-        config = dict(folder=str(self.project_root) if self.project_root else '', project=self.project.text(),
-                      files=entries, template=self.template.text().strip(), profile=copy.deepcopy(self.shared_profile), shared_mapping=self.mapping_mode,
-                      measurement=self.measurement, supplement=self.supplement,
-                      controls=self.controls())
-        def create(stop,progress):
-            progress(dict(text='保存计划快照 · 校验输入摘要',current=0,total=1))
-            snapshot = capture_plan(config,stop)
-            plan_id = self.plan_store.add(snapshot)
-            return dict(plan_id=plan_id)
-        self.execute(create, lambda value:self.show_plans(), operation='创建计划任务')
-
-    def start_plans(self):
-        self.show_plans()
-        workspace = self.project_root / REALDATA_DIRECTORY if self.project_root is not None else installation()
-        def run(stop, progress):
-            try:
-                return PlanRunner(self.plan_store, stop, progress, self.conversation).run()
-            finally:
-                configure_logging(workspace)
-                self.conversation.set_root(workspace)
-        self.execute(run, operation='顺序执行计划任务', count_only=True)
-
     def closeEvent(self, event):
         if getattr(self, '_closing_backends', False):
             event.ignore()
@@ -1822,13 +1924,32 @@ class Window(W.QMainWindow):
                     from .transport import has_linked_backends, linked_backend_names, shutdown_linked_backends
                     if has_linked_backends():
                         names = '、'.join(linked_backend_names(display=True)) or '联动后端'
-                        self.progress.status(f'正在同步关闭联动后端进程（{names}）…')
+                        msg = f'正在同步关闭联动后端进程（{names}）…'
+                        self.progress.status(msg)
+                        self.show_backend_spinner(msg, cancellable=False)
+                        done_evt = threading.Event()
+                        err_box = []
+                        def _close_worker():
+                            try:
+                                shutdown_linked_backends(log=self.logger.info)
+                            except Exception as exc:
+                                err_box.append(exc)
+                            finally:
+                                done_evt.set()
+                        closer = threading.Thread(target=_close_worker, name='rda-close-backends', daemon=True)
+                        closer.start()
                         app = W.QApplication.instance()
-                        if app is not None:
-                            flag = getattr(QtCore.QEventLoop, 'ProcessEventsFlag', QtCore.QEventLoop).ExcludeUserInputEvents
-                            app.processEvents(flag)
-                        shutdown_linked_backends(log=self.logger.info)
+                        flag = getattr(QtCore.QEventLoop, 'ProcessEventsFlag', QtCore.QEventLoop).ExcludeUserInputEvents
+                        while not done_evt.is_set():
+                            if app is not None:
+                                app.processEvents(flag)
+                            done_evt.wait(0.025)
+                        closer.join(timeout=0.5)
+                        self.hide_backend_spinner(force=True)
+                        if err_box:
+                            raise err_box[0]
                 except Exception as exc:
+                    self.hide_backend_spinner(force=True)
                     self.logger.warning('关闭联动后端进程时出现异常：%s', exc)
                 self.conversation.close()
                 try:
@@ -1894,6 +2015,7 @@ def apply_startup_config(window, *, project=None, base_dir=None):
                     window.endpoint.setText(str(default_endpoint(matched)))
                     window.connect_button.setStyleSheet('')
                     window.start_button.setStyleSheet('')
+                    window._sync_create_cells_for_backend(matched)
                     window.update_backend_status()
                 elif _is_foreign_default_endpoint(window.endpoint.text(), matched):
                     window.endpoint.setText(str(default_endpoint(matched)))

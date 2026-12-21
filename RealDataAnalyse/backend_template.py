@@ -112,6 +112,7 @@ def merge_templates_into_oas(
     flatten_packages=False,
     level=3,
     compact=False,
+    force_rewrite=False,
     on_progress=None,
 ):
     """Strip omitted ERROR/FAIL packages and/or hierarchically merge GDS/OAS templates into final OAS.
@@ -129,7 +130,7 @@ def merge_templates_into_oas(
 
     templates = [Path(p).resolve() for p in (template_paths or ()) if p]
     omit_set = {str(name) for name in (omit_package_cells or ()) if name}
-    if not templates and not omit_set and not flatten_packages:
+    if not templates and not omit_set and not flatten_packages and not force_rewrite:
         return dict(merged_templates=0, replaced_packages=0, omitted_packages=0)
     if stop is not None and stop.is_set():
         raise InterruptedError('已停止整理最终 OAS 图纸')
@@ -160,38 +161,44 @@ def merge_templates_into_oas(
         _prune_unreachable_cells(out_lib, [out_top])
 
     if flatten_packages:
-        pkg_refs = [
-            ref for ref in list(out_top.references)
-            if not ref.cell_name.startswith('G_')
-        ]
-        for ref in pkg_refs:
-            child = ref.cell if isinstance(ref.cell, gdstk.Cell) else None
-            simple_translate = (
-                child is not None
-                and not ref.rotation
-                and not ref.x_reflection
-                and (ref.magnification is None or abs(float(ref.magnification) - 1.0) <= 1e-12)
-                and (ref.repetition is None or ref.repetition.size <= 1)
-            )
-            if simple_translate:
-                ox, oy = float(ref.origin[0]), float(ref.origin[1])
-                for poly in child.polygons:
-                    out_top.add(poly.copy().translate(ox, oy))
-                for path_obj in child.paths:
-                    out_top.add(path_obj.copy().translate(ox, oy))
-                for label in child.labels:
-                    clone = label.copy()
-                    clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
-                    out_top.add(clone)
-                for link in child.references:
-                    clone = link.copy()
-                    clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
-                    out_top.add(clone)
-            else:
-                out_top.add(*ref.get_polygons(apply_repetitions=True, include_paths=True))
-                out_top.add(*ref.get_labels(apply_repetitions=True))
-            out_top.remove(ref)
-        if pkg_refs:
+        shared_prefixes = ('G_', 'RDA_LAYER_', 'RDA_TEMPLATE_')
+        dissolved_any = False
+        for _ in range(16):
+            pkg_refs = [
+                ref for ref in list(out_top.references)
+                if not ref.cell_name.startswith(shared_prefixes)
+            ]
+            if not pkg_refs:
+                break
+            dissolved_any = True
+            for ref in pkg_refs:
+                child = ref.cell if isinstance(ref.cell, gdstk.Cell) else None
+                simple_translate = (
+                    child is not None
+                    and not ref.rotation
+                    and not ref.x_reflection
+                    and (ref.magnification is None or abs(float(ref.magnification) - 1.0) <= 1e-12)
+                    and (ref.repetition is None or ref.repetition.size <= 1)
+                )
+                if simple_translate:
+                    ox, oy = float(ref.origin[0]), float(ref.origin[1])
+                    for poly in child.polygons:
+                        out_top.add(poly.copy().translate(ox, oy))
+                    for path_obj in child.paths:
+                        out_top.add(path_obj.copy().translate(ox, oy))
+                    for label in child.labels:
+                        clone = label.copy()
+                        clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
+                        out_top.add(clone)
+                    for link in child.references:
+                        clone = link.copy()
+                        clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
+                        out_top.add(clone)
+                else:
+                    out_top.add(*ref.get_polygons(apply_repetitions=True, include_paths=True))
+                    out_top.add(*ref.get_labels(apply_repetitions=True))
+                out_top.remove(ref)
+        if dissolved_any:
             _prune_unreachable_cells(out_lib, [out_top])
 
     used_names = {cell.name for cell in out_lib.cells}

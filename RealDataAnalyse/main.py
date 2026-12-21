@@ -23,21 +23,13 @@ def main():
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument('--run', help='恢复运行配置JSON（database/endpoint/project/output/workers等）')
     operation.add_argument('--import-data', help='Excel导入配置JSON（paths/database/die_count/workers/profile）')
-    operation.add_argument('--run-plans', help='按顺序执行计划任务数据库')
     parser.add_argument('--result', help='无界面运行结果JSON')
     parser.add_argument('--project', help='启动界面时自动打开的项目文件夹或工程JSON')
     args = parser.parse_args()
-    if args.run or args.import_data or args.run_plans:
+    if args.run or args.import_data:
         try:
-            config = json.loads(Path(args.run or args.import_data).read_bytes()) if not args.run_plans else None
-            if args.run_plans:
-                from RealDataAnalyse.plans import Plans, PlanRunner
-                from RealDataAnalyse.conversation import Conversation
-                trace = Conversation(display=False)
-                try:
-                    result = PlanRunner(Plans(args.run_plans), trace=trace).run()
-                finally: trace.close()
-            elif args.import_data:
+            config = json.loads(Path(args.run or args.import_data).read_bytes())
+            if args.import_data:
                 database = Path(config['database']).resolve()
                 log_root = next((p.parent for p in database.parents if p.name == 'Tasks'), database.parent)
                 logger = configure_logging(log_root)

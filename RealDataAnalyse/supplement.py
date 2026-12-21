@@ -88,9 +88,13 @@ def _header_kind(headers):
     return None
 
 
-def _open_csv_text(path):
+def _open_csv_text(path, *, max_bytes=None):
     """Open CSV supporting UTF-8-SIG, GB18030 and GBK (Windows Chinese Excel re-saves)."""
-    raw = Path(path).read_bytes()
+    if max_bytes is None:
+        raw = Path(path).read_bytes()
+    else:
+        with Path(path).open('rb') as stream:
+            raw = stream.read(int(max_bytes))
     for enc in ('utf-8-sig', 'gb18030', 'gbk'):
         try:
             return raw.decode(enc)
@@ -111,7 +115,7 @@ def classify_supplement_table(path):
     if suffix == '.csv':
         try:
             import io
-            reader = csv.reader(io.StringIO(_open_csv_text(p)))
+            reader = csv.reader(io.StringIO(_open_csv_text(p, max_bytes=16384)))
             for row in reader:
                 if any(cell.strip() for cell in row):
                     kind = _header_kind(row)
@@ -172,6 +176,150 @@ def discover_supplement_files(directories, *, excluded=()):
                 seen.add(resolved)
                 compensation_files.append(str(resolved))
     return dict(error_files=error_files, compensation_files=compensation_files)
+
+
+_ERR_SUFFIX_RE = re.compile(r'(_error(?:_\d{8}_\d{6}(?:_[0-9a-f]+)?)?)$', re.IGNORECASE)
+_COMP_SUFFIX_RE = re.compile(r'(_compensation(?:_\d{8}_\d{6}(?:_[0-9a-f]+)?)?)$', re.IGNORECASE)
+_TIMESTAMP_TAG_RE = re.compile(r'_\d{8}_\d{6}(?:_[0-9a-f]+)?$', re.IGNORECASE)
+
+
+def _strip_report_stem(path, kind):
+    stem = Path(path).stem
+    pat = _ERR_SUFFIX_RE if kind == 'error' else _COMP_SUFFIX_RE
+    base = pat.sub('', stem).strip(' _-').casefold()
+    is_timestamped = bool(_TIMESTAMP_TAG_RE.search(stem))
+    return base, is_timestamped
+
+
+def _safe_mtime_ns(path):
+    try:
+        return int(Path(path).stat().st_mtime_ns)
+    except OSError:
+        return 0
+
+
+def select_active_supplement_files(error_files, compensation_files):
+    """Choose at most one primary ERROR Excel and one matching Scheme 2 compensation table.
+
+    When multiple compensation reports (e.g. ``*_compensation.xlsx`` plus a legacy
+    ``compensation.csv`` or a stale duplicate ``*_compensation*.xlsx``) or multiple
+    ERROR workbooks coexist in ``Excel/``, deterministically pick the single best
+    pair and mark all extras in ``auto_disabled`` so Supplement Mode works out of
+    the box without triggering a duplicate-table error.
+    """
+    err_list = list(dict.fromkeys(str(Path(p).resolve()) for p in error_files if p))
+    comp_list = list(dict.fromkeys(str(Path(p).resolve()) for p in compensation_files if p))
+
+    active_error = None
+    auto_disabled = []
+    if err_list:
+        def _err_key(raw):
+            p = Path(raw)
+            _, is_ts = _strip_report_stem(p, 'error')
+            in_ws = 1 if 'realdataanalyse' in str(p.parent).casefold() else 0
+            return (
+                1 if p.suffix.lower() == '.xlsx' else 0,
+                _safe_mtime_ns(p),
+                0 if is_ts else 1,
+                in_ws,
+                p.name.casefold(),
+            )
+        ranked_err = sorted(err_list, key=_err_key, reverse=True)
+        active_error = ranked_err[0]
+        auto_disabled.extend(ranked_err[1:])
+
+    active_comp = None
+    if comp_list:
+        err_base = _strip_report_stem(active_error, 'error')[0] if active_error else ''
+
+        def _comp_key(raw):
+            p = Path(raw)
+            comp_base, is_ts = _strip_report_stem(p, 'compensation')
+            if err_base:
+                if comp_base == err_base:
+                    stem_match = 2
+                elif comp_base and (comp_base.startswith(err_base) or err_base.startswith(comp_base)):
+                    stem_match = 1
+                else:
+                    stem_match = 0
+            else:
+                stem_match = 0
+            in_ws = 1 if 'realdataanalyse' in str(p.parent).casefold() else 0
+            return (
+                stem_match,
+                1 if p.suffix.lower() == '.xlsx' else 0,
+                _safe_mtime_ns(p),
+                0 if is_ts else 1,
+                in_ws,
+                p.name.casefold(),
+            )
+        ranked_comp = sorted(comp_list, key=_comp_key, reverse=True)
+        active_comp = ranked_comp[0]
+        auto_disabled.extend(ranked_comp[1:])
+
+    active_set = {p for p in (active_error, active_comp) if p}
+    return dict(
+        active_error=active_error,
+        active_compensation=active_comp,
+        active_set=active_set,
+        auto_disabled=auto_disabled,
+    )
+
+
+def deduplicate_supplement_entries(entries, error_files=None, compensation_files=None):
+    """Ensure at most 1 error table and 1 compensation table are enabled in ``entries``.
+
+    Preserves a valid explicit user selection (when <= 1 error and <= 1 compensation
+    are already enabled), and automatically unchecks redundant duplicates whenever
+    multiple tables of the same kind are enabled.
+    """
+    err_set = {str(Path(p).resolve()) for p in (error_files or ())}
+    comp_set = {str(Path(p).resolve()) for p in (compensation_files or ())}
+    if error_files is None and compensation_files is None:
+        for entry in entries:
+            resolved = str(Path(entry['path']).resolve())
+            kind = classify_supplement_table(resolved)
+            if kind == 'error':
+                err_set.add(resolved)
+            elif kind == 'compensation':
+                comp_set.add(resolved)
+
+    enabled_err = []
+    enabled_comp = []
+    for entry in entries:
+        if not entry.get('enabled', True):
+            continue
+        resolved = str(Path(entry['path']).resolve())
+        if resolved in err_set:
+            enabled_err.append(resolved)
+        elif resolved in comp_set:
+            enabled_comp.append(resolved)
+
+    enabled_err = list(dict.fromkeys(enabled_err))
+    enabled_comp = list(dict.fromkeys(enabled_comp))
+    auto_disabled = []
+    disable_set = set()
+    chosen_err = enabled_err[0] if len(enabled_err) == 1 else None
+    if len(enabled_err) > 1:
+        picked = select_active_supplement_files(enabled_err, ())
+        chosen_err = picked['active_error']
+        for p in picked['auto_disabled']:
+            disable_set.add(p)
+            auto_disabled.append(p)
+    if len(enabled_comp) > 1:
+        picked = select_active_supplement_files([chosen_err] if chosen_err else (), enabled_comp)
+        for p in picked['auto_disabled']:
+            disable_set.add(p)
+            auto_disabled.append(p)
+
+    updated = []
+    for entry in entries:
+        resolved = str(Path(entry['path']).resolve())
+        if resolved in disable_set:
+            updated.append(dict(entry, enabled=False))
+        else:
+            updated.append(dict(entry))
+    return updated, auto_disabled
 
 
 def parse_coord(text):

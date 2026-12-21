@@ -7,7 +7,7 @@ import time
 
 from .storage import Lease
 from .transport import (
-    BACKEND_DIE_SHIFT, BackendMismatch, Transport, default_endpoint,
+    BACKEND_DIE_SHIFT, BackendMismatch, Transport, backend_display_name, default_endpoint,
     match_backend_name, normalize_backend, update_linked_backend,
 )
 
@@ -28,53 +28,62 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
     opened = False
     empty_since = None
     restarts = 0
-    while time.monotonic() < until:
-        if stop.is_set():
-            raise InterruptedError('已停止连接工程')
-        try:
-            info = transport.request('info', stop=stop, retries=0)['result']
-        except (OSError, EOFError, TimeoutError, json.JSONDecodeError):
-            known = transport.process is not None or transport.starting or transport.descriptor
-            if known and not transport.alive():
-                if restarts >= 3:
-                    raise RuntimeError('预演软件准备阶段连续退出，自动重启已耗尽；请查看项目日志')
-                restarts += 1
-                progress(f'预演软件已退出，重新启动目标程序（{restarts}/3）')
-                transport.launch(project)
-                if on_launch: on_launch(transport)
-                requested = False
-                opened = False
-                empty_since = None
-                continue
-            if stop.wait(.2):
+    emitted_busy = False
+    try:
+        while time.monotonic() < until:
+            if stop.is_set():
                 raise InterruptedError('已停止连接工程')
-            continue
-        if info.get('project') and not project_matches(info, project):
-            raise ValueError('IPC入口属于其他工程，未发送切换或计算指令')
-        if project_matches(info, project) and info.get('ready'):
-            transport.expected_instance = info.get('instance_id')
-            update_linked_backend(transport, info)
-            return info
-        if info.get('last_error'):
-            raise RuntimeError(str(info['last_error']))
-        progress(dict(text='连接对应工程 · 等待载入 / 实测准备', current=0, total=1))
-        if not info.get('project') and not info.get('ready') and not info.get('running') and not info.get('preparing_task'):
-            if empty_since is None:
-                empty_since = time.monotonic()
-            grace = .5 if info.get('backend') == 'DieWarpStudio' else 1.5
-            if not opened and time.monotonic() - empty_since >= grace:
-                reply = transport.request('project.open', {'path': str(Path(project).resolve())}, stop=stop)
-                opened = True
-                if reply.get('task_id'):
-                    wait_cap = max(30, min(timeout, 300)) if timeout else 300
-                    transport.wait_task(reply['task_id'], stop, timeout=wait_cap, progress=progress)
+            try:
+                info = transport.request('info', stop=stop, retries=0)['result']
+            except (OSError, EOFError, TimeoutError, json.JSONDecodeError):
+                known = transport.process is not None or transport.starting or transport.descriptor
+                if known and not transport.alive():
+                    if restarts >= 3:
+                        raise RuntimeError('预演软件准备阶段连续退出，自动重启已耗尽；请查看项目日志')
+                    restarts += 1
+                    label = backend_display_name(getattr(transport, 'backend', BACKEND_DIE_SHIFT))
+                    if not emitted_busy:
+                        emitted_busy = True
+                        progress(dict(backend_busy='starting', text=f'正在重新启动 {label}（{restarts}/3），请稍候…'))
+                    progress(f'预演软件已退出，重新启动目标程序（{restarts}/3）')
+                    transport.launch(project)
+                    if on_launch: on_launch(transport)
+                    requested = False
+                    opened = False
+                    empty_since = None
+                    continue
+                if stop.wait(.2):
+                    raise InterruptedError('已停止连接工程')
                 continue
-        # V47 may enable IPC without automatically preparing geometry.
-        if project_matches(info, project) and not requested and not info.get('running') and not info.get('preparing_task'):
-            transport.request('session.prepare', stop=stop)
-            requested = True
-        stop.wait(.25)
-    raise TimeoutError('等待工程准备超时')
+            if info.get('project') and not project_matches(info, project):
+                raise ValueError('IPC入口属于其他工程，未发送切换或计算指令')
+            if project_matches(info, project) and info.get('ready'):
+                transport.expected_instance = info.get('instance_id')
+                update_linked_backend(transport, info)
+                return info
+            if info.get('last_error'):
+                raise RuntimeError(str(info['last_error']))
+            progress(dict(text='连接对应工程 · 等待载入 / 实测准备', current=0, total=1))
+            if not info.get('project') and not info.get('ready') and not info.get('running') and not info.get('preparing_task'):
+                if empty_since is None:
+                    empty_since = time.monotonic()
+                grace = .5 if info.get('backend') == 'DieWarpStudio' else 1.5
+                if not opened and time.monotonic() - empty_since >= grace:
+                    reply = transport.request('project.open', {'path': str(Path(project).resolve())}, stop=stop)
+                    opened = True
+                    if reply.get('task_id'):
+                        wait_cap = max(30, min(timeout, 300)) if timeout else 300
+                        transport.wait_task(reply['task_id'], stop, timeout=wait_cap, progress=progress)
+                    continue
+            # V47 may enable IPC without automatically preparing geometry.
+            if project_matches(info, project) and not requested and not info.get('running') and not info.get('preparing_task'):
+                transport.request('session.prepare', stop=stop)
+                requested = True
+            stop.wait(.25)
+        raise TimeoutError('等待工程准备超时')
+    finally:
+        if emitted_busy:
+            progress(dict(backend_busy=None))
 
 
 def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=False, on_launch=None,
@@ -142,10 +151,18 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
                 raise ValueError('项目专用入口已被其他工程占用，未重复启动')
             return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
         if transport.find_starting(project):
-            return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
+            progress(dict(backend_busy='starting', text=f'正在等待 {backend_display_name(backend)} 启动就绪，请稍候…'))
+            try:
+                return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
+            finally:
+                progress(dict(backend_busy=None))
         if stop.is_set():
             raise InterruptedError('已停止连接工程')
-        transport.launch(project)
-        if on_launch: on_launch(transport)
-        info = prepare(transport, project, stop, progress, timeout, on_launch)
+        progress(dict(backend_busy='starting', text=f'正在启动 {backend_display_name(backend)}，请稍候…'))
+        try:
+            transport.launch(project)
+            if on_launch: on_launch(transport)
+            info = prepare(transport, project, stop, progress, timeout, on_launch)
+        finally:
+            progress(dict(backend_busy=None))
         return transport, info, True

@@ -128,7 +128,7 @@ class RealDataBackendTests(unittest.TestCase):
             warp_dir = root / 'DieWarpStudio'
             warp_dir.mkdir()
             (warp_dir / 'main.py').write_text('# stub\n', encoding='utf-8')
-            win = Window(plan_path=root / 'plans.sqlite')
+            win = Window()
             try:
                 # Reset settings to clean default
                 win.settings.remove('backend')

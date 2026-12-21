@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V156 RealDataAnalyse 方案二建 Cell 与紧凑编码、删除计划任务、后端启停加载遮罩、补充模式多余 Excel 自动去重与 Workbench 默认任务页
+
+`[方案二]DieShiftMethod` 须提供「结果自动建Cell」（界面默认不勾选，按后端独立追踪，取消勾选时须递归溶解 `Package_*` 及 `Package_*_L*` 封装子 Cell 至 `TopCell` 并保留共享 `G_L*`/`G_TEMPLATE`/`RDA_*` Cell）与「紧凑编码」+ 压缩等级（默认勾选、等级 `6`，与其他后端一致），且不再展示原「按封装 / 物理层建立 Cell…」文字标签。`RealDataAnalyse` 彻底退役计划任务功能（不再包含 `plans.py`/`plan_ui.py`/计划按钮/`--run-plans`）。后台启动、连接、重启或关闭联动计算后端期间，须展示旋转圆环加载遮罩并锁定所有参数与调试控件编辑，确保 `closeEvent` 同步关停期间动画不冻结且结束后遮罩必回收。补充运行模式在 `Excel/` 发现多份方案二补偿表或错误表时，须自动按匹配主名/`.xlsx`/最新时间保留唯一最优配对为勾选状态并自动取消勾选多余项，同时保留用户单选切换。通过 `DieShiftWorkbench` 启动时（检测到 `PLP_WF_*` 环境变量或工作台父进程）须默认直接进入「任务运行」标签页。
+
 ## V155 RealDataAnalyse 支持方案二打包程序 `DieShiftMethod_V*.exe` 自动发现、联动运行与 `.dmethod.json` 项目兼容
 
 `RealDataAnalyse` 对 `[方案二]DieShiftMethod`（`BACKEND_LAYER`）的程序发现与启动须原生支持打包后的 `DieShiftMethod_V<N>.exe`（及无版本号 `DieShiftMethod.exe`），并继续向后兼容旧版 `LayerCompensation_V<N>.exe`、`LayerCompensation.exe` 及源码脚本 `layer_compensation_service.py` / `main.py`；多版本并存时须按数值 `N` 优先选用最高版本，同版本时优先 `DieShiftMethod_V<N>.exe`。未手动指定程序目录时，须支持在 `RealDataAnalyse` 同一安装目录、`dist/` 及标准 `DieShiftMethod` / `DieShiftMethod2/RE_gds_analysis` / `LayerCompensation` 子目录与同级目录自动发现，同时严禁误选 `DieShiftAnalyze` 自身的 `main.py`。界面后端状态栏须直观显示命中的可执行文件名。同一项目文件夹同时存在 `.dshift.json` 与 `.dmethod.json`（或 `.re_gds.json`）时，须按所选后端自动消歧，不得误报工程不唯一。

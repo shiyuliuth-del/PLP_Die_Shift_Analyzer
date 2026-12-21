@@ -346,7 +346,7 @@ class V153RealDataErrorExcelTests(unittest.TestCase):
                 self.assertTrue(all('DRC 2项' in r[6] and '连接失败 1项' in r[6] for r in rows[1:]))
 
                 # Verify 100% row-for-row match with RealDataAnalyse GUI '筛选ERROR' table
-                win = RealDataWindow(plan_path=root / 'plans.sqlite')
+                win = RealDataWindow()
                 try:
                     win.database.setText(str(db))
                     win.filter_error.setChecked(True)

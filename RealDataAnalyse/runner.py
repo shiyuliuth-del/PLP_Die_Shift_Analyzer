@@ -502,19 +502,30 @@ class Runner:
         except (OSError, EOFError, TimeoutError, json.JSONDecodeError):
             if t.alive():
                 raise TimeoutError('服务仍存活但暂未响应，等待原实例恢复')
-            self.note(f'服务已退出，尝试启动 {getattr(t, "backend", "DieShiftAnalyze")}', 'WARNING')
-            if isinstance(t, Transport):
-                t.endpoint.parent.mkdir(parents=True, exist_ok=True)
-                with Lease(str(t.endpoint) + '.startup'):
-                    if self.stop.is_set():
-                        raise InterruptedError(stop_reason(self.stop))
-                    if not t.alive() and not t.find_starting(self.project):
-                        t.launch(self.project)
-                        if self.on_launch:
-                            self.on_launch(t)
-            else:
-                t.launch(self.project)
-            info = {}
+            from .transport import backend_display_name
+            label = backend_display_name(getattr(t, 'backend', 'DieShiftAnalyze'))
+            self.note(f'服务已退出，尝试启动 {label}', 'WARNING')
+            self.progress(dict(backend_busy='starting', text=f'正在启动 {label}，请稍候…'))
+            try:
+                if isinstance(t, Transport):
+                    t.endpoint.parent.mkdir(parents=True, exist_ok=True)
+                    with Lease(str(t.endpoint) + '.startup'):
+                        if self.stop.is_set():
+                            raise InterruptedError(stop_reason(self.stop))
+                        if not t.alive() and not t.find_starting(self.project):
+                            t.launch(self.project)
+                            if self.on_launch:
+                                self.on_launch(t)
+                else:
+                    t.launch(self.project)
+                info = {}
+                if isinstance(t, Transport):
+                    from .instances import prepare
+                    info = prepare(t, self.project, self.stop, self.progress, self.timeout, self.on_launch)
+                else:
+                    info = t.wait_ready(self.stop, self.timeout)
+            finally:
+                self.progress(dict(backend_busy=None))
         if not info.get('ready'):
             if isinstance(t, Transport):
                 from .instances import prepare
@@ -666,23 +677,29 @@ class Runner:
                     self._configured_server = None
                     proc = getattr(t, 'process', None)
                     if proc is not None and proc.poll() is None and t.owns_descriptor():
+                        from .transport import backend_display_name
+                        label = backend_display_name(getattr(t, 'backend', 'DieShiftAnalyze'))
                         self.note(f'自启后端进程无响应（{reason}），正在强制结束以便重启恢复', 'WARNING')
+                        self.progress(dict(backend_busy='closing', text=f'正在结束无响应的 {label} 进程，请稍候…'))
                         try:
-                            terminate_process_tree(proc.pid, grace_seconds=0.8, wait_seconds=2.5)
-                            proc.wait(timeout=2)
-                        except Exception:
                             try:
-                                proc.kill()
+                                terminate_process_tree(proc.pid, grace_seconds=0.8, wait_seconds=2.5)
                                 proc.wait(timeout=2)
                             except Exception:
+                                try:
+                                    proc.kill()
+                                    proc.wait(timeout=2)
+                                except Exception:
+                                    pass
+                            try:
+                                t.endpoint.unlink(missing_ok=True)
+                            except OSError:
                                 pass
-                        try:
-                            t.endpoint.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        if not t.alive():
-                            from .transport import unregister_linked_backend
-                            unregister_linked_backend(t)
+                            if not t.alive():
+                                from .transport import unregister_linked_backend
+                                unregister_linked_backend(t)
+                        finally:
+                            self.progress(dict(backend_busy=None))
                         return True
                     return not t.alive()
                 run_id = self.ledger.get('run_id') if self.ledger else None
@@ -695,8 +712,14 @@ class Runner:
                         return False
                 elif info.get('running'):
                     return False
+                from .transport import backend_display_name
+                label = backend_display_name(getattr(t, 'backend', 'DieShiftAnalyze'))
                 self.note(f'正在安全重启预演后端以释放内存（{reason}）', 'WARNING')
-                recycled = t.recycle(stop=self.stop, timeout=20, allow_terminate_idle_child=True)
+                self.progress(dict(backend_busy='closing', text=f'正在关闭并重启 {label}，请稍候…'))
+                try:
+                    recycled = t.recycle(stop=self.stop, timeout=20, allow_terminate_idle_child=True)
+                finally:
+                    self.progress(dict(backend_busy=None))
                 if recycled:
                     self._configured_server = None
                     self.note('已安全重启预演后端进程，准备使用清洁内存继续计算', 'WARNING')
