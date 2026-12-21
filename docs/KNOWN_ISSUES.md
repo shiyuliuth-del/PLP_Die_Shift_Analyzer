@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V156 RealDataAnalyse 方案二建 Cell 与紧凑编码、删除计划任务、后端启停加载遮罩、补充模式多余 Excel 自动去重与 Workbench 默认任务页
+
+方案二在界面默认取消勾选「结果自动建Cell」并开启「紧凑编码（等级 6）」后，最终 OAS 写出需经 `gdstk` 重编码溶解封装 Cell 并应用 CBLOCK 压缩，在极大封装数面板上会增加少量阶段 4 整理时间以换取展平顶层结构与更小文件体积；若与上游 `DieShiftWorkbench` 级联补充流程联用，工作台写入的 `controls.create_cells = true` 仍会被完整尊重以保留独立 `Package_*` Cell 供下游替换。计划任务功能已按需求彻底移除，历史旧版 `Jobs/.RealDataAnalyse/plans.sqlite` 文件不再被读取。本轮全部 178 项回归测试、7 项代码审计修复及 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机旋转加载遮罩流畅度及通过 `DieShiftWorkbench` 启动默认落页体验待用户侧实机确认。
+
 ## V155 RealDataAnalyse 支持方案二打包程序 `DieShiftMethod_V*.exe` 自动发现、联动运行与 `.dmethod.json` 项目兼容
 
 `DieShiftMethod_V*.exe` 须内置 `--measured-output` / `--ipc-endpoint` 无界面 IPC 启动分发（对应 `DieShiftMethod2` V6/V7 的 `main.py` 入口）；若目录中仅放置不含 IPC 分发的极早期纯 GUI `DieShiftMethod.exe`，仍需选择含 `layer_compensation_service.py` 或 `LayerCompensation_V*.exe` 的目录。本轮全部自动化回归测试（含 Linux 环境下直接面向 `DieShiftMethod2/RE_gds_analysis/main.py` 入口的真实 IPC 握手与零残留退出验证）及 `tools/check_contribution.py` 均已通过，Windows 实机放置真实打包产物 `DieShiftMethod_V*.exe` 联动实测待用户侧确认。

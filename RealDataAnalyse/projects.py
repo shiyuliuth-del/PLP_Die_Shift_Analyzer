@@ -10,7 +10,12 @@ from die_shift_studio.jobs import REALDATA_DIRECTORY, atomic_save, project_drawi
 from .excel import DEFAULT_PROFILE
 from .measurements import HEADINGS, folders, measurement_root, table_file
 from .storage import sha256
-from .supplement import discover_supplement_files, parse_compensation_report, parse_error_excel
+from .supplement import (
+    deduplicate_supplement_entries,
+    discover_supplement_files,
+    parse_compensation_report,
+    parse_error_excel,
+)
 from . import quadrants
 from .re_project_format import is_project as is_layer_project
 
@@ -271,19 +276,31 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     supplement = None
     die_folders = []
     if supp_found['error_files'] or supp_found['compensation_files']:
-        supplement = dict(
-            mode='supplement',
-            error_files=list(supp_found['error_files']),
-            compensation_files=list(supp_found['compensation_files']),
-        )
         measurement = None
         prev_by_path = {inside(root, item['path']): item for item in files}
         supp_paths = [Path(p) for p in (*supp_found['error_files'], *supp_found['compensation_files'])]
-        files = []
+        raw_files = []
         for sp in supp_paths:
             prev = prev_by_path.get(sp)
-            files.append(dict(path=str(sp), enabled=bool(prev.get('enabled', True)) if prev else True))
-        inferred_dies = _infer_supplement_die_count(supp_found)
+            raw_files.append(dict(path=str(sp), enabled=bool(prev.get('enabled', True)) if prev else True))
+        files, auto_disabled = deduplicate_supplement_entries(
+            raw_files, supp_found['error_files'], supp_found['compensation_files'],
+        )
+        enabled_paths = {Path(item['path']).resolve() for item in files if item['enabled']}
+        active_err = [p for p in supp_found['error_files'] if Path(p).resolve() in enabled_paths]
+        active_comp = [p for p in supp_found['compensation_files'] if Path(p).resolve() in enabled_paths]
+        supplement = dict(
+            mode='supplement',
+            error_files=active_err,
+            compensation_files=active_comp,
+            all_error_files=list(supp_found['error_files']),
+            all_compensation_files=list(supp_found['compensation_files']),
+            auto_disabled=list(auto_disabled),
+        )
+        inferred_dies = _infer_supplement_die_count(
+            dict(error_files=active_err or supp_found['error_files'],
+                 compensation_files=active_comp or supp_found['compensation_files'])
+        )
         die_count = inferred_dies or int(saved.get('controls', {}).get('dies', 0) or 0)
     else:
         panel = quadrants.discover(root, workspace)
@@ -389,18 +406,30 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
     supplement = None
     die_folders = []
     if supp_found['error_files'] or supp_found['compensation_files']:
-        supplement = dict(
-            mode='supplement',
-            error_files=list(supp_found['error_files']),
-            compensation_files=list(supp_found['compensation_files']),
-        )
         measurement = None
-        files = []
+        raw_files = []
         for raw_path in (*supp_found['error_files'], *supp_found['compensation_files']):
             sp = Path(raw_path).resolve()
             prev = prev_by_path.get(sp)
-            files.append(dict(path=str(sp), enabled=bool(prev.get('enabled', True)) if prev else True))
-        die_count = _infer_supplement_die_count(supp_found) or 0
+            raw_files.append(dict(path=str(sp), enabled=bool(prev.get('enabled', True)) if prev else True))
+        files, auto_disabled = deduplicate_supplement_entries(
+            raw_files, supp_found['error_files'], supp_found['compensation_files'],
+        )
+        enabled_paths = {Path(item['path']).resolve() for item in files if item['enabled']}
+        active_err = [p for p in supp_found['error_files'] if Path(p).resolve() in enabled_paths]
+        active_comp = [p for p in supp_found['compensation_files'] if Path(p).resolve() in enabled_paths]
+        supplement = dict(
+            mode='supplement',
+            error_files=active_err,
+            compensation_files=active_comp,
+            all_error_files=list(supp_found['error_files']),
+            all_compensation_files=list(supp_found['compensation_files']),
+            auto_disabled=list(auto_disabled),
+        )
+        die_count = _infer_supplement_die_count(
+            dict(error_files=active_err or supp_found['error_files'],
+                 compensation_files=active_comp or supp_found['compensation_files'])
+        ) or 0
     else:
         panel = quadrants.discover(root, workspace)
         if panel is not None:

@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V156 RealDataAnalyse 方案二建 Cell 与紧凑编码、删除计划任务、后端启停加载遮罩、补充模式多余 Excel 自动去重与 Workbench 默认任务页
+
+基于最新 `origin/main`（V155 `db2b948`，并核对 `DieShiftMethod2` `layer_cells.py` 与 `PLP_Workflow_Workbench` `adapters.py` 启动环境变量）完成全部 5 项用户需求：方案二开放「结果自动建Cell」（默认不勾选，递归溶解 2 级封装 Cell 保留 `G_L*`）与「紧凑编码」（默认勾选、等级 6）并删除 `native_output_label`；彻底删除计划任务模块、按钮、CLI 与测试；新增后端启停/关停圆圈旋转加载动画并锁定参数修改；实现补充模式多余补偿/错误 Excel 自动识别取消勾选；支持经由 `DieShiftWorkbench` 启动默认进入「任务运行」标签页。调用独立只读代码审计子代理（`Fast V156 Code Auditor`）审查全量变更并闭环修复全部 7 项缺陷（3 P1 / 4 P2），新增 `tests/test_v156.py`（5 项专项测试），通过 `tools/check_contribution.py` 及 178 项全套回归测试。
+
 ## V155 RealDataAnalyse 支持方案二打包程序 `DieShiftMethod_V*.exe` 自动发现、联动运行与 `.dmethod.json` 项目兼容
 
 基于最新 `origin/main`（V154 `bcf95ae`，对照 `DieShiftMethod2` V6/V7 `DieShiftMethod.spec`、`main.py` 及 `gds_analysis/__init__.py`）落地 `[方案二]DieShiftMethod` 打包产物 `DieShiftMethod_V*.exe` 的完整自动发现、版本排序、直接联动启动、界面文件名展示与 `.dmethod.json` / `mode='multi'` 项目兼容支持；新增 `tests/test_v155.py`（5 项专项测试，含面向真实 `DieShiftMethod2/RE_gds_analysis/main.py` IPC 入口的握手与零残留退出实测），并通过 `tools/check_contribution.py` 及全套关联回归验证。

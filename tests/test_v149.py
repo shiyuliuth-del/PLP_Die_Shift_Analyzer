@@ -414,7 +414,7 @@ class V149GuiAutoOpenIntegrationTests(unittest.TestCase):
             proj = _make_project(root / 'Jobs' / 'RdaDemo', 'RdaDemo')
 
             # 1. No JSON config -> default empty state
-            w1 = RdaWindow(plan_path=root / 'plans1.sqlite')
+            w1 = RdaWindow()
             try:
                 cfg = apply_rda_startup(w1, base_dir=root)
                 _wait_rda(self.app, w1)
@@ -426,7 +426,7 @@ class V149GuiAutoOpenIntegrationTests(unittest.TestCase):
                 self.app.processEvents()
 
             # 2. With startup_config.json (link=False, guaranteed-different session backend via alias) -> opens folder & keeps QSettings untouched
-            w2 = RdaWindow(plan_path=root / 'plans2.sqlite')
+            w2 = RdaWindow()
             orig_saved_backend = w2.settings.value('backend/selected', None)
             target_backend_raw = 'Die_Warp_Studio' if w2.current_backend() != 'DieWarpStudio' else 'Die_Shift_Analyze'
             target_backend_canon = 'DieWarpStudio' if target_backend_raw == 'Die_Warp_Studio' else 'DieShiftAnalyze'
@@ -456,7 +456,7 @@ class V149GuiAutoOpenIntegrationTests(unittest.TestCase):
 
             # 2b. P2-7: Stale foreign endpoint reset even when backend_combo already matches; P1-5: invalid CLI --project keeps error visible
             from RealDataAnalyse.transport import default_endpoint
-            w2b = RdaWindow(plan_path=root / 'plans2b.sqlite')
+            w2b = RdaWindow()
             try:
                 cur_be = w2b.current_backend()
                 other_be = 'DieWarpStudio' if cur_be != 'DieWarpStudio' else 'DieShiftAnalyze'
@@ -472,7 +472,7 @@ class V149GuiAutoOpenIntegrationTests(unittest.TestCase):
                 w2b.close()
                 self.app.processEvents()
 
-            w2c = RdaWindow(plan_path=root / 'plans2c.sqlite')
+            w2c = RdaWindow()
             try:
                 apply_rda_startup(w2c, project='NoSuchCliProjectFolder', base_dir=root)
                 self.assertIn('不存在', w2c.progress.detail)
@@ -481,7 +481,7 @@ class V149GuiAutoOpenIntegrationTests(unittest.TestCase):
                 self.app.processEvents()
 
             # 3. Window closed before singleShot fires must not call open_folder
-            w3 = RdaWindow(plan_path=root / 'plans3.sqlite')
+            w3 = RdaWindow()
             with patch.object(w3, 'open_folder') as open_mock:
                 apply_rda_startup(w3, base_dir=root)
                 w3.close()

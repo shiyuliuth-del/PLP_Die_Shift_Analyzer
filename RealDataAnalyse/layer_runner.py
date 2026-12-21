@@ -163,7 +163,7 @@ class LayerRunner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0, retries=3, timeout=0,
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
-                 templates=None, omit_error_packages=False, **unused):
+                 templates=None, omit_error_packages=False, create_cells=True, result_options=None, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
@@ -171,7 +171,18 @@ class LayerRunner:
         self.skip = skip_drc_limits if all(skip_drc_limits) else None
         if type(omit_error_packages) is not bool:
             raise ValueError('不输出失效封装须为布尔值')
+        if type(create_cells) is not bool:
+            raise ValueError('结果自动建Cell须为布尔值')
         self.omit_error_packages = omit_error_packages
+        self.create_cells = create_cells
+        opts = result_options if isinstance(result_options, dict) else {}
+        self.compact = bool(opts.get('compact', False))
+        raw_level = opts.get('level', 6)
+        try:
+            lvl = int(raw_level)
+        except (TypeError, ValueError):
+            lvl = 6
+        self.compact_level = max(1, min(9, lvl)) if self.compact else 0
         self.database = Path(database).resolve()
         self.project = str(Path(project).resolve())
         raw_output = Path(output)
@@ -330,22 +341,26 @@ class LayerRunner:
                     raise RuntimeError(describe(self._stage_prefix(), exc, impact)) from exc
                 if self.transport is not None and getattr(self.transport, 'process', None) is not None:
                     if self.transport.owns_descriptor():
-                        recycled = self.transport.recycle(stop=self.stop, allow_terminate_idle_child=True)
-                        proc = getattr(self.transport, 'process', None)
-                        if not recycled and proc is not None and proc.poll() is None:
-                            try:
-                                from die_shift_studio.worker_health import terminate_process_tree
-                                terminate_process_tree(proc.pid, grace_seconds=0.8, wait_seconds=2.5)
-                                proc.wait(timeout=2)
-                            except Exception:
+                        self.progress(dict(backend_busy='closing', text='正在关闭并重启 [方案二]DieShiftMethod，请稍候…'))
+                        try:
+                            recycled = self.transport.recycle(stop=self.stop, allow_terminate_idle_child=True)
+                            proc = getattr(self.transport, 'process', None)
+                            if not recycled and proc is not None and proc.poll() is None:
                                 try:
-                                    proc.kill()
+                                    from die_shift_studio.worker_health import terminate_process_tree
+                                    terminate_process_tree(proc.pid, grace_seconds=0.8, wait_seconds=2.5)
                                     proc.wait(timeout=2)
                                 except Exception:
-                                    pass
-                            if not self.transport.alive():
-                                from .transport import unregister_linked_backend
-                                unregister_linked_backend(self.transport)
+                                    try:
+                                        proc.kill()
+                                        proc.wait(timeout=2)
+                                    except Exception:
+                                        pass
+                                if not self.transport.alive():
+                                    from .transport import unregister_linked_backend
+                                    unregister_linked_backend(self.transport)
+                        finally:
+                            self.progress(dict(backend_busy=None))
                 self.workers = max(1, (self.workers or 4) // 2)
                 self.phase(f'{exc}，整板未提交。已自动回收后端并降级到 {self.workers} 路，'
                            f'准备第 {attempt+1}/{self.retries} 次整板重试')
@@ -586,11 +601,23 @@ class LayerRunner:
                         [row[0] for row in ledger.db.execute('select cell from packages order by seq')]
                         if (is_supplement and post_templates) else []
                     )
-                    if omit_cells or post_templates:
+                    need_flatten = not self.create_cells
+                    if omit_cells or post_templates or need_flatten or self.compact:
                         for tpath in post_templates:
                             if sha256(tpath, self.stop) != template_digests[tpath]:
                                 raise ValueError(f'分层补偿期间模板已改变（{Path(tpath).name}），请重新创建任务')
                         from .backend_template import merge_templates_into_oas
+                        actions = []
+                        if omit_cells:
+                            actions.append(f'留空 {len(omit_cells)} 个失效封装')
+                        if need_flatten:
+                            actions.append('输出至顶层')
+                        if post_templates:
+                            actions.append(f'合并 {len(post_templates)} 份模板')
+                        if self.compact:
+                            actions.append(f'紧凑编码（等级 {self.compact_level}）')
+                        if actions:
+                            self.phase('正在整理最终分层 OAS（' + ' / '.join(actions) + '）', stage_fraction=0.8)
                         merged_stage = stage.with_name('FinalLayer.oas')
                         post_stats = merge_templates_into_oas(
                             stage,
@@ -599,13 +626,19 @@ class LayerRunner:
                             self.stop,
                             omit_package_cells=omit_cells,
                             replace_package_cells=replace_cells,
-                            level=0,
-                            compact=False,
+                            flatten_packages=need_flatten,
+                            level=self.compact_level if self.compact else 0,
+                            compact=self.compact,
+                            force_rewrite=self.compact,
                             on_progress=self.phase,
                         )
                         stage = merged_stage
                         if post_stats['omitted_packages']:
                             self.note(f'已按「不输出失效封装」从最终 OAS 留空 {post_stats["omitted_packages"]} 个 ERROR/FAIL 封装')
+                        if need_flatten:
+                            self.note('已按「结果自动建Cell」未勾选展平封装 Cell 至顶层（保留共享物理层 Cell）')
+                        if self.compact:
+                            self.note(f'已按「紧凑编码」压缩写出最终分层 OAS（等级 {self.compact_level}）')
                         if post_stats['merged_templates']:
                             extra = f'（自动替换旧失败封装 {post_stats["replaced_packages"]} 个）' if post_stats['replaced_packages'] else ''
                             self.note(f'已合并 {post_stats["merged_templates"]} 份模板图纸至最终 OAS{extra}')

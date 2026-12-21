@@ -1,5 +1,9 @@
 # Die Shift Analyze：协作与交付规则
 
+## V156 RealDataAnalyse 方案二建 Cell 与紧凑编码、删除计划任务、后端启停加载遮罩、补充模式多余 Excel 自动去重与 Workbench 默认任务页
+
+在 V155（`db2b948`）基础上发布。完成全部 5 项用户需求并经独立只读代码审计闭环修复 7 项缺陷（3 P1 / 4 P2）：(1) `[方案二]DieShiftMethod` 在界面新增「结果自动建Cell」（默认不勾选，按后端独立追踪）与「紧凑编码」+ 压缩等级（默认勾选、等级 6）并删除 `native_output_label`；`backend_template.py` 升级 `flatten_packages` 递归溶解 `Package_*`/`Package_*_L*` 保留共享 `G_L*`/`G_TEMPLATE`/`RDA_*` 并新增 `force_rewrite`，`layer_runner.py` 接入 `create_cells` 与 `result_options`。(2) 彻底删除计划任务功能及 `plans.py`/`plan_ui.py`/`--run-plans`/相关按钮、打包项、CI 与测试。(3) 新增 `widgets.py:LoadingOverlay` 圆圈旋转加载遮罩并接入 `gui.py`/`instances.py`/`runner.py`/`layer_runner.py` 全路径后端启停/重启/关闭（含 `closeEvent` 后台线程关停泵事件动画与嵌套深度计数），同步锁定全部参数与调试控件。(4) `supplement.py` 新增 `select_active_supplement_files()` 与 `deduplicate_supplement_entries()`（限制 CSV 16 KB 读头并去重同路径），接入 `projects.py`/`gui.py` 自动取消勾选多余补偿/错误 Excel。(5) `gui.py:_launched_from_workbench()` 检测 `PLP_WF_*` 与 3 层父进程，经由 `DieShiftWorkbench` 启动时默认直接进入「任务运行」标签页。见 [V156 使用说明](docs/V156_使用说明.md)。
+
 ## V155 RealDataAnalyse 支持方案二打包程序 `DieShiftMethod_V*.exe` 自动发现、联动运行与 `.dmethod.json` 项目兼容
 
 在 V154（`bcf95ae`）基础上发布。针对 `[方案二]DieShiftMethod` 打包产物 `DieShiftMethod_V*.exe` 补齐发现、启动、展示与项目加载全链路：`RealDataAnalyse/transport.py` 将 `_BACKEND_EXE_STEMS[BACKEND_LAYER]` 扩展为 `('DieShiftMethod', 'LayerCompensation')`，升级 `_find_backend_exe()` 支持多主名数值版本排序（同版本优先 `DieShiftMethod_V<N>.exe`，完整兼容旧版 `LayerCompensation_V*.exe`/`*.exe` 与源码脚本），在 `resolve_app(BACKEND_LAYER)` 中新增 `installation()` 同目录与 `dist/`、`DieShiftMethod/`、`DieShiftMethod2/RE_gds_analysis/dist/`、`LayerCompensation/dist/` 自动发现并严格防止误选 `DieShiftAnalyze/main.py`；`transport.py`/`instances.py` 兼容 `info.backend` 别名匹配；`gui.py` 在程序状态栏与选择日志直接展示实际命中的程序文件名；`projects.py`/`re_project_format.py`/`die_shift_studio/startup_config.py` 补齐 `.dmethod.json` 共存消歧、`mode='multi'` 与启动配置支持。见 [V155 使用说明](docs/V155_使用说明.md)。
