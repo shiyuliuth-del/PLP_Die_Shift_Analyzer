@@ -48,6 +48,7 @@ from .transport import (
     Transport,
     backend_display_name,
     default_endpoint,
+    env_backend_dir,
     installation,
     match_backend_name,
     normalize_backend,
@@ -79,6 +80,16 @@ def _launched_from_workbench():
     except Exception:
         pass
     return False
+
+
+def _should_open_task_tab(initial_tab=None):
+    """Return True when RealDataAnalyse should land directly on the Task Run tab."""
+    if isinstance(initial_tab, str) and initial_tab.strip().lower() in ('task', 'tasks', 'task_run', 'run', '任务运行'):
+        return True
+    env_tab = (os.environ.get('PLP_WF_INITIAL_TAB') or '').strip().lower()
+    if env_tab in ('task', 'tasks', 'task_run', 'run', '任务运行'):
+        return True
+    return _launched_from_workbench()
 
 
 COMMANDS = {
@@ -284,6 +295,7 @@ class Window(W.QMainWindow):
             BACKEND_LAYER: False,
         }
         self._syncing_create_cells = False
+        self._startup_backend_dirs = {}
         self.page = 0
         self.project_root = None
         self.measurement = None
@@ -369,6 +381,7 @@ class Window(W.QMainWindow):
         batch_scroll = W.QScrollArea()
         batch_scroll.setWidgetResizable(True)
         batch_scroll.setWidget(batch)
+        self.info_tab = batch_scroll
         tabs.addTab(batch_scroll, '信息读取')
         batch_layout = W.QVBoxLayout(batch)
         self.reload_excel_button = W.QPushButton('重新读取')
@@ -624,8 +637,7 @@ class Window(W.QMainWindow):
         self.filter_fail.toggled.connect(lambda checked: self.toggle_table_filter('fail', checked))
         self.filter_error.toggled.connect(lambda checked: self.toggle_table_filter('error', checked))
         self.loading_overlay = LoadingOverlay(self, on_cancel=self.stop_work)
-        if _launched_from_workbench():
-            tabs.setCurrentWidget(self.task_tab)
+        self.apply_initial_tab()
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.refresh_visible_tasks)
@@ -899,17 +911,73 @@ class Window(W.QMainWindow):
     def current_backend(self):
         return normalize_backend(self.backend_combo.currentData() or self.backend_combo.currentText())
 
-    def current_backend_dir(self, backend=None):
+    def apply_initial_tab(self, initial_tab=None):
+        """Switch to the requested initial tab (or Task Run tab when launched from Workbench)."""
+        if isinstance(initial_tab, str) and initial_tab.strip():
+            norm = initial_tab.strip().lower()
+            if norm in ('task', 'tasks', 'task_run', 'run', '任务运行'):
+                self.tabs.setCurrentWidget(self.task_tab)
+                return True
+            if norm in ('info', 'read', '信息读取') and hasattr(self, 'info_tab'):
+                self.tabs.setCurrentWidget(self.info_tab)
+                return True
+            if norm in ('conversation', 'ipc', '对话与命令') and self.tabs.count() > 2 and self.tabs.isTabEnabled(2):
+                self.tabs.setCurrentIndex(2)
+                return True
+        if _should_open_task_tab():
+            self.tabs.setCurrentWidget(self.task_tab)
+            return True
+        return False
+
+    def set_startup_backend_dirs(self, mapping):
+        """Store session-level backend directory hints from startup config without overwriting QSettings."""
+        updated = {}
+        if isinstance(mapping, dict):
+            for key, raw in mapping.items():
+                canonical = match_backend_name(key)
+                if not canonical or not isinstance(raw, str) or not raw.strip():
+                    continue
+                updated[canonical] = raw.strip()
+        self._startup_backend_dirs = updated
+        self.update_backend_status()
+
+    @staticmethod
+    def _is_valid_backend_dir(backend, folder):
+        if not folder or '\x00' in str(folder):
+            return False
+        try:
+            path = Path(folder).expanduser().resolve()
+            if not path.is_dir():
+                return False
+            resolve_app(backend, path)
+            return True
+        except (OSError, ValueError, FileNotFoundError):
+            return False
+
+    def _current_backend_dir_with_source(self, backend=None):
         name = normalize_backend(backend or self.current_backend())
-        selected = str(self.settings.value(f'backend/{self.installation_key}/{name}/dir', '') or '').strip()
-        if not selected and name != BACKEND_DIE_SHIFT:
+        manual = str(self.settings.value(f'backend/{self.installation_key}/{name}/dir', '') or '').strip()
+        if manual and self._is_valid_backend_dir(name, manual):
+            return manual, '手动目录'
+        startup_dir = str(self._startup_backend_dirs.get(name, '') or '').strip()
+        if startup_dir and self._is_valid_backend_dir(name, startup_dir):
+            return startup_dir, '工作台目录'
+        env_dir = env_backend_dir(name)
+        if env_dir and self._is_valid_backend_dir(name, env_dir):
+            return env_dir, '工作台目录'
+        if not manual and name != BACKEND_DIE_SHIFT:
             # Older installations allowed choosing a separately installed
             # DieWarpStudio. Keep that preference when no sibling is present.
             try:
                 resolve_app(name)
             except FileNotFoundError:
-                selected = str(self.settings.value(f'backend/{name}/dir', '') or '').strip()
-        return selected
+                legacy = str(self.settings.value(f'backend/{name}/dir', '') or '').strip()
+                if legacy:
+                    return legacy, '手动目录'
+        return '', '自动发现'
+
+    def current_backend_dir(self, backend=None):
+        return self._current_backend_dir_with_source(backend)[0]
 
     def current_backend_root(self, backend=None):
         name = normalize_backend(backend or self.current_backend())
@@ -947,7 +1015,7 @@ class Window(W.QMainWindow):
         self.compress_output.setVisible(not native)
         self.run_button.setText('运行 / 重新计算整板' if native else '运行 / 继续补算')
         self.show_geometry_options()
-        saved_dir = self.current_backend_dir(backend)
+        saved_dir, source = self._current_backend_dir_with_source(backend)
         display_name = backend_display_name(backend)
         try:
             app = resolve_app(backend, saved_dir or None)
@@ -956,7 +1024,6 @@ class Window(W.QMainWindow):
             self.backend_dir_label.setToolTip(saved_dir or f'未找到 {display_name} 主程序')
             self.backend_dir_label.setStyleSheet('QLabel { color: #b33630; }')
         else:
-            source = '手动目录' if saved_dir else '自动发现'
             self.backend_dir_label.setText(f'{source}：{app.name} · {app.parent}')
             self.backend_dir_label.setToolTip(str(app))
             self.backend_dir_label.setStyleSheet('QLabel { color: #237844; }')
@@ -1982,7 +2049,23 @@ def _is_foreign_default_endpoint(endpoint_text, backend):
 def apply_startup_config(window, *, project=None, base_dir=None):
     """Apply CLI --project or executable-adjacent startup JSON auto-open config."""
     root = base_dir if base_dir is not None else installation()
+    from die_shift_studio.startup_config import load_startup_config
+    cfg = None
+    if base_dir is None:
+        env_cfg = (os.environ.get('PLP_WF_STARTUP_CONFIG') or '').strip()
+        if env_cfg and '\x00' not in env_cfg:
+            try:
+                env_cfg_path = Path(env_cfg).expanduser().resolve()
+                if env_cfg_path.is_file():
+                    cfg = load_startup_config('real_data', config_path=env_cfg_path)
+            except (OSError, ValueError):
+                cfg = None
+    if cfg is None:
+        cfg = load_startup_config('real_data', base_dir=root)
     if project:
+        if cfg.backend_dirs:
+            window.set_startup_backend_dirs(cfg.backend_dirs)
+        window.apply_initial_tab(cfg.initial_tab)
         from die_shift_studio.startup_config import resolve_startup_folder
         target = resolve_startup_folder(str(project), base_dir=root, allow_cwd=True)
         if target is None:
@@ -1997,12 +2080,13 @@ def apply_startup_config(window, *, project=None, base_dir=None):
             and window.open_folder(p),
         )
         return None
-    from die_shift_studio.startup_config import load_startup_config
-    cfg = load_startup_config('real_data', base_dir=root)
     if cfg.warning:
         window.logger.warning('%s', cfg.warning)
         window.log(cfg.warning)
         window.progress.status(cfg.warning)
+    if cfg.backend_dirs:
+        window.set_startup_backend_dirs(cfg.backend_dirs)
+    window.apply_initial_tab(cfg.initial_tab)
     if cfg.enabled and cfg.project is not None:
         if cfg.backend:
             matched = _match_backend_name(cfg.backend)

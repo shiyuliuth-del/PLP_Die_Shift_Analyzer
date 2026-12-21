@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import traceback
 from dataclasses import asdict, replace
@@ -4191,6 +4192,17 @@ class MainWindow(W.QMainWindow):
         for folder in self._drawing_temp_dirs:safe_rmtree(folder,ignore_errors=True)
         self._drawing_temp_dirs.clear()
         self.runtime_capture.close();event.accept()
+        if getattr(self,'_hidden_measured',False):
+            app=W.QApplication.instance()
+            if app is not None:QtCore.QTimer.singleShot(0,app.quit)
+
+
+def _hidden_measured_requested(measured=False):
+    if not measured:
+        return False
+    if str(os.environ.get('RDA_SHOW_BACKEND_GUI','')).strip().lower() in ('1','true','yes','on'):
+        return False
+    return str(os.environ.get('RDA_HIDDEN_BACKEND','')).strip().lower() in ('1','true','yes','on')
 
 
 def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,base_dir=None):
@@ -4212,12 +4224,15 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
     return cfg
 
 
-def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None):
+def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None,hidden=None):
     # NoLock branch: never block startup on license activation in either source or frozen mode.
     app=W.QApplication.instance() or W.QApplication([])
     app.setApplicationName('Die Shift Analyze')
     startup_status={'failed':False}
-    window=MainWindow(measured=measured,authorization=authorization);window.requested_ipc_endpoint=ipc_endpoint;window.show()
+    hide_window=_hidden_measured_requested(measured) if hidden is None else bool(hidden)
+    window=MainWindow(measured=measured,authorization=authorization);window.requested_ipc_endpoint=ipc_endpoint
+    window._hidden_measured=hide_window
+    if not hide_window:window.show()
     if measured:
         def startup_error(message):
             window.log_bus.emit(str(message),'ERROR');window._closing=True;startup_status['failed']=True
@@ -4226,6 +4241,9 @@ def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None):
         def activate():
             if window._closing:return
             if window.native_tools.available is False:
+                if hide_window:
+                    startup_error('实测输出需要 KLayout，请先配置安装位置。')
+                    return
                 window.error=MainWindow.error.__get__(window,MainWindow)
                 window.requested_measured=False;window.native_tools.sync()
                 window.statusBar().showMessage('实测输出需要 KLayout，请先配置安装位置。')

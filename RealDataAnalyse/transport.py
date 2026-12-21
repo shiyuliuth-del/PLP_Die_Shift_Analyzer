@@ -73,10 +73,34 @@ def installation():
 
 
 _BACKEND_EXE_STEMS = {
-    BACKEND_DIE_SHIFT: ('Die_Shift_Analyze',),
+    BACKEND_DIE_SHIFT: ('Die_Shift_Analyze', 'DieShiftAnalyze'),
     BACKEND_DIE_WARP: ('DieWarpStudio',),
     BACKEND_LAYER: ('DieShiftMethod', 'LayerCompensation'),
 }
+
+BACKEND_DIR_ENV_VARS = {
+    BACKEND_DIE_SHIFT: ('PLP_WF_BACKEND_DIR_DIESHIFT',),
+    BACKEND_LAYER: ('PLP_WF_BACKEND_DIR_METHOD',),
+    BACKEND_DIE_WARP: ('PLP_WF_BACKEND_DIR_DIEWARP',),
+}
+
+
+def env_backend_dir(backend=BACKEND_DIE_SHIFT):
+    """Return an existing backend directory specified via Workbench environment variables, or ''."""
+    name = normalize_backend(backend)
+    for key in BACKEND_DIR_ENV_VARS.get(name, ()):
+        raw = (os.environ.get(key) or '').strip()
+        if not raw:
+            continue
+        try:
+            if '\x00' in raw:
+                continue
+            candidate = Path(raw).expanduser().resolve()
+            if candidate.is_dir():
+                return str(candidate)
+        except (OSError, ValueError):
+            continue
+    return ''
 
 
 def _current_version_number():
@@ -108,7 +132,7 @@ def _find_backend_exe(folder, stems, *, prefer_version=None):
     specs = [
         (
             len(stem_list) - idx,
-            re.compile(rf'^{re.escape(stem)}_v(\d+)\.exe$', re.IGNORECASE),
+            re.compile(rf'^{re.escape(stem)}[_-]?v(\d+)\.exe$', re.IGNORECASE),
             f'{stem}.exe'.casefold(),
         )
         for idx, stem in enumerate(stem_list)
@@ -149,6 +173,13 @@ def _find_backend_exe(folder, stems, *, prefer_version=None):
 def _is_dieshift_checkout(folder):
     try:
         return (folder / 'die_shift_studio').is_dir()
+    except OSError:
+        return False
+
+
+def _is_realdata_package_dir(folder):
+    try:
+        return (folder / 'transport.py').is_file() and (folder / 'gui.py').is_file() and not _is_dieshift_checkout(folder)
     except OSError:
         return False
 
@@ -238,9 +269,12 @@ def _search_roots(folders, backend, frozen, *, block_main_dirs=()):
     prefer = _current_version_number() if backend == BACKEND_DIE_SHIFT else None
 
     def _allow_main(folder):
+        resolved = folder.resolve()
+        if resolved in blocked:
+            return False
         if backend == BACKEND_DIE_SHIFT:
-            return True
-        if folder.resolve() in blocked or _is_dieshift_checkout(folder):
+            return not _is_realdata_package_dir(folder)
+        if _is_dieshift_checkout(folder):
             return False
         return True
 
@@ -297,12 +331,23 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
                 for sub in ('DieShiftMethod', 'DieShiftMethod2', 'RE_gds_analysis', 'LayerCompensation')
             )
         else:
-            roots = (base, base / 'dist')
-            has_sub = False
+            roots = (
+                base,
+                base / 'dist',
+                base / 'DieShiftAnalyze',
+                base / 'DieShiftAnalyze' / 'dist',
+            )
+            has_sub = (base / 'DieShiftAnalyze').is_dir() and not _is_dieshift_checkout(base)
         app = _search_roots(roots, backend, frozen, block_main_dirs=(base,) if has_sub else ())
         if app is not None:
             return app
         raise FileNotFoundError(f'在所选目录中未找到 {backend_display_name(backend)} 程序（需要 {" / ".join(names)}）：{base}')
+    env_dir = env_backend_dir(backend)
+    if env_dir:
+        try:
+            return resolve_app(backend, env_dir)
+        except FileNotFoundError:
+            pass
     root = installation()
     if backend == BACKEND_LAYER:
         roots = (
@@ -340,10 +385,27 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
         if app is not None:
             return app
         raise FileNotFoundError(f'未找到 {backend_display_name(backend)} 程序；请点击「选择程序目录」手动指定 {backend_display_name(backend)} 所在目录')
-    app = _resolve_in_folder(root, backend, frozen)
+    roots = (
+        root,
+        root / 'dist',
+        root / 'DieShiftAnalyze',
+        root / 'DieShiftAnalyze' / 'dist',
+        root.parent / 'DieShiftAnalyze',
+        root.parent / 'DieShiftAnalyze' / 'dist',
+    )
+    block_root = (
+        (root,)
+        if (not _is_dieshift_checkout(root) and (
+            _is_realdata_package_dir(root)
+            or (root / 'DieShiftAnalyze').is_dir()
+            or (root.parent / 'DieShiftAnalyze').is_dir()
+        ))
+        else ()
+    )
+    app = _search_roots(roots, backend, frozen, block_main_dirs=block_root)
     if app is not None:
         return app
-    raise FileNotFoundError(f'未找到同目录程序（需要 {" / ".join(names)}）；请点击「选择程序目录」手动指定 {backend_display_name(backend)} 所在目录')
+    raise FileNotFoundError(f'未找到 {backend_display_name(backend)} 程序（需要 {" / ".join(names)}）；请点击「选择程序目录」手动指定 {backend_display_name(backend)} 所在目录')
 
 
 def sibling_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
@@ -378,11 +440,14 @@ def stop_reason(stop, default='用户停止'):
     return str(reason) if reason else default
 
 
+def _show_backend_gui_override():
+    return str(os.environ.get('RDA_SHOW_BACKEND_GUI', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def _clean_child_env(backend):
     """Build an isolated child environment free of parent PyInstaller _MEIPASS leakage."""
+    backend = normalize_backend(backend)
     frozen = bool(getattr(sys, 'frozen', False))
-    if not frozen and backend == BACKEND_DIE_SHIFT:
-        return None
     env = dict(os.environ)
     if backend != BACKEND_DIE_SHIFT or frozen:
         env.pop('PYTHONPATH', None)
@@ -405,7 +470,199 @@ def _clean_child_env(backend):
             env['LD_LIBRARY_PATH'] = env['LD_LIBRARY_PATH_ORIG']
         else:
             env.pop('LD_LIBRARY_PATH', None)
+    if _show_backend_gui_override():
+        env.pop('RDA_HIDDEN_BACKEND', None)
+    else:
+        env['RDA_HIDDEN_BACKEND'] = '1'
+        if backend == BACKEND_DIE_WARP and sys.platform != 'win32':
+            env['QT_QPA_PLATFORM'] = 'offscreen'
     return env
+
+
+def _windows_hidden_startupinfo(backend):
+    """Build a Windows STARTUPINFO so launched backend processes start hidden/minimized without stealing focus."""
+    if os.name != 'nt' or _show_backend_gui_override():
+        return None
+    si_cls = getattr(subprocess, 'STARTUPINFO', None)
+    flag = getattr(subprocess, 'STARTF_USESHOWWINDOW', 0)
+    if si_cls is None or not flag:
+        return None
+    si = si_cls()
+    si.dwFlags |= flag
+    # SW_HIDE (0) for pure headless/console backends; SW_SHOWMINNOACTIVE (7) for GUI backends
+    # so even legacy builds that ignore RDA_HIDDEN_BACKEND start minimized without stealing focus.
+    si.wShowWindow = 0 if normalize_backend(backend) == BACKEND_LAYER else 7
+    return si
+
+
+_WIN32_USER32_CACHE = None
+
+
+def _get_win32_user32():
+    """Return a private typed ctypes.WinDLL('user32') handle with explicit 32/64-bit Win32 signatures."""
+    global _WIN32_USER32_CACHE
+    if _WIN32_USER32_CACHE is not None:
+        return _WIN32_USER32_CACHE
+    import ctypes
+    from ctypes import wintypes
+    dll = ctypes.WinDLL('user32', use_last_error=True)
+    wnd_enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    dll.EnumWindows.argtypes = [wnd_enum_proc, wintypes.LPARAM]
+    dll.EnumWindows.restype = wintypes.BOOL
+    dll.IsWindowVisible.argtypes = [wintypes.HWND]
+    dll.IsWindowVisible.restype = wintypes.BOOL
+    dll.IsIconic.argtypes = [wintypes.HWND]
+    dll.IsIconic.restype = wintypes.BOOL
+    dll.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    dll.GetWindowThreadProcessId.restype = wintypes.DWORD
+    dll.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    ]
+    dll.SetWindowPos.restype = wintypes.BOOL
+    dll.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+    dll.ShowWindowAsync.restype = wintypes.BOOL
+    _WIN32_USER32_CACHE = (dll, wnd_enum_proc, wintypes.DWORD)
+    return _WIN32_USER32_CACHE
+
+
+def _lower_backend_windows_win32(target_pids, user32=None):
+    """Minimize without activating and push visible top-level windows of target_pids to HWND_BOTTOM."""
+    own_pid = os.getpid()
+    pids = {int(p) for p in target_pids if p and int(p) != own_pid}
+    if not pids:
+        return []
+    import ctypes
+    native_win32 = user32 is None
+    if native_win32:
+        if sys.platform != 'win32':
+            return []
+        user32, wnd_enum_proc, dword_type = _get_win32_user32()
+    else:
+        wnd_enum_proc = None
+        dword_type = ctypes.c_ulong
+    SW_SHOWMINNOACTIVE = 7
+    HWND_BOTTOM = 1
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOACTIVATE = 0x0010
+    SWP_ASYNCWINDOWPOS = 0x4000
+    flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+    handled = []
+
+    def _visit(hwnd, _lparam):
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return 1
+            pid_val = dword_type(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            if int(pid_val.value) not in pids:
+                return 1
+            user32.SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags)
+            if not user32.IsIconic(hwnd):
+                user32.ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE)
+            handled.append(int(hwnd))
+        except Exception:
+            pass
+        return 1
+
+    if native_win32 and wnd_enum_proc is not None:
+        user32.EnumWindows(wnd_enum_proc(_visit), 0)
+    else:
+        user32.EnumWindows(_visit, 0)
+    return handled
+
+
+def _fresh_endpoint_pid(endpoint_path, launch_wall_ts, root_pid):
+    """Return descriptor PID only when endpoint.json was freshly created by this launch (prevents stale PID reuse)."""
+    try:
+        st = endpoint_path.stat()
+    except OSError:
+        return None
+    if st.st_mtime < launch_wall_ts - 1.0:
+        return None
+    try:
+        desc = json.loads(endpoint_path.read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(desc, dict):
+        return None
+    try:
+        dpid = int(desc.get('pid') or 0)
+    except (TypeError, ValueError):
+        return None
+    if dpid <= 0 or dpid == os.getpid():
+        return None
+    if dpid == int(root_pid):
+        return dpid
+    raw_birth = desc.get('process_created')
+    if raw_birth is None:
+        return None
+    try:
+        birth = float(raw_birth)
+    except (TypeError, ValueError):
+        return None
+    if birth < launch_wall_ts - 5.0:
+        return None
+    actual_birth = _proc_create_time(dpid)
+    if actual_birth is None or abs(actual_birth - birth) > 0.1:
+        return None
+    return dpid
+
+
+def _suppress_backend_foreground_win32(proc, endpoint, backend, *, launch_wall_ts=None, max_seconds=45.0, settle_seconds=2.5):
+    """On Windows, keep any visible GUI window of a newly launched backend minimized and behind RealDataAnalyse."""
+    if sys.platform != 'win32' or _show_backend_gui_override():
+        return
+    if normalize_backend(backend) == BACKEND_LAYER:
+        return
+    root_pid = getattr(proc, 'pid', None)
+    if not root_pid:
+        return
+    ep = Path(endpoint)
+    started_wall = time.time() if launch_wall_ts is None else float(launch_wall_ts)
+
+    def _watch():
+        import psutil
+        start_mono = time.monotonic()
+        deadline = start_mono + max_seconds
+        first_seen = None
+        endpoint_ready_at = None
+        while time.monotonic() < deadline:
+            pids = set()
+            if proc.poll() is None:
+                pids.add(int(root_pid))
+                try:
+                    parent = psutil.Process(int(root_pid))
+                    for child in parent.children(recursive=True):
+                        pids.add(int(child.pid))
+                except Exception:
+                    pass
+            fresh_pid = _fresh_endpoint_pid(ep, started_wall, root_pid)
+            if fresh_pid is not None:
+                pids.add(fresh_pid)
+                if endpoint_ready_at is None:
+                    endpoint_ready_at = time.monotonic()
+            if not pids:
+                break
+            try:
+                found = _lower_backend_windows_win32(pids)
+            except Exception:
+                found = []
+            now = time.monotonic()
+            if found:
+                if first_seen is None:
+                    first_seen = now
+                elif now - first_seen >= settle_seconds:
+                    break
+            elif first_seen is not None and now - first_seen >= settle_seconds:
+                break
+            elif endpoint_ready_at is not None and now - endpoint_ready_at >= 2.0:
+                # Backend IPC is up and no visible window appeared (e.g., hidden Scheme 1).
+                break
+            time.sleep(0.08 if now - start_mono < 5.0 else 0.25)
+
+    threading.Thread(target=_watch, name=f'rda-bg-window-{root_pid}', daemon=True).start()
 
 
 class _LinkedBackendRecord:
@@ -1112,11 +1369,22 @@ class Transport:
         logs = measured_workspace(project) / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
         env = _clean_child_env(self.backend)
+        popen_kwargs = dict(
+            cwd=app.parent,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        )
+        startupinfo = _windows_hidden_startupinfo(self.backend)
+        if startupinfo is not None:
+            popen_kwargs['startupinfo'] = startupinfo
         from die_shift_studio.worker_health import dll_directory_reset_context
+        launch_wall_ts = time.time()
         with dll_directory_reset_context():
             with (logs / 'RealDataAnalyse-child.log').open('ab') as stream:
-                self.process = subprocess.Popen(command, cwd=app.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                self.process = subprocess.Popen(command, stdout=stream, **popen_kwargs)
+        _suppress_backend_foreground_win32(self.process, self.endpoint, self.backend, launch_wall_ts=launch_wall_ts)
         register_linked_backend(self, launched=True)
         if self.trace:
             self.trace.record('lifecycle', self.endpoint, dict(action='launch', pid=self.process.pid, project=str(project), program=str(app), backend=self.backend))

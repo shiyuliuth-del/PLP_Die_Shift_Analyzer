@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V157 RealDataAnalyse 方案一兄弟目录发现、工作台启动配置与默认任务页联动及三后端隐藏/后台启动
+
+基于最新 `origin/main`（V156 `062543d`，对照 `PLP_Workflow_Workbench/plp_workflow/adapters.py`、`DieShiftMethod2` 与 `DieWarpStudio` 启动入口）完成全部 4 项用户需求：为 `resolve_app(BACKEND_DIE_SHIFT)` 补齐 `DieShiftAnalyze(/dist)` 同级/兄弟目录探测与 `DieShiftAnalyze*.exe` 数值排序，兼容工作台 `RealDataAnalyse.startup.json` `"backend_dirs"` 与 `PLP_WF_BACKEND_DIR_*`（保留有效手动 `QSettings` 目录）；扩展 `startup_config.py` 与 `RealDataAnalyse/gui.py` 在 `auto_open=False` 空白启动与带工程启动下均零警告透传 `initial_tab`/`backend_dirs` 并默认进入「任务运行」页；落地三大计算后端联动无打扰后台启动（方案一真隐藏无窗口运行且优雅退出、方案二原生无界面 + `SW_HIDE`、方案三及旧版 EXE 在非 Windows `offscreen` 而在 Windows 以 `SW_SHOWMINNOACTIVE` + 私有强类型 `WinDLL('user32')` 压至 `HWND_BOTTOM`）。调用独立只读代码审计子代理（`Fast V157 Code Auditor`）审查并闭环修复全部 8 项问题（3 高危 / 3 中危 / 2 低危），新增 `tests/test_v157.py`（8 项专项与实进程隐藏启动测试），通过 `tools/check_contribution.py` 及 16 组 160 项回归测试。
+
 ## V156 RealDataAnalyse 方案二建 Cell 与紧凑编码、删除计划任务、后端启停加载遮罩、补充模式多余 Excel 自动去重与 Workbench 默认任务页
 
 基于最新 `origin/main`（V155 `db2b948`，并核对 `DieShiftMethod2` `layer_cells.py` 与 `PLP_Workflow_Workbench` `adapters.py` 启动环境变量）完成全部 5 项用户需求：方案二开放「结果自动建Cell」（默认不勾选，递归溶解 2 级封装 Cell 保留 `G_L*`）与「紧凑编码」（默认勾选、等级 6）并删除 `native_output_label`；彻底删除计划任务模块、按钮、CLI 与测试；新增后端启停/关停圆圈旋转加载动画并锁定参数修改；实现补充模式多余补偿/错误 Excel 自动识别取消勾选；支持经由 `DieShiftWorkbench` 启动默认进入「任务运行」标签页。调用独立只读代码审计子代理（`Fast V156 Code Auditor`）审查全量变更并闭环修复全部 7 项缺陷（3 P1 / 4 P2），新增 `tests/test_v156.py`（5 项专项测试），通过 `tools/check_contribution.py` 及 178 项全套回归测试。
