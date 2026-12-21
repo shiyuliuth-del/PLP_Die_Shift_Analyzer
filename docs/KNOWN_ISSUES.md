@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V157 RealDataAnalyse 方案一兄弟目录发现、工作台启动配置与默认任务页联动及三后端隐藏/后台启动
+
+联动启动方案一（`V157+`）与方案二现均实现零可见窗口隐藏/无界面运行；方案三（`DieWarpStudio`）为外部同级仓库，在 Windows 打包 `.exe` 场景下 `RealDataAnalyse` 不强设 `QT_QPA_PLATFORM=offscreen` 以防外部定制打包缺失 `qoffscreen.dll` 导致启动失败，而是通过 `RDA_HIDDEN_BACKEND=1`（待 `DieWarpStudio` 后续版本原生消费）叠加 `STARTUPINFO(SW_SHOWMINNOACTIVE)` 与 Win32 后台窗口守护（`SW_SHOWMINNOACTIVE` + `HWND_BOTTOM`）在窗口出现瞬间最小化并压至主界面之下（不阻断其 `app.shutdown` 优雅退出）；若需排查后端界面状态，可设置环境变量 `RDA_SHOW_BACKEND_GUI=1` 临时恢复显示。本轮全部 16 组 160 项回归测试（含方案一真实子进程隐藏启动 + IPC + `app.shutdown` 验证）、8 项独立审计修复与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机三后端打包 EXE 隐藏/置底观感与 `DieShiftWorkbench` 联调体验待 CI 及用户侧确认。
+
 ## V156 RealDataAnalyse 方案二建 Cell 与紧凑编码、删除计划任务、后端启停加载遮罩、补充模式多余 Excel 自动去重与 Workbench 默认任务页
 
 方案二在界面默认取消勾选「结果自动建Cell」并开启「紧凑编码（等级 6）」后，最终 OAS 写出需经 `gdstk` 重编码溶解封装 Cell 并应用 CBLOCK 压缩，在极大封装数面板上会增加少量阶段 4 整理时间以换取展平顶层结构与更小文件体积；若与上游 `DieShiftWorkbench` 级联补充流程联用，工作台写入的 `controls.create_cells = true` 仍会被完整尊重以保留独立 `Package_*` Cell 供下游替换。计划任务功能已按需求彻底移除，历史旧版 `Jobs/.RealDataAnalyse/plans.sqlite` 文件不再被读取。本轮全部 178 项回归测试、7 项代码审计修复及 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机旋转加载遮罩流畅度及通过 `DieShiftWorkbench` 启动默认落页体验待用户侧实机确认。

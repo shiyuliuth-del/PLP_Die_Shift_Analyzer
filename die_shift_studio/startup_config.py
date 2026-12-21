@@ -5,7 +5,7 @@ JSON configuration file placed next to the executable (or repository root in
 source mode). When no configuration file exists, both applications start in
 their normal default state.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import sys
@@ -53,6 +53,48 @@ _ENABLE_KEYS = ('auto_open', 'auto_open_project', 'enabled', 'enable')
 _PROJECT_KEYS = ('project', 'project_path', 'project_folder', 'folder', 'path')
 _LINK_KEYS = ('link', 'auto_link')
 _BACKEND_KEYS = ('backend',)
+_INITIAL_TAB_KEYS = ('initial_tab', 'default_tab', 'tab')
+_BACKEND_DIRS_KEYS = ('backend_dirs', 'backend_directories')
+_INITIAL_TAB_ALIASES = {
+    'task': 'task',
+    'tasks': 'task',
+    'task_run': 'task',
+    'run': 'task',
+    '任务运行': 'task',
+    'info': 'info',
+    'read': 'info',
+    '信息读取': 'info',
+    'conversation': 'conversation',
+    'ipc': 'conversation',
+    '对话与命令': 'conversation',
+}
+_BACKEND_DIR_KEY_ALIASES = {
+    'dieshiftanalyze': 'DieShiftAnalyze',
+    'die_shift_analyze': 'DieShiftAnalyze',
+    'die_shift': 'DieShiftAnalyze',
+    'dieshift': 'DieShiftAnalyze',
+    '[方案一]dieshiftanalyze': 'DieShiftAnalyze',
+    '【方案一】dieshiftanalyze': 'DieShiftAnalyze',
+    '方案一': 'DieShiftAnalyze',
+    'scheme1': 'DieShiftAnalyze',
+    'layercompensation': 'LayerCompensation',
+    'layer_compensation': 'LayerCompensation',
+    'dieshiftmethod': 'LayerCompensation',
+    'dieshiftmethod2': 'LayerCompensation',
+    'die_shift_method': 'LayerCompensation',
+    '[方案二]dieshiftmethod': 'LayerCompensation',
+    '【方案二】dieshiftmethod': 'LayerCompensation',
+    '[方案二]layercompensation': 'LayerCompensation',
+    '【方案二】layercompensation': 'LayerCompensation',
+    '方案二': 'LayerCompensation',
+    'scheme2': 'LayerCompensation',
+    'diewarpstudio': 'DieWarpStudio',
+    'die_warp_studio': 'DieWarpStudio',
+    '[方案三]diewarpstudio': 'DieWarpStudio',
+    '【方案三】diewarpstudio': 'DieWarpStudio',
+    '方案三': 'DieWarpStudio',
+    'scheme3': 'DieWarpStudio',
+}
 _RDA_SETTINGS_FILE = 'realdataanalyse.project.json'
 _RDA_PROJECT_SUFFIXES = ('.dshift.json', '.dwarp.json', '.dmethod.json', '.re_gds.json')
 
@@ -65,6 +107,8 @@ class StartupConfig:
     raw_project: str = ''
     link: bool = True
     backend: str | None = None
+    initial_tab: str | None = None
+    backend_dirs: dict[str, str] = field(default_factory=dict)
     warning: str = ''
 
 
@@ -249,6 +293,71 @@ def _resolve_bool_field(section, top, keys, default, *, field, filename, warning
     return parsed[0][1]
 
 
+def _parse_initial_tab(section, top, *, filename, warnings):
+    matches = _lookup_all(section, _INITIAL_TAB_KEYS) or _lookup_all(top, _INITIAL_TAB_KEYS)
+    if not matches:
+        return None
+    val = matches[0][1]
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    if not isinstance(val, str):
+        warnings.append(f'启动配置 {filename} 中 initial_tab 字段须为字符串，已忽略。')
+        return None
+    stripped = val.strip()
+    return _INITIAL_TAB_ALIASES.get(stripped.lower()) or _INITIAL_TAB_ALIASES.get(_norm_key(stripped)) or stripped.lower()
+
+
+def _parse_backend_dirs(section, top, base_dir, *, filename, warnings):
+    top_matches = _lookup_all(top, _BACKEND_DIRS_KEYS)
+    sec_matches = _lookup_all(section, _BACKEND_DIRS_KEYS)
+    merged = {}
+    for matches in (top_matches, sec_matches):
+        if not matches:
+            continue
+        raw_map = matches[0][1]
+        if raw_map is None:
+            continue
+        if not isinstance(raw_map, dict):
+            warnings.append(f'启动配置 {filename} 中 backend_dirs 字段须为 JSON 对象，已忽略。')
+            continue
+        for raw_key, raw_val in raw_map.items():
+            key_text = str(raw_key).strip()
+            if not key_text:
+                continue
+            canonical = (
+                _BACKEND_DIR_KEY_ALIASES.get(key_text.lower())
+                or _BACKEND_DIR_KEY_ALIASES.get(_norm_key(key_text))
+                or key_text
+            )
+            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                merged.pop(canonical, None)
+                continue
+            if not isinstance(raw_val, str):
+                warnings.append(f'启动配置 {filename} 中 backend_dirs[{raw_key!r}] 须为字符串路径，已忽略。')
+                continue
+            cleaned = raw_val.strip()
+            if '\x00' in cleaned:
+                warnings.append(f'启动配置 {filename} 中 backend_dirs[{raw_key!r}] 包含非法字符，已忽略。')
+                continue
+            if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ':' and (
+                len(cleaned) == 2 or cleaned[2] not in ('/', '\\')
+            ):
+                warnings.append(f'启动配置 {filename} 中 backend_dirs[{raw_key!r}] 不支持盘符相对路径，已忽略。')
+                continue
+            try:
+                hint = stored_path(cleaned).expanduser()
+                if bool(hint.drive) and not bool(hint.root):
+                    warnings.append(f'启动配置 {filename} 中 backend_dirs[{raw_key!r}] 不支持盘符相对路径，已忽略。')
+                    continue
+                candidate = hint if hint.is_absolute() else (base_dir / hint)
+                resolved = str(candidate.resolve())
+            except (OSError, ValueError):
+                warnings.append(f'启动配置 {filename} 中 backend_dirs[{raw_key!r}] 路径无效，已忽略。')
+                continue
+            merged[canonical] = resolved
+    return merged
+
+
 def load_startup_config(app, base_dir=None, *, config_path=None):
     """Load executable-adjacent startup JSON config for ``app`` ('die_shift' | 'real_data').
 
@@ -312,10 +421,21 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                 warning=f'启动配置 {path.name} 中 {alias} 节须为 JSON 对象，已按默认状态启动。',
             )
 
+    # Parse optional UI & backend directory hints even when auto_open is false
+    # or no project is specified (e.g., blank Workbench launch).
+    initial_tab = _parse_initial_tab(section, top, filename=path.name, warnings=warnings)
+    backend_dirs = _parse_backend_dirs(section, top, path.parent, filename=path.name, warnings=warnings)
+
     # Determine enable flag: section overrides top-level; defaults to True when omitted.
     enabled = _resolve_bool_field(section, top, _ENABLE_KEYS, True, field='auto_open', filename=path.name, warnings=warnings)
     if not enabled:
-        return StartupConfig(config_path=path, enabled=False, warning='；'.join(warnings))
+        return StartupConfig(
+            config_path=path,
+            enabled=False,
+            initial_tab=initial_tab,
+            backend_dirs=backend_dirs,
+            warning='；'.join(warnings),
+        )
 
     # Determine target project: section overrides top-level (even empty string / null disables).
     sec_proj_matches = _lookup_all(section, _PROJECT_KEYS)
@@ -328,38 +448,92 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
     proj_val = proj_matches[0][1] if proj_matches else None
 
     if proj_val is None or (isinstance(proj_val, str) and not proj_val.strip()):
-        return StartupConfig(config_path=path, enabled=False, warning='；'.join(warnings))
+        return StartupConfig(
+            config_path=path,
+            enabled=False,
+            initial_tab=initial_tab,
+            backend_dirs=backend_dirs,
+            warning='；'.join(warnings),
+        )
     if not isinstance(proj_val, str):
         warnings.append(f'启动配置 {path.name} 的工程路径字段须为字符串，已按默认状态启动。')
-        return StartupConfig(config_path=path, enabled=False, warning='；'.join(warnings))
+        return StartupConfig(
+            config_path=path,
+            enabled=False,
+            initial_tab=initial_tab,
+            backend_dirs=backend_dirs,
+            warning='；'.join(warnings),
+        )
 
     raw_project = proj_val.strip()
     try:
         target = _resolve_target_path(raw_project, path.parent, app=app)
     except (OSError, ValueError) as exc:
         warnings.append(f'启动配置 {path.name} 的工程路径无效，已按默认状态启动：{exc}')
-        return StartupConfig(config_path=path, enabled=False, raw_project=raw_project, warning='；'.join(warnings))
+        return StartupConfig(
+            config_path=path,
+            enabled=False,
+            raw_project=raw_project,
+            initial_tab=initial_tab,
+            backend_dirs=backend_dirs,
+            warning='；'.join(warnings),
+        )
 
     try:
         if app == 'die_shift':
             if not target.exists():
                 warnings.append(f'启动配置 {path.name} 指定的工程不存在，已按默认状态启动：{target}')
-                return StartupConfig(config_path=path, enabled=False, raw_project=raw_project, warning='；'.join(warnings))
+                return StartupConfig(
+                    config_path=path,
+                    enabled=False,
+                    raw_project=raw_project,
+                    initial_tab=initial_tab,
+                    backend_dirs=backend_dirs,
+                    warning='；'.join(warnings),
+                )
             target = resolve_project_path(target)
             if not target.is_file():
                 warnings.append(f'启动配置 {path.name} 指定的工程文件不存在，已按默认状态启动：{target}')
-                return StartupConfig(config_path=path, enabled=False, raw_project=raw_project, warning='；'.join(warnings))
+                return StartupConfig(
+                    config_path=path,
+                    enabled=False,
+                    raw_project=raw_project,
+                    initial_tab=initial_tab,
+                    backend_dirs=backend_dirs,
+                    warning='；'.join(warnings),
+                )
             _validate_die_shift_project_file(target)
         else:
             if not target.is_dir():
                 warnings.append(f'启动配置 {path.name} 指定的项目文件夹不存在，已按默认状态启动：{target}')
-                return StartupConfig(config_path=path, enabled=False, raw_project=raw_project, warning='；'.join(warnings))
+                return StartupConfig(
+                    config_path=path,
+                    enabled=False,
+                    raw_project=raw_project,
+                    initial_tab=initial_tab,
+                    backend_dirs=backend_dirs,
+                    warning='；'.join(warnings),
+                )
             if not _has_real_data_project(target):
                 warnings.append(f'启动配置 {path.name} 指定的文件夹中未发现有效工程配置，已按默认状态启动：{target}')
-                return StartupConfig(config_path=path, enabled=False, raw_project=raw_project, warning='；'.join(warnings))
+                return StartupConfig(
+                    config_path=path,
+                    enabled=False,
+                    raw_project=raw_project,
+                    initial_tab=initial_tab,
+                    backend_dirs=backend_dirs,
+                    warning='；'.join(warnings),
+                )
     except (OSError, UnicodeError, ValueError) as exc:
         warnings.append(f'启动配置 {path.name} 指定的工程无法使用，已按默认状态启动：{exc}')
-        return StartupConfig(config_path=path, enabled=False, raw_project=raw_project, warning='；'.join(warnings))
+        return StartupConfig(
+            config_path=path,
+            enabled=False,
+            raw_project=raw_project,
+            initial_tab=initial_tab,
+            backend_dirs=backend_dirs,
+            warning='；'.join(warnings),
+        )
 
     link = _resolve_bool_field(section, top, _LINK_KEYS, True, field='link', filename=path.name, warnings=warnings)
 
@@ -378,5 +552,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         raw_project=raw_project,
         link=link,
         backend=backend,
+        initial_tab=initial_tab,
+        backend_dirs=backend_dirs,
         warning='；'.join(warnings),
     )

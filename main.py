@@ -56,7 +56,11 @@ if __name__=='__main__':
         try:(installation_root()/'startup-error.log').write_text(error,encoding='utf-8')
         except OSError:hint='无法打开图纸，也无法写入启动日志。请检查程序目录的写权限。'
         else:hint='无法进入图纸界面。请查看程序目录的 startup-error.log。'
-        if sys.platform=='win32' and not console_mode:
+        hidden_backend = (
+            str(os.environ.get('RDA_HIDDEN_BACKEND', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+            and str(os.environ.get('RDA_SHOW_BACKEND_GUI', '')).strip().lower() not in ('1', 'true', 'yes', 'on')
+        )
+        if sys.platform=='win32' and not console_mode and not hidden_backend:
             import ctypes
             from die_shift_studio.user_errors import describe
             ctypes.windll.user32.MessageBoxW(None,describe('Die Shift Analyze 启动',error,hint),'Die Shift Analyze',16)
