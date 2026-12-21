@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V155 RealDataAnalyse 支持方案二打包程序 `DieShiftMethod_V*.exe` 自动发现、联动运行与 `.dmethod.json` 项目兼容
+
+`RealDataAnalyse` 对 `[方案二]DieShiftMethod`（`BACKEND_LAYER`）的程序发现与启动须原生支持打包后的 `DieShiftMethod_V<N>.exe`（及无版本号 `DieShiftMethod.exe`），并继续向后兼容旧版 `LayerCompensation_V<N>.exe`、`LayerCompensation.exe` 及源码脚本 `layer_compensation_service.py` / `main.py`；多版本并存时须按数值 `N` 优先选用最高版本，同版本时优先 `DieShiftMethod_V<N>.exe`。未手动指定程序目录时，须支持在 `RealDataAnalyse` 同一安装目录、`dist/` 及标准 `DieShiftMethod` / `DieShiftMethod2/RE_gds_analysis` / `LayerCompensation` 子目录与同级目录自动发现，同时严禁误选 `DieShiftAnalyze` 自身的 `main.py`。界面后端状态栏须直观显示命中的可执行文件名。同一项目文件夹同时存在 `.dshift.json` 与 `.dmethod.json`（或 `.re_gds.json`）时，须按所选后端自动消歧，不得误报工程不唯一。
+
 ## V154 RealDataAnalyse 方案一/二/三后端命名、补充运行模式（含方案二→方案三刚体基准 IPC）、多模板合并与「不输出失效封装」
 
 `RealDataAnalyse` 面向用户的全部计算后端名称须统一显示为 `[方案一]DieShiftAnalyze`、`[方案二]DieShiftMethod`、`[方案三]DieWarpStudio`，同时内部协议 ID、持久化配置与启动配置须保持对历史 ID 及别名的完全兼容。当项目 `Excel/` 文件夹中存在上一轮 RealDataAnalyse 输出的 `*_ERROR.xlsx`（或 `[方案二]DieShiftMethod` 在 `Output/` 同步直接生成的 `*_ERROR.xlsx` + `*_compensation.xlsx`）时，须自动切换为补充运行模式，仅对 `ERROR` / `FAIL` 封装以当前参数和后端重算，并自动合并 `Template/` 中全部图纸同时剔除被补充封装的旧失败 Cell；当上一轮为方案二且补充轮选用 `[方案三]DieWarpStudio` 时，须按精确 SE(2) 刚体基准（`T_base^{-1} ∘ T_DIE_i`）计算并经版本化 IPC（`rigid_base_mode` + `rigid_base`）下发，并在批前强校验 `info.capabilities.rigid_base_compensation`（缺失时明确报错引导接入，严禁静默丢弃基准，规范见 `docs/DIEWARP_SCHEME2_BASE_IPC.md`）。`Output/*_ERROR.xlsx` 的大板坐标与 DIE 偏移须采用固定小数位输出以杜绝 `≥ 100,000 μm` 截断，且须兼容旧版截断/原点导出的表格。`Template/` 中存在多个 `.oas`/`.gds`/`.oasis` 文件时须全部自动发现并无冲突、跨单位保精度合并至最终 OAS。任务运行区须提供默认不勾选的「不输出失效封装」复选框；勾选后全后端（含 `Runner`、`LayerRunner`、`RigidRunner`、`PlanRunner` 及 `create_cells=False` 组合）须在最终 OAS 中留空全部 `ERROR`/`FAIL` 封装并保留有效封装及共享 `G_*` Cell，同时保持任务表、账本与 `Output/` Excel 记录完整。

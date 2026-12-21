@@ -73,9 +73,9 @@ def installation():
 
 
 _BACKEND_EXE_STEMS = {
-    BACKEND_DIE_SHIFT: 'Die_Shift_Analyze',
-    BACKEND_DIE_WARP: 'DieWarpStudio',
-    BACKEND_LAYER: 'LayerCompensation',
+    BACKEND_DIE_SHIFT: ('Die_Shift_Analyze',),
+    BACKEND_DIE_WARP: ('DieWarpStudio',),
+    BACKEND_LAYER: ('DieShiftMethod', 'LayerCompensation'),
 }
 
 
@@ -96,18 +96,25 @@ def _backend_script_names(backend):
 
 def _backend_candidates(backend, frozen):
     backend = normalize_backend(backend)
-    stem = _BACKEND_EXE_STEMS[backend]
-    exes = (f'{stem}_V*.exe', f'{stem}.exe')
+    stems = _BACKEND_EXE_STEMS[backend]
+    exes = tuple(item for stem in stems for item in (f'{stem}_V*.exe', f'{stem}.exe'))
     scripts = _backend_script_names(backend)
     return (*exes, *scripts) if frozen else (*scripts, *exes)
 
 
-def _find_backend_exe(folder, stem, *, prefer_version=None):
-    """Find ``<stem>_V<N>.exe`` (preferring matching version, then highest N) or legacy ``<stem>.exe``."""
-    pattern = re.compile(rf'^{re.escape(stem)}_v(\d+)\.exe$', re.IGNORECASE)
-    legacy_name = f'{stem}.exe'.casefold()
+def _find_backend_exe(folder, stems, *, prefer_version=None):
+    """Find ``<stem>_V<N>.exe`` (preferring matching version, highest N, then stem priority) or legacy ``<stem>.exe``."""
+    stem_list = (stems,) if isinstance(stems, str) else tuple(stems)
+    specs = [
+        (
+            len(stem_list) - idx,
+            re.compile(rf'^{re.escape(stem)}_v(\d+)\.exe$', re.IGNORECASE),
+            f'{stem}.exe'.casefold(),
+        )
+        for idx, stem in enumerate(stem_list)
+    ]
     versioned = []
-    legacy = None
+    legacy = []
     try:
         entries = list(folder.iterdir())
     except OSError:
@@ -119,33 +126,64 @@ def _find_backend_exe(folder, stem, *, prefer_version=None):
         except OSError:
             continue
         name = entry.name
-        match = pattern.match(name)
-        if match:
-            ver = int(match.group(1))
-            exact = 1 if (prefer_version is not None and ver == prefer_version) else 0
-            versioned.append((exact, ver, name.casefold(), entry))
-        elif name.casefold() == legacy_name:
-            legacy = entry
+        folded = name.casefold()
+        for priority, pattern, legacy_name in specs:
+            match = pattern.match(name)
+            if match:
+                ver = int(match.group(1))
+                exact = 1 if (prefer_version is not None and ver == prefer_version) else 0
+                versioned.append((exact, ver, priority, folded, entry))
+                break
+            if folded == legacy_name:
+                legacy.append((priority, folded, entry))
+                break
     if versioned:
-        versioned.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        return versioned[0][3]
-    return legacy
+        versioned.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+        return versioned[0][4]
+    if legacy:
+        legacy.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return legacy[0][2]
+    return None
+
+
+def _is_dieshift_checkout(folder):
+    try:
+        return (folder / 'die_shift_studio').is_dir()
+    except OSError:
+        return False
+
+
+def _unique_existing_dirs(folders):
+    result = []
+    seen = set()
+    for folder in folders:
+        try:
+            if not folder.is_dir():
+                continue
+            resolved = folder.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        result.append(folder)
+    return result
 
 
 def _resolve_in_folder(folder, backend, frozen, *, allow_main=True):
-    stem = _BACKEND_EXE_STEMS[backend]
+    stems = _BACKEND_EXE_STEMS[backend]
     prefer = _current_version_number() if backend == BACKEND_DIE_SHIFT else None
     order = ('exe', 'main') if frozen else ('main', 'exe')
     for kind in order:
         if kind == 'main':
-            if not allow_main:
-                continue
             for script_name in _backend_script_names(backend):
+                if script_name == 'main.py' and not allow_main:
+                    continue
                 app = folder / script_name
                 if app.is_file():
                     return app
         else:
-            exe = _find_backend_exe(folder, stem, prefer_version=prefer)
+            exe = _find_backend_exe(folder, stems, prefer_version=prefer)
             if exe is not None:
                 return exe
     return None
@@ -193,6 +231,40 @@ def _resolve_python_command(app_dir=None):
     raise FileNotFoundError('已找到 main.py，但当前打包环境未检测到可用的 Python 解释器（请将 python 加入 PATH 或配置 .venv / DIE_SHIFT_PYTHON）')
 
 
+def _search_roots(folders, backend, frozen, *, block_main_dirs=()):
+    blocked = {Path(d).resolve() for d in block_main_dirs if d is not None}
+    dirs = _unique_existing_dirs(folders)
+    stems = _BACKEND_EXE_STEMS[backend]
+    prefer = _current_version_number() if backend == BACKEND_DIE_SHIFT else None
+
+    def _allow_main(folder):
+        if backend == BACKEND_DIE_SHIFT:
+            return True
+        if folder.resolve() in blocked or _is_dieshift_checkout(folder):
+            return False
+        return True
+
+    if frozen:
+        for folder in dirs:
+            exe = _find_backend_exe(folder, stems, prefer_version=prefer)
+            if exe is not None:
+                return exe
+        for folder in dirs:
+            allow_main = _allow_main(folder)
+            for script_name in _backend_script_names(backend):
+                if script_name == 'main.py' and not allow_main:
+                    continue
+                app = folder / script_name
+                if app.is_file():
+                    return app
+        return None
+    for folder in dirs:
+        app = _resolve_in_folder(folder, backend, frozen, allow_main=_allow_main(folder))
+        if app is not None:
+            return app
+    return None
+
+
 def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
     backend = normalize_backend(backend)
     frozen = bool(getattr(sys, 'frozen', False))
@@ -204,56 +276,69 @@ def resolve_app(backend=BACKEND_DIE_SHIFT, app_dir=None):
             # saved path from the old one. Use the current sibling in that case.
             return resolve_app(backend)
         if backend == BACKEND_DIE_WARP:
-            roots = (base, base / 'dist', base / 'DieWarpStudio')
+            roots = (base, base / 'dist', base / 'DieWarpStudio', base / 'DieWarpStudio' / 'dist')
+            has_sub = (base / 'DieWarpStudio').is_dir()
         elif backend == BACKEND_LAYER:
-            roots = (base, base / 'dist', base / 'LayerCompensation', base / 'DieShiftMethod', base / 'RE_gds_analysis')
+            roots = (
+                base,
+                base / 'dist',
+                base / 'DieShiftMethod',
+                base / 'DieShiftMethod' / 'dist',
+                base / 'DieShiftMethod2',
+                base / 'DieShiftMethod2' / 'RE_gds_analysis',
+                base / 'DieShiftMethod2' / 'RE_gds_analysis' / 'dist',
+                base / 'RE_gds_analysis',
+                base / 'RE_gds_analysis' / 'dist',
+                base / 'LayerCompensation',
+                base / 'LayerCompensation' / 'dist',
+            )
+            has_sub = any(
+                (base / sub).is_dir()
+                for sub in ('DieShiftMethod', 'DieShiftMethod2', 'RE_gds_analysis', 'LayerCompensation')
+            )
         else:
             roots = (base, base / 'dist')
-        has_sub = backend in (BACKEND_DIE_WARP, BACKEND_LAYER) and (base / backend).is_dir()
-        if frozen:
-            stem = _BACKEND_EXE_STEMS[backend]
-            prefer = _current_version_number() if backend == BACKEND_DIE_SHIFT else None
-            for root in roots:
-                if not root.is_dir():
-                    continue
-                exe = _find_backend_exe(root, stem, prefer_version=prefer)
-                if exe is not None:
-                    return exe
-            for root in roots:
-                if not root.is_dir() or (has_sub and root == base):
-                    continue
-                for script_name in _backend_script_names(backend):
-                    app = root / script_name
-                    if app.is_file():
-                        return app
-        else:
-            for root in roots:
-                if not root.is_dir():
-                    continue
-                app = _resolve_in_folder(root, backend, frozen, allow_main=not (has_sub and root == base))
-                if app is not None:
-                    return app
+            has_sub = False
+        app = _search_roots(roots, backend, frozen, block_main_dirs=(base,) if has_sub else ())
+        if app is not None:
+            return app
         raise FileNotFoundError(f'在所选目录中未找到 {backend_display_name(backend)} 程序（需要 {" / ".join(names)}）：{base}')
     root = installation()
     if backend == BACKEND_LAYER:
-        for folder in (root / 'LayerCompensation', root.parent / 'LayerCompensation',
-                       root / 'DieShiftMethod', root.parent / 'DieShiftMethod',
-                       root.parent / 'DieShiftMethod2' / 'RE_gds_analysis'):
-            if not folder.is_dir():
-                continue
-            app = _resolve_in_folder(folder, backend, frozen)
-            if app is not None:
-                return app
-        raise FileNotFoundError(f'未找到 {backend_display_name(backend)}。请点击「选择程序目录」指定分层服务所在文件夹')
+        roots = (
+            root,
+            root / 'dist',
+            root / 'DieShiftMethod',
+            root / 'DieShiftMethod' / 'dist',
+            root.parent / 'DieShiftMethod',
+            root.parent / 'DieShiftMethod' / 'dist',
+            root / 'DieShiftMethod2',
+            root.parent / 'DieShiftMethod2',
+            root / 'DieShiftMethod2' / 'RE_gds_analysis',
+            root / 'DieShiftMethod2' / 'RE_gds_analysis' / 'dist',
+            root.parent / 'DieShiftMethod2' / 'RE_gds_analysis',
+            root.parent / 'DieShiftMethod2' / 'RE_gds_analysis' / 'dist',
+            root / 'LayerCompensation',
+            root / 'LayerCompensation' / 'dist',
+            root.parent / 'LayerCompensation',
+            root.parent / 'LayerCompensation' / 'dist',
+        )
+        app = _search_roots(roots, backend, frozen, block_main_dirs=(root,))
+        if app is not None:
+            return app
+        raise FileNotFoundError(f'未找到 {backend_display_name(backend)} 程序（需要 {" / ".join(names)}）；请点击「选择程序目录」手动指定所在目录')
     if backend == BACKEND_DIE_WARP:
-        roots = (root, root / 'DieWarpStudio', root.parent / 'DieWarpStudio')
-        for folder in roots:
-            if not folder.is_dir():
-                continue
-            # Avoid picking DieShiftAnalyze's own main.py when folder == installation()
-            app = _resolve_in_folder(folder, backend, frozen, allow_main=(folder != root))
-            if app is not None:
-                return app
+        roots = (
+            root,
+            root / 'dist',
+            root / 'DieWarpStudio',
+            root / 'DieWarpStudio' / 'dist',
+            root.parent / 'DieWarpStudio',
+            root.parent / 'DieWarpStudio' / 'dist',
+        )
+        app = _search_roots(roots, backend, frozen, block_main_dirs=(root,))
+        if app is not None:
+            return app
         raise FileNotFoundError(f'未找到 {backend_display_name(backend)} 程序；请点击「选择程序目录」手动指定 {backend_display_name(backend)} 所在目录')
     app = _resolve_in_folder(root, backend, frozen)
     if app is not None:
@@ -932,9 +1017,11 @@ class Transport:
             else:
                 if response.get('status') != 'error':
                     if command == 'info':
-                        actual = response['result'].get('backend') or BACKEND_DIE_SHIFT
+                        raw_actual = response['result'].get('backend') or BACKEND_DIE_SHIFT
+                        actual = match_backend_name(raw_actual) or raw_actual
                         if actual != self.backend:
-                            raise BackendMismatch(f'IPC入口属于 {backend_display_name(actual)}，当前选择的是 {backend_display_name(self.backend)}')
+                            actual_label = BACKEND_DISPLAY_NAMES.get(actual, str(actual))
+                            raise BackendMismatch(f'IPC入口属于 {actual_label}，当前选择的是 {backend_display_name(self.backend)}')
                     return response
                 if response.get('error', {}).get('type') != 'Busy' or attempt == retries:
                     raise RemoteError(response)

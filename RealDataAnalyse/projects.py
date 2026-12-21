@@ -54,6 +54,20 @@ def is_dieshift_project(path, data):
     return isinstance(data, dict) and 'gds_path' in data and 'parameters' in data
 
 
+def is_layer_method_project(path, data):
+    return (
+        is_layer_project(data)
+        or (
+            isinstance(data, dict)
+            and 'gds_path' in data
+            and (
+                Path(path).name.lower().endswith(('.dmethod.json', '.re_gds.json', '.lcomp.json'))
+                or 'die_shift_method' in data
+            )
+        )
+    )
+
+
 def resolve_project_source(root, project, data, *, allow_external=False):
     return project_drawing(project, data['gds_path'], data.get('sha256'), root=root,
                            allow_external=allow_external or is_diewarp_project(project, data))
@@ -188,10 +202,14 @@ def load_folder(folder, backend='DieShiftAnalyze'):
                 saved_data = json.loads(saved_project.read_bytes())
             except (OSError, ValueError):
                 saved_data = None
-            if is_dieshift_project(saved_project, saved_data) or is_diewarp_project(saved_project, saved_data) or (backend=='LayerCompensation' and is_layer_project(saved_data)):
+            if (is_dieshift_project(saved_project, saved_data)
+                    or is_diewarp_project(saved_project, saved_data)
+                    or (backend == 'LayerCompensation' and is_layer_method_project(saved_project, saved_data))):
                 project = saved_project
     if project is None:
         warp_candidates = []
+        layer_candidates = []
+        shared_layer_candidates = []
         shift_candidates = []
         for path in sorted(root.glob('*.json')):
             try:
@@ -200,16 +218,22 @@ def load_folder(folder, backend='DieShiftAnalyze'):
                 continue
             if is_diewarp_project(path, data):
                 warp_candidates.append(path)
+            elif is_layer_method_project(path, data):
+                layer_candidates.append(path)
+                if is_dieshift_project(path, data):
+                    shared_layer_candidates.append(path)
             elif is_dieshift_project(path, data):
                 shift_candidates.append(path)
-            elif backend=='LayerCompensation' and is_layer_project(data):
-                shift_candidates.append(path)
         if backend == BACKEND_DIE_WARP:
-            candidates = warp_candidates or shift_candidates
+            candidates = warp_candidates or shift_candidates or shared_layer_candidates
             if len(candidates) != 1:
                 raise ValueError('项目文件夹须包含唯一的 DieWarpStudio (.dwarp.json) 或 Die Shift Analyze 工程JSON，或在客户端项目配置中明确指定')
+        elif backend == 'LayerCompensation':
+            candidates = layer_candidates or shift_candidates or warp_candidates
+            if len(candidates) != 1:
+                raise ValueError('项目文件夹须包含唯一的 DieShiftMethod (.dmethod.json / .re_gds.json) 或 Die Shift Analyze 工程JSON，或在客户端项目配置中明确指定')
         else:
-            candidates = shift_candidates or warp_candidates
+            candidates = shift_candidates or shared_layer_candidates or warp_candidates
             if len(candidates) != 1:
                 raise ValueError('项目文件夹须包含唯一的 Die Shift Analyze 工程JSON，或在客户端项目配置中明确指定')
         project = candidates[0]

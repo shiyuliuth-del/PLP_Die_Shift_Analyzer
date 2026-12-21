@@ -8,7 +8,7 @@ import copy
 SCHEMA='re_gds_project_v1'
 
 def is_project(data):
-    return isinstance(data,dict) and data.get('schema')==SCHEMA and data.get('mode') in ('single','dual')
+    return isinstance(data,dict) and data.get('schema')==SCHEMA and data.get('mode') in ('single','dual','multi')
 
 def manufacturing_settings(data):
     if not is_project(data):raise ValueError('不是 RE 分层补偿项目')
