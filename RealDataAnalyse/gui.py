@@ -147,7 +147,7 @@ class Worker(QtCore.QThread):
             result = self.function(self.stop, self.message.emit)
             self.done.emit(result, None)
         except Exception as exc:
-            self.done.emit(None, str(exc))
+            self.done.emit(None, str(exc) or exc.__class__.__name__)
 
 
 class ProgressBar(W.QProgressBar):
@@ -323,6 +323,8 @@ class Window(W.QMainWindow):
         }
         self._syncing_create_cells = False
         self._startup_backend_dirs = {}
+        self._startup_resource_baseline = {}
+        self._applying_startup_resources = False
         self.page = 0
         self.project_root = None
         self.measurement = None
@@ -392,6 +394,8 @@ class Window(W.QMainWindow):
         self.workers.setSpecialValueText('0（自动）')
         self.memory.setSpecialValueText('0（自动）')
         self.memory.setSingleStep(128)
+        self.workers.valueChanged.connect(lambda _v: self._on_resource_spin_changed('workers'))
+        self.memory.valueChanged.connect(lambda _v: self._on_resource_spin_changed('memory'))
         self.retries = self.spin(controls, '自动重试', 0, 10, 3)
         self.timeout = self.spin(controls, '任务超时秒', 0, 86400, 0)
         self.timeout.setSpecialValueText('0（无超时）')
@@ -951,9 +955,10 @@ class Window(W.QMainWindow):
         if not locked:
             self.update_backend_status()
 
-    def execute(self, fn, callback=None, failure=None, operation='操作', count_only=False, *, base_elapsed=0.0):
+    def execute(self, fn, callback=None, failure=None, operation='操作', count_only=False, *,
+                base_elapsed=0.0, on_finished=None):
         if self.worker or self.pending_close or getattr(self, '_closing_backends', False) or getattr(self, '_closed', False):
-            return
+            return False
         self.operation = operation
         self._last_stage = ''
         self.busy(True)
@@ -966,12 +971,17 @@ class Window(W.QMainWindow):
         worker = Worker(fn, self)
         self.worker = worker
         worker.message.connect(self.log)
+        succeeded = False
+        result_box = [None]
         def result(value, error):
+            nonlocal succeeded
             try:
-                if error:
+                if error is not None:
                     raise RuntimeError(error)
                 if callback:
                     callback(value)
+                succeeded = True
+                result_box[0] = value
                 self.response.setPlainText(json.dumps(value, ensure_ascii=False, indent=2))
                 self.log_view.appendPlainText(time.strftime('%H:%M:%S ') + operation + '完成')
                 detail = self.progress.detail if self.progress.detail.startswith(('完成 ·', '导入完成 ·')) else operation + '完成'
@@ -1007,8 +1017,16 @@ class Window(W.QMainWindow):
             worker.deleteLater()
             if self.pending_close:
                 self.close()
+            elif on_finished is not None and not getattr(self, '_closed', False):
+                ok_flag, val_out = succeeded, result_box[0]
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda ok=ok_flag, val=val_out: (not self.pending_close and not getattr(self, '_closed', False))
+                    and on_finished(ok, val),
+                )
         worker.finished.connect(finished)
         worker.start()
+        return True
 
     @staticmethod
     def button_status(button, good):
@@ -1281,7 +1299,125 @@ class Window(W.QMainWindow):
         else:
             self.open_folder(path)
 
-    def open_folder(self, folder, link=True):
+    def _has_enabled_measurement_files(self):
+        """Return True iff the currently loaded project has at least one enabled existing Excel/CSV input."""
+        for entry in self.file_entries():
+            if not entry.get('enabled'):
+                continue
+            raw_path = entry.get('path')
+            if raw_path and Path(raw_path).is_file():
+                return True
+        return False
+
+    def _on_resource_spin_changed(self, key):
+        """If the user manually edits workers/memory, let the new value persist instead of baseline."""
+        if not getattr(self, '_applying_startup_resources', False):
+            self._startup_resource_baseline.pop(key, None)
+
+    def _apply_startup_resource_limits(self, automation):
+        """Apply optional Workbench-allocated workers / memory_mb session-locally without clobbering project JSON."""
+        if not isinstance(automation, dict):
+            return
+        applied = []
+        self._applying_startup_resources = True
+        try:
+            raw_workers = automation.get('workers')
+            if isinstance(raw_workers, int) and not isinstance(raw_workers, bool) and 1 <= raw_workers <= 64:
+                self._startup_resource_baseline['workers'] = self.workers.value()
+                self.workers.setValue(raw_workers)
+                applied.append(f'并发线程 {raw_workers}')
+            raw_mem = automation.get('memory_mb')
+            if isinstance(raw_mem, int) and not isinstance(raw_mem, bool) and 128 <= raw_mem <= 1048576:
+                self._startup_resource_baseline['memory'] = self.memory.value()
+                self.memory.setValue(raw_mem)
+                applied.append(f'内存上限 {raw_mem} MB')
+        finally:
+            self._applying_startup_resources = False
+        if applied:
+            msg = '已应用启动配置资源上限（仅本次会话生效）：' + '，'.join(applied)
+            self.logger.info('%s', msg)
+            self.log(msg)
+
+    def _run_post_open_automation(self, ok, automation):
+        """Chain optional Workbench V17 startup automation: auto_create_task -> auto_compute_panel -> clean exit."""
+        if not isinstance(automation, dict):
+            return
+        auto_create = bool(automation.get('auto_create_task'))
+        auto_compute = bool(automation.get('auto_compute_panel'))
+        if not auto_create and not auto_compute:
+            return
+        if not ok:
+            msg = '自动任务流程已取消：工程载入或后端联动未成功，窗口保持打开供排查。'
+            self.logger.warning('%s', msg)
+            self.log(msg)
+            return
+        if not auto_create:
+            msg = '自动计算整版已跳过：auto_compute_panel 需配合 auto_create_task=true 使用，窗口保持打开。'
+            self.logger.warning('%s', msg)
+            self.log(msg)
+            self.progress.status(msg)
+            return
+        self.tabs.setCurrentWidget(self.task_tab)
+        if not self._has_enabled_measurement_files():
+            msg = '自动创建任务已跳过：工程目录中未发现可用的测量 Excel/CSV 文件，请手动添加后创建任务。'
+            self.logger.warning('%s', msg)
+            self.log(msg)
+            self.progress.status(msg)
+            return
+        auto_close = bool(automation.get('auto_close_on_finish'))
+
+        def _after_run(run_ok, run_val):
+            completed_ok = bool(
+                run_ok
+                and isinstance(run_val, dict)
+                and run_val.get('state') in ('completed', 'completed_with_errors')
+            )
+            if not completed_ok:
+                msg = '自动整版计算未正常完成，窗口保持打开以展示错误信息便于排查。'
+                self.logger.warning('%s', msg)
+                self.log(msg)
+                return
+            if auto_close:
+                self.logger.info('Automated panel run finished (%s); closing window cleanly.', run_val.get('output', ''))
+                self.log('自动整版计算已完成，结果已输出，正在无弹窗干净退出…')
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda: (not getattr(self, '_closed', False)) and self.close(),
+                )
+            else:
+                self.log('自动整版计算已完成，结果已输出（未启用自动关闭，保留窗口）。')
+
+        def _after_import(imp_ok, _imp_val):
+            if not imp_ok:
+                msg = '自动创建任务失败，已停止后续自动计算，窗口保持打开供排查。'
+                self.logger.warning('%s', msg)
+                self.log(msg)
+                return
+            if not auto_compute:
+                self.log('自动创建任务已完成，当前停留在「任务运行」页等待人工确认。')
+                return
+            db_text = self.database.text().strip()
+            if not db_text or not Path(db_text).is_file():
+                msg = '自动创建任务后未生成有效任务记录，已停止自动计算整版。'
+                self.logger.warning('%s', msg)
+                self.log(msg)
+                self.progress.status(msg)
+                return
+            self.log('自动创建任务完成，已按启动配置自动开始计算整版…')
+            started_run = self.do_run(suppress_completion_dialog=True, on_finished=_after_run)
+            if not started_run:
+                msg = '无法自动启动整版计算，请检查任务状态与日志。'
+                self.logger.warning('%s', msg)
+                self.log(msg)
+
+        self.log('已按启动配置自动切换到「任务运行」页并开始创建任务…')
+        started_import = self.do_import(on_finished=_after_import)
+        if not started_import:
+            msg = '无法自动启动任务创建，请检查工程输入与日志。'
+            self.logger.warning('%s', msg)
+            self.log(msg)
+
+    def open_folder(self, folder, link=True, *, automation=None):
         if self.worker:
             return
         if self.project_root is not None:
@@ -1366,8 +1502,14 @@ class Window(W.QMainWindow):
             self.mapping_shared.blockSignals(False)
             self.set_profile(self.shared_profile)
             self.set_files(config['files'])
-            for name, default in (('dies', 3), ('workers', 0), ('memory', 0), ('retries', 3), ('timeout', 0)):
-                getattr(self, name).setValue(int(config['controls'].get(name, default)))
+            self._startup_resource_baseline = {}
+            self._applying_startup_resources = True
+            try:
+                for name, default in (('dies', 3), ('workers', 0), ('memory', 0), ('retries', 3), ('timeout', 0)):
+                    getattr(self, name).setValue(int(config['controls'].get(name, default)))
+            finally:
+                self._applying_startup_resources = False
+            self._apply_startup_resource_limits(automation)
             for field, value in zip(self.bypass_limits, nominal_limits(config['controls'].get('bypass_limits',(0,0,0)))):
                 field.setValue(value)
             self.bypass_enabled.setChecked(config['controls'].get('bypass_enabled') is True)
@@ -1422,7 +1564,12 @@ class Window(W.QMainWindow):
         def failed(_):
             if not accepted:
                 self.folder_status(False)
-        self.execute(load, done, failed, operation='载入项目文件夹')
+        post_open = (
+            (lambda ok, _val, auto=dict(automation): self._run_post_open_automation(ok, auto))
+            if isinstance(automation, dict) and (automation.get('auto_create_task') or automation.get('auto_compute_panel'))
+            else None
+        )
+        self.execute(load, done, failed, operation='载入项目文件夹', on_finished=post_open)
 
     def set_files(self, files):
         self.capture_mapping()
@@ -1542,8 +1689,11 @@ class Window(W.QMainWindow):
             raise ValueError('请先确认输入的项目文件夹')
         files = self.file_entries()
         profile = copy.deepcopy(self.shared_profile)
+        persisted_controls = self.controls()
+        for key, orig_val in self._startup_resource_baseline.items():
+            persisted_controls[key] = orig_val
         save_folder(self.project_root, self.project.text(), files, self.database.text(), self.output.text(), profile,
-                    self.controls(), shared_mapping=self.mapping_mode, template=self.template.text().strip(),
+                    persisted_controls, shared_mapping=self.mapping_mode, template=self.template.text().strip(),
                     measurement=self.measurement, excluded_excel=self.excluded_excel)
         return files, profile
 
@@ -1706,7 +1856,7 @@ class Window(W.QMainWindow):
         except ValueError as exc:
             self.log(exc)
 
-    def do_import(self):
+    def do_import(self, _checked=False, *, on_finished=None):
         try:
             files, profile = self.persist()
             workspace = inside(self.project_root, REALDATA_DIRECTORY)
@@ -1717,7 +1867,7 @@ class Window(W.QMainWindow):
                 target = target.with_name(target.stem + '_' + time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6] + '.sqlite')
         except (OSError, ValueError) as exc:
             self.log(exc)
-            return
+            return False
         profiles = self.import_profiles(files)
         files = [entry['path'] for entry in files if entry['enabled']]
         dies, workers = self.dies.value(), self.workers.value()
@@ -1751,14 +1901,14 @@ class Window(W.QMainWindow):
             if info is not None:
                 result['info'] = info
             return result
-        self.execute(prepare, done, operation='校验Excel并创建任务')
+        return bool(self.execute(prepare, done, operation='校验Excel并创建任务', on_finished=on_finished))
 
-    def do_run(self):
+    def do_run(self, _checked=False, *, suppress_completion_dialog=False, on_finished=None):
         try:
             self.persist()
         except (OSError, ValueError) as exc:
             self.log(exc)
-            return
+            return False
         kwargs = dict(database=self.database.text(), endpoint=self.endpoint.text(), project=self.project.text(), output=self.output.text(),
                       template=self.template.text().strip(), workers=self.workers.value(), memory_mb=self.memory.value(),
                       retries=self.retries.value(), timeout=self.timeout.value(),
@@ -1841,7 +1991,14 @@ class Window(W.QMainWindow):
         measurement = self.measurement
         skip_failed = self.ignore_measurement_failure.isChecked()
         def done(value):
-            if value['state'] != 'completed' or self.pending_close:
+            if not isinstance(value, dict) or value.get('state') not in ('completed', 'completed_with_errors') or self.pending_close:
+                return
+            if suppress_completion_dialog:
+                out_str = value.get('output', '')
+                self.logger.info('Automated batch completed without modal dialog: %s (state=%s)', out_str, value.get('state'))
+                self.log(f'最终 OAS 已保存：{out_str}')
+                return
+            if value.get('state') != 'completed':
                 return
             if self.completion_dialog is None:
                 dialog = W.QDialog(self)
@@ -1881,7 +2038,8 @@ class Window(W.QMainWindow):
                     prior_elapsed = float(meta_preview.get('elapsed_seconds', 0.0) or 0.0)
         except Exception:
             prior_elapsed = 0.0
-        self.execute(run, done, operation='批量计算与OAS输出', count_only=True, base_elapsed=prior_elapsed)
+        return bool(self.execute(run, done, operation='批量计算与OAS输出', count_only=True,
+                                 base_elapsed=prior_elapsed, on_finished=on_finished))
 
     def command_changed(self, command):
         args = dict(COMMANDS[command])
@@ -2218,7 +2376,7 @@ def apply_startup_config(window, *, project=None, base_dir=None):
         if cfg.backend_dirs:
             window.set_startup_backend_dirs(cfg.backend_dirs)
         window.apply_initial_tab(cfg.initial_tab)
-        from die_shift_studio.startup_config import resolve_startup_folder
+        from die_shift_studio.startup_config import load_env_automation_defaults, resolve_startup_folder
         target = resolve_startup_folder(str(project), base_dir=root, allow_cwd=True)
         if target is None:
             msg = f'启动参数指定的项目文件夹不存在，已按默认状态启动：{project}'
@@ -2226,10 +2384,26 @@ def apply_startup_config(window, *, project=None, base_dir=None):
             window.log(msg)
             window.progress.status(msg)
             return None
+        cli_auto = None
+        if cfg.enabled:
+            if (cfg.auto_create_task or cfg.auto_compute_panel
+                    or cfg.workers is not None or cfg.memory_mb is not None):
+                cli_auto = dict(
+                    auto_create_task=bool(cfg.auto_create_task),
+                    auto_compute_panel=bool(cfg.auto_compute_panel),
+                    auto_close_on_finish=bool(cfg.auto_close_on_finish),
+                    workers=cfg.workers,
+                    memory_mb=cfg.memory_mb,
+                )
+        elif not cfg.explicit_disable:
+            env_auto = load_env_automation_defaults()
+            if (env_auto['auto_create_task'] or env_auto['auto_compute_panel']
+                    or env_auto['workers'] is not None or env_auto['memory_mb'] is not None):
+                cli_auto = env_auto
         QtCore.QTimer.singleShot(
             0,
-            lambda p=str(target): (not window.pending_close and not getattr(window, '_closed', False))
-            and window.open_folder(p),
+            lambda p=str(target), auto=cli_auto: (not window.pending_close and not getattr(window, '_closed', False))
+            and (window.open_folder(p, automation=auto) if auto is not None else window.open_folder(p)),
         )
         return None
     if cfg.warning:
@@ -2260,12 +2434,25 @@ def apply_startup_config(window, *, project=None, base_dir=None):
                 warn = f'启动配置 {cfg.config_path.name} 中 backend={cfg.backend!r} 无效，继续使用当前后端。'
                 window.logger.warning('%s', warn)
                 window.log(warn)
-        window.logger.info('Auto-opening project from %s: %s (link=%s)', cfg.config_path, cfg.project, cfg.link)
+        automation = None
+        if (cfg.auto_create_task or cfg.auto_compute_panel
+                or cfg.workers is not None or cfg.memory_mb is not None):
+            automation = dict(
+                auto_create_task=bool(cfg.auto_create_task),
+                auto_compute_panel=bool(cfg.auto_compute_panel),
+                auto_close_on_finish=bool(cfg.auto_close_on_finish),
+                workers=cfg.workers,
+                memory_mb=cfg.memory_mb,
+            )
+        window.logger.info('Auto-opening project from %s: %s (link=%s, automation=%s)',
+                           cfg.config_path, cfg.project, cfg.link, automation)
         window.log(f'已按启动配置 {cfg.config_path.name} 自动打开项目：{cfg.project}')
         QtCore.QTimer.singleShot(
             0,
-            lambda p=str(cfg.project), lnk=cfg.link: (not window.pending_close and not getattr(window, '_closed', False))
-            and window.open_folder(p, link=lnk),
+            lambda p=str(cfg.project), lnk=cfg.link, auto=automation: (
+                not window.pending_close and not getattr(window, '_closed', False)
+            )
+            and (window.open_folder(p, link=lnk, automation=auto) if auto is not None else window.open_folder(p, link=lnk)),
         )
     return cfg
 

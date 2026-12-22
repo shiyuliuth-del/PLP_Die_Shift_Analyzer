@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V159 RealDataAnalyse 联动 DieShiftWorkbench V17 启动自动化与会话级并行资源调度
+
+`die_shift_studio/startup_config.py` 对 `real_data` 须向后兼容 V15/V16 启动配置并新增可选 `auto_create_task`、`auto_compute_panel`、`auto_close_on_finish`（缺省与 `auto_compute_panel` 一致）、`workers`（`1～64`）与 `memory_mb`（`128～1048576`）字段，且在启动 JSON 省略或置 `null` 时从环境变量 `PLP_WF_AUTO_CREATE_TASK`、`PLP_WF_AUTO_COMPUTE_PANEL`、`PLP_WF_WORKERS`、`PLP_WF_MEMORY_LIMIT_GB` 兜底读取（缺省、`auto_open=false` 或 `die_shift` 应用下全部关闭/默认；越界或非法值须安全回退默认且不得抛错）。`RealDataAnalyse/gui.py` 在 `open_folder()` 成功后须以会话级方式应用启动 `workers`/`memory_mb`（不得永久覆写 `RealDataAnalyse.project.json` 中已存配置）；当 `auto_create_task=true` 且存在启用且存在的测量文件时须自动切至「任务运行」页并触发一次 `do_import()`（缺文件或失败仅日志/状态栏提示、不崩溃且不继续计算）；当 `auto_compute_panel=true` 且建任务生成有效 SQLite 后须自动触发 `do_run()`，并在正常完成（含 `completed_with_errors`）时严禁弹出阻塞模态完成弹窗，正常落盘 `Output/`、SQLite 账本与日志，且当 `auto_close_on_finish=true` 时经 `closeEvent()` 同步关停联动后端后干净退出（任意阶段失败均保留窗口展示错误信息）。
+
 ## V158 RealDataAnalyse 全后端通用「线宽/线距卡控策略」、超规格1共享原始图形填充与零重复计数/零重复DRC
 
 `RealDataAnalyse` 主界面须在「忽略DRC」行正下方提供全三大计算后端通用的「线宽/线距卡控策略」复选框（默认不勾选）及展开参数行：含应对策略下拉框（`无`、`超出规格1自动填充原始图形`）、保留两位小数的 `线宽`/`线距` 输入框，以及仅在选择 `超出规格1自动填充原始图形` 时自动显示于线宽/线距右侧的两位小数 `规格1 线宽`/`规格1 线距` 输入框；选择 `超出规格1自动填充原始图形` 时，底部进度条须在 `FAIL` 数量后实时显示 `超规格1 <N>`。`ERROR` 数量须统计全部内部存在 DRC 问题或连接失败的封装（无论来自本软件线宽/线距卡控还是计算后端汇报的 DRC/断连），且严禁重复计数（每个封装至多计 1 次）。当非原图直出封装的实际线宽或线距低于规格1阈值且启用了 `超出规格1自动填充原始图形` 时，须抛弃计算后端输出的重构图形与该位全部诊断标记（`ERROR`/`ERROR2`/`FAIL`），在对应封装位摆放遵循工程导出层与图层补偿的原始名义图形，且全部触发封装须共享最终 OAS 中的唯一一个 Cell（`G_ORIGINAL`）；此类封装计入 `超规格1` 与 `ERROR`（包含于 `筛选ERROR` 与 `Output/*_ERROR.xlsx`），不计入 `FAIL`（从 `筛选FAIL` 排除），且在同时勾选「不输出失效封装」时不得被留空。全链路须避免重复 DRC/W/S 计算：后端回执已提供所需维度有效 W/S 时必须直接复用零复算，方案二纯刚性 RDL 层须直接复用独立源图 `_source_ws`（不得被面板动态最小值污染），缺失回执 W/S 的后端须在既有单遍去重扫描中同步产出逐封装 W/S 且在暂停/异常时不得误标分段扫描完成。
