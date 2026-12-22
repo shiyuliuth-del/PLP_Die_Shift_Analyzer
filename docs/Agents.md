@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V159 RealDataAnalyse 联动 DieShiftWorkbench V17 启动自动化与会话级并行资源调度
+
+基于最新 `origin/main`（V158 `8a79e5a`，并对照 `PLP_Workflow_Workbench/plp_workflow/adapters.py` V17 协议）完成全部 3 项需求：扩展 `die_shift_studio/startup_config.py` 支持 `auto_create_task`、`auto_compute_panel`、`auto_close_on_finish`、`workers`、`memory_mb` 及 `PLP_WF_AUTO_CREATE_TASK` / `PLP_WF_AUTO_COMPUTE_PANEL` / `PLP_WF_WORKERS` / `PLP_WF_MEMORY_LIMIT_GB` 兜底与越界安全回退；在 `RealDataAnalyse/gui.py` 实现线程安全的 `open_folder()` → `do_import()` → `do_run()` 自动衔接、会话级资源上限隔离、无人值守抑制阻塞完成弹窗及完成后干净退出（异常保留窗口）。调用独立只读代码审计子代理（`Fast V159 Code Auditor`）审查全量 diff 并闭环修复全部 7 项问题，新增 `tests/test_v159.py`（14 项专项与审计回归测试），通过 `tools/check_contribution.py` 及 18 组 185 项全套回归测试。
+
 ## V158 RealDataAnalyse 全后端通用「线宽/线距卡控策略」、超规格1共享原始图形填充与零重复计数/零重复DRC
 
 基于最新 `origin/main`（V157 `a8f07d5`）完成全部用户需求：在「忽略DRC」行正下方新增全后端通用「线宽/线距卡控策略」复选框及参数行（`应对策略`：`无` / `超出规格1自动填充原始图形`、2 位小数 `线宽`/`线距` 与按策略自动显隐的 `规格1 线宽`/`规格1 线距`）；启用超规格1策略时进度条在 `FAIL` 后实时显示 `超规格1 <N>`；落地严格零重复计数的 `ERROR`/`FAIL`/`超规格1` 语义（与 `筛选ERROR`/`筛选FAIL` 及 `*_ERROR.xlsx` 一致）；超规格1封装抛弃重构结果与诊断标记并全部复用唯一共享 `G_ORIGINAL` Cell（遵循工程导出层与图层补偿，三后端与展平/建 Cell 均精确对齐，且不被「不输出失效封装」留空）；严控重复 DRC 计算（方案一直用回执 W/S 零复算，方案二复用回执或隔离 `_source_ws` `O(1)` 复用，方案三合入既有单遍扫描并在 `无` 策略跳过阶段 6 重写）。调用独立只读代码审计子代理（`Fast V158 Code Auditor`）审查全量 diff 并闭环修复全部 7 项问题（5 高危 / 2 中危），新增 `tests/test_v158.py`（11 项专项与审计回归测试），通过 `tools/check_contribution.py` 及全部回归测试。

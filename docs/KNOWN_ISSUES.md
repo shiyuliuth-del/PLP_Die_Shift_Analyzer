@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V159 RealDataAnalyse 联动 DieShiftWorkbench V17 启动自动化与会话级并行资源调度
+
+`auto_compute_panel=true` 须配合 `auto_create_task=true` 使用；若单独设置 `auto_compute_panel=true` 而 `auto_create_task=false`，`RealDataAnalyse` 会在日志与状态栏给出明确提示并保持窗口打开等待人工确认，不会盲目对历史任务启动整版计算。工作台注入的 `workers`/`memory_mb` 按会话级隔离生效（不覆写 `RealDataAnalyse.project.json`），若用户随后在界面中主动改动对应数值框，则解除会话基线隔离并持久化用户手动设定。本轮全部 18 组 185 项回归测试（含 `tests/test_v159.py` 14 项专项与审计回归）、7 项独立审计修复及 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机与 DieShiftWorkbench V17 多实例并行调度及 GerberSlim 自动衔接体验待 CI 与用户侧确认。
+
 ## V158 RealDataAnalyse 全后端通用「线宽/线距卡控策略」、超规格1共享原始图形填充与零重复计数/零重复DRC
 
 当启用「线宽/线距卡控策略」且选择 `超出规格1自动填充原始图形` 时，若后端回执已提供完整 `min_width_um`/`min_spacing_um`（如 `[方案一]DieShiftAnalyze`）或方案二源图 RDL 层为纯刚性，阶段 3 实时即刻完成 `超规格1` 判定与计数零额外扫描；若使用省略回执 W/S 的外部 `[方案三]DieWarpStudio` 后端，则封装级 W/S 卡控与 `超规格1` 计数会在既有单遍分段整理/回退扫描完成时同步更新并在阶段 6 统一替换为共享 `G_ORIGINAL` Cell（无额外二次扫描）。已命中「忽略重构（原图直出）」的封装本身即输出名义原图，刻意不触发卡控违例或重复替换。本轮全部 11 项 `tests/test_v158.py` 专项测试、全量回归测试、7 项独立代码审计修复及 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 打包 EXE 界面排版与实机大板体验待 CI 及用户侧确认。

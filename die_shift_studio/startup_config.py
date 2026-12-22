@@ -7,7 +7,10 @@ their normal default state.
 """
 from dataclasses import dataclass, field
 import json
+import math
+import os
 from pathlib import Path
+import re
 import sys
 
 from .jobs import REALDATA_DIRECTORY, installation_root, resolve_project_path, stored_path
@@ -55,6 +58,18 @@ _LINK_KEYS = ('link', 'auto_link')
 _BACKEND_KEYS = ('backend',)
 _INITIAL_TAB_KEYS = ('initial_tab', 'default_tab', 'tab')
 _BACKEND_DIRS_KEYS = ('backend_dirs', 'backend_directories')
+_AUTO_CREATE_TASK_KEYS = ('auto_create_task',)
+_AUTO_COMPUTE_PANEL_KEYS = ('auto_compute_panel',)
+_AUTO_CLOSE_ON_FINISH_KEYS = ('auto_close_on_finish',)
+_WORKERS_KEYS = ('workers', 'max_workers')
+_MEMORY_MB_KEYS = ('memory_mb', 'max_memory_mb')
+
+MIN_WORKERS = 1
+MAX_WORKERS = 64
+MIN_MEMORY_MB = 128
+MAX_MEMORY_MB = 1048576
+
+_INT_STR_RE = re.compile(r'^[+-]?\d+$')
 _INITIAL_TAB_ALIASES = {
     'task': 'task',
     'tasks': 'task',
@@ -109,6 +124,12 @@ class StartupConfig:
     backend: str | None = None
     initial_tab: str | None = None
     backend_dirs: dict[str, str] = field(default_factory=dict)
+    auto_create_task: bool = False
+    auto_compute_panel: bool = False
+    auto_close_on_finish: bool = False
+    workers: int | None = None
+    memory_mb: int | None = None
+    explicit_disable: bool = False
     warning: str = ''
 
 
@@ -145,6 +166,62 @@ def _parse_bool(value, default, *, field, filename):
         if text in ('false', '0', 'no', 'off'):
             return False, ''
     return default, f'启动配置 {filename} 中 {field} 字段无效（{value!r}），已按默认状态处理。'
+
+
+def _parse_env_bool(env_name, default=False):
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return default
+    text = str(raw).strip().lower()
+    if text in ('1', 'true', 'yes', 'on'):
+        return True
+    if text in ('0', 'false', 'no', 'off', ''):
+        return False
+    return default
+
+
+def _parse_env_workers(env_name='PLP_WF_WORKERS'):
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or not _INT_STR_RE.match(text):
+        return None
+    try:
+        val = int(text)
+    except ValueError:
+        return None
+    return val if MIN_WORKERS <= val <= MAX_WORKERS else None
+
+
+def _parse_env_memory_mb(env_name='PLP_WF_MEMORY_LIMIT_GB'):
+    raw = os.environ.get(env_name)
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        gb = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(gb) or gb <= 0.0:
+        return None
+    mb = int(round(gb * 1024.0))
+    return mb if MIN_MEMORY_MB <= mb <= MAX_MEMORY_MB else None
+
+
+def load_env_automation_defaults():
+    """Read optional DieShiftWorkbench V17 automation & resource budget env fallbacks."""
+    auto_create = _parse_env_bool('PLP_WF_AUTO_CREATE_TASK', False)
+    auto_compute = _parse_env_bool('PLP_WF_AUTO_COMPUTE_PANEL', False)
+    return dict(
+        auto_create_task=auto_create,
+        auto_compute_panel=auto_compute,
+        auto_close_on_finish=auto_compute,
+        workers=_parse_env_workers(),
+        memory_mb=_parse_env_memory_mb(),
+    )
 
 
 _EXE_PREFIXES = {
@@ -293,6 +370,81 @@ def _resolve_bool_field(section, top, keys, default, *, field, filename, warning
     return parsed[0][1]
 
 
+def _resolve_optional_bool_with_env(section, top, keys, *, field, filename, warnings, env_fallback=False, default=False):
+    """Resolve bool field with section > top-level > env_fallback precedence.
+
+    Invalid JSON values fall back safely to ``default`` (never to ``env_fallback``).
+    """
+    matches = _lookup_all(section, keys)
+    if not matches:
+        matches = _lookup_all(top, keys)
+    if not matches:
+        return bool(env_fallback)
+    if len(matches) == 1 and matches[0][1] is None:
+        return bool(env_fallback)
+    return _resolve_bool_field(section, top, keys, bool(default), field=field, filename=filename, warnings=warnings)
+
+
+def _resolve_optional_int_limit(section, top, keys, *, lo, hi, field, filename, warnings, env_fallback=None, allow_float=False):
+    """Resolve optional positive bounded integer limit with section > top-level > env_fallback precedence.
+
+    - Omitted or JSON ``null`` / empty string falls back to ``env_fallback``.
+    - Explicit exact ``0`` means default/auto (``None``, zero warnings, overrides env).
+    - Non-zero out-of-range or malformed values warn and fall back to ``None``.
+    """
+    matches = _lookup_all(section, keys)
+    if not matches:
+        matches = _lookup_all(top, keys)
+    if not matches:
+        return env_fallback
+    if len(matches) > 1:
+        warnings.append(
+            f'启动配置 {filename} 包含多个同义字段（{" / ".join(k for k, _ in matches)}），已采用 {matches[0][0]}。'
+        )
+    key_used, raw = matches[0]
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return env_fallback
+    if isinstance(raw, bool):
+        warnings.append(f'启动配置 {filename} 中 {key_used} 字段无效（{raw!r}），已回退为默认自动设置。')
+        return None
+    fval = None
+    if isinstance(raw, int):
+        if raw == 0:
+            return None
+        fval = float(raw)
+    elif allow_float and isinstance(raw, float) and math.isfinite(raw):
+        if raw == 0.0:
+            return None
+        fval = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if _INT_STR_RE.match(text):
+            try:
+                ival = int(text)
+            except ValueError:
+                ival = None
+            if ival == 0:
+                return None
+            if ival is not None:
+                fval = float(ival)
+        elif allow_float:
+            try:
+                parsed = float(text)
+            except ValueError:
+                parsed = None
+            if parsed is not None and math.isfinite(parsed):
+                if parsed == 0.0:
+                    return None
+                fval = parsed
+    if fval is None:
+        warnings.append(f'启动配置 {filename} 中 {key_used} 字段无效（{raw!r}），已回退为默认自动设置。')
+        return None
+    if lo <= fval <= hi:
+        return int(round(fval))
+    warnings.append(f'启动配置 {filename} 中 {key_used}={raw!r} 超出有效范围（{lo}～{hi}），已回退为默认自动设置。')
+    return None
+
+
 def _parse_initial_tab(section, top, *, filename, warnings):
     matches = _lookup_all(section, _INITIAL_TAB_KEYS) or _lookup_all(top, _INITIAL_TAB_KEYS)
     if not matches:
@@ -434,6 +586,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             enabled=False,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            explicit_disable=True,
             warning='；'.join(warnings),
         )
 
@@ -545,6 +698,43 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
     elif be_val is not None and not (isinstance(be_val, str) and not be_val.strip()):
         warnings.append(f'启动配置 {path.name} 中 backend 字段须为字符串，已忽略。')
 
+    auto_create_task = False
+    auto_compute_panel = False
+    auto_close_on_finish = False
+    workers = None
+    memory_mb = None
+    if app == 'real_data':
+        env_defaults = load_env_automation_defaults()
+        auto_create_task = _resolve_optional_bool_with_env(
+            section, top, _AUTO_CREATE_TASK_KEYS,
+            field='auto_create_task', filename=path.name, warnings=warnings,
+            env_fallback=env_defaults['auto_create_task'], default=False,
+        )
+        auto_compute_panel = _resolve_optional_bool_with_env(
+            section, top, _AUTO_COMPUTE_PANEL_KEYS,
+            field='auto_compute_panel', filename=path.name, warnings=warnings,
+            env_fallback=env_defaults['auto_compute_panel'], default=False,
+        )
+        auto_close_on_finish = _resolve_optional_bool_with_env(
+            section, top, _AUTO_CLOSE_ON_FINISH_KEYS,
+            field='auto_close_on_finish', filename=path.name, warnings=warnings,
+            env_fallback=auto_compute_panel, default=auto_compute_panel,
+        )
+        workers = _resolve_optional_int_limit(
+            section, top, _WORKERS_KEYS,
+            lo=MIN_WORKERS, hi=MAX_WORKERS,
+            field='workers', filename=path.name, warnings=warnings,
+            env_fallback=env_defaults['workers'],
+            allow_float=False,
+        )
+        memory_mb = _resolve_optional_int_limit(
+            section, top, _MEMORY_MB_KEYS,
+            lo=MIN_MEMORY_MB, hi=MAX_MEMORY_MB,
+            field='memory_mb', filename=path.name, warnings=warnings,
+            env_fallback=env_defaults['memory_mb'],
+            allow_float=True,
+        )
+
     return StartupConfig(
         config_path=path,
         enabled=True,
@@ -554,5 +744,10 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         backend=backend,
         initial_tab=initial_tab,
         backend_dirs=backend_dirs,
+        auto_create_task=auto_create_task,
+        auto_compute_panel=auto_compute_panel,
+        auto_close_on_finish=auto_close_on_finish,
+        workers=workers,
+        memory_mb=memory_mb,
         warning='；'.join(warnings),
     )
