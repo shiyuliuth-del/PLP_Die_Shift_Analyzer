@@ -109,14 +109,22 @@ def merge_templates_into_oas(
     *,
     omit_package_cells=(),
     replace_package_cells=(),
+    replace_with_original_cells=None,
+    original_cell_builder=None,
     flatten_packages=False,
     level=3,
     compact=False,
     force_rewrite=False,
     on_progress=None,
 ):
-    """Strip omitted ERROR/FAIL packages and/or hierarchically merge GDS/OAS templates into final OAS.
+    """Strip omitted ERROR/FAIL packages, replace Spec-1 packages with one shared original Cell,
+    and/or hierarchically merge GDS/OAS templates into final OAS.
 
+    - When ``replace_with_original_cells`` is non-empty (Spec-1 W/S gate fallback), builds ONE shared
+      original cell via ``original_cell_builder`` (e.g. ``G_ORIGINAL``), discards all reconstructed
+      copper and diagnostic markers for those package slots, and places references to that single
+      shared cell at each package's exact placement origin (preserved even if ``omit_package_cells``
+      or ``flatten_packages`` is active).
     - When ``omit_package_cells`` is non-empty (``不输出失效封装``), drops references matching those
       package cell names from ``TopCell`` and prunes their unreferenced cells/subcells so those
       package slots remain completely empty in the output OAS.
@@ -129,9 +137,22 @@ def merge_templates_into_oas(
     import gdstk
 
     templates = [Path(p).resolve() for p in (template_paths or ()) if p]
-    omit_set = {str(name) for name in (omit_package_cells or ()) if name}
-    if not templates and not omit_set and not flatten_packages and not force_rewrite:
-        return dict(merged_templates=0, replaced_packages=0, omitted_packages=0)
+    if isinstance(replace_with_original_cells, dict):
+        orig_map = {str(k): (float(v[0]), float(v[1])) for k, v in replace_with_original_cells.items() if k and v is not None}
+    elif replace_with_original_cells:
+        orig_map = {str(k): (float(v[0]), float(v[1])) for k, v in replace_with_original_cells if k and v is not None}
+    else:
+        orig_map = {}
+    # Packages actively filled with the shared original drawing are never omitted by omit_error_packages.
+    omit_set = {str(name) for name in (omit_package_cells or ()) if name} - set(orig_map)
+    if not templates and not omit_set and not orig_map and not flatten_packages and not force_rewrite:
+        return dict(
+            merged_templates=0,
+            replaced_packages=0,
+            omitted_packages=0,
+            replaced_with_original=0,
+            original_cell_name='',
+        )
     if stop is not None and stop.is_set():
         raise InterruptedError('已停止整理最终 OAS 图纸')
 
@@ -149,6 +170,33 @@ def merge_templates_into_oas(
             out_top = out_lib.new_cell('TopCell')
             for cell in tops:
                 out_top.add(gdstk.Reference(cell))
+
+    replaced_orig_total = 0
+    original_cell_name = ''
+    if orig_map:
+        if original_cell_builder is None:
+            raise ValueError('替换超规格1封装为原始图形缺少 original_cell_builder')
+        if on_progress:
+            on_progress(f'正在将 {len(orig_map)} 个超规格1封装替换为共享原始图形 Cell')
+        used_init = {c.name for c in out_lib.cells}
+        g_orig = original_cell_builder(out_lib, used_init)
+        original_cell_name = g_orig.name
+        # Remove existing reconstructed references for these package slots first.
+        old_refs = [ref for ref in list(out_top.references) if ref.cell_name in orig_map]
+        if old_refs:
+            out_top.remove(*old_refs)
+        old_cells = [c for c in list(out_lib.cells) if c.name in orig_map]
+        if old_cells:
+            out_lib.remove(*old_cells)
+        for pkg_name, origin_xy in orig_map.items():
+            if flatten_packages:
+                out_top.add(gdstk.Reference(g_orig, origin=origin_xy))
+            else:
+                wrapper = out_lib.new_cell(pkg_name)
+                wrapper.add(gdstk.Reference(g_orig, origin=(0.0, 0.0)))
+                out_top.add(gdstk.Reference(wrapper, origin=origin_xy))
+            replaced_orig_total += 1
+        _prune_unreachable_cells(out_lib, [out_top])
 
     omitted_total = 0
     if omit_set:
@@ -315,5 +363,7 @@ def merge_templates_into_oas(
         merged_templates=len(templates),
         replaced_packages=replaced_total,
         omitted_packages=omitted_total,
+        replaced_with_original=replaced_orig_total,
+        original_cell_name=original_cell_name,
         unmatched_flat_templates=unmatched_flat_templates,
     )

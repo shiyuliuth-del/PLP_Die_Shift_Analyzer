@@ -13,6 +13,16 @@ import uuid
 
 from .storage import GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, dumps, file_matches, file_stamp, sha256
 from .instances import connect
+from .ws_policy import (
+    build_original_cell_in_library,
+    evaluate_package_ws,
+    is_spec1_strategy,
+    is_ws_gate_enabled,
+    normalize_ws_gate,
+    receipt_has_required_ws,
+    ws_gate_needs_per_package_ws,
+    ws_gate_search_limits,
+)
 
 
 def compensation_excel_path(output_path):
@@ -163,7 +173,7 @@ class LayerRunner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0, retries=3, timeout=0,
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
-                 templates=None, omit_error_packages=False, create_cells=True, result_options=None, **unused):
+                 templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
@@ -175,6 +185,11 @@ class LayerRunner:
             raise ValueError('结果自动建Cell须为布尔值')
         self.omit_error_packages = omit_error_packages
         self.create_cells = create_cells
+        self.ws_gate = normalize_ws_gate(ws_gate)
+        self._ws_spec1 = is_spec1_strategy(self.ws_gate)
+        self._ws_gate_limits = ws_gate_search_limits(self.ws_gate)
+        self._pure_rigid_rdl_layers = False
+        self._source_rdl_layers = ()
         opts = result_options if isinstance(result_options, dict) else {}
         self.compact = bool(opts.get('compact', False))
         raw_level = opts.get('level', 6)
@@ -223,6 +238,9 @@ class LayerRunner:
         self._run_started = None
         self.min_width_um = None
         self.min_spacing_um = None
+        self._source_ws = (None, None)
+        self._source_rdl_layers = ()
+        self._pure_rigid_rdl_layers = False
         self._stage = (1, 6, '核对配置与输入')
 
     TOTAL_STAGES = 6
@@ -240,26 +258,71 @@ class LayerRunner:
 
     def _measure_source_ws(self, info):
         """Measure full-face RDL min width/spacing once from the rigid layer source GDS."""
+        self._source_ws = (None, None)
+        self._source_rdl_layers = ()
+        self._pure_rigid_rdl_layers = False
         try:
             import gdstk
             from die_shift_studio.drc_ws import measure_polygons_min_ws
-            from .rigid_backend import load_config
-            _, doc, cfg = load_config(self.project)
-            source_path = Path(info.get('source') or doc.path)
-            if not source_path.is_file():
+            source_path = None
+            top_name = None
+            rdl_layers = set()
+            moving_die_layers = set()
+            try:
+                from .rigid_backend import load_config
+                _, doc, cfg = load_config(self.project)
+                source_path = Path(info.get('source') or doc.path)
+                top_name = doc.top_name
+                rdl_layers = set(cfg.rdl_layers.values())
+                moving_die_layers = {
+                    lk for lk in (
+                        getattr(cfg, 'die_layer', None),
+                        getattr(cfg, 'v0_layer', None),
+                        getattr(cfg, 'die_rdl_layer', None),
+                    )
+                    if lk is not None
+                }
+            except Exception:
+                # Fallback for non-RE Scheme 2 project files (.dmethod.json / .dshift.json).
+                proj = json.loads(Path(self.project).read_text(encoding='utf-8-sig'))
+                raw_src = info.get('source') or proj.get('gds_path') or proj.get('source') or ''
+                if raw_src:
+                    cand = Path(raw_src).expanduser()
+                    if not cand.is_absolute():
+                        cand = Path(self.project).parent / cand
+                    source_path = cand
+                top_name = info.get('top_cell') or proj.get('top_cell') or proj.get('top_name') or proj.get('top')
+                if isinstance(proj.get('roles'), dict):
+                    from die_shift_studio.layer_roles import canonical_roles
+                    roles = canonical_roles(proj['roles'], proj.get('layer_motions'))
+                    for k, role in roles.items():
+                        parts = str(k).split('/')
+                        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                            pair = (int(parts[0]), int(parts[1]))
+                            if role in ('固定RDL', '运动RDL'):
+                                rdl_layers.add(pair)
+                            if role in ('运动RDL', '运动过孔', '芯片边界'):
+                                moving_die_layers.add(pair)
+            if source_path is None or not source_path.is_file():
                 return
-            rdl_layers = set(cfg.rdl_layers.values())
+            self._source_rdl_layers = tuple(sorted(rdl_layers))
+            self._pure_rigid_rdl_layers = bool(rdl_layers) and rdl_layers.isdisjoint(moving_die_layers)
             if not rdl_layers:
                 return
-            lib = gdstk.read_gds(source_path, unit=1e-6)
-            top = next((c for c in lib.top_level() if c.name == doc.top_name), lib.top_level()[0])
+            reader = gdstk.read_gds if source_path.suffix.lower() in ('.gds', '.gdsii') else gdstk.read_oas
+            lib = reader(str(source_path), unit=1e-6)
+            tops = lib.top_level()
+            if not tops:
+                return
+            top = next((c for c in tops if top_name and c.name == top_name), tops[0])
             dbu = lib.precision / lib.unit
             by_plane = {}
-            for poly in top.get_polygons():
+            for poly in top.get_polygons(apply_repetitions=True, include_paths=True, depth=None):
                 if (poly.layer, poly.datatype) in rdl_layers:
                     by_plane.setdefault(poly.layer, []).append(poly.points)
             if by_plane:
                 mw, ms = measure_polygons_min_ws(by_plane, dbu)
+                self._source_ws = (mw, ms)
                 self._update_ws(mw, ms)
         except Exception:
             pass
@@ -422,7 +485,19 @@ class LayerRunner:
                 ledger.set('layer_native', dict(run_id=owner, session_identity=info['session_identity'],
                                                 output=str(self.output), output_mode='per_layer_cells'))
                 ledger.set('state', 'running')
-                ledger.set('display_progress', [0, 0])
+                self.min_width_um = None
+                self.min_spacing_um = None
+                self._source_ws = (None, None)
+                self._source_rdl_layers = ()
+                self._pure_rigid_rdl_layers = False
+                for key_reset, val_reset in (
+                    ('display_progress', [0, 0]),
+                    ('effective_error_packages', 0),
+                    ('effective_failed_packages', 0),
+                    ('spec1_packages', 0),
+                    ('min_ws', [None, None]),
+                ):
+                    ledger.set(key_reset, val_reset)
                 with ledger.db:
                     ledger.db.execute("update packages set state='pending',task=null,result=null")
                 args = dict(filename='Panel_' + owner + '.oas', client_id=owner,
@@ -466,7 +541,9 @@ class LayerRunner:
                     self.note('分层服务未声明阈值支持。命中阈值的封装使用内置分层算法，其余封装由原服务计算')
                 self._measure_source_ws(info)
                 window = max(1, min(16, begin['queue_limit']))
-                completed = failed = rectangles = edge_rectangles = nominal_count = skipped_count = 0
+                completed = raw_failed = eff_failed = eff_errors = spec1_count = 0
+                rectangles = edge_rectangles = nominal_count = skipped_count = 0
+                missing_gate_ws = False
                 self.set_stage(3, '批量计算封装', f'分层 Cell 整板 · {total} 封装 · {begin["threads"]} 进程')
 
                 def calculate(raw):
@@ -506,8 +583,11 @@ class LayerRunner:
                             with ledger.db:
                                 ledger.db.executemany('update packages set state=?,task=?,result=? where seq=?', pending_rows)
                                 ledger.db.execute(
-                                    'insert or replace into meta(key,value) values(?,?),(?,?)',
-                                    ('display_progress', dumps([completed, failed]),
+                                    'insert or replace into meta(key,value) values(?,?),(?,?),(?,?),(?,?),(?,?)',
+                                    ('display_progress', dumps([completed, eff_failed]),
+                                     'effective_error_packages', dumps(eff_errors),
+                                     'effective_failed_packages', dumps(eff_failed),
+                                     'spec1_packages', dumps(spec1_count),
                                      'elapsed_seconds', dumps(self._current_elapsed())),
                                 )
                             pending_rows.clear()
@@ -541,18 +621,52 @@ class LayerRunner:
                                     task, result = future.result()
                                     completed += 1
                                     self._update_ws(result.get('min_width_um'), result.get('min_spacing_um'))
+                                    has_rec_ws = receipt_has_required_ws(self.ws_gate, result)
                                     nominal_count += int(result.get('use_nominal', False))
                                     skipped_count += int(result.get('skip_drc', False))
-                                    failed += result['failed_packages']
+                                    raw_failed += result['failed_packages']
                                     rectangles += result['error_rectangles']
                                     edge_rectangles += result['error2_rectangles']
+                                    pkg_w = result.get('min_width_um')
+                                    pkg_s = result.get('min_spacing_um')
+                                    use_rigid_source = (
+                                        not has_rec_ws
+                                        and self._pure_rigid_rdl_layers
+                                        and not result.get('use_nominal')
+                                        and self._source_ws != (None, None)
+                                    )
+                                    if use_rigid_source:
+                                        if pkg_w is None:
+                                            pkg_w = self._source_ws[0]
+                                        if pkg_s is None:
+                                            pkg_s = self._source_ws[1]
+                                    if is_ws_gate_enabled(self.ws_gate) and not result.get('use_nominal'):
+                                        if has_rec_ws or use_rigid_source:
+                                            ev = evaluate_package_ws(self.ws_gate, result, min_width_um=pkg_w, min_spacing_um=pkg_s)
+                                            result = ev['receipt']
+                                            is_err = ev['is_error']
+                                            is_fail = ev['is_fail']
+                                            is_spec1 = ev['is_spec1']
+                                        else:
+                                            missing_gate_ws = True
+                                            is_fail = bool(result['failed_packages'] or result['feasible'] is False)
+                                            is_err = is_fail
+                                            is_spec1 = False
+                                    else:
+                                        is_fail = bool(result['failed_packages'] or result['feasible'] is False)
+                                        is_err = is_fail
+                                        is_spec1 = False
+                                    eff_failed += int(is_fail)
+                                    eff_errors += int(is_err)
+                                    spec1_count += int(is_spec1)
                                     if task is None:
                                         local.rows.append((seq, result))
-                                    state = 'computed_with_issues' if result['feasible'] is False else 'computed'
+                                    state = 'computed_with_issues' if is_err else 'computed'
                                     pending_rows.append((state, task, dumps(result), seq))
                                     self.progress(dict(
                                         current=completed, total=total, package_count=True, published=False,
-                                        failed_packages=failed, error_packages=failed,
+                                        failed_packages=eff_failed, error_packages=eff_errors,
+                                        spec1_packages=spec1_count, show_spec1=self._ws_spec1,
                                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                                         elapsed_seconds=self._current_elapsed(),
                                         text=f'已完成 {completed} / {total}',
@@ -575,7 +689,7 @@ class LayerRunner:
                     if remote_count:
                         answer = t.request('batch.end', dict(batch_id=batch), stop=self.stop)
                         receipt = t.wait_task(answer['task_id'], self.stop, self.timeout)
-                        if receipt['cells'] != remote_count or receipt['failed_packages'] != failed:
+                        if receipt['cells'] != remote_count or receipt['failed_packages'] != raw_failed:
                             raise ValueError('整板完成回执不匹配')
                         stage = Path(receipt['path']).resolve()
                         if stage.parent != directory or receipt.get('segmented_output') is not False:
@@ -591,9 +705,62 @@ class LayerRunner:
                             raise ValueError('分层补偿期间模板已改变，请重新创建任务')
                         stage, report_source = local.combine(receipt, active_single_template)
                         report_xlsx_source = None
-                    from .excel import ERROR_FILTER_WHERE
+                    from .excel import ERROR_FILTER_WHERE, FAIL_FILTER_WHERE, SPEC1_FILTER_WHERE
+                    # Fallback per-package W/S check ONLY when non-nominal packages lacked required W/S
+                    # and could not reuse O(1) pure-rigid source RDL W/S.
+                    if (ws_gate_needs_per_package_ws(self.ws_gate) and missing_gate_ws
+                            and self._source_rdl_layers):
+                        import gdstk
+                        from die_shift_studio.drc_ws import measure_layout_packages_ws
+                        self.phase('正在按线宽/线距卡控策略复核整板各封装线宽与线距', stage_fraction=0.65)
+                        lib_ws = gdstk.read_oas(str(stage))
+                        mw, ms, per_pkg_ws = measure_layout_packages_ws(
+                            lib_ws, self._source_rdl_layers, stop=self.stop,
+                            w_ceiling_um=self.min_width_um, s_ceiling_um=self.min_spacing_um,
+                            return_per_package=True, gate_limits=self._ws_gate_limits,
+                        )
+                        del lib_ws
+                        if self.stop.is_set():
+                            raise InterruptedError('已停止整板线宽/线距卡控复核，旧图纸未替换')
+                        self._update_ws(mw, ms)
+                        updates = []
+                        for cell_name, (pw, ps) in per_pkg_ws.items():
+                            row = ledger.db.execute('select seq, state, result from packages where cell=?', (cell_name,)).fetchone()
+                            if row is None or not row[2]:
+                                continue
+                            seq_i, st_i, res_s = row
+                            try:
+                                rec_i = json.loads(res_s)
+                            except (TypeError, ValueError):
+                                continue
+                            ev_i = evaluate_package_ws(self.ws_gate, rec_i, min_width_um=pw, min_spacing_um=ps)
+                            st_new = 'computed_with_issues' if ev_i['is_error'] else st_i
+                            updates.append((st_new, dumps(ev_i['receipt']), seq_i))
+                        if updates:
+                            with ledger.db:
+                                ledger.db.executemany('update packages set state=?, result=? where seq=?', updates)
+                    eff_errors = ledger.db.execute(f'select count(*) from packages where {ERROR_FILTER_WHERE}').fetchone()[0]
+                    eff_failed = ledger.db.execute(f'select count(*) from packages where {FAIL_FILTER_WHERE}').fetchone()[0]
+                    spec1_count = ledger.db.execute(f'select count(*) from packages where {SPEC1_FILTER_WHERE}').fetchone()[0]
+                    eff_errors = max(eff_failed, eff_errors)
+                    spec1_orig_map = {}
+                    if self._ws_spec1:
+                        for cell_name, raw_payload in ledger.db.execute(
+                            f'select cell, payload from packages where {SPEC1_FILTER_WHERE} order by seq'
+                        ):
+                            try:
+                                pos = json.loads(raw_payload).get('position_um')
+                            except (TypeError, ValueError):
+                                pos = None
+                            if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                                spec1_orig_map[cell_name] = (float(pos[0]), float(pos[1]))
                     omit_cells = (
-                        [row[0] for row in ledger.db.execute(f'select cell from packages where {ERROR_FILTER_WHERE} order by seq')]
+                        [
+                            row[0] for row in ledger.db.execute(
+                                f"select cell from packages where ({ERROR_FILTER_WHERE}) "
+                                "and coalesce(json_extract(result,'$.ws_spec1_filled'),0)=0 order by seq"
+                            )
+                        ]
                         if self.omit_error_packages else []
                     )
                     post_templates = list(self.templates) if post_merge_templates else []
@@ -602,12 +769,14 @@ class LayerRunner:
                         if (is_supplement and post_templates) else []
                     )
                     need_flatten = not self.create_cells
-                    if omit_cells or post_templates or need_flatten or self.compact:
+                    if spec1_orig_map or omit_cells or post_templates or need_flatten or self.compact:
                         for tpath in post_templates:
                             if sha256(tpath, self.stop) != template_digests[tpath]:
                                 raise ValueError(f'分层补偿期间模板已改变（{Path(tpath).name}），请重新创建任务')
                         from .backend_template import merge_templates_into_oas
                         actions = []
+                        if spec1_orig_map:
+                            actions.append(f'超规格1填充原始图形 {len(spec1_orig_map)} 封装')
                         if omit_cells:
                             actions.append(f'留空 {len(omit_cells)} 个失效封装')
                         if need_flatten:
@@ -619,6 +788,10 @@ class LayerRunner:
                         if actions:
                             self.phase('正在整理最终分层 OAS（' + ' / '.join(actions) + '）', stage_fraction=0.8)
                         merged_stage = stage.with_name('FinalLayer.oas')
+                        orig_builder = (
+                            (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, info, used_names=used))
+                            if spec1_orig_map else None
+                        )
                         post_stats = merge_templates_into_oas(
                             stage,
                             post_templates,
@@ -626,6 +799,8 @@ class LayerRunner:
                             self.stop,
                             omit_package_cells=omit_cells,
                             replace_package_cells=replace_cells,
+                            replace_with_original_cells=spec1_orig_map,
+                            original_cell_builder=orig_builder,
                             flatten_packages=need_flatten,
                             level=self.compact_level if self.compact else 0,
                             compact=self.compact,
@@ -633,6 +808,11 @@ class LayerRunner:
                             on_progress=self.phase,
                         )
                         stage = merged_stage
+                        if post_stats.get('replaced_with_original'):
+                            self.note(
+                                f'已按「超出规格1自动填充原始图形」将 {post_stats["replaced_with_original"]} 个超规格1封装'
+                                f'替换为共享原始图形 Cell（{post_stats.get("original_cell_name") or "G_ORIGINAL"}）'
+                            )
                         if post_stats['omitted_packages']:
                             self.note(f'已按「不输出失效封装」从最终 OAS 留空 {post_stats["omitted_packages"]} 个 ERROR/FAIL 封装')
                         if need_flatten:
@@ -708,7 +888,9 @@ class LayerRunner:
                     except Exception as exc:
                         self.note(f'自动导出方案二补偿 Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
                     for key_name, value in dict(
-                        state='completed', failed_packages=failed, issue_packages=failed,
+                        state='completed', failed_packages=eff_failed, issue_packages=eff_errors,
+                        effective_error_packages=eff_errors, effective_failed_packages=eff_failed,
+                        spec1_packages=spec1_count,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
                         nominal_packages=nominal_count, skip_drc_packages=skipped_count, elapsed_seconds=self._current_elapsed(),
                     ).items():
@@ -729,7 +911,8 @@ class LayerRunner:
                     self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存', stage_fraction=1.0)
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
-                        failed_packages=failed, error_packages=failed,
+                        failed_packages=eff_failed, error_packages=eff_errors,
+                        spec1_packages=spec1_count, show_spec1=self._ws_spec1,
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         elapsed_seconds=self._current_elapsed(),
                         text=f'已完成 {total} / {total}',
@@ -737,7 +920,7 @@ class LayerRunner:
                     ))
                     return dict(
                         state='completed', output=str(self.output), chip_summary=stats,
-                        failed_packages=failed, issue_packages=failed,
+                        failed_packages=eff_failed, issue_packages=eff_errors, spec1_packages=spec1_count,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',

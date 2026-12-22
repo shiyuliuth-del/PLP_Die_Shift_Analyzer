@@ -758,19 +758,42 @@ def _measure_ws_chunk(pkg_planes_list, dbu, w_ceiling_um, s_ceiling_um):
     return out_w, out_s
 
 
+def _measure_ws_chunk_per_pkg(indexed_planes, dbu, w_ceiling_um, s_ceiling_um, gate_w_um, gate_s_um):
+    """Worker-process batch per-package W/S preserving exact detection below gate limits."""
+    min_w = w_ceiling_um
+    min_s = s_ceiling_um
+    results = []
+    for idx, by_plane in indexed_planes:
+        w_cap = None if min_w is None else (max(min_w, gate_w_um + 0.01) if gate_w_um > 0.0 else min_w)
+        s_cap = None if min_s is None else (max(min_s, gate_s_um + 0.01) if gate_s_um > 0.0 else min_s)
+        mw, ms = measure_polygons_min_ws(by_plane, dbu, w_ceiling_um=w_cap, s_ceiling_um=s_cap)
+        if mw is not None and (min_w is None or mw < min_w):
+            min_w = mw
+        if ms is not None and (min_s is None or ms < min_s):
+            min_s = ms
+        results.append((idx, mw, ms))
+    return results
+
+
 def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=None, s_ceiling_um=None,
-                               pool=None, workers=1, heartbeat=None, on_progress=None):
-    """Fast deduplicated (and optionally multi-core) full-face min W/S across Package_* cells."""
+                               pool=None, workers=1, heartbeat=None, on_progress=None,
+                               return_per_package=False, gate_limits=(0.0, 0.0)):
+    """Fast deduplicated (and optionally multi-core) full-face min W/S across Package_* cells.
+
+    When ``return_per_package=True``, returns ``(min_w, min_s, {cell_name: (pkg_w, pkg_s)})``
+    while keeping search bounds at least ``gate_limits + 0.01`` so no gate violation is missed.
+    """
     import hashlib
     import struct
     from .worker_health import PoolWatch, tick_heartbeat
 
+    empty_ret = (None, None, {}) if return_per_package else (None, None)
     if not rdl_layers:
-        return None, None
+        return empty_ret
     rdl_set = set(map(tuple, rdl_layers))
     pkgs = [c for c in layout.cells if c.name.startswith('Package_')]
     if not pkgs:
-        return None, None
+        return empty_ret
     # Precompute which referenced sub-cells actually contain any RDL layer so non-RDL cells
     # (e.g., via arrays / borders in G_COMMON) are never flattened or copied per package.
     cell_has_rdl = {}
@@ -798,16 +821,19 @@ def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=No
         return found
 
     dbu = layout.precision / layout.unit
+    gate_w = float(gate_limits[0] or 0.0) if gate_limits and len(gate_limits) >= 2 else 0.0
+    gate_s = float(gate_limits[1] or 0.0) if gate_limits and len(gate_limits) >= 2 else 0.0
     min_w = w_ceiling_um
     min_s = s_ceiling_um
     found_w = False
     found_s = False
-    seen = set()
+    seen = {}
     unique_planes = []
+    unique_cells = []
     pack_hdr = struct.Struct('<III').pack
     for pkg_idx, pkg in enumerate(pkgs):
         if stop is not None and stop.is_set():
-            return None, None
+            return empty_ret
         if pkg_idx % 32 == 0:
             tick_heartbeat(heartbeat)
         by_plane = {}
@@ -845,17 +871,31 @@ def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=No
         if not by_plane:
             continue
         key = sig.digest()
-        if key in seen:
+        existing_idx = seen.get(key)
+        if existing_idx is not None:
+            unique_cells[existing_idx].append(pkg.name)
             continue
-        seen.add(key)
+        seen[key] = len(unique_planes)
         unique_planes.append(by_plane)
+        unique_cells.append([pkg.name])
     if not unique_planes:
-        return None, None
+        return empty_ret
 
     report_fn = on_progress if on_progress is not None else (lambda _: None)
+    per_unique = [None] * len(unique_planes)
+
+    def _eff_caps(cur_w, cur_s):
+        if not return_per_package:
+            return cur_w, cur_s
+        wc = None if cur_w is None else (max(cur_w, gate_w + 0.01) if gate_w > 0.0 else cur_w)
+        sc = None if cur_s is None else (max(cur_s, gate_s + 0.01) if gate_s > 0.0 else cur_s)
+        return wc, sc
+
     # Measure first unique package to establish tight (min_w, min_s) ceilings before parallel fan-out.
-    mw0, ms0 = measure_polygons_min_ws(unique_planes[0], dbu, w_ceiling_um=min_w, s_ceiling_um=min_s, stop=stop)
+    wc0, sc0 = _eff_caps(min_w, min_s)
+    mw0, ms0 = measure_polygons_min_ws(unique_planes[0], dbu, w_ceiling_um=wc0, s_ceiling_um=sc0, stop=stop)
     tick_heartbeat(heartbeat)
+    per_unique[0] = (mw0, ms0)
     if mw0 is not None and (min_w is None or mw0 < min_w):
         min_w = mw0
         found_w = True
@@ -866,8 +906,16 @@ def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=No
     if rest and pool is not None and workers >= 2 and len(rest) >= 4:
         from concurrent.futures import wait as cf_wait, FIRST_COMPLETED
         chunk_size = max(2, min(16, (len(rest) + workers * 2 - 1) // (workers * 2)))
-        chunks = [rest[i : i + chunk_size] for i in range(0, len(rest), chunk_size)]
-        pending = {pool.submit(_measure_ws_chunk, chunk, dbu, min_w, min_s): len(chunk) for chunk in chunks}
+        if return_per_package:
+            indexed_rest = [(i + 1, pl) for i, pl in enumerate(rest)]
+            chunks = [indexed_rest[i : i + chunk_size] for i in range(0, len(indexed_rest), chunk_size)]
+            pending = {
+                pool.submit(_measure_ws_chunk_per_pkg, chunk, dbu, min_w, min_s, gate_w, gate_s): len(chunk)
+                for chunk in chunks
+            }
+        else:
+            chunks = [rest[i : i + chunk_size] for i in range(0, len(rest), chunk_size)]
+            pending = {pool.submit(_measure_ws_chunk, chunk, dbu, min_w, min_s): len(chunk) for chunk in chunks}
         watch = PoolWatch(label='并行线宽线距进程')
         done_pkgs = 1
         total_unique = len(unique_planes)
@@ -875,7 +923,7 @@ def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=No
             if stop is not None and stop.is_set():
                 for fut in pending:
                     fut.cancel()
-                return None, None
+                return empty_ret
             done, _ = cf_wait(list(pending.keys()), timeout=.2, return_when=FIRST_COMPLETED)
             if done:
                 watch.reset()
@@ -883,15 +931,26 @@ def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=No
                 watch.check(pool, report_fn)
             for fut in done:
                 cnt = pending.pop(fut)
-                mw, ms = fut.result()
+                res_chunk = fut.result()
                 done_pkgs += cnt
                 tick_heartbeat(heartbeat)
-                if mw is not None and (min_w is None or mw < min_w):
-                    min_w = mw
-                    found_w = True
-                if ms is not None and (min_s is None or ms < min_s):
-                    min_s = ms
-                    found_s = True
+                if return_per_package:
+                    for u_idx, mw, ms in res_chunk:
+                        per_unique[u_idx] = (mw, ms)
+                        if mw is not None and (min_w is None or mw < min_w):
+                            min_w = mw
+                            found_w = True
+                        if ms is not None and (min_s is None or ms < min_s):
+                            min_s = ms
+                            found_s = True
+                else:
+                    mw, ms = res_chunk
+                    if mw is not None and (min_w is None or mw < min_w):
+                        min_w = mw
+                        found_w = True
+                    if ms is not None and (min_s is None or ms < min_s):
+                        min_s = ms
+                        found_s = True
                 if on_progress is not None:
                     on_progress(f'线宽线距检测 {done_pkgs}/{total_unique}')
     else:
@@ -900,9 +959,11 @@ def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=No
             on_progress(f'线宽线距检测 1/{total_unique}')
         for idx, by_plane in enumerate(rest, 2):
             if stop is not None and stop.is_set():
-                return None, None
-            mw, ms = measure_polygons_min_ws(by_plane, dbu, w_ceiling_um=min_w, s_ceiling_um=min_s, stop=stop)
+                return empty_ret
+            w_cap, s_cap = _eff_caps(min_w, min_s)
+            mw, ms = measure_polygons_min_ws(by_plane, dbu, w_ceiling_um=w_cap, s_ceiling_um=s_cap, stop=stop)
             tick_heartbeat(heartbeat)
+            per_unique[idx - 1] = (mw, ms)
             if idx % 8 == 0 or idx == total_unique:
                 if on_progress is not None:
                     on_progress(f'线宽线距检测 {idx}/{total_unique}')
@@ -914,4 +975,13 @@ def measure_layout_packages_ws(layout, rdl_layers, *, stop=None, w_ceiling_um=No
                 found_s = True
     out_w = min_w if (w_ceiling_um is None or found_w) else None
     out_s = min_s if (s_ceiling_um is None or found_s) else None
-    return out_w, out_s
+    if not return_per_package:
+        return out_w, out_s
+    per_pkg = {}
+    for u_idx, cell_names in enumerate(unique_cells):
+        pair = per_unique[u_idx]
+        if pair is None:
+            continue
+        for cname in cell_names:
+            per_pkg[cname] = pair
+    return out_w, out_s, per_pkg

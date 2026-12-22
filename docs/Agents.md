@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V158 RealDataAnalyse 全后端通用「线宽/线距卡控策略」、超规格1共享原始图形填充与零重复计数/零重复DRC
+
+基于最新 `origin/main`（V157 `a8f07d5`）完成全部用户需求：在「忽略DRC」行正下方新增全后端通用「线宽/线距卡控策略」复选框及参数行（`应对策略`：`无` / `超出规格1自动填充原始图形`、2 位小数 `线宽`/`线距` 与按策略自动显隐的 `规格1 线宽`/`规格1 线距`）；启用超规格1策略时进度条在 `FAIL` 后实时显示 `超规格1 <N>`；落地严格零重复计数的 `ERROR`/`FAIL`/`超规格1` 语义（与 `筛选ERROR`/`筛选FAIL` 及 `*_ERROR.xlsx` 一致）；超规格1封装抛弃重构结果与诊断标记并全部复用唯一共享 `G_ORIGINAL` Cell（遵循工程导出层与图层补偿，三后端与展平/建 Cell 均精确对齐，且不被「不输出失效封装」留空）；严控重复 DRC 计算（方案一直用回执 W/S 零复算，方案二复用回执或隔离 `_source_ws` `O(1)` 复用，方案三合入既有单遍扫描并在 `无` 策略跳过阶段 6 重写）。调用独立只读代码审计子代理（`Fast V158 Code Auditor`）审查全量 diff 并闭环修复全部 7 项问题（5 高危 / 2 中危），新增 `tests/test_v158.py`（11 项专项与审计回归测试），通过 `tools/check_contribution.py` 及全部回归测试。
+
 ## V157 RealDataAnalyse 方案一兄弟目录发现、工作台启动配置与默认任务页联动及三后端隐藏/后台启动
 
 基于最新 `origin/main`（V156 `062543d`，对照 `PLP_Workflow_Workbench/plp_workflow/adapters.py`、`DieShiftMethod2` 与 `DieWarpStudio` 启动入口）完成全部 4 项用户需求：为 `resolve_app(BACKEND_DIE_SHIFT)` 补齐 `DieShiftAnalyze(/dist)` 同级/兄弟目录探测与 `DieShiftAnalyze*.exe` 数值排序，兼容工作台 `RealDataAnalyse.startup.json` `"backend_dirs"` 与 `PLP_WF_BACKEND_DIR_*`（保留有效手动 `QSettings` 目录）；扩展 `startup_config.py` 与 `RealDataAnalyse/gui.py` 在 `auto_open=False` 空白启动与带工程启动下均零警告透传 `initial_tab`/`backend_dirs` 并默认进入「任务运行」页；落地三大计算后端联动无打扰后台启动（方案一真隐藏无窗口运行且优雅退出、方案二原生无界面 + `SW_HIDE`、方案三及旧版 EXE 在非 Windows `offscreen` 而在 Windows 以 `SW_SHOWMINNOACTIVE` + 私有强类型 `WinDLL('user32')` 压至 `HWND_BOTTOM`）。调用独立只读代码审计子代理（`Fast V157 Code Auditor`）审查并闭环修复全部 8 项问题（3 高危 / 3 中危 / 2 低危），新增 `tests/test_v157.py`（8 项专项与实进程隐藏启动测试），通过 `tools/check_contribution.py` 及 16 组 160 项回归测试。

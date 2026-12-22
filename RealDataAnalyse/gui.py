@@ -14,6 +14,7 @@ from . import __version__
 from .excel import (
     DEFAULT_PROFILE,
     ERROR_FILTER_WHERE,
+    FAIL_FILTER_WHERE,
     HEADERS,
     TASK_TABLE_HEADERS,
     format_die_pose,
@@ -22,6 +23,13 @@ from .excel import (
     import_files,
     layer_result_text,
     package_center_offset,
+)
+from .ws_policy import (
+    STRATEGY_ITEMS,
+    STRATEGY_NONE,
+    STRATEGY_SPEC1_FILL_ORIGINAL,
+    is_spec1_strategy,
+    normalize_ws_gate,
 )
 from . import quadrants
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
@@ -158,6 +166,8 @@ class ProgressBar(W.QProgressBar):
         self.count_only = False
         self.error_packages = 0
         self.failed_packages = 0
+        self.spec1_packages = 0
+        self.show_spec1 = False
         self.min_width_um = None
         self.min_spacing_um = None
         self.package_label = ''
@@ -194,7 +204,14 @@ class ProgressBar(W.QProgressBar):
         ws_w = f'{self.min_width_um:.2f}' if self.min_width_um is not None else '--'
         ws_s = f'{self.min_spacing_um:.2f}' if self.min_spacing_um is not None else '--'
         ws_text = f'W/S:{ws_w}/{ws_s}'
-        return f'{percent}{times}ERROR {self.error_packages} · FAIL {self.failed_packages} · {ws_text} · {self.detail}'
+        spec1_text = f' · 超规格1 {self.spec1_packages}' if self.show_spec1 else ''
+        return f'{percent}{times}ERROR {self.error_packages} · FAIL {self.failed_packages}{spec1_text} · {ws_text} · {self.detail}'
+
+    def set_show_spec1(self, show):
+        flag = bool(show)
+        if self.show_spec1 != flag:
+            self.show_spec1 = flag
+            self.refresh_label()
 
     def begin(self, base_elapsed=0.0):
         self.base_elapsed = max(0.0, float(base_elapsed or 0.0))
@@ -205,6 +222,7 @@ class ProgressBar(W.QProgressBar):
         self.count_only = False
         self.error_packages = 0
         self.failed_packages = 0
+        self.spec1_packages = 0
         self.min_width_um = None
         self.min_spacing_um = None
         self.package_label = ''
@@ -258,11 +276,20 @@ class ProgressBar(W.QProgressBar):
         return round(lo + (hi - lo) * frac)
 
     def package_status(self, completed, total, published, failed_packages=0, error_packages=None, *,
-                       stage=None, min_width_um=None, min_spacing_um=None):
+                       stage=None, min_width_um=None, min_spacing_um=None,
+                       spec1_packages=None, show_spec1=None):
         self.count_only = True
         self.package_label = f'已完成 {completed} / {total}'
         self.failed_packages = failed_packages
-        self.error_packages = max(failed_packages, error_packages if error_packages is not None else failed_packages)
+        if spec1_packages is not None:
+            self.spec1_packages = int(spec1_packages)
+        if show_spec1 is not None:
+            self.show_spec1 = bool(show_spec1)
+        self.error_packages = max(
+            failed_packages,
+            self.spec1_packages if self.show_spec1 else 0,
+            error_packages if error_packages is not None else failed_packages,
+        )
         self.update_ws(min_width_um, min_spacing_um)
         if published:
             fill = 10000
@@ -373,6 +400,55 @@ class Window(W.QMainWindow):
             form, '忽略重构', '封装内每颗 DIE 的绝对偏移与旋转均严格小于对应阈值时，输出名义封装图形。')
         self.skip_drc_enabled, self.skip_drc_limits = self.threshold_row(
             form, '忽略DRC', '封装内每颗 DIE 的绝对偏移与旋转均严格小于对应阈值时，按实测姿态重构并跳过普通 DRC，保留连接安全检查。')
+        self.ws_gate_enabled = W.QCheckBox('线宽/线距卡控策略')
+        self.ws_gate_enabled.setToolTip(
+            '所有计算后端通用：按设定的线宽/线距下限卡控每个封装；违反时计入 ERROR（不与后端 DRC 重复计数）。'
+            '选择「超出规格1自动填充原始图形」时，超规格1的封装将抛弃重构结果并在该位摆放共享原始图形 Cell（G_ORIGINAL）。'
+        )
+        form.addRow(self.ws_gate_enabled)
+        self.ws_gate_params_row = W.QWidget()
+        ws_layout = W.QHBoxLayout(self.ws_gate_params_row)
+        ws_layout.setContentsMargins(0, 0, 0, 0)
+        ws_layout.addWidget(W.QLabel('应对策略'))
+        self.ws_gate_strategy = W.QComboBox()
+        for strategy_id, strategy_label in STRATEGY_ITEMS:
+            self.ws_gate_strategy.addItem(strategy_label, strategy_id)
+        ws_layout.addWidget(self.ws_gate_strategy)
+        def _ws_spin(tooltip):
+            spin = W.QDoubleSpinBox()
+            spin.setRange(0.0, 100000.0)
+            spin.setDecimals(2)
+            spin.setSingleStep(0.5)
+            spin.setValue(0.0)
+            spin.setToolTip(tooltip)
+            return spin
+        ws_layout.addWidget(W.QLabel('线宽 (μm)'))
+        self.ws_gate_width = _ws_spin('最小线宽卡控下限（μm，保留两位小数，0 表示不限制）')
+        ws_layout.addWidget(self.ws_gate_width)
+        ws_layout.addWidget(W.QLabel('线距 (μm)'))
+        self.ws_gate_spacing = _ws_spin('最小线距卡控下限（μm，保留两位小数，0 表示不限制）')
+        ws_layout.addWidget(self.ws_gate_spacing)
+        self.ws_gate_spec1_box = W.QWidget()
+        spec1_layout = W.QHBoxLayout(self.ws_gate_spec1_box)
+        spec1_layout.setContentsMargins(6, 0, 0, 0)
+        spec1_layout.addWidget(W.QLabel('规格1 线宽 (μm)'))
+        self.ws_gate_spec1_width = _ws_spin('规格1最小线宽下限（μm，保留两位小数）；低于此值将抛弃重构并填充共享原始图形 Cell')
+        spec1_layout.addWidget(self.ws_gate_spec1_width)
+        spec1_layout.addWidget(W.QLabel('规格1 线距 (μm)'))
+        self.ws_gate_spec1_spacing = _ws_spin('规格1最小线距下限（μm，保留两位小数）；低于此值将抛弃重构并填充共享原始图形 Cell')
+        spec1_layout.addWidget(self.ws_gate_spec1_spacing)
+        ws_layout.addWidget(self.ws_gate_spec1_box)
+        ws_layout.addStretch()
+        form.addRow(self.ws_gate_params_row)
+        self.ws_gate_input_widgets = (
+            self.ws_gate_strategy,
+            self.ws_gate_width,
+            self.ws_gate_spacing,
+            self.ws_gate_spec1_width,
+            self.ws_gate_spec1_spacing,
+        )
+        self.ws_gate_enabled.toggled.connect(self.sync_ws_gate_fields)
+        self.ws_gate_strategy.currentIndexChanged.connect(self.sync_ws_gate_fields)
         layout.addWidget(connection)
         tabs = W.QTabWidget()
         self.tabs = tabs
@@ -782,6 +858,8 @@ class Window(W.QMainWindow):
                     stage=message.get('stage'),
                     min_width_um=message.get('min_width_um'),
                     min_spacing_um=message.get('min_spacing_um'),
+                    spec1_packages=message.get('spec1_packages'),
+                    show_spec1=message.get('show_spec1'),
                 )
                 return
             if message.get('phase') and self.progress.count_only:
@@ -809,11 +887,51 @@ class Window(W.QMainWindow):
         if not self.progress.count_only:
             self.progress.status(text)
 
+    def ws_gate_config(self):
+        return normalize_ws_gate(dict(
+            enabled=self.ws_gate_enabled.isChecked(),
+            strategy=self.ws_gate_strategy.currentData() or STRATEGY_NONE,
+            width_um=round(self.ws_gate_width.value(), 2),
+            spacing_um=round(self.ws_gate_spacing.value(), 2),
+            spec1_width_um=round(self.ws_gate_spec1_width.value(), 2),
+            spec1_spacing_um=round(self.ws_gate_spec1_spacing.value(), 2),
+        ))
+
+    def set_ws_gate_config(self, raw):
+        cfg = normalize_ws_gate(raw)
+        self.ws_gate_enabled.blockSignals(True)
+        self.ws_gate_strategy.blockSignals(True)
+        try:
+            self.ws_gate_enabled.setChecked(cfg['enabled'])
+            idx = self.ws_gate_strategy.findData(cfg['strategy'])
+            self.ws_gate_strategy.setCurrentIndex(idx if idx >= 0 else 0)
+            self.ws_gate_width.setValue(cfg['width_um'])
+            self.ws_gate_spacing.setValue(cfg['spacing_um'])
+            self.ws_gate_spec1_width.setValue(cfg['spec1_width_um'])
+            self.ws_gate_spec1_spacing.setValue(cfg['spec1_spacing_um'])
+        finally:
+            self.ws_gate_enabled.blockSignals(False)
+            self.ws_gate_strategy.blockSignals(False)
+        self.sync_ws_gate_fields()
+
+    def sync_ws_gate_fields(self, *_unused):
+        checked = self.ws_gate_enabled.isChecked()
+        strategy = self.ws_gate_strategy.currentData() or STRATEGY_NONE
+        spec1 = strategy == STRATEGY_SPEC1_FILL_ORIGINAL
+        self.ws_gate_params_row.setVisible(checked)
+        self.ws_gate_spec1_box.setVisible(checked and spec1)
+        active = self.ws_gate_enabled.isEnabled() and checked
+        for widget in self.ws_gate_input_widgets:
+            widget.setEnabled(active)
+        if getattr(self, 'progress', None) is not None and self.worker is None:
+            self.progress.set_show_spec1(checked and spec1)
+
     def sync_bypass_fields(self):
         for check, fields in ((self.bypass_enabled, self.bypass_limits),
                               (self.skip_drc_enabled,self.skip_drc_limits)):
             for field in fields:
                 field.setEnabled(check.isEnabled() and check.isChecked())
+        self.sync_ws_gate_fields()
 
     def busy(self, on):
         locked = bool(on or getattr(self, '_backend_spinner_active', False))
@@ -822,7 +940,9 @@ class Window(W.QMainWindow):
                        self.command, self.args, self.wait_check,
                        self.endpoint, self.project, self.database, self.output, self.template, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
-                       *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets, self.bypass_enabled, self.skip_drc_enabled, self.omit_error_packages, self.create_cells, self.compress_output):
+                       *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets,
+                       self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled,
+                       self.omit_error_packages, self.create_cells, self.compress_output):
             widget.setEnabled(not locked)
         self.sync_bypass_fields()
         self.dies.setEnabled(not locked and not self.measurement and not self.supplement)
@@ -1006,7 +1126,8 @@ class Window(W.QMainWindow):
         for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(editable)
         self.layer_settings_button.setVisible(False)
         self.backend_dir_button.setVisible(not local)
-        for widget in (self.bypass_enabled,self.skip_drc_enabled,self.omit_error_packages,self.create_cells,self.compress_output):
+        for widget in (self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled,
+                       self.omit_error_packages, self.create_cells, self.compress_output):
             widget.setEnabled(editable)
         self.sync_bypass_fields()
         self.update_supplement_banner()
@@ -1182,8 +1303,18 @@ class Window(W.QMainWindow):
                 try:
                     meta = read_task_metadata(config['database'])
                     frozen = meta.get('config') or {}
-                    config['failed_packages'] = meta.get('display_progress',[0,meta.get('failed_packages',0)])[1]
-                    config['error_packages'] = max(config['failed_packages'], meta.get('issue_packages',0))
+                    eff_fail = meta.get('effective_failed_packages')
+                    config['failed_packages'] = (
+                        int(eff_fail) if eff_fail is not None
+                        else meta.get('display_progress', [0, meta.get('failed_packages', 0)])[1]
+                    )
+                    config['spec1_packages'] = int(meta.get('spec1_packages', 0) or 0)
+                    eff_err = meta.get('effective_error_packages')
+                    config['error_packages'] = max(
+                        config['failed_packages'],
+                        config['spec1_packages'],
+                        int(eff_err) if eff_err is not None else meta.get('issue_packages', 0),
+                    )
                     config['elapsed_seconds'] = float(meta.get('elapsed_seconds', 0.0) or 0.0)
                     if meta.get('measurement') and meta.get('state') != 'completed':
                         config['resume_skip_failed'] = skips_failed_measurements(meta)
@@ -1193,6 +1324,7 @@ class Window(W.QMainWindow):
                         config['resume_create_cells'] = frozen.get('create_cells',True)
                         config['resume_compress_output'] = frozen.get('compress_output',False)
                         config['resume_omit_error_packages'] = frozen.get('omit_error_packages', False)
+                        config['resume_ws_gate'] = frozen.get('ws_gate')
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     self.logger.warning('读取任务恢复信息失败：%s', exc)
             if link:
@@ -1219,7 +1351,10 @@ class Window(W.QMainWindow):
             if config.get('resume_endpoint'):
                 self.endpoint.setText(config['resume_endpoint'])
             self.progress.failed_packages = config.get('failed_packages',0)
-            self.progress.error_packages = max(self.progress.failed_packages, config.get('error_packages',0))
+            self.progress.spec1_packages = config.get('spec1_packages', 0)
+            self.progress.error_packages = max(
+                self.progress.failed_packages, self.progress.spec1_packages, config.get('error_packages', 0)
+            )
             self.progress.sync_elapsed(config.get('elapsed_seconds', 0.0))
             self.progress.refresh_label()
             self.shared_profile = copy.deepcopy(config['profile'])
@@ -1239,6 +1374,11 @@ class Window(W.QMainWindow):
             for field, value in zip(self.skip_drc_limits, nominal_limits(config['controls'].get('skip_drc_limits',(0,0,0)))):
                 field.setValue(value)
             self.skip_drc_enabled.setChecked(config['controls'].get('skip_drc_enabled') is True)
+            ws_saved = config['resume_ws_gate'] if 'resume_ws_gate' in config else config['controls'].get('ws_gate')
+            self.set_ws_gate_config(ws_saved)
+            self.progress.set_show_spec1(
+                is_spec1_strategy(self.ws_gate_config()) or bool(config.get('spec1_packages'))
+            )
             self.ignore_measurement_failure.setChecked(config.get('resume_skip_failed',
                                                                  config['controls'].get('skip_failed_measurements',False) is True))
             self.omit_error_packages.setChecked(config.get('resume_omit_error_packages',
@@ -1388,6 +1528,7 @@ class Window(W.QMainWindow):
                 'bypass_enabled':self.bypass_enabled.isChecked(),
                 'skip_drc_limits':[field.value() for field in self.skip_drc_limits],
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
+                'ws_gate':self.ws_gate_config(),
                 'skip_failed_measurements':self.ignore_measurement_failure.isChecked(),
                 'omit_error_packages':self.omit_error_packages.isChecked(),
                 'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked(),
@@ -1623,6 +1764,7 @@ class Window(W.QMainWindow):
                       retries=self.retries.value(), timeout=self.timeout.value(),
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
+                      ws_gate=self.ws_gate_config(),
                       omit_error_packages=self.omit_error_packages.isChecked(),
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),
@@ -1639,13 +1781,25 @@ class Window(W.QMainWindow):
         profiles = self.import_profiles(entries) or {}
         def run(stop, progress):
             meta = read_task_metadata(kwargs['database'])
-            completed, failed = meta.get('display_progress',[0,0])
-            errors = max(failed, meta.get('issue_packages',0))
+            frozen = meta.get('config') or {}
+            completed, disp_failed = meta.get('display_progress',[0,0])
+            eff_fail = meta.get('effective_failed_packages')
+            failed = int(eff_fail) if eff_fail is not None else disp_failed
+            spec1 = int(meta.get('spec1_packages', 0) or 0)
+            eff_err = meta.get('effective_error_packages')
+            errors = max(failed, spec1, int(eff_err) if eff_err is not None else meta.get('issue_packages', 0))
+            active_ws = (
+                frozen.get('ws_gate')
+                if (frozen and frozen.get('project') == kwargs['project'] and meta.get('state') != 'completed')
+                else kwargs.get('ws_gate')
+            )
             saved_ws = meta.get('min_ws')
             mw = saved_ws[0] if isinstance(saved_ws, list) and len(saved_ws) == 2 else None
             ms = saved_ws[1] if isinstance(saved_ws, list) and len(saved_ws) == 2 else None
             progress(dict(current=completed, total=meta.get('count',0), package_count=True, published=False,
-                          failed_packages=failed, error_packages=errors, min_width_um=mw, min_spacing_um=ms))
+                          failed_packages=failed, error_packages=errors,
+                          spec1_packages=spec1, show_spec1=is_spec1_strategy(active_ws),
+                          min_width_um=mw, min_spacing_um=ms))
             is_supp_task = bool(isinstance(meta.get('supplement'), dict) and meta['supplement'].get('mode') == 'supplement')
             if is_supp_task:
                 if selected != sorted(p['path'] for p in meta.get('sources', [])) or self_die != meta.get('die_count'):
@@ -1663,7 +1817,6 @@ class Window(W.QMainWindow):
                               current=index - 1, total=len(inputs)))
                 if sha256(source['path'], stop) != source['sha256']:
                     raise ValueError('测量输入已修改，请先校验并创建新任务')
-            frozen = meta.get('config') or {}
             if frozen and frozen.get('project') == kwargs['project']:
                 if frozen.get('endpoint'):
                     kwargs['endpoint'] = frozen['endpoint']
@@ -1675,6 +1828,7 @@ class Window(W.QMainWindow):
                         kwargs['result_options'] = frozen['result_options']
                     kwargs['bypass_limits'] = frozen.get('bypass_limits', (0, 0, 0))
                     kwargs['skip_drc_limits'] = frozen.get('skip_drc_limits', (0, 0, 0))
+                    kwargs['ws_gate'] = frozen.get('ws_gate')
                     if 'templates' in frozen:
                         kwargs['templates'] = frozen['templates']
                         kwargs['template'] = format_templates_text(frozen['templates'])
@@ -1709,11 +1863,14 @@ class Window(W.QMainWindow):
             self.completion_path.setText(value['output'])
             if self.current_backend() == 'LayerCompensation':
                 total=value.get('chip_summary',{}).get('packages',0);failed=value.get('failed_packages',0)
+                spec1=value.get('spec1_packages',0)
+                errors=max(failed, spec1, value.get('issue_packages', 0))
+                spec1_part = f' / 超规格1(原始图形) {spec1}' if spec1 else ''
                 if kwargs.get('omit_error_packages'):
-                    detail_line = '未达标封装已按「不输出失效封装」在最终 OAS 中留空（详见 *_ERROR.xlsx 与 *_compensation.xlsx）。'
+                    detail_line = '未达标封装已按「不输出失效封装」在最终 OAS 中留空（超规格1已填原始图形；详见 *_ERROR.xlsx 与 *_compensation.xlsx）。'
                 else:
                     detail_line = '未达标封装保留搜索到的最接近补偿方案，并标注 FAIL / ERROR。'
-                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-failed)} / FAIL {failed}\n{detail_line}')
+                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-errors)} / ERROR {errors} / FAIL {failed}{spec1_part}\n{detail_line}')
             else:self.completion_summary.setText('最终 OAS 已保存')
             self.completion_dialog.show()
         prior_elapsed = 0.0
@@ -1876,12 +2033,7 @@ class Window(W.QMainWindow):
                     "'import_warning_count','layer_compensation','board_summary','nominal_geometry','server_info')")}
                 total_count = meta.get('count', 0)
                 if filter_mode == 'fail':
-                    where = (
-                        "json_valid(result) and ("
-                        "coalesce(json_extract(result,'$.failed_packages'),0)>0 "
-                        "or coalesce(json_extract(result,'$.connection_failure_count'),0)>0 "
-                        "or json_extract(result,'$.feasible')=0)"
-                    )
+                    where = FAIL_FILTER_WHERE
                     count = db.execute(f'select count(*) from packages where {where}').fetchone()[0]
                     self.page = min(self.page, max(0, (count - 1) // 200))
                     rows = db.execute(
