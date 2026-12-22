@@ -1021,7 +1021,8 @@ def restore_warp_copper(layout, packages, layers, grid, stop, heartbeat=None):
 
 def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, stop, via_layers=(),
             *, return_layout=False, write_level=None, write_trapezoids=None,
-            ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None,
+            ws_rdl_layers=(), ws_ceiling=(None, None), ws_gate_limits=(0.0, 0.0),
+            ws_return_per_package=False, heartbeat=None, ring_workers=1, ring_pool=None,
             on_progress=None):
     import os
     from pathlib import Path
@@ -1047,6 +1048,7 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
             layout, packages, target, options, warp, layers, bounds, keep_cells, receipt, stop,
             via_layers=via_layers, return_layout=return_layout, write_level=write_level,
             write_trapezoids=write_trapezoids, ws_rdl_layers=ws_rdl_layers, ws_ceiling=ws_ceiling,
+            ws_gate_limits=ws_gate_limits, ws_return_per_package=ws_return_per_package,
             heartbeat=heartbeat, ring_workers=ring_workers, ring_pool=shared_pool,
             on_progress=on_progress,
         )
@@ -1063,12 +1065,13 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
 
 def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_cells, receipt, stop,
                   *, via_layers=(), return_layout=False, write_level=None, write_trapezoids=None,
-                  ws_rdl_layers=(), ws_ceiling=(None, None), heartbeat=None, ring_workers=1, ring_pool=None,
+                  ws_rdl_layers=(), ws_ceiling=(None, None), ws_gate_limits=(0.0, 0.0),
+                  ws_return_per_package=False, heartbeat=None, ring_workers=1, ring_pool=None,
                   on_progress=None):
     import os
     from pathlib import Path
     from die_shift_studio.worker_health import PoolWatch, SafeTemporaryDirectory, register_pool, stop_pool, tick_heartbeat, unregister_pool
-    ws_result = (None, None)
+    ws_result = (None, None, {}) if ws_return_per_package else (None, None)
     if ws_rdl_layers:
         if on_progress is not None:
             on_progress('线宽线距检测')
@@ -1079,6 +1082,8 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
             s_ceiling_um=ws_ceiling[1] if ws_ceiling else None,
             pool=ring_pool, workers=max(1, int(ring_workers)), heartbeat=heartbeat,
             on_progress=on_progress,
+            return_per_package=ws_return_per_package,
+            gate_limits=ws_gate_limits,
         )
         if stop.is_set():
             raise InterruptedError('已停止图纸整理')
@@ -1524,7 +1529,10 @@ def initialize_rewrite(stop, heartbeat=None):
 
 
 def rewrite_shard(source, target, options, warp, layers, bounds, keep_cells, receipt, via_layers=(),
-                  write_level=None, write_trapezoids=None, ws_rdl_layers=(), ws_ceiling=(None, None)):
+                  write_level=None, write_trapezoids=None, ws_rdl_layers=(), ws_ceiling=(None, None),
+                  ws_gate_limits=(0.0, 0.0), ws_return_per_package=False):
     return rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, _rewrite_stop,
                    via_layers=via_layers, write_level=write_level, write_trapezoids=write_trapezoids,
-                   ws_rdl_layers=ws_rdl_layers, ws_ceiling=ws_ceiling, heartbeat=_rewrite_heartbeat)
+                   ws_rdl_layers=ws_rdl_layers, ws_ceiling=ws_ceiling,
+                   ws_gate_limits=ws_gate_limits, ws_return_per_package=ws_return_per_package,
+                   heartbeat=_rewrite_heartbeat)

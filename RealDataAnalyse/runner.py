@@ -24,6 +24,18 @@ from .storage import (
 )
 from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, normalize_backend, stop_reason
 
+from .ws_policy import (
+    build_original_cell_in_library,
+    evaluate_package_ws,
+    is_spec1_strategy,
+    is_ws_gate_enabled,
+    normalize_ws_gate,
+    receipt_has_required_ws,
+    ws_gate_config_entry,
+    ws_gate_needs_per_package_ws,
+    ws_gate_search_limits,
+)
+
 DEFAULT_SHARD_LIMIT = 512
 
 
@@ -59,8 +71,11 @@ def apply_thresholds(payload, bypass_limits, skip_drc_limits, production):
     return use_nominal, skip_drc
 
 
-COUNT_FIELDS = ('issue_packages', 'error_rectangles', 'error2_rectangles',
-                'failed_packages', 'nominal_packages')
+COUNT_FIELDS = (
+    'issue_packages', 'error_rectangles', 'error2_rectangles',
+    'failed_packages', 'nominal_packages',
+    'effective_error_packages', 'effective_failed_packages', 'spec1_packages',
+)
 
 
 class _BatchAbort(threading.Event):
@@ -159,10 +174,12 @@ class _BackgroundPolisher:
 
     def _finish_future(self, future, segments):
         index, target = self.pending.pop(future)
-        ws_pair = future.result()
+        ws_res = future.result()
         self.watch.reset()
-        if isinstance(ws_pair, tuple) and len(ws_pair) == 2:
-            self.runner._apply_ws_update(ws_pair[0], ws_pair[1])
+        if isinstance(ws_res, tuple) and len(ws_res) >= 2:
+            self.runner._apply_ws_update(ws_res[0], ws_res[1])
+            if len(ws_res) >= 3 and isinstance(ws_res[2], dict) and ws_res[2]:
+                self.runner._apply_per_package_ws(ws_res[2])
         if not target.is_file() or target.stat().st_size <= 0:
             raise ValueError('后台整理后 OAS 文件缺失或为空')
         digest = file_stamp(target)
@@ -238,7 +255,7 @@ class Runner:
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
                  create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
-                 templates=None, omit_error_packages=False):
+                 templates=None, omit_error_packages=False, ws_gate=None):
         backend = normalize_backend(backend)
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
@@ -290,19 +307,28 @@ class Runner:
         if type(omit_error_packages) is not bool:
             raise ValueError('不输出失效封装须为布尔值')
         self.omit_error_packages = omit_error_packages
+        self.ws_gate = normalize_ws_gate(ws_gate)
+        self._ws_spec1 = is_spec1_strategy(self.ws_gate)
+        self._ws_gate_limits = ws_gate_search_limits(self.ws_gate)
         if compress_output is not None and type(compress_output) is not bool:
             raise ValueError('结果图纸压缩须为布尔值')
         self.compress_output = compress_output
         from .result_geometry import settings
         self.result_options = settings(**(result_options or {})) if compress_output else None
-        self.backend_cells = self.create_cells or bool(self.result_options) or self.omit_error_packages
-
         self.on_launch = on_launch
         self.stop = stop if stop is not None else threading.Event()
         self.progress = progress
         self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
                                                 backend=backend, app_dir=app_dir)
         self._is_diewarp = getattr(self.transport, 'backend', backend) == BACKEND_DIE_WARP
+        self._needs_post_package_cells = bool(self.omit_error_packages or self._ws_spec1)
+        self._needs_package_cells = bool(
+            self._needs_post_package_cells
+            or (ws_gate_needs_per_package_ws(self.ws_gate) and (
+                self._is_diewarp or getattr(self.transport, 'backend', backend) != BACKEND_DIE_SHIFT
+            ))
+        )
+        self.backend_cells = self.create_cells or bool(self.result_options) or self._needs_package_cells
         self._is_supplement = False
         self._supplement_meta = None
         self._has_scheme2_base = False
@@ -313,6 +339,7 @@ class Runner:
         self.completed_count = 0
         self.failed_count = 0
         self.error_count = 0
+        self.spec1_count = 0
         self.min_width_um = None
         self.min_spacing_um = None
         self._verified_digests = {}
@@ -362,10 +389,81 @@ class Runner:
             mw, ms = self.min_width_um, self.min_spacing_um
         if changed and self.ledger is not None:
             self.ledger.set('min_ws', [mw, ms])
-            self.report_packages(self.completed_count, self.failed_count, self.error_count)
+            self.report_packages(self.completed_count, self.failed_count, self.error_count, spec1_packages=self.spec1_count)
+
+    def _sync_effective_counts_from_ledger(self):
+        """Recompute exact deduplicated (ERROR, FAIL, Spec1) counts directly from SQLite packages."""
+        if self.ledger is None:
+            return self.error_count, self.failed_count, self.spec1_count
+        from .excel import ERROR_FILTER_WHERE, FAIL_FILTER_WHERE, SPEC1_FILTER_WHERE
+        err_cnt = self.ledger.db.execute(f'select count(*) from packages where {ERROR_FILTER_WHERE}').fetchone()[0]
+        fail_cnt = self.ledger.db.execute(f'select count(*) from packages where {FAIL_FILTER_WHERE}').fetchone()[0]
+        spec1_cnt = self.ledger.db.execute(f'select count(*) from packages where {SPEC1_FILTER_WHERE}').fetchone()[0]
+        err_cnt = max(fail_cnt, err_cnt)
+        self.ledger.set('effective_error_packages', err_cnt)
+        self.ledger.set('effective_failed_packages', fail_cnt)
+        self.ledger.set('spec1_packages', spec1_cnt)
+        self.ledger.set('display_progress', [self.completed_count, fail_cnt])
+        return err_cnt, fail_cnt, spec1_cnt
+
+    def _apply_per_package_ws(self, per_pkg_ws):
+        """Apply shard-measured per-package W/S against ws_gate idempotently (for backends omitting receipt W/S)."""
+        if not per_pkg_ws or not is_ws_gate_enabled(self.ws_gate) or self.ledger is None:
+            return
+        updates = []
+        spec1_hits = 0
+        primary_hits = 0
+        for cell_name, pair in per_pkg_ws.items():
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                continue
+            mw, ms = pair
+            row = self.ledger.db.execute(
+                'select seq, state, result from packages where cell=?', (cell_name,)
+            ).fetchone()
+            if row is None or not row[2]:
+                continue
+            seq, state, raw_res = row
+            try:
+                receipt = json.loads(raw_res)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(receipt, dict):
+                continue
+            ev = evaluate_package_ws(self.ws_gate, receipt, min_width_um=mw, min_spacing_um=ms)
+            if ev['spec1_violated']:
+                spec1_hits += 1
+            elif ev['primary_violated']:
+                primary_hits += 1
+            new_state = state
+            if ev['is_error']:
+                new_state = {
+                    'computed': 'computed_with_issues',
+                    'sealing': 'sealing_with_issues',
+                    'saved': 'saved_with_issues',
+                    'committed': 'committed_with_issues',
+                }.get(state, state)
+            updates.append((new_state, dumps(ev['receipt']), seq))
+        if updates:
+            with self.ledger.db:
+                self.ledger.db.executemany('update packages set state=?, result=? where seq=?', updates)
+            err_cnt, fail_cnt, spec1_cnt = self._sync_effective_counts_from_ledger()
+            self.report_packages(self.completed_count, fail_cnt, err_cnt, spec1_packages=spec1_cnt)
+            if spec1_hits or primary_hits:
+                self.note(
+                    f'线宽/线距卡控核验：本段检出超卡控阈值 {primary_hits + spec1_hits} 封装'
+                    + (f'（其中超规格1将填充原始图形 {spec1_hits} 封装）' if spec1_hits else ''),
+                    'WARNING',
+                )
 
     def _measure_segment_ws_fallback(self, stage_path, rdl_layers=None):
-        """Deduplicated, running-ceiling full-face RDL min W/S for external backends omitting W/S."""
+        """Deduplicated, running-ceiling full-face RDL min W/S for external backends omitting W/S.
+
+        Returns ``(ok, mw, ms, per_pkg)`` where ``ok`` is True ONLY when measurement ran cleanly
+        without error or cancellation (so interrupted runs never mark ``ws_fallback_done=True``).
+        """
+        need_pkg = ws_gate_needs_per_package_ws(self.ws_gate)
+        if self.stop.is_set():
+            return (False, None, None, {})
         try:
             import gdstk
             from die_shift_studio.drc_ws import measure_layout_packages_ws
@@ -375,42 +473,114 @@ class Runner:
                 roles = canonical_roles(project_data.get('roles', {}), project_data.get('layer_motions'))
                 rdl_layers = [tuple(map(int, k.split('/'))) for k, r in roles.items() if r in ('固定RDL', '运动RDL')]
             if not rdl_layers:
-                return None, None
+                return (True, None, None, {})
             lib = gdstk.read_oas(stage_path)
             cw, cs = self._current_ws()
-            mw, ms = measure_layout_packages_ws(lib, rdl_layers, stop=self.stop, w_ceiling_um=cw, s_ceiling_um=cs)
+            res = measure_layout_packages_ws(
+                lib, rdl_layers, stop=self.stop, w_ceiling_um=cw, s_ceiling_um=cs,
+                return_per_package=need_pkg, gate_limits=self._ws_gate_limits,
+            )
             del lib
+            if self.stop.is_set():
+                return (False, None, None, {})
+            mw, ms = res[0], res[1]
+            per_pkg = res[2] if (need_pkg and len(res) >= 3 and isinstance(res[2], dict)) else {}
             with self._ws_lock:
                 self._update_ws(mw, ms)
-            return mw, ms
+            return (True, mw, ms, per_pkg)
         except Exception:
-            return None, None
+            return (False, None, None, {})
 
-    def _submit_ws_fallback(self, stage_path, rdl_layers):
+    def _submit_ws_fallback(self, stage_path, rdl_layers, *, segment_index=None):
         """Queue non-blocking W/S fallback on a single-worker executor (bounded RAM + tight ceilings)."""
         if self._ws_executor is None:
             self._ws_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rda-ws')
-        self._ws_futures.append(self._ws_executor.submit(self._measure_segment_ws_fallback, stage_path, rdl_layers))
+        fut = self._ws_executor.submit(self._measure_segment_ws_fallback, stage_path, rdl_layers)
+        self._ws_futures.append((segment_index, fut))
 
     def _drain_ws_threads(self):
-        futures = list(self._ws_futures)
+        items = list(self._ws_futures)
         self._ws_futures.clear()
         executor = self._ws_executor
         self._ws_executor = None
-        for fut in futures:
+        per_pkg_merged = {}
+        done_indices = []
+        for seg_idx, fut in items:
+            if self.stop.is_set():
+                fut.cancel()
+                continue
+            while not fut.done():
+                if self.stop.is_set():
+                    fut.cancel()
+                    break
+                wait([fut], timeout=0.25)
+            if self.stop.is_set() or fut.cancelled():
+                continue
             try:
-                fut.result(timeout=60)
+                res = fut.result()
+                if isinstance(res, tuple) and len(res) == 4:
+                    ok, _mw, _ms, per_pkg = res
+                    if ok and not self.stop.is_set():
+                        if isinstance(per_pkg, dict) and per_pkg:
+                            per_pkg_merged.update(per_pkg)
+                        if seg_idx is not None:
+                            done_indices.append(seg_idx)
             except Exception:
                 pass
         if executor is not None:
             try:
-                executor.shutdown(wait=True, cancel_futures=self.stop.is_set())
+                executor.shutdown(wait=not self.stop.is_set(), cancel_futures=self.stop.is_set())
             except Exception:
                 pass
+        if per_pkg_merged and not self.stop.is_set():
+            self._apply_per_package_ws(per_pkg_merged)
+        if done_indices and self.ledger is not None and not self.stop.is_set():
+            segments = self.ledger.get('sealed_segments', [])
+            changed = False
+            for idx in done_indices:
+                if 0 <= idx < len(segments) and not segments[idx].get('ws_fallback_done'):
+                    segments[idx]['ws_fallback_done'] = True
+                    changed = True
+            if changed:
+                self.ledger.set('sealed_segments', segments)
         mw, ms = self._current_ws()
-        if futures and self.ledger is not None and (mw is not None or ms is not None):
+        if items and self.ledger is not None and not self.stop.is_set() and (mw is not None or ms is not None):
             self.ledger.set('min_ws', [mw, ms])
-            self.report_packages(self.completed_count, self.failed_count, self.error_count)
+            self.report_packages(self.completed_count, self.failed_count, self.error_count, spec1_packages=self.spec1_count)
+
+    def _ensure_ws_fallback_complete(self):
+        """Guarantee any resumed un-scanned fallback segments are measured before final post-processing."""
+        if self.ledger is None or not ws_gate_needs_per_package_ws(self.ws_gate):
+            return
+        segments = self.ledger.get('sealed_segments', [])
+        changed = False
+        per_pkg_merged = {}
+        for seg in segments:
+            if self.stop.is_set():
+                raise InterruptedError('已停止线宽/线距卡控复核，已封存分段可继续复用')
+            if 'optimize' in seg or seg.get('ws_fallback_done'):
+                continue
+            raw_layers = seg.get('ws_fallback_layers')
+            if not raw_layers:
+                continue
+            layers = [tuple(pair) for pair in raw_layers]
+            ok, _mw, _ms, per_pkg = self._measure_segment_ws_fallback(Path(seg['stage']), layers)
+            if self.stop.is_set():
+                raise InterruptedError('已停止线宽/线距卡控复核，已封存分段可继续复用')
+            if not ok:
+                raise RuntimeError('分段线宽/线距卡控复核失败，已保留封存分段供重试')
+            if per_pkg:
+                per_pkg_merged.update(per_pkg)
+            seg['ws_fallback_done'] = True
+            changed = True
+        if per_pkg_merged:
+            self._apply_per_package_ws(per_pkg_merged)
+        if changed:
+            self.ledger.set('sealed_segments', segments)
+            mw, ms = self._current_ws()
+            if mw is not None or ms is not None:
+                self.ledger.set('min_ws', [mw, ms])
+                self.report_packages(self.completed_count, self.failed_count, self.error_count, spec1_packages=self.spec1_count)
 
     def set_stage(self, index, title, detail=None, *, stage_fraction=0.0):
         self._stage = (index, self.TOTAL_STAGES, title)
@@ -479,18 +649,21 @@ class Runner:
             payload['stage_fraction'] = max(0.0, min(1.0, float(stage_fraction)))
         self.progress(payload)
 
-    def report_packages(self, completed, failed_packages, error_packages=None, *, published=False):
+    def report_packages(self, completed, failed_packages, error_packages=None, *, published=False, spec1_packages=None):
         # A replay replaces the failed temporary OAS. Its work catches up to
         # the previous attempt without adding the same packages twice.
         if completed >= self.completed_count:
             self.completed_count = completed
             self.failed_count = failed_packages
             self.error_count = max(failed_packages, error_packages if error_packages is not None else failed_packages)
+            if spec1_packages is not None:
+                self.spec1_count = int(spec1_packages)
         self.progress(dict(text=f'已完成 {self.completed_count} / {self.total}',
                            stage=self._stage_prefix(),
                            current=self.completed_count, total=self.total,
                            package_count=True, published=published,
                            failed_packages=self.failed_count, error_packages=self.error_count,
+                           spec1_packages=self.spec1_count, show_spec1=self._ws_spec1,
                            min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                            elapsed_seconds=self._current_elapsed()))
 
@@ -538,6 +711,9 @@ class Runner:
         if not identity:
             raise ValueError('可靠批量恢复需要V44或以上服务；旧版可用手动命令调试')
         self._is_diewarp = info.get('backend') == BACKEND_DIE_WARP
+        if self._is_diewarp and ws_gate_needs_per_package_ws(self.ws_gate) and not self._needs_package_cells:
+            self._needs_package_cells = True
+            self.backend_cells = True
         if isinstance(t, Transport):
             from .transport import adopt_linked_backend
             adopt_linked_backend(t, info)
@@ -851,6 +1027,7 @@ class Runner:
         legacy_diewarp = seal['legacy_diewarp']
         is_diewarp = seal['is_diewarp']
         receipt_had_ws = seal['receipt_had_ws']
+        receipt_missing_gate_ws = bool(seal.get('receipt_missing_gate_ws'))
         if receipt.get('cells') != completed or Path(receipt['path']).resolve() != stage:
             raise ValueError('OAS完成回执与请求数量或路径不符')
         if not legacy_diewarp and (not isinstance(receipt.get('error_layer'), dict) or receipt['error_layer'].get('name') != 'ERROR'):
@@ -869,7 +1046,10 @@ class Runner:
         self._remember_digest(stage, digest)
         part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
         rdl_ws_layers = ()
-        need_ws_fallback = (not receipt_had_ws and getattr(self, '_is_diewarp', False))
+        need_ws_fallback = (
+            (not receipt_had_ws and getattr(self, '_is_diewarp', False))
+            or (ws_gate_needs_per_package_ws(self.ws_gate) and receipt_missing_gate_ws)
+        )
         if self.result_options or need_ws_fallback:
             from die_shift_studio.layer_roles import canonical_roles
             project = json.loads(Path(self.project).read_bytes())
@@ -896,13 +1076,21 @@ class Runner:
                                             ws_rdl_layers=rdl_ws_layers if need_ws_fallback else ())
         segments = ledger.get('sealed_segments', [])
         prior_sealed = sum(seg['receipt']['cells'] for seg in segments)
-        prior_failed = sum(seg['counts']['failed_packages'] for seg in segments)
         if need_ws_fallback and 'optimize' not in part and rdl_ws_layers:
             # Never block Stage 4 sealing on W/S fallback: queue sequentially on 1 background worker.
-            self._submit_ws_fallback(stage, rdl_ws_layers)
+            part['ws_fallback_layers'] = [list(pair) for pair in rdl_ws_layers]
+            self._submit_ws_fallback(stage, rdl_ws_layers, segment_index=len(segments))
         segments.append(part)
         new_sealed = prior_sealed + completed
-        ledger.seal_segment(segments, new_sealed, prior_failed + counts['failed_packages'], seqs=seal.get('seqs'))
+        if is_ws_gate_enabled(self.ws_gate):
+            from .excel import FAIL_FILTER_WHERE
+            sealed_eff_failed = ledger.db.execute(
+                f"select count(*) from packages where state in ('saved','saved_with_issues','sealing','sealing_with_issues','computed','computed_with_issues') and ({FAIL_FILTER_WHERE})"
+            ).fetchone()[0]
+        else:
+            prior_failed = sum(seg['counts'].get('effective_failed_packages', seg['counts']['failed_packages']) for seg in segments[:-1])
+            sealed_eff_failed = prior_failed + counts.get('effective_failed_packages', counts['failed_packages'])
+        ledger.seal_segment(segments, new_sealed, sealed_eff_failed, seqs=seal.get('seqs'))
         recovery = ledger.get('recovery_limits')
         if recovery and recovery.get('recycle_backend'):
             ledger.set('recovery_limits', dict(recovery, recycle_backend=False))
@@ -1048,10 +1236,32 @@ class Runner:
             raise ValueError('预演软件不支持局部问题输出与ERROR层，请使用配套新版本')
         counts = dict.fromkeys(COUNT_FIELDS, 0)
         prior = {
-            key: sum(segment['counts'][key] for segment in segments)
-                 + sum(item['counts'][key] for item in self._pending_seals)
+            key: sum(segment['counts'].get(key, 0) for segment in segments)
+                 + sum(item['counts'].get(key, 0) for item in self._pending_seals)
             for key in COUNT_FIELDS
         }
+        if not prior['effective_error_packages'] and prior['issue_packages']:
+            prior['effective_error_packages'] = max(prior['failed_packages'], prior['issue_packages'])
+        if not prior['effective_failed_packages'] and prior['failed_packages'] and not prior['spec1_packages']:
+            prior['effective_failed_packages'] = prior['failed_packages']
+        def _refresh_prior_ws_counts():
+            if not is_ws_gate_enabled(self.ws_gate):
+                return
+            from .excel import ERROR_FILTER_WHERE, FAIL_FILTER_WHERE, SPEC1_FILTER_WHERE
+            done_filter = "state in ('saved','saved_with_issues','sealing','sealing_with_issues')"
+            prior['effective_error_packages'] = ledger.db.execute(
+                f'select count(*) from packages where {done_filter} and ({ERROR_FILTER_WHERE})'
+            ).fetchone()[0]
+            prior['effective_failed_packages'] = ledger.db.execute(
+                f'select count(*) from packages where {done_filter} and ({FAIL_FILTER_WHERE})'
+            ).fetchone()[0]
+            prior['spec1_packages'] = ledger.db.execute(
+                f'select count(*) from packages where {done_filter} and ({SPEC1_FILTER_WHERE})'
+            ).fetchone()[0]
+            prior['effective_error_packages'] = max(prior['effective_failed_packages'], prior['effective_error_packages'])
+
+        if segments or self._pending_seals:
+            _refresh_prior_ws_counts()
         # A second client could open another project after prepare() but before
         # batch.begin. Once the batch owns the service, project switching is
         # locked: verify that frozen identity again before submitting any copper.
@@ -1102,14 +1312,16 @@ class Runner:
                 totals = {key: prior[key] + counts[key] for key in COUNT_FIELDS}
                 ws_meta = dict(min_ws=[self.min_width_um, self.min_spacing_um])
                 if current >= self.completed_count:
-                    failed = totals['failed_packages']
-                    errors = max(failed, totals['issue_packages'])
-                    ledger.store_receipts(pending_receipts, dict(totals, display_progress=[current, failed],
+                    eff_failed = totals['effective_failed_packages']
+                    eff_errors = max(eff_failed, totals['effective_error_packages'])
+                    spec1_cnt = totals['spec1_packages']
+                    ledger.store_receipts(pending_receipts, dict(totals, display_progress=[current, eff_failed],
                                                                  elapsed_seconds=self._current_elapsed(), **ws_meta))
                     ws_changed = [self.min_width_um, self.min_spacing_um] != last_reported_ws
-                    if (current, failed, errors) != (self.completed_count, self.failed_count, self.error_count) or ws_changed:
+                    if (current, eff_failed, eff_errors, spec1_cnt) != (
+                            self.completed_count, self.failed_count, self.error_count, self.spec1_count) or ws_changed:
                         last_reported_ws[:] = [self.min_width_um, self.min_spacing_um]
-                        self.report_packages(current, failed, errors)
+                        self.report_packages(current, eff_failed, eff_errors, spec1_packages=spec1_cnt)
                 else:
                     ledger.store_receipts(pending_receipts, dict(totals, **ws_meta))
                 pending_receipts.clear()
@@ -1118,12 +1330,16 @@ class Runner:
             last_polish = last_feedback
             last_mem_check = last_feedback
             receipt_had_ws = False
+            receipt_missing_gate_ws = False
             while pending or not exhausted:
                 if (self._pending_seals or getattr(self, '_polisher', None)) and time.monotonic() - last_polish >= .5:
                     last_polish = time.monotonic()
                     if self._pending_seals:
                         try:
+                            before_seals = len(self._pending_seals)
                             self._poll_pending_seals(block=False)
+                            if len(self._pending_seals) < before_seals:
+                                _refresh_prior_ws_counts()
                         except Exception as exc:
                             if error is None:
                                 error = exc
@@ -1135,6 +1351,7 @@ class Runner:
                         before = len(polisher.pending)
                         polisher.collect_ready(cur_segments)
                         if len(polisher.pending) < before:
+                            _refresh_prior_ws_counts()
                             self._advance_join(cur_segments)
                 if pending and time.monotonic() - last_feedback >= 15:
                     self.phase(f'正在等待 {len(pending)} 个封装回执，最早在途序号 {min(pending.values())}（超时将自动回收并补算）')
@@ -1201,14 +1418,46 @@ class Runner:
                     else:
                         completed += 1
                         batch_seqs.append(seq)
-                        if 'min_width_um' in result or 'min_spacing_um' in result:
+                        before_ws = (self.min_width_um, self.min_spacing_um)
+                        self._update_ws(result.get('min_width_um'), result.get('min_spacing_um'))
+                        has_any_valid_ws = (
+                            (self.min_width_um, self.min_spacing_um) != before_ws
+                            or receipt_has_required_ws(None, result)
+                        )
+                        if has_any_valid_ws:
                             receipt_had_ws = True
-                            self._update_ws(result.get('min_width_um'), result.get('min_spacing_um'))
-                        has_issues=bool(result.get('drc_count',0) or result.get('connection_failure_count',0))
-                        pending_receipts.append(('computed_with_issues' if has_issues else 'computed', task, dumps(result), seq))
-                        counts['failed_packages'] += result.get('failed_packages',0)
-                        counts['nominal_packages'] += int(result.get('use_nominal',False))
-                        if has_issues:
+                        has_gate_ws = receipt_has_required_ws(self.ws_gate, result)
+                        if not result.get('use_nominal') and not has_gate_ws:
+                            receipt_missing_gate_ws = True
+                        had_backend_issues = bool(result.get('drc_count', 0) or result.get('connection_failure_count', 0))
+                        raw_failed = result.get('failed_packages', 0)
+                        if has_gate_ws and is_ws_gate_enabled(self.ws_gate):
+                            ev = evaluate_package_ws(self.ws_gate, result)
+                            result = ev['receipt']
+                            eff_error = ev['is_error']
+                            eff_fail = ev['is_fail']
+                            eff_spec1 = ev['is_spec1']
+                            if ev['spec1_violated']:
+                                logging.getLogger('RealDataAnalyse').warning(
+                                    '封装%s超规格1（实际 W/S=%s/%s μm），将抛弃重构结果并填充共享原始图形 Cell',
+                                    seq, result.get('min_width_um'), result.get('min_spacing_um'),
+                                )
+                            elif ev['primary_violated']:
+                                logging.getLogger('RealDataAnalyse').warning(
+                                    '封装%s线宽/线距超卡控阈值（实际 W/S=%s/%s μm）',
+                                    seq, result.get('min_width_um'), result.get('min_spacing_um'),
+                                )
+                        else:
+                            eff_error = bool(had_backend_issues or raw_failed)
+                            eff_fail = bool(raw_failed or result.get('connection_failure_count', 0))
+                            eff_spec1 = False
+                        pending_receipts.append(('computed_with_issues' if eff_error else 'computed', task, dumps(result), seq))
+                        counts['failed_packages'] += raw_failed
+                        counts['nominal_packages'] += int(result.get('use_nominal', False))
+                        counts['effective_error_packages'] += int(eff_error)
+                        counts['effective_failed_packages'] += int(eff_fail)
+                        counts['spec1_packages'] += int(eff_spec1)
+                        if had_backend_issues:
                             counts['issue_packages'] += 1
                             counts['error_rectangles'] += result.get('error_rectangles', 0)
                             counts['error2_rectangles'] += result.get('error2_rectangles', 0)
@@ -1235,6 +1484,7 @@ class Runner:
         seal_info = dict(
             stage=stage, completed=completed, counts=counts, begin=begin, locked=locked,
             legacy_diewarp=legacy_diewarp, is_diewarp=is_diewarp, receipt_had_ws=receipt_had_ws,
+            receipt_missing_gate_ws=receipt_missing_gate_ws,
             seqs=batch_seqs, async_mode=use_async_seal,
         )
         # Once sealing starts, a stop waits for the OAS and its ledger row.
@@ -1315,10 +1565,11 @@ class Runner:
         w_traps = False if multi_segment else None
         ws_layers = tuple(tuple(pair) for pair in geometry.get('ws_rdl_layers', ()))
         ws_ceiling = self._current_ws() if ws_layers else (None, None)
-        keep_cells = bool(self.create_cells or self.omit_error_packages)
+        need_per_pkg = bool(ws_layers and ws_gate_needs_per_package_ws(self.ws_gate))
+        keep_cells = bool(self.create_cells or self._needs_post_package_cells)
         return (stage, target, self.result_options, geometry['warp'], geometry['layers'],
                 geometry['bounds'], keep_cells, segment['receipt'], geometry.get('via_layers', ()),
-                w_level, w_traps, ws_layers, ws_ceiling)
+                w_level, w_traps, ws_layers, ws_ceiling, self._ws_gate_limits, need_per_pkg)
 
     def _polish_worker_count(self, job_count, largest_bytes):
         from die_shift_studio.resources import resource_profile
@@ -1354,14 +1605,16 @@ class Runner:
 
         def accepted(index, target, digest):
             segment = segments[index]
-            receipt = dict(segment['receipt'], create_cells=bool(self.create_cells or self.omit_error_packages),
+            receipt = dict(segment['receipt'], create_cells=bool(self.create_cells or self._needs_post_package_cells),
                            path=str(target), bytes=target.stat().st_size)
             receipt.pop('unique_geometry_cells', None)
             result[index] = dict(segment, stage=str(target), sha256=digest, receipt=receipt)
 
-        def verified(index, target, ws_pair=None):
-            if isinstance(ws_pair, tuple) and len(ws_pair) == 2:
-                self._apply_ws_update(ws_pair[0], ws_pair[1])
+        def verified(index, target, ws_res=None):
+            if isinstance(ws_res, tuple) and len(ws_res) >= 2:
+                self._apply_ws_update(ws_res[0], ws_res[1])
+                if len(ws_res) >= 3 and isinstance(ws_res[2], dict) and ws_res[2]:
+                    self._apply_per_package_ws(ws_res[2])
             if not target.is_file() or target.stat().st_size <= 0:
                 raise ValueError('整理后 OAS 文件缺失或为空')
             digest = file_stamp(target)
@@ -1404,19 +1657,22 @@ class Runner:
                 )
                 ws_layers = args[11] if len(args) > 11 else ()
                 ws_ceiling = self._current_ws() if ws_layers else (None, None)
+                ws_gate_lim = args[13] if len(args) > 13 else (0.0, 0.0)
+                ws_ret_pkg = bool(args[14]) if len(args) > 14 else False
                 seg_label = f'正在整理第 {finished + 1}/{total_segs} 段（{mode_note}）'
-                ws_pair = rewrite(
+                ws_res = rewrite(
                     *args[:8], self.stop,
                     via_layers=args[8] if len(args) > 8 else (),
                     write_level=args[9] if len(args) > 9 else None,
                     write_trapezoids=args[10] if len(args) > 10 else None,
                     ws_rdl_layers=ws_layers, ws_ceiling=ws_ceiling,
+                    ws_gate_limits=ws_gate_lim, ws_return_per_package=ws_ret_pkg,
                     ring_workers=ring_workers, ring_pool=ring_pool,
                     on_progress=lambda detail, _lbl=seg_label, _fin=finished, _tot=total_segs: self.phase(
                         f'{_lbl} · {detail}', stage_fraction=_fin / _tot,
                     ),
                 )
-                verified(index, args[1], ws_pair)
+                verified(index, args[1], ws_res)
                 finished += 1
                 self._advance_join(segments)
                 self.phase(f'已完成 {finished}/{total_segs} 段', stage_fraction=finished / total_segs)
@@ -1495,7 +1751,7 @@ class Runner:
                             if item is not None:
                                 index, args = item
                                 if len(args) > 12 and args[11]:
-                                    args = (*args[:12], self._current_ws())
+                                    args = (*args[:12], self._current_ws(), *args[13:])
                                 pending[pool.submit(rewrite_shard, *args)] = (index, args[1])
 
                         self.phase(
@@ -1640,13 +1896,30 @@ class Runner:
         return None
 
     def _postprocess_final_stage(self, stage, digest, receipt):
-        """Apply optional omit_error_packages stripping and/or multi-template hierarchical merge."""
-        from .excel import ERROR_FILTER_WHERE
+        """Apply optional Spec-1 shared original cell fill, omit_error_packages stripping, and/or multi-template merge."""
+        from .excel import ERROR_FILTER_WHERE, SPEC1_FILTER_WHERE
+        if is_ws_gate_enabled(self.ws_gate):
+            err_cnt, fail_cnt, spec1_cnt = self._sync_effective_counts_from_ledger()
+            self.report_packages(self.completed_count, fail_cnt, err_cnt, spec1_packages=spec1_cnt)
+        spec1_orig_map = {}
+        if self._ws_spec1:
+            for cell_name, raw_payload in self.ledger.db.execute(
+                f'select cell, payload from packages where {SPEC1_FILTER_WHERE} order by seq'
+            ):
+                try:
+                    pos = json.loads(raw_payload).get('position_um')
+                except (TypeError, ValueError):
+                    pos = None
+                if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                    spec1_orig_map[cell_name] = (float(pos[0]), float(pos[1]))
         omit_cells = []
         if self.omit_error_packages:
             omit_cells = [
                 row[0]
-                for row in self.ledger.db.execute(f'select cell from packages where {ERROR_FILTER_WHERE} order by seq')
+                for row in self.ledger.db.execute(
+                    f"select cell from packages where ({ERROR_FILTER_WHERE}) "
+                    "and coalesce(json_extract(result,'$.ws_spec1_filled'),0)=0 order by seq"
+                )
             ]
         post_templates = list(self.templates) if self._post_merge_templates else []
         replace_cells = (
@@ -1654,8 +1927,11 @@ class Runner:
             if (self._is_supplement and post_templates)
             else []
         )
-        need_flatten = bool(self.omit_error_packages and not self.create_cells)
-        if not omit_cells and not post_templates and not need_flatten:
+        need_flatten = bool(
+            (self._needs_post_package_cells or (not self.result_options and self._needs_package_cells))
+            and not self.create_cells
+        )
+        if not spec1_orig_map and not omit_cells and not post_templates and not need_flatten:
             return stage, digest, receipt
         for tpath in post_templates:
             expected = self.template_digests.get(tpath)
@@ -1666,6 +1942,11 @@ class Runner:
         compact = bool(options.get('compact'))
         level = options.get('level', 6) if compact else 3
         final_stage = Path(stage).with_name('FinalPost.oas')
+        server_info = self.ledger.get('server_info') or {}
+        orig_builder = (
+            (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, server_info, used_names=used))
+            if spec1_orig_map else None
+        )
         stats = merge_templates_into_oas(
             stage,
             post_templates,
@@ -1673,6 +1954,8 @@ class Runner:
             self.stop,
             omit_package_cells=omit_cells,
             replace_package_cells=replace_cells,
+            replace_with_original_cells=spec1_orig_map,
+            original_cell_builder=orig_builder,
             flatten_packages=need_flatten,
             level=level,
             compact=compact,
@@ -1681,6 +1964,13 @@ class Runner:
         digest = file_stamp(final_stage)
         self._remember_digest(final_stage, digest)
         receipt = dict(receipt, path=str(final_stage), bytes=final_stage.stat().st_size, create_cells=self.create_cells)
+        if stats.get('replaced_with_original'):
+            receipt['spec1_packages'] = stats['replaced_with_original']
+            receipt['original_cell_name'] = stats.get('original_cell_name', '')
+            self.note(
+                f'已按「超出规格1自动填充原始图形」将 {stats["replaced_with_original"]} 个超规格1封装'
+                f'替换为共享原始图形 Cell（{stats.get("original_cell_name") or "G_ORIGINAL"}）'
+            )
         if stats['omitted_packages']:
             receipt['omitted_error_packages'] = stats['omitted_packages']
             self.note(f'已按「不输出失效封装」从最终 OAS 留空 {stats["omitted_packages"]} 个 ERROR/FAIL 封装')
@@ -1717,6 +2007,8 @@ class Runner:
             if template_text:
                 receipt['template_sha256'] = self.template_sha256
             receipt.pop('unique_geometry_cells', None)
+            self._drain_ws_threads()
+            self._ensure_ws_fallback_complete()
             stage, digest, receipt = self._postprocess_final_stage(stage, digest, receipt)
             self.validate_failure_receipt(receipt)
             ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
@@ -1810,6 +2102,7 @@ class Runner:
         else:
             self.phase('单段无需合并 · 已保存就绪', stage_fraction=1.0)
         self._drain_ws_threads()
+        self._ensure_ws_fallback_complete()
         stage, digest, receipt = self._postprocess_final_stage(stage, digest, receipt)
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
@@ -1967,21 +2260,37 @@ class Runner:
             self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
         serious = ledger.get('error2_rectangles', 0)
         ordinary = ledger.get('error_rectangles', 0) - serious
+        eff_errors = ledger.get('effective_error_packages')
+        if eff_errors is None:
+            eff_errors = max(ledger.get('failed_packages', 0), ledger.get('issue_packages', 0))
+        eff_failed = ledger.get('effective_failed_packages')
+        if eff_failed is None:
+            eff_failed = ledger.get('failed_packages', 0)
+        spec1_cnt = ledger.get('spec1_packages', 0)
         ws_note = (f' · 整面最窄 W/S:{self.min_width_um:.2f}/{self.min_spacing_um:.2f} μm'
                    if self.min_width_um is not None and self.min_spacing_um is not None else '')
-        self.note(f'含问题{ledger.get("issue_packages",0)}封装 · ERROR {ordinary} · ERROR2 {serious} · FAIL {ledger.get("failed_packages",0)}封装{ws_note}')
-        self.report_packages(self.total, ledger.get('failed_packages',0), ledger.get('issue_packages',0), published=True)
+        spec1_note = f' · 超规格1 {spec1_cnt}封装' if self._ws_spec1 or spec1_cnt else ''
+        self.note(f'含问题{eff_errors}封装 · ERROR {ordinary} · ERROR2 {serious} · FAIL {eff_failed}封装{spec1_note}{ws_note}')
+        self.report_packages(self.total, eff_failed, eff_errors, published=True, spec1_packages=spec1_cnt)
         return True
 
     def completed_result(self):
         ledger = self.ledger
         stats = ledger.completion_counts()
         self.note('完成报告\n' + completion_text(stats))
+        eff_errors = ledger.get('effective_error_packages')
+        if eff_errors is None:
+            eff_errors = max(ledger.get('failed_packages', 0), ledger.get('issue_packages', 0))
+        eff_failed = ledger.get('effective_failed_packages')
+        if eff_failed is None:
+            eff_failed = ledger.get('failed_packages', 0)
         return {'state': 'completed', 'output': str(self.output), 'chip_summary': stats,
                 'error_excel': (ledger.get('publish') or {}).get('error_excel', ''),
                 'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
-                **{key: ledger.get(key, 0) for key in (
-                    'issue_packages', 'error_rectangles', 'error2_rectangles', 'failed_packages')}}
+                'issue_packages': eff_errors, 'failed_packages': eff_failed,
+                'spec1_packages': ledger.get('spec1_packages', 0),
+                'error_rectangles': ledger.get('error_rectangles', 0),
+                'error2_rectangles': ledger.get('error2_rectangles', 0)}
 
     def run(self):
         if not self.database.is_file():
@@ -2006,12 +2315,17 @@ class Runner:
                 self.completed_count = 0
                 self.failed_count = 0
                 self.error_count = 0
+                self.spec1_count = 0
                 saved_ws = ledger.get('min_ws')
                 if isinstance(saved_ws, list) and len(saved_ws) == 2:
                     self._update_ws(saved_ws[0], saved_ws[1])
                 self._elapsed_base = float(ledger.get('elapsed_seconds', 0.0) or 0.0)
                 self._run_started = time.monotonic()
-                self.report_packages(*ledger.get('display_progress',[0,0]), ledger.get('issue_packages',0))
+                init_completed, init_failed = ledger.get('display_progress', [0, 0])
+                init_errors = ledger.get('effective_error_packages')
+                if init_errors is None:
+                    init_errors = ledger.get('issue_packages', 0)
+                self.report_packages(init_completed, init_failed, init_errors, spec1_packages=ledger.get('spec1_packages', 0))
                 self.production = bool(ledger.get('measurement'))
                 if self.managed_output:
                     protected = [Path(self.project), self.database]
@@ -2052,6 +2366,9 @@ class Runner:
                     if self.production and not ledger.get('measured_max_available'):
                         raise ValueError('旧实测任务缺少原始偏移摘要，请重新创建任务后使用忽略DRC')
                     config['skip_drc_limits'] = self.skip_drc_limits
+                ws_entry = ws_gate_config_entry(self.ws_gate)
+                if ws_entry is not None:
+                    config['ws_gate'] = ws_entry
                 if self._post_merge_templates:
                     digests = {}
                     for tpath in self.templates:
@@ -2078,7 +2395,7 @@ class Runner:
                 elif previous and self.result_options:
                     # A resumed V112 task keeps its original geometry policy.
                     self.result_options = None
-                    self.backend_cells = self.create_cells or self.omit_error_packages
+                    self.backend_cells = self.create_cells or self._needs_package_cells
                 if previous and previous != config:
                     raise ValueError('继续任务须使用原入口、工程、输出路径、阈值和结果图纸设置')
                 if not ledger.get('config'):

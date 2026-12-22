@@ -11,6 +11,7 @@ import tempfile
 import time
 
 from .storage import Ledger, dumps, sha256
+from .ws_policy import format_ws_pair
 
 HEADERS = ['package_id', 'die', 'dx_um', 'dy_um', 'angle_deg', 'package_x_um', 'package_y_um', 'center_x_um', 'center_y_um']
 DEFAULT_PROFILE = {'sheet': 'Measurements', 'header_row': 1, 'columns': {name: name for name in HEADERS}}
@@ -464,7 +465,20 @@ ERROR_FILTER_WHERE = (
     "coalesce(json_extract(result,'$.drc_count'),0)>0 "
     "or coalesce(json_extract(result,'$.connection_failure_count'),0)>0 "
     "or coalesce(json_extract(result,'$.failed_packages'),0)>0 "
-    "or json_extract(result,'$.feasible')=0))"
+    "or json_extract(result,'$.feasible')=0 "
+    "or coalesce(json_extract(result,'$.ws_gate_violation'),0)>0 "
+    "or coalesce(json_extract(result,'$.ws_spec1_filled'),0)>0))"
+)
+
+FAIL_FILTER_WHERE = (
+    "json_valid(result) and coalesce(json_extract(result,'$.ws_spec1_filled'),0)=0 and ("
+    "coalesce(json_extract(result,'$.failed_packages'),0)>0 "
+    "or coalesce(json_extract(result,'$.connection_failure_count'),0)>0 "
+    "or json_extract(result,'$.feasible')=0)"
+)
+
+SPEC1_FILTER_WHERE = (
+    "json_valid(result) and coalesce(json_extract(result,'$.ws_spec1_filled'),0)>0"
 )
 
 _PACKAGE_STATE_LABELS = {
@@ -573,6 +587,22 @@ def layer_result_text(receipt, state, angle_direction='ccw'):
     for e in (receipt.get('edge_issues') or ()):
         if isinstance(e, dict):
             details.append(f'{e.get("body", "")}：实际边距 {float(e.get("gap", 0)):.3f} μm' + ('；铜皮出框' if not e.get('inside') else ''))
+    if receipt.get('ws_spec1_filled'):
+        status = '已输出（超规格1·原始图形）' if published else '已计算（超规格1·原始图形）'
+        mw = receipt.get('min_width_um')
+        ms = receipt.get('min_spacing_um')
+        lim = receipt.get('ws_spec1_limits') or (0.0, 0.0)
+        ws_txt = format_ws_pair(mw, ms)
+        summary = f'超规格1（实际 W/S:{ws_txt} μm，规格1:{float(lim[0]):.2f}/{float(lim[1]):.2f} μm）· 已填充共享原始图形 Cell'
+        details = [summary, *details]
+    elif receipt.get('ws_gate_violation'):
+        mw = receipt.get('min_width_um')
+        ms = receipt.get('min_spacing_um')
+        lim = receipt.get('ws_gate_limits') or (0.0, 0.0)
+        ws_txt = format_ws_pair(mw, ms)
+        note = f'线宽/线距超卡控阈值（实际 W/S:{ws_txt} μm，阈值:{float(lim[0]):.2f}/{float(lim[1]):.2f} μm）'
+        summary = f'{summary} · {note}'
+        details.insert(0, note)
     return status, summary, '\n'.join(details)
 
 
@@ -606,12 +636,24 @@ def format_task_table_row(row, meta, center_offset, *, full_dies=False):
             layer_settings = layer_cfg.get('settings') if isinstance(layer_cfg, dict) and isinstance(layer_cfg.get('settings'), dict) else {}
             angle_direction = layer_settings.get('input_angle_direction', 'ccw')
             state_text, summary, detail = layer_result_text(receipt, raw_state, angle_direction)
-            layer_pass = None if receipt.get('skip_drc') or receipt.get('use_nominal') else receipt['feasible']
+            layer_pass = False if (receipt.get('ws_spec1_filled') or receipt.get('ws_gate_violation')) else (
+                None if receipt.get('skip_drc') or receipt.get('use_nominal') else receipt['feasible']
+            )
+        elif isinstance(receipt, dict) and receipt.get('ws_spec1_filled'):
+            mw = receipt.get('min_width_um')
+            ms = receipt.get('min_spacing_um')
+            lim = receipt.get('ws_spec1_limits') or (0.0, 0.0)
+            ws_txt = format_ws_pair(mw, ms)
+            state_text = (
+                '已输出（超规格1·原始图形）' if raw_state in ('committed', 'committed_with_issues')
+                else ('已封存（超规格1·原始图形）' if raw_state in ('saved', 'saved_with_issues') else '已计算（超规格1·原始图形）')
+            )
+            summary = f'超规格1（实际 W/S:{ws_txt} μm，规格1:{float(lim[0]):.2f}/{float(lim[1]):.2f} μm）· 已抛弃重构结果并填充共享原始图形 Cell'
         elif isinstance(receipt, dict) and receipt.get('skip_drc') and receipt.get('output_mode') == 'per_layer_cells':
             summary = '已按实测姿态补偿，跳过普通 DRC'
         elif isinstance(receipt, dict) and receipt.get('use_nominal'):
             summary = '原图直出 · 共享名义封装Cell'
-        elif isinstance(receipt, dict) and ('drc_count' in receipt or receipt.get('connection_failure_count')):
+        elif isinstance(receipt, dict) and ('drc_count' in receipt or receipt.get('connection_failure_count') or receipt.get('ws_gate_violation')):
             serious = receipt.get('error2_rectangles', 0)
             ordinary = receipt.get('error_rectangles', 0) - serious
             drc = '普通DRC已跳过' if receipt.get('skip_drc') else f'DRC {receipt.get("drc_count", 0)}项'
@@ -620,6 +662,12 @@ def format_task_table_row(row, meta, center_offset, *, full_dies=False):
                 f'ERROR矩形 {ordinary}个 · ERROR2矩形 {serious}个 · FAIL封装 {receipt.get("failed_packages", 0)}个'
                 + ('。问题位置已移除，正常部分已保留。' if receipt.get('partial_output') else '')
             )
+            if receipt.get('ws_gate_violation'):
+                mw = receipt.get('min_width_um')
+                ms = receipt.get('min_spacing_um')
+                lim = receipt.get('ws_gate_limits') or (0.0, 0.0)
+                ws_txt = format_ws_pair(mw, ms)
+                summary += f' · 线宽/线距超卡控阈值（实际 W/S:{ws_txt} μm，阈值:{float(lim[0]):.2f}/{float(lim[1]):.2f} μm）'
     except (ValueError, TypeError, KeyError, AttributeError):
         pass
     return seq, package, coord, cell, dies_text, state_text, summary, detail, lines, layer_pass

@@ -179,10 +179,11 @@ def read_task_metadata(path):
 
 
 def completion_text(stats):
+    spec1_part = f'，超规格1自动填充原始图形 {stats["spec1_packages"]} 个封装' if stats.get('spec1_packages') else ''
     lines = [
         f'输出 {stats["packages"]} 个封装，共 {stats["dies"]} 颗芯片',
         f'普通 DRC 问题 {stats["drc_dies"]} 颗芯片，连接失败 {stats["failed_dies"]} 颗芯片，'
-        f'FAIL {stats["failed_packages"]} 个封装',
+        f'FAIL {stats["failed_packages"]} 个封装{spec1_part}',
         f'原图直出 {stats["nominal_packages"]} 个封装，未做普通 DRC 检查 {stats["unchecked_dies"]} 颗芯片，'
         f'导入时跳过 {stats["skipped_packages"]} 个封装',
     ]
@@ -380,9 +381,11 @@ class Ledger:
         from die_shift_studio.measured_issues import summarize_dies
 
         die_count = self.get('die_count', 0)
+        eff_failed = self.get('effective_failed_packages')
         stats = dict(packages=0, dies=0, drc_dies=0, failed_dies=0, unchecked_dies=0,
                      unknown_drc_packages=0, unknown_failed_packages=0,
-                     failed_packages=self.get('failed_packages', 0),
+                     failed_packages=eff_failed if eff_failed is not None else self.get('failed_packages', 0),
+                     spec1_packages=self.get('spec1_packages', 0),
                      nominal_packages=self.get('nominal_packages', 0),
                      skipped_packages=self.get('skipped_packages', 0))
         for compact, checked, legacy in self.db.execute("""
