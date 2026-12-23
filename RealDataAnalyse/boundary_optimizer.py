@@ -215,18 +215,71 @@ def _wide_turn_at(points: np.ndarray, indices: np.ndarray, steps: int) -> np.nda
     return np.arctan2(np.abs(cross), dot)
 
 
+def _geos_rdp_indices(p: np.ndarray, tolerance: float) -> Optional[np.ndarray]:
+    """Use compiled C++ GEOS Douglas-Peucker for long chains, returning exact monotone indices in ``p``."""
+    n = len(p)
+    if n < 48 or tolerance <= 0.0:
+        return None
+    try:
+        import shapely
+        ls = shapely.linestrings(p.astype(np.float64, copy=False))
+        simp = shapely.simplify(ls, float(tolerance), preserve_topology=False)
+        coords = np.rint(shapely.get_coordinates(simp)).astype(np.int64)
+        m = len(coords)
+        if m < 2 or m > n:
+            return None
+        px = p[:, 0].tolist()
+        py = p[:, 1].tolist()
+        cx = coords[:, 0].tolist()
+        cy = coords[:, 1].tolist()
+        if cx[0] != px[0] or cy[0] != py[0] or cx[-1] != px[-1] or cy[-1] != py[-1]:
+            return None
+        idxs = [0]
+        j = 1
+        last_m = m - 1
+        for k in range(1, n - 1):
+            if j < last_m and px[k] == cx[j] and py[k] == cy[j]:
+                idxs.append(k)
+                j += 1
+        if j != last_m:
+            return None
+        idxs.append(n - 1)
+        return np.array(idxs, dtype=np.int64)
+    except Exception:
+        return None
+
+
 def _rdp_indices_with_dev(points: np.ndarray, tolerance: float) -> Tuple[np.ndarray, float]:
     p = np.asarray(points, dtype=np.float64)
     n = len(p)
     if n <= 2:
         return np.arange(n, dtype=np.int64), 0.0
+    tolerance2 = float(tolerance) * float(tolerance)
+    if n >= 48 and tolerance > 0.0 and np.issubdtype(np.asarray(points).dtype, np.integer):
+        geos_idx = _geos_rdp_indices(np.asarray(points, dtype=np.int64), tolerance)
+        if geos_idx is not None:
+            px_l = p[:, 0].tolist()
+            py_l = p[:, 1].tolist()
+            max_d2 = 0.0
+            idx_l = geos_idx.tolist()
+            for k in range(len(idx_l) - 1):
+                a, b = idx_l[k], idx_l[k + 1]
+                if b - a <= 1:
+                    continue
+                if b - a <= 65:
+                    d2 = _max_seg_dist2_slice(px_l, py_l, a + 1, b, px_l[a], py_l[a], px_l[b], py_l[b])
+                else:
+                    d2 = float(_point_to_seg_dist2(p[a + 1 : b], px_l[a], py_l[a], px_l[b], py_l[b]).max(initial=0.0))
+                if d2 > max_d2:
+                    max_d2 = d2
+            if max_d2 <= tolerance2 + 1e-9:
+                return geos_idx, max_d2
     xs = ys = None
     px_arr = p[:, 0]
     py_arr = p[:, 1]
     keep = [False] * n
     keep[0] = True
     keep[-1] = True
-    tolerance2 = float(tolerance) * float(tolerance)
     max_kept_d2 = 0.0
     stack = [(0, n - 1)]
     while stack:
@@ -307,27 +360,34 @@ def _rdp_indices_with_dev(points: np.ndarray, tolerance: float) -> Tuple[np.ndar
 
 
 def _rdp_indices(points: np.ndarray, tolerance: float) -> np.ndarray:
+    arr = np.asarray(points)
+    if len(arr) >= 48 and tolerance > 0.0 and np.issubdtype(arr.dtype, np.integer):
+        geos_idx = _geos_rdp_indices(arr.astype(np.int64, copy=False), tolerance)
+        if geos_idx is not None:
+            return geos_idx
     idx, _ = _rdp_indices_with_dev(points, tolerance)
     return idx
 
 
 def _closed_rdp_indices(pts: np.ndarray, tolerance: float) -> np.ndarray:
-    p = np.asarray(pts, dtype=np.float64)
-    n = len(p)
+    arr = np.asarray(pts)
+    n = len(arr)
     if n <= 4 or tolerance <= 0.0:
         return np.arange(n, dtype=np.int64)
-    anchor = int(np.argmax(np.linalg.norm(p - p[0], axis=1)))
+    p = arr.astype(np.float64, copy=False)
+    diff0 = p - p[0]
+    anchor = int(np.argmax(diff0[:, 0] * diff0[:, 0] + diff0[:, 1] * diff0[:, 1]))
     if anchor == 0:
         return np.arange(n, dtype=np.int64)
-    first = _rdp_indices(p[: anchor + 1], tolerance)
-    second_chain = np.vstack([p[anchor:], p[:1]])
+    first = _rdp_indices(arr[: anchor + 1], tolerance)
+    second_chain = np.vstack([arr[anchor:], arr[:1]])
     second = _rdp_indices(second_chain, tolerance)
-    keep = {int(i) for i in first}
+    keep = {int(i) for i in first.tolist()}
     keep.add(0)
     keep.add(anchor)
-    for j in second:
-        j = int(j)
-        keep.add(0 if j == len(second_chain) - 1 else (anchor + j) % n)
+    last_s = len(second_chain) - 1
+    for j in second.tolist():
+        keep.add(0 if j == last_s else (anchor + j) % n)
     return np.array(sorted(keep), dtype=np.int64)
 
 
@@ -798,6 +858,31 @@ def _fit_circle_scalar(points: np.ndarray) -> Optional[Tuple[float, float, float
     return float(centre[0]), float(centre[1]), float(radius), float(radial.max())
 
 
+def _min3_seg_dist2_vec(px: np.ndarray, py: np.ndarray,
+                        ax: np.ndarray, ay: np.ndarray,
+                        bx: np.ndarray, by: np.ndarray,
+                        s0: np.ndarray, n_seg: int) -> float:
+    """Vectorized max over k of min_{s in {s0-1, s0, s0+1}} dist2(P[k], seg[s])."""
+    best = None
+    for delta in (0, -1, 1):
+        idx = np.clip(s0 + delta, 0, n_seg - 1)
+        sax = ax[idx]
+        say = ay[idx]
+        dx = bx[idx] - sax
+        dy = by[idx] - say
+        den = dx * dx + dy * dy
+        qx = px - sax
+        qy = py - say
+        safe = np.where(den > 0.0, den, 1.0)
+        t = np.clip((qx * dx + qy * dy) / safe, 0.0, 1.0)
+        t = np.where(den > 0.0, t, 0.0)
+        rx = qx - t * dx
+        ry = qy - t * dy
+        d2 = rx * rx + ry * ry
+        best = d2 if best is None else np.minimum(best, d2)
+    return float(best.max(initial=0.0))
+
+
 def _local_monotone_dev2(orig_x: list, orig_y: list, orig_u: np.ndarray,
                          cand_x: list, cand_y: list, cand_u: np.ndarray,
                          limit2: float) -> Tuple[float, np.ndarray]:
@@ -811,9 +896,28 @@ def _local_monotone_dev2(orig_x: list, orig_y: list, orig_u: np.ndarray,
     m = len(cand_x)
     n_seg = n - 1
     m_seg = m - 1
+    c_pos_arr = np.clip(np.searchsorted(cand_u, orig_u, side='right') - 1, 0, m_seg - 1)
+    if n >= 256:
+        ox = np.asarray(orig_x, dtype=np.float64)
+        oy = np.asarray(orig_y, dtype=np.float64)
+        cx = np.asarray(cand_x, dtype=np.float64)
+        cy = np.asarray(cand_y, dtype=np.float64)
+        d1 = _min3_seg_dist2_vec(ox, oy, cx[:-1], cy[:-1], cx[1:], cy[1:], c_pos_arr, m_seg)
+        if d1 > limit2:
+            return d1, np.empty(0, dtype=np.int64)
+        o_idx = np.clip(np.searchsorted(orig_u, cand_u, side='right') - 1, 0, n_seg - 1)
+        d2 = _min3_seg_dist2_vec(cx, cy, ox[:-1], oy[:-1], ox[1:], oy[1:], o_idx, n_seg)
+        max_d2 = d1 if d1 >= d2 else d2
+        if max_d2 > limit2:
+            return max_d2, np.empty(0, dtype=np.int64)
+        mapped = o_idx.astype(np.int64, copy=True)
+        mapped[0] = 0
+        mapped[-1] = n - 1
+        return max_d2, mapped
+
     max_d2 = 0.0
-    # 1. orig -> cand
-    c_pos = np.clip(np.searchsorted(cand_u, orig_u, side='right') - 1, 0, m_seg - 1).tolist()
+    # 1. orig -> cand (fast zero-allocation scalar path for short chains)
+    c_pos = c_pos_arr.tolist()
     for k in range(n):
         px = orig_x[k]
         py = orig_y[k]
@@ -1005,6 +1109,28 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
     return None
 
 
+def _uniform_resample_precomputed(chain: np.ndarray, p: np.ndarray, lengths: np.ndarray,
+                                  cumulative: np.ndarray, total: float, segments: int):
+    """Zero-recompute uniform arc-length resampling returning (candidate_int, orig_idx, cand_u)."""
+    cand_u = np.arange(segments + 1, dtype=np.float64) / float(segments)
+    s = cand_u[1:-1] * total
+    idx = np.clip(np.searchsorted(cumulative, s, side='right') - 1, 0, len(lengths) - 1)
+    denom = lengths[idx]
+    t = (s - cumulative[idx]) / np.where(denom > 0.0, denom, 1.0)
+    source = p[idx] + t[:, None] * (p[idx + 1] - p[idx])
+    out = np.empty((segments + 1, 2), dtype=np.int64)
+    out[0] = chain[0]
+    out[-1] = chain[-1]
+    if segments > 1:
+        out[1:-1] = np.rint(source).astype(np.int64)
+    orig_idx = np.empty(segments + 1, dtype=np.int64)
+    orig_idx[0] = 0
+    orig_idx[-1] = len(chain) - 1
+    if segments > 1:
+        orig_idx[1:-1] = idx
+    return out, orig_idx, cand_u
+
+
 def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig,
                                     rdp_keep: Optional[np.ndarray] = None) -> Optional[ChainResult]:
     """Separate straight/diagonal spans from curved spans so uniform resampling never dots straight diagonals."""
@@ -1012,38 +1138,68 @@ def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: O
     if n < 5:
         return None
     keep = rdp_keep if rdp_keep is not None else _rdp_indices(chain, tol_dbu)
-    if len(keep) <= 2 or len(keep) >= n:
+    m_keep = len(keep)
+    if m_keep <= 2 or m_keep >= n:
         return None
+    keep_list = keep.tolist()
     pf = chain.astype(np.float64)
-    # Identify which RDP spans are genuine straight/diagonal runs vs curved arcs.
-    span_is_straight = []
-    span_lens = []
-    for k in range(len(keep) - 1):
-        a, b = int(keep[k]), int(keep[k + 1])
-        dx = pf[b, 0] - pf[a, 0]
-        dy = pf[b, 1] - pf[a, 1]
+    xs = pf[:, 0].tolist()
+    ys = pf[:, 1].tolist()
+    tol_35_sq = (0.35 * tol_dbu) ** 2
+    tol_65_sq = (0.65 * tol_dbu) ** 2
+    six_tol = 6.0 * tol_dbu
+    # Identify which RDP spans are genuine straight/diagonal runs vs curved arcs using zero-allocation scalar math.
+    span_is_straight = [False] * (m_keep - 1)
+    span_lens = [0.0] * (m_keep - 1)
+    span_d2 = [0.0] * (m_keep - 1)
+    for k in range(m_keep - 1):
+        a = keep_list[k]
+        b = keep_list[k + 1]
+        ax, ay = xs[a], ys[a]
+        bx, by = xs[b], ys[b]
+        dx = bx - ax
+        dy = by - ay
         chord = math.hypot(dx, dy)
-        span_lens.append(chord)
-        if b - a >= 2:
-            sub = pf[a + 1 : b]
-            dist2 = _point_to_seg_dist2(sub, pf[a, 0], pf[a, 1], pf[b, 0], pf[b, 1])
-            dmax = math.sqrt(float(dist2.max(initial=0.0)))
-            if dmax <= 0.35 * tol_dbu:
-                span_is_straight.append(True)
+        span_lens[k] = chord
+        span_n = b - a
+        if span_n >= 2:
+            if span_n <= 65:
+                d2 = _max_seg_dist2_slice(xs, ys, a + 1, b, ax, ay, bx, by)
+            else:
+                d2 = float(_point_to_seg_dist2(pf[a + 1 : b], ax, ay, bx, by).max(initial=0.0))
+            span_d2[k] = d2
+            if d2 <= tol_35_sq:
+                span_is_straight[k] = True
                 continue
-            if chord >= 6.0 * tol_dbu and dmax <= 0.65 * tol_dbu:
-                # Check if points cross both sides of the chord (quantized straight) rather than bowing one way.
-                signed = (sub[:, 0] - pf[a, 0]) * dy - (sub[:, 1] - pf[a, 1]) * dx
-                if float(signed.min()) * float(signed.max()) <= 0.0:
-                    span_is_straight.append(True)
-                    continue
-        span_is_straight.append(False)
+            if chord >= six_tol and d2 <= tol_65_sq:
+                # Check if interior points cross both sides of the chord (quantized straight) rather than bowing.
+                if span_n <= 65:
+                    has_pos = False
+                    has_neg = False
+                    for idx_m in range(a + 1, b):
+                        s_val = (xs[idx_m] - ax) * dy - (ys[idx_m] - ay) * dx
+                        if s_val >= 0.0:
+                            has_pos = True
+                        if s_val <= 0.0:
+                            has_neg = True
+                        if has_pos and has_neg:
+                            span_is_straight[k] = True
+                            break
+                else:
+                    sub = pf[a + 1 : b]
+                    signed = (sub[:, 0] - ax) * dy - (sub[:, 1] - ay) * dx
+                    if float(signed.min()) * float(signed.max()) <= 0.0:
+                        span_is_straight[k] = True
+                        continue
 
     # Also treat isolated long straight segments (e.g. tangent run next to a fine arc) as straight.
     if len(span_lens) >= 3:
-        med = float(np.median(span_lens))
+        s_sorted = sorted(span_lens)
+        mid_n = len(s_sorted)
+        med = s_sorted[mid_n // 2] if (mid_n & 1) else 0.5 * (s_sorted[mid_n // 2 - 1] + s_sorted[mid_n // 2])
+        long_thresh = max(six_tol, 3.0 * med)
         for k, chord in enumerate(span_lens):
-            if not span_is_straight[k] and chord >= max(6.0 * tol_dbu, 3.0 * med):
+            if not span_is_straight[k] and chord >= long_thresh:
                 span_is_straight[k] = True
 
     if not any(span_is_straight) or all(span_is_straight):
@@ -1057,11 +1213,13 @@ def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: O
     m = len(span_is_straight)
     while idx < m:
         if span_is_straight[idx]:
-            a, b = int(keep[idx]), int(keep[idx + 1])
+            a = keep_list[idx]
+            b = keep_list[idx + 1]
             seg = np.array([chain[a], chain[b]], dtype=np.int64)
-            if b - a >= 2:
-                d2 = float(_point_to_seg_dist2(pf[a + 1 : b], pf[a, 0], pf[a, 1], pf[b, 0], pf[b, 1]).max(initial=0.0))
-                max_dev = max(max_dev, math.sqrt(d2))
+            if b - a >= 2 and span_d2[idx] > 0.0:
+                d_s = math.sqrt(span_d2[idx])
+                if d_s > max_dev:
+                    max_dev = d_s
             parts.append(seg if not parts else seg[1:])
             methods.add('straight')
             idx += 1
@@ -1069,16 +1227,23 @@ def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: O
             start_idx = idx
             while idx < m and not span_is_straight[idx]:
                 idx += 1
-            a, b = int(keep[start_idx]), int(keep[idx])
+            a = keep_list[start_idx]
+            b = keep_list[idx]
             sub_chain = chain[a : b + 1]
             sub_res = None
             if config.enable_arc_uniform:
                 sub_res = _optimize_arc(sub_chain, tol_dbu)
             if sub_res is None:
-                sub_res = _optimize_general(sub_chain, tol_dbu, config.enable_curve_uniform)
+                sub_rdp = keep[start_idx : idx + 1] - a
+                sub_d2 = max((span_d2[k_s] for k_s in range(start_idx, idx)), default=0.0)
+                sub_res = _optimize_general(
+                    sub_chain, tol_dbu, config.enable_curve_uniform,
+                    rdp_keep=sub_rdp, rdp_dev2=sub_d2,
+                )
             if sub_res is not None:
                 arr = sub_res.pts
-                max_dev = max(max_dev, sub_res.max_dev)
+                if sub_res.max_dev > max_dev:
+                    max_dev = sub_res.max_dev
                 methods.add(sub_res.method)
             else:
                 arr = sub_chain
@@ -1103,23 +1268,46 @@ def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool,
     if enable_uniform:
         segments = rdp_count - 1
         if segments >= 2 and segments + 1 < n:
-            seen = set()
-            max_allowed = min(n - 1, max(rdp_count + 2, int(math.ceil(rdp_count * 1.35))))
-            prev_fail_ratio = 0.0
-            for cand_seg in (segments, segments + 1, int(math.ceil(segments * 1.25)),
-                             int(math.ceil(segments * 1.5)), 2 * segments):
-                if cand_seg in seen or not (1 <= cand_seg < max_allowed):
-                    continue
-                if prev_fail_ratio > 16.0 and cand_seg < int(math.ceil(segments * 1.5)):
-                    continue
-                seen.add(cand_seg)
-                candidate, cand_orig_idx = _uniform_resample(chain, cand_seg, return_indices=True)
-                if len(candidate) < 3:
-                    continue
-                dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
-                if dev2 <= limit2:
-                    return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform', orig_indices=cand_orig_idx)
-                prev_fail_ratio = dev2 / max(limit2, 1e-18)
+            p_f = chain.astype(np.float64)
+            diffs = np.diff(p_f, axis=0)
+            lengths = np.hypot(diffs[:, 0], diffs[:, 1])
+            cumulative = np.empty(n, dtype=np.float64)
+            cumulative[0] = 0.0
+            np.cumsum(lengths, out=cumulative[1:])
+            total = float(cumulative[-1])
+            if total > 0.0:
+                orig_u = cumulative / total
+                orig_u[-1] = 1.0
+                orig_x = p_f[:, 0].tolist()
+                orig_y = p_f[:, 1].tolist()
+                seen = set()
+                max_allowed = min(n - 1, max(rdp_count + 2, int(math.ceil(rdp_count * 1.35))))
+                prev_fail_ratio = 0.0
+                for cand_seg in (segments, segments + 1, int(math.ceil(segments * 1.25)),
+                                 int(math.ceil(segments * 1.5)), 2 * segments):
+                    if cand_seg in seen or not (1 <= cand_seg < max_allowed):
+                        continue
+                    if prev_fail_ratio > 16.0 and cand_seg < int(math.ceil(segments * 1.5)):
+                        continue
+                    seen.add(cand_seg)
+                    candidate, cand_orig_idx, cand_u = _uniform_resample_precomputed(
+                        chain, p_f, lengths, cumulative, total, cand_seg,
+                    )
+                    if len(candidate) < 3:
+                        continue
+                    # O(n + m) upper-bound monotone check avoids O(n * m) 2D NumPy broadcast!
+                    dev2, mapped_idx = _local_monotone_dev2(
+                        orig_x, orig_y, orig_u,
+                        candidate[:, 0].tolist(), candidate[:, 1].tolist(), cand_u, limit2,
+                    )
+                    if dev2 <= limit2:
+                        return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform', orig_indices=mapped_idx)
+                    # Only run exact O(n*m) check when monotone upper bound was a close near-miss.
+                    if dev2 <= 4.0 * limit2:
+                        dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
+                        if dev2 <= limit2:
+                            return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform', orig_indices=cand_orig_idx)
+                    prev_fail_ratio = dev2 / max(limit2, 1e-18)
     simplified = chain[rdp_keep]
     if 2 <= len(simplified) < n:
         if rdp_dev2 is not None and rdp_dev2 <= limit2:

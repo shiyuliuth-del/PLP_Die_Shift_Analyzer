@@ -219,6 +219,10 @@ def merge_templates_into_oas(
             if not pkg_refs:
                 break
             dissolved_any = True
+            add_polys = []
+            add_paths = []
+            add_labels = []
+            add_refs = []
             for ref in pkg_refs:
                 child = ref.cell if isinstance(ref.cell, gdstk.Cell) else None
                 simple_translate = (
@@ -231,21 +235,29 @@ def merge_templates_into_oas(
                 if simple_translate:
                     ox, oy = float(ref.origin[0]), float(ref.origin[1])
                     for poly in child.polygons:
-                        out_top.add(poly.copy().translate(ox, oy))
+                        add_polys.append(poly.copy().translate(ox, oy))
                     for path_obj in child.paths:
-                        out_top.add(path_obj.copy().translate(ox, oy))
+                        add_paths.append(path_obj.copy().translate(ox, oy))
                     for label in child.labels:
                         clone = label.copy()
                         clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
-                        out_top.add(clone)
+                        add_labels.append(clone)
                     for link in child.references:
                         clone = link.copy()
                         clone.origin = (float(clone.origin[0]) + ox, float(clone.origin[1]) + oy)
-                        out_top.add(clone)
+                        add_refs.append(clone)
                 else:
-                    out_top.add(*ref.get_polygons(apply_repetitions=True, include_paths=True))
-                    out_top.add(*ref.get_labels(apply_repetitions=True))
-                out_top.remove(ref)
+                    add_polys.extend(ref.get_polygons(apply_repetitions=True, include_paths=True))
+                    add_labels.extend(ref.get_labels(apply_repetitions=True))
+            out_top.remove(*pkg_refs)
+            if add_polys:
+                out_top.add(*add_polys)
+            if add_paths:
+                out_top.add(*add_paths)
+            if add_labels:
+                out_top.add(*add_labels)
+            if add_refs:
+                out_top.add(*add_refs)
         if dissolved_any:
             _prune_unreachable_cells(out_lib, [out_top])
 
@@ -328,18 +340,18 @@ def merge_templates_into_oas(
             out_lib.add(cell)
 
         for tpl_top in tpl_tops:
-            for ref in tpl_top.references:
-                out_top.add(ref.copy())
+            if tpl_top.references:
+                out_top.add(*(ref.copy() for ref in tpl_top.references))
             has_direct = bool(tpl_top.polygons or tpl_top.paths or tpl_top.labels)
             if has_direct:
                 preferred = 'G_TEMPLATE' if idx == 0 and 'G_TEMPLATE' not in used_names else f'G_TEMPLATE_{idx + 1}'
                 wrapper = out_lib.new_cell(_unique_name(preferred, prefix))
-                for poly in tpl_top.polygons:
-                    wrapper.add(poly.copy())
-                for path_obj in tpl_top.paths:
-                    wrapper.add(path_obj.copy())
-                for label in tpl_top.labels:
-                    wrapper.add(label.copy())
+                if tpl_top.polygons:
+                    wrapper.add(*(poly.copy() for poly in tpl_top.polygons))
+                if tpl_top.paths:
+                    wrapper.add(*(path_obj.copy() for path_obj in tpl_top.paths))
+                if tpl_top.labels:
+                    wrapper.add(*(label.copy() for label in tpl_top.labels))
                 out_top.add(gdstk.Reference(wrapper))
 
     out_lib.layer_names = merged_layer_names

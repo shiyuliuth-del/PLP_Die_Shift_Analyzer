@@ -30,42 +30,118 @@ def _as_valid_poly(pts, is_simple):
         return None
 
 
-def _changed_edges_bbox(before_rel, after_rel):
-    """Return tight (minx, miny, maxx, maxy) DBU bbox enclosing all edges in E(before) Δ E(after).
+def _changed_edge_component_bboxes(before_rel, after_rel):
+    """Return tuple of tight DBU bboxes enclosing each connected component of E(before) Δ E(after).
 
-    Because every boundary edge of (B Δ A) is a sub-segment of an edge in E(B) Δ E(A),
-    the resulting axis-aligned box strictly encloses (B Δ A) for all simple polygons with
-    matching winding orientation. Returns None when E(before) == E(after).
+    Because ∂(E(B) - E(A)) == 0 at every vertex for matching-winding simple polygons, every
+    connected component C_k of the changed edges (E(B) \\ E(A)) ∪ (E(A) \\ E(B)) is a closed
+    1-cycle whose axis-aligned bounding box strictly encloses its local slivers, so
+    (B Δ A) ⊆ ⋃_k bbox(C_k). Splitting distant changed arcs into separate tiny boxes avoids
+    false neighbor overlaps across the unchanged middle of long traces.
+    Returns None when E(before) == E(after).
     """
     nb = len(before_rel)
     na = len(after_rel)
     if nb < 3 or na < 3:
         return None
-    b_edges = np.empty((nb, 4), dtype=np.int64)
-    b_edges[:, :2] = before_rel
-    b_edges[:-1, 2:] = before_rel[1:]
-    b_edges[-1, 2:] = before_rel[0]
-    a_edges = np.empty((na, 4), dtype=np.int64)
-    a_edges[:, :2] = after_rel
-    a_edges[:-1, 2:] = after_rel[1:]
-    a_edges[-1, 2:] = after_rel[0]
-
-    edge_dt = np.dtype((np.void, 32))
-    bv = b_edges.view(edge_dt).ravel()
-    av = a_edges.view(edge_dt).ravel()
-    b_in_a = np.isin(bv, av, assume_unique=False)
-    a_in_b = np.isin(av, bv, assume_unique=False)
-    b_diff = b_edges[~b_in_a]
-    a_diff = a_edges[~a_in_b]
-    if len(b_diff) == 0 and len(a_diff) == 0:
+    bl = before_rel.tolist()
+    al = after_rel.tolist()
+    b0 = bl[-1]
+    b_edges = []
+    for p in bl:
+        b_edges.append((b0[0], b0[1], p[0], p[1]))
+        b0 = p
+    a0 = al[-1]
+    a_edges = []
+    for p in al:
+        a_edges.append((a0[0], a0[1], p[0], p[1]))
+        a0 = p
+    b_set = set(b_edges)
+    a_set = set(a_edges)
+    diff = [e for e in b_edges if e not in a_set]
+    diff.extend(e for e in a_edges if e not in b_set)
+    if not diff:
         return None
-    if len(b_diff) and len(a_diff):
-        pts = np.concatenate((b_diff.reshape(-1, 2), a_diff.reshape(-1, 2)), axis=0)
-    elif len(b_diff):
-        pts = b_diff.reshape(-1, 2)
-    else:
-        pts = a_diff.reshape(-1, 2)
-    return (int(pts[:, 0].min()), int(pts[:, 1].min()), int(pts[:, 0].max()), int(pts[:, 1].max()))
+    if len(diff) <= 6:
+        xs = [e[0] for e in diff] + [e[2] for e in diff]
+        ys = [e[1] for e in diff] + [e[3] for e in diff]
+        return ((min(xs), min(ys), max(xs), max(ys)),)
+
+    parent = {}
+    boxes = {}
+    for x1, y1, x2, y2 in diff:
+        u = (x1, y1)
+        v = (x2, y2)
+        if u not in parent:
+            parent[u] = u
+            boxes[u] = [x1, y1, x1, y1]
+        if v not in parent:
+            parent[v] = v
+            boxes[v] = [x2, y2, x2, y2]
+        ru = u
+        while parent[ru] != ru:
+            parent[ru] = parent[parent[ru]]
+            ru = parent[ru]
+        rv = v
+        while parent[rv] != rv:
+            parent[rv] = parent[parent[rv]]
+            rv = parent[rv]
+        if ru != rv:
+            parent[rv] = ru
+            bu = boxes[ru]
+            bv_b = boxes.pop(rv)
+            if bv_b[0] < bu[0]:
+                bu[0] = bv_b[0]
+            if bv_b[1] < bu[1]:
+                bu[1] = bv_b[1]
+            if bv_b[2] > bu[2]:
+                bu[2] = bv_b[2]
+            if bv_b[3] > bu[3]:
+                bu[3] = bv_b[3]
+    return tuple(tuple(b) for b in boxes.values())
+
+
+def _changed_edges_bbox(before_rel, after_rel):
+    """Backward-compatible single enclosing bbox helper."""
+    comps = _changed_edge_component_bboxes(before_rel, after_rel)
+    if not comps:
+        return None
+    if len(comps) == 1:
+        return comps[0]
+    return (
+        min(b[0] for b in comps),
+        min(b[1] for b in comps),
+        max(b[2] for b in comps),
+        max(b[3] for b in comps),
+    )
+
+
+@lru_cache(maxsize=8192)
+def _cached_rel_delta_dbu(raw_rel, after_raw_rel, is_simple):
+    """Lazily compute and cache translation-invariant (before Δ after) in integer DBU once per unique shape."""
+    rel = np.frombuffer(raw_rel, dtype=np.int64).reshape(-1, 2).astype(np.float64)
+    aft = np.frombuffer(after_raw_rel, dtype=np.int64).reshape(-1, 2).astype(np.float64)
+    bp = _as_valid_poly(rel, is_simple)
+    ap = _as_valid_poly(aft, is_simple)
+    if bp is None or ap is None:
+        return None
+    try:
+        return bp.symmetric_difference(ap)
+    except shapely.GEOSException:
+        try:
+            return bp.buffer(0).symmetric_difference(ap.buffer(0))
+        except shapely.GEOSException:
+            return None
+
+
+def _shift_scale_delta(rel_delta_dbu, base, grid):
+    """Map DBU relative delta to global µm in one step: (c + base) * grid (zero float64 ULP drift)."""
+    bx = float(base[0])
+    by = float(base[1])
+    g = float(grid)
+    if bx or by:
+        return shapely.transform(rel_delta_dbu, lambda c, _bx=bx, _by=by, _g=g: (c + (_bx, _by)) * _g)
+    return shapely.transform(rel_delta_dbu, lambda c, _g=g: c * _g)
 
 
 def _fast_hausdorff_le(fb, fa, bound_um):
@@ -133,12 +209,12 @@ def _cached_optimize_rel_ring(grid, opt_tol_dbu, corner_angle_deg, enable_arc_un
         after = shapely.polygons(res.pts)
         if not shapely.is_valid(after):
             return None
-        rel_cbox = _changed_edges_bbox(rel, res.pts)
-        if rel_cbox is None:
+        rel_cboxes = _changed_edge_component_bboxes(rel, res.pts)
+        if rel_cboxes is None:
             return res.pts, 0.0, True, None
         # Safe guaranteed upper bound on Hausdorff(before, after) for screening.
         bound_um = (float(opt_tol_dbu) + 1.5) * float(grid)
-        return res.pts, bound_um, True, rel_cbox
+        return res.pts, bound_um, True, rel_cboxes
     # Support valid GDSII keyhole (hole-bridge) polygons when topology and Hausdorff bound hold.
     try:
         fb = shapely.polygons(rel.astype(np.float64) * grid).buffer(0)
@@ -414,17 +490,18 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
             xy = np.rint(original * inv_grid).astype(np.int64)
             base = xy[0]
             rel = xy - base
-            cached = rel_cache(rel.tobytes())
+            raw_rel = rel.tobytes()
+            cached = rel_cache(raw_rel)
             if cached is None:
                 continue
-            rel_pts, max_dev_um, is_simple, rel_cbox = cached
+            rel_pts, max_dev_um, is_simple, rel_cboxes = cached
             points = (rel_pts + base).astype(np.float64) * grid
             if points.shape == original.shape and np.allclose(points, original, rtol=0, atol=grid * 1e-5):
                 continue
             if max_dev_um <= 0.0:
                 accepted_direct.append((i, points))
             else:
-                by_layer.setdefault(layer_key, []).append((i, base, points, max_dev_um, is_simple, rel_cbox))
+                by_layer.setdefault(layer_key, []).append((i, base, points, max_dev_um, is_simple, rel_cboxes, raw_rel, rel_pts))
 
         for i, points in accepted_direct:
             p = shapes[i]
@@ -497,36 +574,47 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                     t_boxes = np.concatenate(t_chunks, axis=0) if len(t_chunks) > 1 else t_chunks[0]
                     t_owner_arr = np.array(t_owners, dtype=np.int64)
 
-                    cand_ids = np.array([item[0] for item in cands], dtype=np.int64)
-                    q_boxes = np.empty((len(cands), 4), dtype=np.float64)
-                    for c_pos, (owner_id, base, _, max_dev_um, _, rel_cbox) in enumerate(cands):
-                        if rel_cbox is not None:
+                    # Expand each candidate into its tight changed-edge connected-component boxes.
+                    # Because (B Δ A) ⊆ (B ∪ A) ∩ ⋃_k box_k, a neighbor N can ONLY intersect (B Δ A)
+                    # if N intersects some box_k AND intersects B or A! Both checks use fast C++
+                    # GEOS `intersects` (never slow `dwithin` on LinearRings), eliminating parallel
+                    # 45-deg traces AND distant seams before symmetric_difference is ever called!
+                    q_box_rows = []
+                    q_cand_pos = []
+                    q_owner_ids = []
+                    eps = 1e-6 + 0.5 * grid
+                    for c_pos, (owner_id, base, _, max_dev_um, _, rel_cboxes, _, _) in enumerate(cands):
+                        if rel_cboxes:
                             bx0 = float(base[0])
                             by0 = float(base[1])
-                            eps = 1e-6 + 0.5 * grid
-                            q_boxes[c_pos, 0] = (bx0 + rel_cbox[0]) * grid - eps
-                            q_boxes[c_pos, 1] = (by0 + rel_cbox[1]) * grid - eps
-                            q_boxes[c_pos, 2] = (bx0 + rel_cbox[2]) * grid + eps
-                            q_boxes[c_pos, 3] = (by0 + rel_cbox[3]) * grid + eps
+                            for cbox in rel_cboxes:
+                                q_box_rows.append((
+                                    (bx0 + cbox[0]) * grid - eps,
+                                    (by0 + cbox[1]) * grid - eps,
+                                    (bx0 + cbox[2]) * grid + eps,
+                                    (by0 + cbox[3]) * grid + eps,
+                                ))
+                                q_cand_pos.append(c_pos)
+                                q_owner_ids.append(owner_id)
                         else:
                             margin = max_dev_um + 1e-6
                             bb = local_boxes[local_pos_map[owner_id]]
-                            q_boxes[c_pos, 0] = bb[0] - margin
-                            q_boxes[c_pos, 1] = bb[1] - margin
-                            q_boxes[c_pos, 2] = bb[2] + margin
-                            q_boxes[c_pos, 3] = bb[3] + margin
+                            q_box_rows.append((bb[0] - margin, bb[1] - margin, bb[2] + margin, bb[3] + margin))
+                            q_cand_pos.append(c_pos)
+                            q_owner_ids.append(owner_id)
+                    q_boxes = np.asarray(q_box_rows, dtype=np.float64)
+                    q_cand_arr = np.asarray(q_cand_pos, dtype=np.int64)
+                    q_owner_arr = np.asarray(q_owner_ids, dtype=np.int64)
 
                     qi, ti = _bbox_overlap_pairs(q_boxes, t_boxes)
                     if len(qi):
-                        keep = t_owner_arr[ti] != cand_ids[qi]
+                        keep = t_owner_arr[ti] != q_owner_arr[qi]
                         qi = qi[keep]
                         ti = ti[keep]
                     if len(qi):
                         n_local = len(local_shapes)
                         hit_t = np.unique(ti)
                         hit_q = np.unique(qi)
-                        # Map each candidate in hit_q to the exact target sub-indices overlapping its changed bbox,
-                        # so unchanged seams touching another neighbor never trigger false symmetric_difference!
                         t_sub_map = {int(t_val): sub_i for sub_i, t_val in enumerate(hit_t.tolist())}
                         q_allowed_t = {}
                         for q_v, t_v in zip(qi.tolist(), ti.tolist()):
@@ -551,56 +639,56 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                         t_owners_sub = t_owner_arr[hit_t]
                         tree = shapely.STRtree(boundaries)
 
-                        # Exact set-theory screen: since (B Δ A) ⊆ (B ∪ A) ∩ q_box, a neighbor N can
-                        # only intersect (B Δ A) if N overlaps q_box AND intersects B or A!
-                        valid_hit_q = []
-                        before_polys = []
-                        after_polys = []
-                        for c_pos in hit_q:
-                            owner_id, _, new_pts, _, is_s, _ = cands[int(c_pos)]
-                            bp = _as_valid_poly(shapes[owner_id].points, is_s)
-                            ap = _as_valid_poly(new_pts, is_s)
-                            if bp is None or ap is None:
-                                blocked.add(owner_id)
-                                continue
-                            valid_hit_q.append(int(c_pos))
-                            before_polys.append(bp)
-                            after_polys.append(ap)
-                        if valid_hit_q:
-                            q_owners_sub = cand_ids[valid_hit_q]
-                            p_before = tree.query(before_polys, predicate='intersects')
-                            p_after = tree.query(after_polys, predicate='intersects')
-                            near_targets = {}
-                            for pairs in (p_before, p_after):
-                                if not pairs.shape[1]:
+                        # Screen 2: fast C++ rectangle intersects against neighbor LinearRings.
+                        hb = q_boxes[hit_q]
+                        box_geoms = shapely.box(hb[:, 0], hb[:, 1], hb[:, 2], hb[:, 3])
+                        p_box = tree.query(box_geoms, predicate='intersects')
+                        box_hits = {}
+                        if p_box.shape[1]:
+                            qo = q_owner_arr[hit_q[p_box[0]]]
+                            to = t_owners_sub[p_box[1]]
+                            mask = to != qo
+                            if mask.any():
+                                hit_q_list = hit_q.tolist()
+                                for qb_sub, t_sub_idx in zip(p_box[0][mask].tolist(), p_box[1][mask].tolist()):
+                                    q_box_idx = hit_q_list[qb_sub]
+                                    allowed = q_allowed_t.get(q_box_idx)
+                                    if allowed is not None and t_sub_idx in allowed:
+                                        c_pos = int(q_cand_arr[q_box_idx])
+                                        box_hits.setdefault(c_pos, set()).add(t_sub_idx)
+
+                        if box_hits:
+                            # Screen 3: fast C++ polygon intersects against B and A eliminates
+                            # parallel 45-deg traces passing through comp_box without touching B/A!
+                            touching = {}
+                            for c_pos, t_set in box_hits.items():
+                                owner_id, _, new_pts, _, is_s, _, _, _ = cands[c_pos]
+                                bp = _as_valid_poly(shapes[owner_id].points, is_s)
+                                ap = _as_valid_poly(new_pts, is_s)
+                                if bp is None or ap is None:
+                                    blocked.add(owner_id)
                                     continue
-                                qo = q_owners_sub[pairs[0]]
-                                to = t_owners_sub[pairs[1]]
-                                mask = to != qo
-                                if mask.any():
-                                    for q_sub_idx, t_sub_idx in zip(pairs[0][mask].tolist(), pairs[1][mask].tolist()):
-                                        allowed = q_allowed_t.get(valid_hit_q[q_sub_idx])
-                                        if allowed is not None and t_sub_idx in allowed:
-                                            near_targets.setdefault(q_sub_idx, set()).add(t_sub_idx)
-                            if near_targets:
-                                # Exact lazy symmetric_difference ONLY for pairs where B or A actually touches N inside q_box!
-                                for q_sub_idx, t_set in near_targets.items():
-                                    c_pos = valid_hit_q[q_sub_idx]
-                                    owner_id = cands[c_pos][0]
-                                    try:
-                                        delta = before_polys[q_sub_idx].symmetric_difference(after_polys[q_sub_idx])
-                                    except shapely.GEOSException:
-                                        try:
-                                            delta = before_polys[q_sub_idx].buffer(0).symmetric_difference(after_polys[q_sub_idx].buffer(0))
-                                        except shapely.GEOSException:
-                                            blocked.add(owner_id)
-                                            continue
-                                    if delta.is_empty:
-                                        continue
-                                    for t_sub_idx in t_set:
-                                        if delta.intersects(boundaries[t_sub_idx]):
-                                            blocked.add(owner_id)
-                                            break
+                                hit_ts = [
+                                    ti_s for ti_s in t_set
+                                    if bp.intersects(boundaries[ti_s]) or ap.intersects(boundaries[ti_s])
+                                ]
+                                if hit_ts:
+                                    touching[c_pos] = hit_ts
+                            # Screen 4: exact translation-invariant cached DBU rel_delta ONLY for true touches!
+                            for c_pos, t_list in touching.items():
+                                owner_id, base, _, _, is_s, _, raw_rel, rel_pts = cands[c_pos]
+                                rel_delta = _cached_rel_delta_dbu(raw_rel, rel_pts.tobytes(), is_s)
+                                if rel_delta is None:
+                                    blocked.add(owner_id)
+                                    continue
+                                if rel_delta.is_empty:
+                                    continue
+                                delta = _shift_scale_delta(rel_delta, base, grid)
+                                for t_sub_idx in t_list:
+                                    nbr_ring = boundaries[t_sub_idx]
+                                    if delta.intersects(nbr_ring) or delta.distance(nbr_ring) <= 1e-9:
+                                        blocked.add(owner_id)
+                                        break
 
                 surviving = [item for item in cands if item[0] not in blocked]
                 if surviving and touches_layer is not None:
@@ -608,7 +696,7 @@ def simplify(cell, grid, options, protected, stop, touches=None, ring_cache=None
                     if ext_blocked:
                         blocked.update(ext_blocked)
 
-                for i, _, points, _, _, _ in surviving:
+                for i, _, points, _, _, _, _, _ in surviving:
                     if i in blocked:
                         continue
                     p = shapes[i]
@@ -1328,75 +1416,118 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                         layer_trees[layer_key] = entry
                     local_tree, local_rings, rot_trees = entry
                     blocked = set()
-                    if local_tree is not None:
-                        valid_cands = []
-                        before_polys = []
-                        after_polys = []
-                        for c_idx, (i, _, new_pts, _, is_s, _) in enumerate(cands):
-                            bp = _as_valid_poly(cell_shapes[i].points, is_s)
+                    eps_loc = 1e-6 + 0.5 * _grid
+                    if local_tree is not None and cands:
+                        box_rows = []
+                        box_cidx = []
+                        for c_idx, (i, base, _, max_dev_um, _, rel_cboxes, _, _) in enumerate(cands):
+                            if rel_cboxes:
+                                bx0, by0 = float(base[0]), float(base[1])
+                                for cbox in rel_cboxes:
+                                    box_rows.append((
+                                        (bx0 + cbox[0]) * _grid - eps_loc,
+                                        (by0 + cbox[1]) * _grid - eps_loc,
+                                        (bx0 + cbox[2]) * _grid + eps_loc,
+                                        (by0 + cbox[3]) * _grid + eps_loc,
+                                    ))
+                                    box_cidx.append(c_idx)
+                            else:
+                                bb = cell_shapes[i].bounding_box()
+                                margin = max_dev_um + 1e-6
+                                if bb is not None:
+                                    box_rows.append((bb[0][0] - margin, bb[0][1] - margin, bb[1][0] + margin, bb[1][1] + margin))
+                                    box_cidx.append(c_idx)
+                        near = {}
+                        if box_rows:
+                            arr_b = np.asarray(box_rows, dtype=np.float64)
+                            q_geoms = shapely.box(arr_b[:, 0], arr_b[:, 1], arr_b[:, 2], arr_b[:, 3])
+                            pairs = local_tree.query(q_geoms, predicate='intersects')
+                            if pairs.shape[1]:
+                                for q_b, t_idx in zip(pairs[0].tolist(), pairs[1].tolist()):
+                                    near.setdefault(box_cidx[q_b], set()).add(t_idx)
+                        for c_idx, t_set in near.items():
+                            owner_id, base, new_pts, _, is_s, _, raw_rel, rel_pts = cands[c_idx]
+                            bp = _as_valid_poly(cell_shapes[owner_id].points, is_s)
                             ap = _as_valid_poly(new_pts, is_s)
                             if bp is None or ap is None:
-                                blocked.add(i)
+                                blocked.add(owner_id)
                                 continue
-                            valid_cands.append(c_idx)
-                            before_polys.append(bp)
-                            after_polys.append(ap)
-                        near = {}
-                        if valid_cands:
-                            for pairs in (
-                                local_tree.query(before_polys, predicate='intersects'),
-                                local_tree.query(after_polys, predicate='intersects'),
-                            ):
-                                if pairs.shape[1]:
-                                    for q_idx, t_idx in zip(pairs[0].tolist(), pairs[1].tolist()):
-                                        near.setdefault(q_idx, set()).add(t_idx)
-                        for q_idx, t_set in near.items():
-                            owner_id = cands[valid_cands[q_idx]][0]
-                            try:
-                                delta = before_polys[q_idx].symmetric_difference(after_polys[q_idx])
-                            except shapely.GEOSException:
-                                try:
-                                    delta = before_polys[q_idx].buffer(0).symmetric_difference(after_polys[q_idx].buffer(0))
-                                except shapely.GEOSException:
-                                    blocked.add(owner_id)
-                                    continue
-                            if delta.is_empty:
+                            hit_ts = [
+                                t_idx for t_idx in t_set
+                                if bp.intersects(local_rings[t_idx]) or ap.intersects(local_rings[t_idx])
+                            ]
+                            if not hit_ts:
                                 continue
-                            for t_idx in t_set:
-                                if delta.intersects(local_rings[t_idx]):
+                            rel_delta = _cached_rel_delta_dbu(raw_rel, rel_pts.tobytes(), is_s)
+                            if rel_delta is None:
+                                blocked.add(owner_id)
+                                continue
+                            if rel_delta.is_empty:
+                                continue
+                            delta = _shift_scale_delta(rel_delta, base, _grid)
+                            for t_idx in hit_ts:
+                                nbr_ring = local_rings[t_idx]
+                                if delta.intersects(nbr_ring) or delta.distance(nbr_ring) <= 1e-9:
                                     blocked.add(owner_id)
                                     break
                     for ref, rtree in rot_trees:
                         if stop.is_set():
                             raise InterruptedError('已停止公共边界精简')
-                        for owner_id, _, new_pts, _, is_s, _ in cands:
+                        for owner_id, base, new_pts, _, is_s, rel_cboxes, raw_rel, rel_pts in cands:
                             if owner_id in blocked:
                                 continue
-                            b_poly = _as_valid_poly(cell_shapes[owner_id].points, is_s)
-                            a_poly = _as_valid_poly(new_pts, is_s)
-                            if b_poly is None or a_poly is None:
+                            if rel_cboxes:
+                                bx0, by0 = float(base[0]), float(base[1])
+                                c_boxes = [
+                                    shapely.box(
+                                        (bx0 + cb[0]) * _grid - eps_loc,
+                                        (by0 + cb[1]) * _grid - eps_loc,
+                                        (bx0 + cb[2]) * _grid + eps_loc,
+                                        (by0 + cb[3]) * _grid + eps_loc,
+                                    )
+                                    for cb in rel_cboxes
+                                ]
+                                posed_boxes = [
+                                    affinity.translate(
+                                        affinity.rotate(b, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else b,
+                                        *ref.origin,
+                                    )
+                                    for b in c_boxes
+                                ]
+                                if not any(len(rtree.query(pb, predicate='intersects')) for pb in posed_boxes):
+                                    continue
+                            bp = _as_valid_poly(cell_shapes[owner_id].points, is_s)
+                            ap = _as_valid_poly(new_pts, is_s)
+                            if bp is None or ap is None:
                                 blocked.add(owner_id)
                                 continue
-                            pb = affinity.rotate(b_poly, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else b_poly
-                            pb = affinity.translate(pb, *ref.origin)
-                            pa = affinity.rotate(a_poly, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else a_poly
-                            pa = affinity.translate(pa, *ref.origin)
+                            pb = affinity.translate(
+                                affinity.rotate(bp, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else bp,
+                                *ref.origin,
+                            )
+                            pa = affinity.translate(
+                                affinity.rotate(ap, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else ap,
+                                *ref.origin,
+                            )
                             if not len(rtree.query(pb, predicate='intersects')) and not len(rtree.query(pa, predicate='intersects')):
                                 continue
-                            try:
-                                delta = b_poly.symmetric_difference(a_poly)
-                            except shapely.GEOSException:
-                                try:
-                                    delta = b_poly.buffer(0).symmetric_difference(a_poly.buffer(0))
-                                except shapely.GEOSException:
-                                    blocked.add(owner_id)
-                                    continue
-                            if delta.is_empty:
+                            rel_delta = _cached_rel_delta_dbu(raw_rel, rel_pts.tobytes(), is_s)
+                            if rel_delta is None:
+                                blocked.add(owner_id)
                                 continue
+                            if rel_delta.is_empty:
+                                continue
+                            delta = _shift_scale_delta(rel_delta, base, _grid)
                             posed = affinity.rotate(delta, ref.rotation, origin=(0, 0), use_radians=True) if ref.rotation else delta
                             posed = affinity.translate(posed, *ref.origin)
                             if len(rtree.query(posed, predicate='intersects')):
                                 blocked.add(owner_id)
+                            else:
+                                # Guard against sub-picometer float drift after affinity.rotate on touching seams.
+                                b_p = posed.bounds
+                                env_hit = rtree.query(shapely.box(b_p[0] - 1e-9, b_p[1] - 1e-9, b_p[2] + 1e-9, b_p[3] + 1e-9))
+                                if any(posed.distance(rtree.geometries[int(gi)]) <= 1e-9 for gi in env_hit):
+                                    blocked.add(owner_id)
                     return blocked
 
                 simplify(cell, grid, options, protected, stop, rel_cache=optimize_rel_ring,
@@ -1432,21 +1563,34 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
         top = trial['TopCell']
         packages = [c for c in trial.cells if c.name.startswith('Package_')]
         targets = set(packages)
+        to_remove = []
+        add_polys = []
+        add_labels = []
+        add_refs = []
         for ref in list(top.references):
             if ref.cell not in targets:
                 continue
             child = ref.cell
+            ox, oy = float(ref.origin[0]), float(ref.origin[1])
             for p in child.polygons:
-                top.add(p.copy().translate(*ref.origin))
+                add_polys.append(p.copy().translate(ox, oy))
             for label in child.labels:
                 clone = label.copy()
-                clone.origin = np.asarray(clone.origin)+ref.origin
-                top.add(clone)
+                clone.origin = (float(label.origin[0]) + ox, float(label.origin[1]) + oy)
+                add_labels.append(clone)
             for link in child.references:
                 clone = link.copy()
-                clone.origin = np.asarray(clone.origin)+ref.origin
-                top.add(clone)
-            top.remove(ref)
+                clone.origin = (float(link.origin[0]) + ox, float(link.origin[1]) + oy)
+                add_refs.append(clone)
+            to_remove.append(ref)
+        if to_remove:
+            top.remove(*to_remove)
+        if add_polys:
+            top.add(*add_polys)
+        if add_labels:
+            top.add(*add_labels)
+        if add_refs:
+            top.add(*add_refs)
         if packages:
             trial.remove(*packages)
 

@@ -124,7 +124,7 @@ def run(parent, *, relocated=False, share_fixed=True):
                        for cell in layout.cells if cell.name.startswith('G_'))
             assert all(cell.get_polygons(layer=2, datatype=0)
                        for cell in layout.cells if cell.name.startswith('Package_'))
-        assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, f'{output.stem}_ERROR.xlsx'])
+        assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, f'{output.stem}_ERROR.xlsx', f'{output.stem}.xlsx', f'{output.stem}_001.txt'])
         with closing(sqlite3.connect(config['database'])) as db:
             assert db.execute("select count(*) from packages where state like 'committed%'").fetchone() == (4,)
             record, = db.execute("select value from meta where key='publish'").fetchone()
