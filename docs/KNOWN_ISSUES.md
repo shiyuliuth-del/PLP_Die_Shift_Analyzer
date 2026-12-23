@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V163 修复 RealDataAnalyse 联动 DieWarpStudio 15 秒预热超时、陈旧取消标记与二级 `list index out of range` 崩溃
+
+`RealDataAnalyse` 现已对 `DieWarpStudio` 的 `session.prepare` 与同步 `batch.begin` 提供最高 `300 s` 可随时取消的预热等待，并能在 `DieWarpStudio` 因上次 `compute.cancel` 残留 `cancel_event` 导致 `session.prepare` 返回 `cancelled` 时自动交由 `batch.begin` 复位。后续建议同步在 `DieWarpStudio` 仓库侧补充两项改进以进一步提升体验：(1) 在 `measured_server.py` 的 `session.prepare` 入口清除陈旧 `cancel_event`；(2) 将 `_ensure_model()` 耗时 FEM 网格/LU 构建移出持有 `self.lock` 的临界区（改用独立模型构建锁）以免阻塞 `info`/`task.get`。本轮全部专项测试（含连接真实本地 `DieWarpStudio V35` 的取消恢复实测）、关联回归套件与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机大板联调体验待用户侧确认。
+
 ## V162 RealDataAnalyse 单面良率报表 Excel、芯片失效检查 TXT Map 与最终图纸输出/优化深度提速
 
 `RealDataAnalyse` 每次运行仅对应单一加工面（A 面或 B 面），因此良率报表 Excel 与芯片失效检查 TXT Map 仅输出当前运行面的单面结果；模板头部的 `Machine ID` 及（若输入源中未提供时的）部分工厂级元数据按要求保持留空待上游 MES/机台补齐。与实产模板一致，A 面与 B 面良率报表 Excel 内部区块标题均保持 `A1A2A3A4` / `A1`～`A4`，通过文件名后缀（`-A.xlsx` / `-B.xlsx`）与 TXT Map 头 `WAFER:<LOT>-A` / `-B` 及象限编号（`001～004` / `011～014`）区分面别。若上游目录未提供原始机台 TXT Map，程序会基于封装中心坐标自动聚类推算网格步距与行列位置，此时无外部缺料信息（`Missing` 计为 0）。当运行补充模式时，若新旧目录同时存在多份原始机台 TXT Map，程序只取首个有效目录并按当前 `preferred_lot` 与单面标识去重匹配，避免跨目录重复或 A/B 串面。本轮全部核心回归测试套（含新增 `tests/test_v162.py` 9 项专项与审计回归测试）、真实 `sh22_quadrants.gds` / 64 封装 / 512 封装性能基准、8 项独立代码审计闭环修复及 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机打开生成的良率报表 Excel、TXT Map 及大规模满板输出耗时待 CI 及用户侧实机确认。
