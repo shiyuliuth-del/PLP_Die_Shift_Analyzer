@@ -887,6 +887,15 @@ class LayerRunner:
                         )
                     except Exception as exc:
                         self.note(f'自动导出方案二补偿 Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                    panel_reports = None
+                    try:
+                        from .panel_reports import export_panel_reports
+                        panel_reports = export_panel_reports(
+                            ledger, self.output, project_path=self.project,
+                            archive_dir=cache / 'History' / owner, stop=self.stop, log=self.note,
+                        )
+                    except Exception as exc:
+                        self.note(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
                     for key_name, value in dict(
                         state='completed', failed_packages=eff_failed, issue_packages=eff_errors,
                         effective_error_packages=eff_errors, effective_failed_packages=eff_failed,
@@ -900,6 +909,8 @@ class LayerRunner:
                         compensation_excel=str(comp_excel) if comp_excel is not None else '',
                         error_excel=str(error_excel) if error_excel is not None else '',
                         error_excel_rows=error_rows,
+                        yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
+                        txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
                     ))
                     stats = ledger.completion_counts()
                     from .storage import completion_text
@@ -908,6 +919,8 @@ class LayerRunner:
                         self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
                     if comp_excel is not None:
                         self.note(f'方案二补偿报告 Excel 已输出：{comp_excel}')
+                    if panel_reports is not None:
+                        self.note(f'良率报表已输出：{panel_reports["yield_excel"]}；芯片失效检查 Map {len(panel_reports["txt_maps"])} 份')
                     self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存', stage_fraction=1.0)
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
@@ -926,6 +939,8 @@ class LayerRunner:
                         compensation_report=str(report), output_mode='per_layer_cells',
                         compensation_excel=str(comp_excel) if comp_excel is not None else '',
                         error_excel=str(error_excel) if error_excel is not None else '',
+                        yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
+                        txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
                     )
             finally:
                 try:

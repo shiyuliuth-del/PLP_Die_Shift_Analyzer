@@ -967,6 +967,10 @@ class Runner:
                 except (RemoteError, OSError, EOFError, KeyError, TypeError):
                     pass  # The pose receipt remains valid when the catalogue is unavailable.
             result['die_issue_summary'] = summarize_dies(dict(result, issues_complete=complete), rows)
+            if rows and 'drc_kinds' not in result:
+                kinds = sorted({str(r.get('kind', '')).strip() for r in rows if isinstance(r, dict) and r.get('kind')})
+                if kinds:
+                    result['drc_kinds'] = kinds
         return task, result
 
     @staticmethod
@@ -1835,6 +1839,14 @@ class Runner:
             join.close()
             self._join = None
 
+    def _will_postprocess_stage(self):
+        """Return True when Stage 6 Joined.oas will definitely be rewritten by _postprocess_final_stage."""
+        need_flatten = bool(
+            (self._needs_post_package_cells or (not self.result_options and self._needs_package_cells))
+            and not self.create_cells
+        )
+        return bool(self._post_merge_templates or need_flatten)
+
     def _advance_join(self, segments, *, final=False):
         """Stream verified ready segments into a background O(1)-RAM C++ CBLOCK assembler."""
         from die_shift_studio.resources import resource_profile
@@ -1867,7 +1879,12 @@ class Runner:
                     return None
                 path = Path(segments[0]['stage']).with_name('Joined.oas')
                 template = self.warp_template()[2] if self._is_diewarp and self.template else {}
-                join = self._join = CBlockJoin(path, self.result_options or {}, template)
+                join_opts = dict(self.result_options or {})
+                if self._will_postprocess_stage():
+                    # Joined.oas is an intermediate input to FinalPost.oas; fast level=1 avoids double heavy zlib!
+                    join_opts['compact'] = True
+                    join_opts['level'] = 1
+                join = self._join = CBlockJoin(path, join_opts, template)
             join.poll()
             for index, segment in enumerate(segments):
                 if index < len(join.submitted) and not final:
@@ -2030,6 +2047,18 @@ class Runner:
             options = self.result_options or {}
             compact = bool(options.get('compact'))
             level = options.get('level', 6) if compact else 3
+            # If _postprocess_final_stage will definitely rewrite Joined.oas (flatten / post-templates /
+            # omit_error / spec1), use fast level=1 for the intermediate Joined.oas to avoid double heavy zlib!
+            will_post = self._will_postprocess_stage()
+            if not will_post and (self.omit_error_packages or self._ws_spec1):
+                from .excel import ERROR_FILTER_WHERE, SPEC1_FILTER_WHERE
+                if self._ws_spec1 and ledger.db.execute(f'select 1 from packages where {SPEC1_FILTER_WHERE} limit 1').fetchone():
+                    will_post = True
+                elif self.omit_error_packages and ledger.db.execute(
+                    f"select 1 from packages where ({ERROR_FILTER_WHERE}) and coalesce(json_extract(result,'$.ws_spec1_filled'),0)=0 limit 1"
+                ).fetchone():
+                    will_post = True
+            join_level = 1 if will_post else level
             seg_bytes = sum(Path(segment['stage']).stat().st_size for segment in segments)
             avail_bytes = resource_profile()['available_memory_mb'] * 1024**2
             ram_ratio = .35 if is_lock_held(default_queue_lock_path('compute')) else .45
@@ -2062,7 +2091,7 @@ class Runner:
                 if len(segments) >= 2:
                     try:
                         compose_cblock(
-                            segments, stage, self.stop, level=level, compact=compact,
+                            segments, stage, self.stop, level=join_level, compact=compact,
                             template_text=template_text,
                             on_progress=lambda text: self.phase(text, stage_fraction=0.5),
                         )
@@ -2075,17 +2104,17 @@ class Runner:
                 if not merged_ok:
                     if use_fast_compose:
                         try:
-                            compose(segments, stage, self.stop, level=level, compact=compact,
+                            compose(segments, stage, self.stop, level=join_level, compact=compact,
                                     template_text=template_text, on_progress=self.phase)
                         except (MemoryError, RuntimeError) as exc:
                             if isinstance(exc, RuntimeError) and not self._is_memory_error(exc):
                                 raise
                             gc.collect()
                             self.note(f'内存受限，自动切换流式低内存模式合并图纸：{exc}', 'WARNING')
-                            compose_streamed(segments, stage, self.stop, level,
+                            compose_streamed(segments, stage, self.stop, join_level,
                                              template_text=template_text, on_progress=self.phase)
                     else:
-                        compose_streamed(segments, stage, self.stop, level,
+                        compose_streamed(segments, stage, self.stop, join_level,
                                          template_text=template_text, on_progress=self.phase)
             if not stage.is_file() or stage.stat().st_size <= 0:
                 raise ValueError('整合后的最终 OAS 文件缺失或为空')
@@ -2245,6 +2274,17 @@ class Runner:
             ledger.set('publish', record)
         except Exception as exc:
             self.note(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
+        panel_reports = None
+        try:
+            from .panel_reports import export_panel_reports
+            panel_reports = export_panel_reports(
+                ledger, self.output, project_path=self.project, stop=self.stop, log=self.note,
+            )
+            record['yield_excel'] = panel_reports['yield_excel']
+            record['txt_maps'] = panel_reports['txt_maps']
+            ledger.set('publish', record)
+        except Exception as exc:
+            self.note(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
         ledger.set('recovery_limits', None)
         ledger.set('elapsed_seconds', self._current_elapsed())
         ledger.set('state', 'completed')
@@ -2258,6 +2298,8 @@ class Runner:
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}')
         if error_excel is not None:
             self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
+        if panel_reports is not None:
+            self.note(f'良率报表已输出：{panel_reports["yield_excel"]}；芯片失效检查 Map {len(panel_reports["txt_maps"])} 份')
         serious = ledger.get('error2_rectangles', 0)
         ordinary = ledger.get('error_rectangles', 0) - serious
         eff_errors = ledger.get('effective_error_packages')
@@ -2284,8 +2326,11 @@ class Runner:
         eff_failed = ledger.get('effective_failed_packages')
         if eff_failed is None:
             eff_failed = ledger.get('failed_packages', 0)
+        pub = ledger.get('publish') or {}
         return {'state': 'completed', 'output': str(self.output), 'chip_summary': stats,
-                'error_excel': (ledger.get('publish') or {}).get('error_excel', ''),
+                'error_excel': pub.get('error_excel', ''),
+                'yield_excel': pub.get('yield_excel', ''),
+                'txt_maps': pub.get('txt_maps', []),
                 'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
                 'issue_packages': eff_errors, 'failed_packages': eff_failed,
                 'spec1_packages': ledger.get('spec1_packages', 0),

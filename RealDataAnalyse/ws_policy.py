@@ -160,20 +160,26 @@ def evaluate_package_ws(policy, receipt, *, min_width_um=None, min_spacing_um=No
 
     primary_violated = False
     spec1_violated = False
+    width_violated = False
+    spacing_violated = False
     if is_ws_gate_enabled(policy) and not rec.get('use_nominal'):
         w_lim = float(policy.get('width_um') or 0.0)
         s_lim = float(policy.get('spacing_um') or 0.0)
-        if (w_lim > 0.0 and mw is not None and mw + _WS_EPS_UM < w_lim) or (
-            s_lim > 0.0 and ms is not None and ms + _WS_EPS_UM < s_lim
-        ):
+        p_w_bad = bool(w_lim > 0.0 and mw is not None and mw + _WS_EPS_UM < w_lim)
+        p_s_bad = bool(s_lim > 0.0 and ms is not None and ms + _WS_EPS_UM < s_lim)
+        if p_w_bad or p_s_bad:
             primary_violated = True
+        width_violated |= p_w_bad
+        spacing_violated |= p_s_bad
         if is_spec1_strategy(policy):
             s1_w = float(policy.get('spec1_width_um') or 0.0)
             s1_s = float(policy.get('spec1_spacing_um') or 0.0)
-            if (s1_w > 0.0 and mw is not None and mw + _WS_EPS_UM < s1_w) or (
-                s1_s > 0.0 and ms is not None and ms + _WS_EPS_UM < s1_s
-            ):
+            s1_w_bad = bool(s1_w > 0.0 and mw is not None and mw + _WS_EPS_UM < s1_w)
+            s1_s_bad = bool(s1_s > 0.0 and ms is not None and ms + _WS_EPS_UM < s1_s)
+            if s1_w_bad or s1_s_bad:
                 spec1_violated = True
+            width_violated |= s1_w_bad
+            spacing_violated |= s1_s_bad
 
     if primary_violated:
         rec['ws_gate_violation'] = True
@@ -181,6 +187,15 @@ def evaluate_package_ws(policy, receipt, *, min_width_um=None, min_spacing_um=No
     else:
         rec.pop('ws_gate_violation', None)
         rec.pop('ws_gate_limits', None)
+
+    if width_violated:
+        rec['ws_width_violated'] = True
+    else:
+        rec.pop('ws_width_violated', None)
+    if spacing_violated:
+        rec['ws_spacing_violated'] = True
+    else:
+        rec.pop('ws_spacing_violated', None)
 
     if spec1_violated:
         rec['ws_spec1_filled'] = True
@@ -202,6 +217,8 @@ def evaluate_package_ws(policy, receipt, *, min_width_um=None, min_spacing_um=No
         receipt=rec,
         primary_violated=primary_violated,
         spec1_violated=spec1_violated,
+        width_violated=width_violated,
+        spacing_violated=spacing_violated,
         is_error=is_error,
         is_fail=is_fail,
         is_spec1=is_spec1,

@@ -471,14 +471,29 @@ class RigidRunner:
                     )
                 except Exception as exc:
                     self.progress(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{exc}')
+                panel_reports = None
+                try:
+                    from .panel_reports import export_panel_reports
+                    panel_reports = export_panel_reports(
+                        ledger, self.output, project_path=self.project,
+                        archive_dir=cache / 'History', stop=self.stop,
+                        log=lambda msg, level='INFO': self.progress(msg),
+                    )
+                except Exception as exc:
+                    self.progress(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}')
                 ledger.set('failed_packages',failed);ledger.set('state','completed')
                 ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
                                           error_excel=str(error_excel) if error_excel is not None else '',
-                                          error_excel_rows=error_rows))
+                                          error_excel_rows=error_rows,
+                                          yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
+                                          txt_maps=panel_reports['txt_maps'] if panel_reports is not None else []))
                 ledger.set('display_progress',[len(results),failed])
                 self.progress(dict(current=len(results),total=len(results),package_count=True,published=True,failed_packages=failed))
                 self.progress(f'已保存：{self.output}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}'
-                              + (f'；ERROR 表：{error_excel}（{error_rows} 行）' if error_excel is not None else ''))
+                              + (f'；ERROR 表：{error_excel}（{error_rows} 行）' if error_excel is not None else '')
+                              + (f'；良率报表：{panel_reports["yield_excel"]}（Map {len(panel_reports["txt_maps"])} 份）' if panel_reports is not None else ''))
                 return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
                             failed_packages=failed,passed_packages=len(results)-failed,
-                            error_excel=str(error_excel) if error_excel is not None else '')
+                            error_excel=str(error_excel) if error_excel is not None else '',
+                            yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
+                            txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [])
