@@ -111,7 +111,7 @@ def export_dxf(window,regions=False):
         if result.get('straightened'):message+=f" 已将{result['straightened']}个接近180°的折点合并为直线（阈值{result.get('straighten_tolerance_deg',1.):g}°）。"
         if result.get('arcs'):message+=f" 其中{result['arcs']}个闭合圆轮廓已按圆弧输出。"
         if result.get('regions'):
-            message+=' 固定RDL按 _A 运动侧、_B 固定侧、_C 动区输出CAD块；封装和芯片完整轮廓分别在 PKG_REF、DIE_REF。'
+            message+=' 固定RDL按 _A_1/_A_2…（跟随芯片编号）运动侧、_B 固定侧、_C 动区输出CAD块；封装边框在 PKG_REF，芯片边框按芯片拆分为 DIE1/DIE2…。'
             if result['extra_layers']:message+=f" 已附带 {result['extra_layers']} 个标准DXF图层。"
             if result.get('unresolved_regions'):message+=f" {result['unresolved_regions']}个重构区域未完成有效连接；输出当前实际实体，红色提示区不导出。"
         if result['ignored']:message+=f"已跳过导入时未能识别的{result['ignored']}个图形。"

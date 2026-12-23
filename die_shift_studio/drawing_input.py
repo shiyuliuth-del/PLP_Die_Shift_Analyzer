@@ -764,8 +764,15 @@ def open_dxf(window,path):
         if deduped_count:window.log_bus.emit(f'DXF 导入前已自动去除 {deduped_count} 个完全重合的重复闭合轮廓，避免合并丢孔。','INFO')
         from .layer_roles import ROLES
         from .recognition import TAGS
+        from .region_contract import DIE_LAYER_RE
         outline={'PKG_REF':'封装边框','RKG_REF':'封装边框','DIE_REF':'芯片边框'}
-        roles={k:(name if name in ROLES else outline.get(name.upper(),TAGS.get(name.upper(),'不参与'))) for k,name in names.items() if name}
+        def _role_for(name):
+            if name in ROLES:return name
+            upper=name.upper()
+            if upper in outline:return outline[upper]
+            if DIE_LAYER_RE.fullmatch(upper):return '芯片边框'
+            return TAGS.get(upper,'不参与')
+        roles={k:_role_for(name) for k,name in names.items() if name}
         metadata=dict(dxf_source=str(source),dxf_layer_names=names,drawing_import_options=options)
         window.load_gds(output,source_metadata=metadata,layer_role_hints={k:v for k,v in roles.items() if v!='不参与'})
     # A worker delivers success before releasing the main worker slot.

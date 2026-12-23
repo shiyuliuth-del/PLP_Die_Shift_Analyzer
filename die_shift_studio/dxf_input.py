@@ -11,6 +11,7 @@ import gdstk
 import numpy as np
 import shapely
 
+from .region_contract import DIE_LAYER_RE, parse_region_layer
 from .region_import import LAYER, UNIT_UM, read_metadata
 from .resources import cancel_check
 from .layer_roles import ROLES
@@ -95,9 +96,13 @@ def load(path, folder, progress=None):
                 break
             lname = str(ent.dxf.get('layer', '0')).upper()
             layer_names.add(lname)
-        stems_chk = Counter(name[:-2] for name in layer_names if re.search(r'_[ABC]$', name))
+        stem_kinds_chk=defaultdict(set)
+        for name in layer_names:
+            if (parsed:=parse_region_layer(name)) is not None:
+                stem_kinds_chk[parsed[0]].add(parsed[1])
         has_abc = any(
-            name[-2:-1] == '_' and name[-1:] in 'ABC' and (LAYER.fullmatch(name) or stems_chk[name[:-2]] >= 2)
+            (parsed := parse_region_layer(name)) is not None
+            and (LAYER.fullmatch(name) or len(stem_kinds_chk[parsed[0]]) >= 2)
             for name in layer_names
         )
         if not has_abc:
@@ -153,19 +158,26 @@ def load(path, folder, progress=None):
             raise ValueError(f'DXF 图层 {layer} 的 {kind} 无法读取：{exc}') from exc
 
     names=sorted(set(lines)|set(solids)|set(labels))
-    stems=Counter(name[:-2] for name in names if re.search(r'_[ABC]$',name))
+    stem_kinds=defaultdict(set)
+    for name in names:
+        if (parsed:=parse_region_layer(name)) is not None:
+            stem_kinds[parsed[0]].add(parsed[1])
     buckets=defaultdict(list);abc_names={}
     for name in names:
+        parsed=parse_region_layer(name)
         match=LAYER.fullmatch(name)
-        abc = name[-2:-1]=='_' and name[-1:] in 'ABC' and (match or stems[name[:-2]]>=2)
+        abc=parsed is not None and (match or len(stem_kinds[parsed[0]])>=2)
         if abc:
-            base=name[:-2]
-            abc_names[name]=(base,name[-1])
+            base,abc_kind,die_num=parsed
+            abc_names[name]=(base,abc_kind,die_num)
             buckets[base].append(name)
+        elif DIE_LAYER_RE.fullmatch(name):
+            # Merge split DIE1, DIE2, DIE3, ... border layers back into the single chip-border GDS layer.
+            buckets['DIE_REF'].append(name)
         else:
             buckets[name].append(name)
 
-    keys={};roles={};contours={};geometry={};display={};layout_labels={}
+    keys={};roles={};contours={};die_contours={};geometry={};display={};layout_labels={}
     def fixed_key(name):
         match=NUMBERED.fullmatch(name)
         if match:
@@ -206,11 +218,15 @@ def load(path, folder, progress=None):
         geometry[key]=[p for p in shapely.get_parts(material) if p.geom_type=='Polygon']
         roles[key]=role;display[key]=base
         if abc:
-            parts=defaultdict(list)
+            parts=defaultdict(list);die_parts=defaultdict(list)
             for name in names:
                 if name in abc_names:
-                    parts[abc_names[name][1]].extend(lines[name])
+                    _,abc_kind,die_num=abc_names[name]
+                    parts[abc_kind].extend(lines[name])
+                    if abc_kind=='A' and die_num is not None:
+                        die_parts[f'A_{die_num}'].extend(lines[name])
             contours[key]=parts
+            if die_parts:die_contours[key]=die_parts
     if not geometry:
         raise ValueError('DXF 未找到可导入的二维轮廓。')
     inferred=_infer_via_roles(roles,keys,geometry,{k:c['CIRCLE'] for k,c in kinds.items() if set(c)=={'CIRCLE'}}) if contours else ()
@@ -267,9 +283,9 @@ def load(path, folder, progress=None):
             case=build_case(data,roles,connections=Connections(data,roles,order,cache.geometries))
             p=Parameters.from_dict(project['parameters'],require_rdl=False)
             model=ContactModel(data,case,roles,case['connections'],cache,parameters=p)
-            hints=saved_sections(record,contours,cache,scale)
-            domains=read_domains(contours,cache,roles,{},1.,data.dbu_um,hints=hints)
-            settings=configure_portable(model,p,ViewSettings.from_dict(project['settings']),domains,progress,contours=contours)
+            hints=saved_sections(record,contours,cache,scale,die_contours=die_contours)
+            domains=read_domains(contours,cache,roles,{},1.,data.dbu_um,hints=hints,die_contours=die_contours)
+            settings=configure_portable(model,p,ViewSettings.from_dict(project['settings']),domains,progress,contours=contours,die_contours=die_contours)
             project['settings']=asdict(settings)
             project['ignored_reconstruction']=dict(sha256=data.sha256,top_cell=data.top_name,
                                                    refs=list(settings.reconstruction_ignored))

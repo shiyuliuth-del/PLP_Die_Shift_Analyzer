@@ -5,7 +5,7 @@ from .dxf_settings import DxfSettings
 
 def build(window,layout):
     header,body,form=window.collapsible(layout,'DXF输出参数',window.setting_sections)
-    hint=W.QLabel('动静区输出：_A 运动侧、_B 固定侧、_C 动区，同一图形按层成块。PKG_REF 为封装边框，DIE_REF 为芯片边框。按层叠表的导出勾选和输出比例写入。');hint.setWordWrap(True);form.addRow(hint)
+    hint=W.QLabel('动静区输出：_A_1/_A_2… 按跟随芯片编号拆分运动侧、_B 固定侧、_C 动区，同一图形按层成块。PKG_REF 为封装边框，DIE1/DIE2… 为各芯片边框。按层叠表的导出勾选和输出比例写入。');hint.setWordWrap(True);form.addRow(hint)
     fields={};window.dxf_fields=fields
     box=W.QComboBox()
     box.addItem('闭合轮廓；含孔图形保留HATCH','outline')

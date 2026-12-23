@@ -15,10 +15,20 @@ from .region_contract import _records
 from .resources import cancel_check
 
 
-LAYER=re.compile(r'L(\d+)_D(\d+)_([ABC])',re.IGNORECASE)
+LAYER=re.compile(r'L(\d+)_D(\d+)_(?:(A)_([1-9]\d*)|([ABC]))',re.IGNORECASE)
 UNIT_UM={0:1.,1:25400.,2:304800.,4:1000.,5:10000.,6:1e6,9:25.4,12:.001,13:1.,14:1e5}
 COMMENT='DIE_SHIFT_REGION_V1 '
 MAX_METADATA=8*1024**2
+
+
+def parse_abc_layer(name):
+    """Parse L<n>_D<m>_A_<die> or legacy L<n>_D<m>_[ABC] -> (key, kind, die_num_or_None)."""
+    match=LAYER.fullmatch(str(name))
+    if not match:return None
+    key=f'{int(match[1])}/{int(match[2])}'
+    if match[3] is not None:
+        return key,'A',int(match[4])
+    return key,match[5].upper(),None
 
 
 def outline_id(contours):
@@ -62,12 +72,42 @@ def _box_history(settings,layers):
             tuple(i for i,old in enumerate(indices) if old in unlinked))
 
 
+class ContourMap(dict):
+    """Dict of layer -> {'A'/'B'/'C': [LineString]} carrying optional per-DIE A_<n> contours."""
+    def __init__(self,*args,die_contours=None,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.die_contours=die_contours or {}
+
+
+def _contour_outline_id(contours,*,die_contours=None,scale=1.):
+    dies=die_contours if die_contours is not None else getattr(contours,'die_contours',None)
+    rows=[]
+    for layer,groups in contours.items():
+        d_map=(dies or {}).get(layer)
+        die_wkbs=set()
+        if d_map:
+            for tag,lines in d_map.items():
+                for line in lines:
+                    die_wkbs.add(shapely.normalize(line).wkb)
+                    xy=np.asarray(line.coords)/scale if scale!=1. else line.coords
+                    rows.append((layer,tag,xy))
+        for k,parts in groups.items():
+            for line in parts:
+                if k=='A' and die_wkbs and shapely.normalize(line).wkb in die_wkbs:
+                    continue
+                xy=np.asarray(line.coords)/scale if scale!=1. else line.coords
+                rows.append((layer,k,xy))
+    return outline_id(rows)
+
+
 def prepared_outline_id(groups):
     shapes=[]
     for group in groups:
-        match=LAYER.fullmatch(group.layer)
-        if match:
-            shapes.extend((f'{match[1]}/{match[2]}',match[3],xy) for xy in group.paths)
+        parsed=parse_abc_layer(group.layer)
+        if parsed is not None:
+            key,kind,die_num=parsed
+            tag=f'{kind}_{die_num}' if (kind=='A' and die_num is not None) else kind
+            shapes.extend((key,tag,xy) for xy in group.paths)
     return outline_id(shapes)
 
 
@@ -91,13 +131,17 @@ def portable_sections(reconstruction, layers, compensation, dbu):
     return rows
 
 
-def saved_sections(record,contours,cache,scale):
+def saved_sections(record,contours,cache,scale,*,die_contours=None):
     """Validate optional geometry hints against the actual exported outline."""
     rows=(record or {}).get('sections')
     if not isinstance(rows,list) or not rows:return {}
-    identifier=outline_id((layer,kind,np.asarray(line.coords)/scale) for layer,groups in contours.items()
-                          for kind,lines in groups.items() for line in lines)
-    if identifier!=record.get('outline'):return {}
+    identifier=_contour_outline_id(contours,die_contours=die_contours,scale=scale)
+    if identifier!=record.get('outline'):
+        # Allow legacy V160 metadata when importing a legacy DXF without _A_<n> layers.
+        dies=die_contours if die_contours is not None else getattr(contours,'die_contours',None)
+        if dies or outline_id((layer,kind,np.asarray(line.coords)/scale) for layer,groups in contours.items()
+                              for kind,lines in groups.items() for line in lines)!=record.get('outline'):
+            return {}
     from .region_abc import normalize
     from shapely.ops import nearest_points
     output=defaultdict(list);trees={};tol=cache.data.dbu_um
@@ -213,14 +257,14 @@ def resolve_stackup(contours,record,data,current_roles,current_order,current_com
     return target_roles,target_order,target_motions,target_comp
 
 
-def recover_metadata(record,contours,data,roles,order,parameters,settings):
+def recover_metadata(record,contours,data,roles,order,parameters,settings,*,die_contours=None):
     if not isinstance(record,dict):return None
     context=record.get('context')
     if not any(context==context_id(data,roles,order,parameters,settings,version) for version in (79,76,75,74,73,72,71)):return None
     layers=set(contours)
     saved_layers=record.get('layers',())
     if not isinstance(saved_layers,list) or any(not isinstance(k,str) for k in saved_layers) or set(saved_layers)!=layers:return None
-    if record.get('outline')!=outline_id((layer,k,line.coords) for layer,groups in contours.items() for k,parts in groups.items() for line in parts):
+    if record.get('outline')!=_contour_outline_id(contours,die_contours=die_contours):
         return None
     from .settings import ViewSettings
     edits=record.get('edits')
@@ -244,7 +288,7 @@ def recover_metadata(record,contours,data,roles,order,parameters,settings):
     except ValueError:return None
 
 
-def validate_rebuild(model,parameters,settings,contours,dxf,compensation,progress=None,*,references=None):
+def validate_rebuild(model,parameters,settings,contours,dxf,compensation,progress=None,*,references=None,die_contours=None):
     from .dxf_export import snapshot
     from .region_contract import REFERENCE_LAYERS
     from .region_export import _prepare
@@ -264,7 +308,7 @@ def validate_rebuild(model,parameters,settings,contours,dxf,compensation,progres
         reference_keys.intersection_update(references)
     source=replace(source,layers={k:v for k,v in source.layers.items() if k in contours or k in reference_keys})
     groups,_,_,_=_prepare(source,nominal,model.roles,dxf,progress_slice(progress,80,.2),compensation,model.data.dbu_um)
-    return prepared_outline_id(groups)==outline_id((layer,k,line.coords) for layer,groups in contours.items() for k,parts in groups.items() for line in parts)
+    return prepared_outline_id(groups)==_contour_outline_id(contours,die_contours=die_contours)
 
 
 def read(path,*,with_metadata=False):
@@ -297,6 +341,7 @@ def read(path,*,with_metadata=False):
                     encoded.append(value[len(COMMENT):])
     if not finished or unit not in UNIT_UM:raise ValueError('DXF 不完整或图纸长度单位不受支持')
     output=defaultdict(lambda:defaultdict(list))
+    die_output=defaultdict(lambda:defaultdict(list))
 
     def expand(rows,matrix,offset,layer='',parents=()):
         for kind,fields in rows:
@@ -316,8 +361,9 @@ def read(path,*,with_metadata=False):
                 local=np.array(((c*sx,-s*sy),(s*sx,c*sy)))
                 expand(parts,matrix@local,matrix@(np.array((dx,dy))-local@origin)+offset,name,(*parents,block))
                 continue
-            match=LAYER.fullmatch(name)
-            if not match:continue
+            parsed=parse_abc_layer(name)
+            if parsed is None:continue
+            layer_key,abc_kind,die_num=parsed
             if kind=='LINE':xy=np.array(((float(attrs[10]),float(attrs[20])),(float(attrs[11]),float(attrs[21]))))
             elif kind=='LWPOLYLINE':
                 if any(code==42 and float(value) for code,value in fields):
@@ -330,12 +376,17 @@ def read(path,*,with_metadata=False):
                 raise ValueError(f'{name} 含无效坐标')
             line=shapely.LineString(xy@matrix.T+offset)
             if line.is_empty or not line.is_valid or not math.isfinite(line.length):raise ValueError(f'{name} 含无效轮廓')
-            if line.length>0:output[f'{int(match[1])}/{int(match[2])}'][match[3].upper()].append(line)
+            if line.length>0:
+                output[layer_key][abc_kind].append(line)
+                if abc_kind=='A' and die_num is not None:
+                    die_output[layer_key][f'A_{die_num}'].append(line)
 
     expand(entities,np.eye(2)*UNIT_UM[unit],np.zeros(2))
-    if not output:raise ValueError('DXF 中未找到 L层号_D数据类型_A / _B / _C 图层')
-    if not with_metadata:return output
-    return output,decode_metadata(encoded)
+    if not output:raise ValueError('DXF 中未找到 L层号_D数据类型_A_1 / _A / _B / _C 图层')
+    wrapped=ContourMap({k:dict(v) for k,v in output.items()},
+                       die_contours={k:dict(v) for k,v in die_output.items()})
+    if not with_metadata:return wrapped
+    return wrapped,decode_metadata(encoded)
 
 
 def assign(lines,sources,epsilon):
@@ -362,18 +413,25 @@ def extended(line,margin):
     return shapely.LineString([a-offset,b+offset])
 
 
-def cuts(groups,material,epsilon):
+def cuts(groups,material,epsilon,*,die_groups=None):
     # Only odd-degree ends of C need a seam. Segments joined within a CAD
     # block and a closed hole in C do not contribute artificial cut points.
     from shapely.ops import nearest_points
     c_runs=shapely.line_merge(shapely.union_all(groups['C'],grid_size=epsilon))
     count=Counter(tuple(line.coords[index]) for line in shapely.get_parts(c_runs) for index in (0,-1))
-    labels={k:shapely.union_all(groups.get(k,())) for k in ('A','B')}
+    if die_groups:
+        labels={k:shapely.union_all(v) for k,v in die_groups.items() if v}
+        if groups.get('B'):labels['B']=shapely.union_all(groups['B'])
+        die_wkbs={shapely.normalize(g).wkb for v in die_groups.values() for g in v}
+        a_only=[line for line in groups.get('A',()) if shapely.normalize(line).wkb not in die_wkbs]
+        if a_only:labels['A']=shapely.union_all(a_only)
+    else:
+        labels={k:shapely.union_all(groups.get(k,())) for k in ('A','B')}
     ends=[];end_index={}
     for xy,n in count.items():
         if not n%2:continue
         point=shapely.Point(xy)
-        roles=[k for k,line in labels.items() if line.dwithin(point,epsilon)]
+        roles=[k for k,line in labels.items() if not line.is_empty and line.dwithin(point,epsilon)]
         if len(roles)!=1:raise ValueError('动区轮廓端点没有唯一相接的运动侧或固定侧')
         end_index[xy]=len(ends)
         ends.append((nearest_points(point,material.boundary)[1],roles[0]))
@@ -464,10 +522,11 @@ def active_domains(source,material,groups,seams,margin,epsilon):
     return domains
 
 
-def read_domains(source,cache,roles,compensation,scale,dbu,*,hints=None):
+def read_domains(source,cache,roles,compensation,scale,dbu,*,hints=None,die_contours=None):
     from .output_compensation import sized
     from .short_edges import contract
     if not isinstance(source,dict):source=read(source)
+    if die_contours is None:die_contours=getattr(source,'die_contours',None)
     result={}
     epsilon=max(dbu*1.05,1e-7)
     for layer,raw in source.items():
@@ -478,22 +537,31 @@ def read_domains(source,cache,roles,compensation,scale,dbu,*,hints=None):
         scaled_maps=[raw]
         if scale!=1:
             scaled_maps.append({k:[shapely.transform(line,lambda xy:xy/scale) for line in values] for k,values in raw.items()})
-        matched=None
-        for lines in scaled_maps:
+        matched=None;matched_scale=1.
+        for s_idx,lines in enumerate(scaled_maps):
             try:matched=assign(lines,nominal,epsilon)
             except ValueError as exc:failure=exc
-            else:material=nominal;break
+            else:material=nominal;matched_scale=1. if s_idx==0 else scale;break
         if matched is None and round(amount/dbu):
             edge=getattr(cache.data,'minimum_edge_um',0.)
             material=[contract(g,edge) for g in sized(((g,) for g in nominal),amount,dbu)]
-            for lines in scaled_maps:
+            for s_idx,lines in enumerate(scaled_maps):
                 try:matched=assign(lines,material,epsilon)
                 except ValueError as exc:failure=exc
-                else:break
+                else:matched_scale=1. if s_idx==0 else scale;break
         if matched is None:raise ValueError(f'{layer}：{failure}') from failure
+        die_matched={}
+        raw_dies=(die_contours or {}).get(layer)
+        if raw_dies:
+            scaled_dies=raw_dies if matched_scale==1. else {k:[shapely.transform(line,lambda xy:xy/matched_scale) for line in v] for k,v in raw_dies.items()}
+            try:die_matched=assign(scaled_dies,material,epsilon)
+            except ValueError:die_matched={}
         for i,groups in matched.items():
             if 'C' not in groups:
-                if len(groups)==1:result[(layer,i)]=(next(iter(groups)),(),())
+                if len(groups)==1:
+                    if next(iter(groups))=='A' and len(die_matched.get(i,()))>1:
+                        raise ValueError(f'{layer} #{i+1} 缺少不同芯片运动侧之间的 _C 动区')
+                    result[(layer,i)]=(next(iter(groups)),(),())
                 else:raise ValueError(f'{layer} #{i+1} 缺少运动侧与固定侧之间的 _C 动区')
                 continue
             try:
@@ -505,7 +573,7 @@ def read_domains(source,cache,roles,compensation,scale,dbu,*,hints=None):
                     if len(matches)==len(saved) and len(matches)<len(cells):
                         result[(layer,i)]=('C',matches,blades)
                         continue
-                seams=cuts(groups,material[i],epsilon)
+                seams=cuts(groups,material[i],epsilon,die_groups=die_matched.get(i))
                 margin=abs(amount)*4+dbu*16
                 domains=active_domains(nominal[i],material[i],groups,seams,margin,epsilon)
             except (ValueError,shapely.errors.GEOSException) as exc:raise ValueError(f'{layer} #{i+1}：{exc}') from exc
@@ -596,16 +664,18 @@ def configure(model,parameters,settings,domains,progress=None):
     finally:r.close()
 
 
-def configure_portable(model,parameters,settings,domains,progress=None,*,contours=None):
+def configure_portable(model,parameters,settings,domains,progress=None,*,contours=None,die_contours=None):
     """Install actual DXF cut faces without depending on an automatic route."""
     from .reconstruction import Reconstructor
     from .region_abc import clipped_sections
-    from .between_motion import lookup_mode
+    from .between_motion import die_mode,lookup_mode
 
     tol=model.data.dbu_um
     added=[];expected={};rigid={}
     labels={layer:tuple(shapely.union_all(groups.get(k,())) for k in ('A','B'))
             for layer,groups in (contours or {}).items()}
+    die_labels={layer:{tag:shapely.union_all(lines) for tag,lines in groups.items() if lines}
+                for layer,groups in (die_contours or {}).items()}
     for ref,(kind,regions,blades) in domains.items():
         cancel_check()
         if kind!='C':rigid[ref]=kind;continue
@@ -643,9 +713,31 @@ def configure_portable(model,parameters,settings,domains,progress=None,*,contour
             boundary=block['nominal'].boundary.buffer(tol*3,quad_segs=2)
             a,b=(g.intersection(boundary).length for g in (a_line,b_line))
             if max(a,b)>tol*8:
-                mode='static' if b>a else 'max'
+                if b>a:
+                    mode='static'
+                else:
+                    mode='max'
+                    d_map=die_labels.get(block['ref'][0])
+                    if d_map and len(model.case['dies'])>1:
+                        scored=[(g.intersection(boundary).length,int(tag.split('_')[1])-1)
+                                for tag,g in d_map.items() if tag.startswith('A_') and tag[2:].isdigit()
+                                and 0<=int(tag.split('_')[1])-1<len(model.case['dies'])]
+                        scored=[item for item in scored if item[0]>tol*8]
+                        if len(scored)==1:
+                            mode=die_mode(scored[0][1])
                 if mode!=lookup_mode(updated,block['ref'],block['nominal'])[0] or mode!=block['mode']:
                     overrides.append((*block['id'],mode))
+        ep_overrides=[]
+        for block in frame.get('endpoint_blocks',()):
+            if block.get('locked') or block['ref'][0] not in labels:continue
+            a_line,b_line=labels[block['ref'][0]]
+            boundary=block['nominal'].boundary.buffer(tol*3,quad_segs=2)
+            a,b=(g.intersection(boundary).length for g in (a_line,b_line))
+            if max(a,b)<=tol*8:continue
+            desired='static' if b>a else 'follow'
+            if desired!=block['mode'] or desired!=block.get('default_mode'):
+                ep_overrides.append((*block['id'],desired))
         if progress:progress(98,f'恢复 {len(added)} 个可编辑动区及名义截面')
-        return replace(updated,reconstruction_between_overrides=tuple(overrides))
+        return replace(updated,reconstruction_between_overrides=tuple(overrides),
+                       reconstruction_endpoint_overrides=tuple(ep_overrides))
     finally:solver.close()

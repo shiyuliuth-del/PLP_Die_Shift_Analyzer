@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V161 DieShiftAnalyze 动静区 DXF 多芯片复杂拓扑归类修复与 DIE1/DIE2…、_A_1/_A_2… 分层输出
+
+动静区 DXF 输出对任意单芯片及多芯片复杂拓扑（单动区双芯片、双动区多芯片、3-DIE 及以上串联/星型分叉、双芯片+固定过孔 T 型分叉、跨 Voronoi 接缝断片、孤立/整块随动及 ABC 回读图形）均须保证每个连接单颗芯片运动过孔且无固定过孔的刚体铜区域正确归类至该芯片对应的运动侧图层，严禁将跟随 DIE2/DIE3 等非首颗芯片运动的端误归类至静止 `_B` 层，同时须严格尊重用户显式设置的 `custom=True` 动区间/端点覆写与 `box_invalid` 不泄漏约束。自 V161 起，动静区 DXF 芯片边框不再合并输出至单一 `DIE_REF` 层，而须按与 `core.build_case` 一致的芯片编号（`(centroid.x, centroid.y)`，局部芯片层导出经 `die_centroids` 保号、正负图层补偿逐芯片独立执行）分别输出至独立闭合参考层 `DIE1`、`DIE2`、`DIE3`…（封装边框保持 `PKG_REF`）；固定 RDL 运动侧不再合并输出至 `xxx_A`，而须按所跟随芯片编号追加 `_<芯片号>` 后缀输出至 `xxx_A_1`、`xxx_A_2`、`xxx_A_3`…（静止侧保持 `xxx_B`，形变区保持 `xxx_C`）。所有导出须通过 `verify_written_contours` 闭合与零重叠核验；动静区与独立 DXF 导入（`region_import`、`dxf_input`、`drawing_input`）须同时兼容新格式（`DIE<n>`、`xxx_A_<n>`）与 V160 及更早历史格式（`DIE_REF`、`xxx_A`），`outline_id`/`recover_metadata`/`validate_rebuild` 须能检出 `_A_<n>` 芯片归属互换，且同图出现 `_A_1` 与 `_A_2` 而缺少 `_C` 动区时须明确报错拒绝。
+
 ## V160 DieShiftAnalyze 动静区 DXF 导出修复、改图增量保留动静区、重构提速与移除全部显卡/CUDA 加速
 
 导出动静区 DXF 与交互拖拽限位时，须安全跳过已忽略重构（`ignored`）、孤立（`orphan`）、无效选框（`box_invalid`）以及 `cut`/`nominal_extra_cut` 为 `None`、空或点状的分区，严禁触发 `NoneType` 属性崩溃；重新导入包含 `_A/_B/_C` 轮廓的动静区 DXF 时须以 `minimum_edge_um=0.` 保留原始圆角细边避免轮廓失配。当用户手动修改项目文件夹内的源图纸（增删图形、顺序重排、索引偏移、绕向翻转、起点轮换、局部改形、过孔微移或删减 DIE）后重新打开工程时，不得整板废弃既有动静区划分：阶段 1 须通过精确与规范几何指纹精准匹配未变图形并重映射所有索引、过孔引用与 DIE 归属（含删减 DIE 时的部分映射且不得二次重映射）；阶段 2 须以目标级局部求解校验受过孔影响的未变图形及修改/拆分/合并图形，凡保存的切口仍能合法切割铜面且严格分离动/静终端（动区 `A` 不得吞并固定孔或非圆点运动孔）须优先还原为原生可编辑区间（次选校验通过的可编辑 ABC 切口并绑定逐网络 `FixedRules` 线宽），仅确实无法还原的单个图形允许自动重新生成动静区；`validate_hashes()` 须严格校验 `partition_snapshot` 结构与数值合法性。本软件自 V160 起全面采用纯 CPU 多核计算，不得保留任何 CUDA/GPU 驱动、内核、PTX、检测线程、CLI 参数（`--gpu-info`）或界面选项，同时须保持对含 `"acceleration": "cuda"|"auto"|"cpu"` 历史 `.dshift.json` 工程的无报错向后兼容加载。
