@@ -206,7 +206,7 @@ class MainWindow(W.QMainWindow):
         self.requested_measured=bool(measured)
         self.log_bus=LogBus(self.jobs_dir.parent/'logs'/'runtime.log',enabled=not measured)
         self.runtime_capture=RuntimeCapture(self.log_bus);self._tasks={};self._closing=False
-        self.per_die_values=[];self.per_die_pivots=[];self.reference_nsigma=6.;self._per_die_initialized=False;self.hardware_worker=None
+        self.per_die_values=[];self.per_die_pivots=[];self.reference_nsigma=6.;self._per_die_initialized=False
         self.per_die_sigma_values=[];self._per_die_sigma_initialized=False
         from .session_cache import ProjectCacheRegistry
         self.cache_registry=ProjectCacheRegistry();self.cache_project_key="empty";self.cache_group=self.cache_registry.get("empty")
@@ -248,6 +248,7 @@ class MainWindow(W.QMainWindow):
         self.autosave=ProjectAutosave(self)
         self.ignored_drc={}
         self._staged_deletions=None;self.pending_layout_ops=[];self._staged_restored_edits=None
+        self._saved_partition_snapshot=None;self._saved_partition_snapshot_key=None
         self._staged_node_edits=None;self.pending_node_shapes={}
         self.edit_shortcuts=[]
         for key,fn,parent in (('Delete',self.delete_selected_shapes,self.canvas),('U',self.undo_edit,self),
@@ -273,7 +274,6 @@ class MainWindow(W.QMainWindow):
         self.canvas.mpl_connect('key_press_event',lambda e:self.exit_region_mode() if str(e.key).lower()=='m' else None)
         self.job_watcher=QtCore.QFileSystemWatcher([str(self.jobs_dir)],self);self.job_watcher.directoryChanged.connect(self.refresh_jobs)
         self.cache_status_timer=QtCore.QTimer(self);self.cache_status_timer.setInterval(500);self.cache_status_timer.timeout.connect(self.refresh_cache_status);self.cache_status_timer.start()
-        QtCore.QTimer.singleShot(0,self.discover_hardware)
         QtCore.QTimer.singleShot(0,self.native_tools.probe)
         self.statusBar().showMessage('打开图纸 → 指定图层 → 设置偏移/工艺 → 方案评估 → 预演与结果分析')
     def _page(self,title):
@@ -554,10 +554,7 @@ class MainWindow(W.QMainWindow):
         saved=W.QCheckBox('保存工程时保存计算结果');self.setting_fields['save_project_results']=saved;hardware.addRow(saved);saved.toggled.connect(self.settings_changed)
         hardware.addRow(label('计算结果与运行缓存：当前项目文件夹 / Cache'))
         profile=resource_profile()
-        self.hardware_label=label(f"{profile['cpu']} 逻辑CPU · 可用内存 {profile['available_memory_mb']} MB · 最多 {profile['workers']} 路并行\n显卡检测中…");hardware.addRow(self.hardware_label)
-        accel=W.QComboBox();accel.addItem('自动（按任务大小）','auto');accel.addItem('CPU','cpu');accel.addItem('CUDA（等待设备自检）','cuda')
-        self.setting_fields['acceleration']=accel;hardware.addRow('显卡加速',accel);accel.currentIndexChanged.connect(self.settings_changed)
-        accel.setToolTip('可用CUDA用于概率卷积、良率采样、大型刚体与型变坐标批次；小批次优先使用CPU。所有拓扑与最终DRC仍用CPU检查；不会联网安装依赖。')
+        self.hardware_label=label(f"{profile['cpu']} 逻辑CPU · 可用内存 {profile['available_memory_mb']} MB · 最多 {profile['workers']} 路并行");hardware.addRow(self.hardware_label)
         probability=group('极端足迹')
         choices={'probability_method':[('Sobol准蒙特卡洛','sobol'),('蒙特卡洛','monte_carlo'),('确定性积分（无随机，全网格）','quadrature')],
                  'space_cmap':[('浅色 · 青绿紫','pastel'),('黄绿蓝','YlGnBu'),('蓝紫','BuPu'),('Viridis','viridis'),('Cividis','cividis')],
@@ -796,26 +793,6 @@ class MainWindow(W.QMainWindow):
         spin(drawing,'contact_marker_size','接触空心圆直径 / pt 或 μm',.1,10000,2)
         check=W.QCheckBox('接触空心圆使用图纸绝对大小 / μm');self.setting_fields['contact_marker_absolute']=check;drawing.addRow(check);check.toggled.connect(self.settings_changed)
         page.addStretch();self.load_view_settings()
-    def discover_hardware(self):
-        if self._closing:return
-        from .acceleration import capabilities,graphics_inventory
-        def work(progress):
-            if progress:progress(5,'检测显卡与计算运行时')
-            cap=capabilities();inventory=graphics_inventory()
-            if progress:progress(100,'硬件检测完成')
-            return cap,inventory
-        worker=Worker(work,self);worker.report_progress=self.progress_enabled();self.hardware_worker=worker;self.watch_worker(worker,'硬件检测')
-        def accepted(value):
-            if self._closing:return
-            cap,adapters=value;profile=resource_profile()
-            self.hardware_label.setText(f"{profile['cpu']} 逻辑CPU · 可用内存 {profile['available_memory_mb']} MB · 最多 {profile['workers']} 路并行\n"+('; '.join(dict.fromkeys(d['name'] for d in (*adapters,*cap['devices']))) or '未检出显卡')+'\n'+cap['reason'])
-            self.log_bus.emit(self.hardware_label.text())
-            combo=self.setting_fields['acceleration'];combo.blockSignals(True)
-            title='CUDA · '+cap['selected']['name'] if cap['backend']=='cuda' else 'CUDA（未通过自检，使用 CPU）'
-            combo.setItemText(combo.findData('cuda'),title)
-            combo.setCurrentIndex(max(0,combo.findData(self.view_settings.acceleration)));combo.blockSignals(False)
-        def finished():self.hardware_worker=None;worker.deleteLater()
-        worker.done.connect(accepted);worker.finished.connect(finished);worker.start()
     def show_license(self):
         from .license_ui import LicenseDialog
         if self.authorization is not None:
@@ -1474,6 +1451,12 @@ class MainWindow(W.QMainWindow):
                     data.prepared_case=build_case(data,roles,connections=connections)
                 else:data.prepared_case=None
             except ValueError:data.prepared_case=None
+            if report is not None:
+                from .project_reconcile import recover_modified_partitions
+                if progress:progress(94,'按图形差异保留与还原动静区划分')
+                settings,report=recover_modified_partitions(data,settings,report)
+                data.restored_project=settings
+                data.reconcile_report=report
             data.preloaded_results=None
             if project_path is not None and settings.get('saved_results'):
                 from .project_results import preload
@@ -1490,10 +1473,20 @@ class MainWindow(W.QMainWindow):
                 return
             report=getattr(data,'reconcile_report',None)
             if report is not None:
-                self.log_bus.emit(f"源图已更新：{report['figures_kept']} 个引用图形与原图一致，"
-                                  f"{report['figures_changed']} 个无法匹配。已清除 {report['rows_dropped']} 条图形设置、"
-                                  f"{report['node_edits_dropped'] + report['legacy_edits_dropped']} 条节点编辑及 "
-                                  f"{report['deletions_dropped']} 条删除记录中的失效项；请重新核验。",'WARNING')
+                reindexed=report.get('figures_reindexed',0)
+                restored=report.get('partitions_restored',0)
+                regenerated=report.get('partitions_regenerated',0)
+                parts=[f"源图已更新：{report['figures_kept']} 个引用图形与原图一致"]
+                if reindexed:parts[0]+=f"（其中 {reindexed} 个索引变化已自动映射）"
+                parts.append(f"{report['figures_changed']} 个图形有变化")
+                if restored or regenerated:
+                    parts.append(f"修改图形中 {restored} 个成功还原原动静区、{regenerated} 个无法还原将重新生成动静区")
+                parts.append(
+                    f"清除 {report['rows_dropped']} 条失效图形设置、"
+                    f"{report['node_edits_dropped'] + report['legacy_edits_dropped']} 条节点编辑及 "
+                    f"{report['deletions_dropped']} 条删除记录；其余未变动图形保持原动静区划分。"
+                )
+                self.log_bus.emit('，'.join(parts),'WARNING')
             elif settings and settings.get('sha256') and settings['sha256']!=data.sha256:
                 self.error('GDS已改变，请重新设置图层。');settings=None
             settings=getattr(data,'restored_project',settings)
@@ -1567,6 +1560,10 @@ class MainWindow(W.QMainWindow):
             for title,header in self.process_sections.items():
                 header.setChecked(True if not project or expanded_process is None else (title in expanded_process))
             self.view_settings=replace(cache_settings,evaluation_scope=self.grid_mode.currentData(),reconstruction_ignored=tuple(sorted(restored_width_ignores(project,data,'ignored_reconstruction'))));self.load_view_settings();self.layer_styles=project.get('layer_styles',{})
+            saved_snap=project.get('partition_snapshot')
+            from copy import deepcopy
+            self._saved_partition_snapshot=deepcopy(saved_snap) if isinstance(saved_snap,dict) else None
+            self._saved_partition_snapshot_key=None
             for name,value in project_overlays(project).items():
                 toggle=self.overlay_widget(name)
                 toggle.blockSignals(True)
@@ -1629,6 +1626,7 @@ class MainWindow(W.QMainWindow):
                 except ValueError:pass
             if hasattr(self,'rulers'):self.rulers.restore(project.get('rulers',[]))
             self.enable_settings();self.apply_automatic();self.per_die_changed();self.per_die_sigma_changed();self.manual_preview.restore_fields(project.get('manual_preview'))
+            self._saved_partition_snapshot_key=self._partition_snapshot_key() if self._saved_partition_snapshot is not None else None
         finally:self.loading=False
         if self.remote_locked or getattr(self,'requested_measured',False):
             self.measured_output.startup_overlays={name:self.overlay_widget(name).isChecked() for name in ('reconstruction','width','drc','space','probability')} if not self.remote_locked else None
@@ -2236,6 +2234,7 @@ class MainWindow(W.QMainWindow):
         self.edit_history.record()
         self.view_settings=updated
         self._applied_preview_settings=updated
+        self._saved_partition_snapshot=None;self._saved_partition_snapshot_key=None
         self.compute_reconstruction()
 
     def clear_manual_regions(self,*_):
@@ -4059,6 +4058,12 @@ class MainWindow(W.QMainWindow):
             self.log_bus.emit('工程图形、连通和分析缓存已更新。')
         self.start_worker(prepare,accepted,operation='更新图形节点')
 
+    def _partition_snapshot_key(self):
+        if self.data is None:return None
+        try:pars=asdict(self.params())
+        except Exception:pars=None
+        return (self.view_settings.reconstruction_key(),tuple(sorted(self.roles().items())),
+                tuple(self.ordered_layers()),pars,getattr(self.data,'edit_digest',None))
     def write_project(self,path,progress=None,*,autosave=False,settings=None):
         if progress:progress(5,'准备工程目录与源文件')
         path=Path(path).resolve();gds=Path(self.data.path).resolve()
@@ -4074,9 +4079,24 @@ class MainWindow(W.QMainWindow):
         project=dict(canonical_project(self.data,settings),gds_path=source)
         project=self._merge_staged_restored_edits(project)
         if self._staged_node_edits is not None:project['node_edits']=list(self._staged_node_edits)
-        from .project_reconcile import HASH_VERSION,figure_hashes
+        from .project_reconcile import HASH_VERSION,figure_hashes,figure_geometry_hashes,partition_snapshot
         project['figure_hash_version']=HASH_VERSION
         project['figure_hashes']=figure_hashes(self.data,project)
+        project['figure_geometry_hashes']=figure_geometry_hashes(self.data,project)
+        snap_key=self._partition_snapshot_key()
+        has_pending_edits=bool(self.reconstruction_pending or self.pending_layout_ops or self.pending_node_shapes)
+        frame_rec=(self.current_frame or {}).get('reconstruction') if isinstance(self.current_frame,dict) else None
+        frame_matches=(not self.dirty and not has_pending_edits and isinstance(frame_rec,dict) and bool(frame_rec.get('pieces'))
+                       and frame_rec.get('configuration')==self.view_settings.reconstruction_key())
+        fallback_snap=(self._saved_partition_snapshot
+                       if self._saved_partition_snapshot is not None and not has_pending_edits
+                       and snap_key is not None and self._saved_partition_snapshot_key==snap_key
+                       else None)
+        snap=partition_snapshot(self.data,self.current_frame if frame_matches else None,project,fallback=fallback_snap)
+        if snap is not None:
+            project['partition_snapshot']=snap
+            self._saved_partition_snapshot=snap
+            self._saved_partition_snapshot_key=snap_key
         if self.remote_locked or getattr(self,'requested_measured',False):
             for name,value in self.measured_output.saved_overlays.items():
                 project['overlays']['footprint' if name=='probability' else name]=value

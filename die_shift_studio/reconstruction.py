@@ -478,6 +478,10 @@ class Reconstructor:
                 manual_routes[layer,index].update(refs)
                 manual_roots[layer,index,owner,refs].add(root)
         fixed_stations={row[:5]:row[5:] for row in self.settings.reconstruction_intervals}
+        deleted_set={(layer,index,owner,normalize_via_refs(vias),str(identity))
+                     for layer,index,owner,vias,identity,*_ in self.settings.reconstruction_deleted}
+        from .reconstruction_edits import via_crossing_map
+        via_crossing_overrides=via_crossing_map(self.settings)
         complex_edits=set(self.box_refs)
         complex_edits.update(row[:2] for rows in (self.settings.reconstruction_angles,self.settings.reconstruction_added,
                               self.settings.reconstruction_deleted,self.settings.reconstruction_via_crossing_overrides)
@@ -490,9 +494,13 @@ class Reconstructor:
         for route_key,roots in manual_roots.items():
             known_roots[route_key[:2]].update(roots)
         needs_all_paths=set(self.box_refs)
-        needs_all_paths.update(ref for ref,roots in added_roots.items() if roots-known_roots[ref])
+        needs_all_paths.update(ref for ref,roots in added_roots.items() if roots-known_roots.get(ref,set()))
         for name in ('reconstruction_cuts','reconstruction_extra_cuts','reconstruction_second_cuts'):
             needs_all_paths.update(row[:2] for row in getattr(self.settings,name))
+        # Freeze lookup dicts before parallel_map so missing-key checks never mutate shared state.
+        manual_routes=dict(manual_routes)
+        manual_roots=dict(manual_roots)
+        added_roots=dict(added_roots)
 
         def classify(item):
             ref,vias=item
@@ -661,6 +669,21 @@ class Reconstructor:
                 terminal_fixed=tuple(cluster_vias[1]) if cluster_vias is not None else real_fixed
                 cross_corner=getattr(self.settings,'reconstruction_cross_corner',True)
                 traced_slots={}
+                def _try_fixed_plan(plan):
+                    stored=fixed_stations.get((*plan.key,plan.identity))
+                    if not stored or (layer,index) in self.box_refs:
+                        return None
+                    from .reconstruction_edits import apply_via_crossing, blade_angles, inferred_via_crossing
+                    a,b=stored
+                    if not (0<=a<b<=plan.length+self.tol and (a or self.settings.reconstruction_allow_moving_pad)):
+                        return None
+                    probe=apply_via_crossing(plan,via_crossing_overrides)
+                    probe=probe.with_via_crossing(inferred_via_crossing(probe,a,b))
+                    angles,_=blade_angles(self.settings,probe,a,probe.fixed_side(b))
+                    if probe.partition(a,b,angles,tight=True) is None:
+                        return None
+                    probe.nominal_first=a;probe.nominal_second=b
+                    return probe
                 def _build_plan(pair_idx,start,endpoint):
                     line=trace(source,start,endpoint,width)
                     if line is None or line.wkb in seen:return None,None
@@ -688,18 +711,14 @@ class Reconstructor:
                     if pair_route:plan.preferred_land=land_all
                     # A source-bound, explicitly placed blade pair is not an
                     # automatic search candidate. Skip the discarded pose sweep.
-                    stored=fixed_stations.get((*plan.key,plan.identity))
-                    if (stored and (layer,index) not in complex_edits and not allocated and not pair_route
-                            and len(all_vias)==len(fixed)==1 and len(manual_roots.get(plan.key,()))==1):
-                        from .reconstruction_edits import blade_angles, inferred_via_crossing
-                        a,b=stored
-                        if 0<=a<b<=plan.length+self.tol and (a or self.settings.reconstruction_allow_moving_pad):
-                            probe=plan.with_via_crossing(inferred_via_crossing(plan,a,b))
-                            angles,_=blade_angles(self.settings,probe,a,probe.fixed_side(b))
-                            if probe.partition(a,b,angles,tight=True) is not None:
-                                probe.nominal_first=a;probe.nominal_second=b
-                                return None,dict(local_base,plan=probe,orphan=False,warning='',
-                                                 extreme_checks=0,extreme_invalid=0,all_die_space_certified=False,priority_failure_mass=None)
+                    if (not added_roots.get((layer,index)) and (layer,index) not in self.box_refs
+                            and not allocated and not pair_route
+                            and len(all_vias)==len(fixed)==1 and len(manual_roots.get(plan.key,()))==1
+                            and (*plan.key,plan.identity) not in deleted_set):
+                        probe=_try_fixed_plan(plan)
+                        if probe is not None:
+                            return None,dict(local_base,plan=probe,orphan=False,warning='',
+                                             extreme_checks=0,extreme_invalid=0,all_die_space_certified=False,priority_failure_mass=None)
                     return plan,None
                 tried=set()
                 def _eval_tier(plan_list):
@@ -755,17 +774,40 @@ class Reconstructor:
                             if not candidates:
                                 candidates=_select_post_anchored(all_plans)
                 else:
-                    all_plans=[]
+                    all_plans=[];candidates=[]
+                    expected_roots=set(manual_roots.get((layer,index,owner,local_base['refs']),())) | set(added_roots.get((layer,index),()))
+                    found_roots=set();next_pair=0
                     for pair_idx,(start,endpoint) in enumerate(pairs):
+                        next_pair=pair_idx+1
                         plan,early=_build_plan(pair_idx,start,endpoint)
                         if early is not None:return early
-                        if plan is not None:all_plans.append(plan)
+                        if plan is not None:
+                            all_plans.append(plan)
+                            if plan.identity in expected_roots:found_roots.add(plan.identity)
+                        if expected_roots and found_roots>=expected_roots:
+                            break
                     if all_plans:
                         # A saved cut/angle belongs to its exact source route. The fast
                         # IPC ranking must not silently choose another valid trace and
                         # thereby drop the user's interval on a different route identity.
-                        roots=manual_roots[all_plans[0].key] | added_roots[layer,index]
-                        candidates=_eval_tier([p for p in all_plans if p.identity in roots])
+                        roots=set(manual_roots.get(all_plans[0].key,())) | set(added_roots.get((layer,index),()))
+                        matched_plans=[p for p in all_plans if p.identity in roots]
+                        if (matched_plans and not pair_route and not allocated and paired.get((layer,index)) is None
+                                and (layer,index) not in self.box_refs and not added_roots.get((layer,index))
+                                and len(matched_plans)==1
+                                and (*matched_plans[0].key,matched_plans[0].identity) not in deleted_set):
+                            probe=_try_fixed_plan(matched_plans[0])
+                            if probe is not None:
+                                return dict(local_base,plan=probe,orphan=False,warning='',
+                                            extreme_checks=0,extreme_invalid=0,all_die_space_certified=False,priority_failure_mass=None)
+                        candidates=_eval_tier(matched_plans)
+                        if not candidates and next_pair<len(pairs):
+                            for pair_idx in range(next_pair,len(pairs)):
+                                start,endpoint=pairs[pair_idx]
+                                plan,early=_build_plan(pair_idx,start,endpoint)
+                                if early is not None:return early
+                                if plan is not None:all_plans.append(plan)
+                            candidates=_eval_tier([p for p in all_plans if p.identity in roots])
                         if not candidates:
                             candidates=_eval_tier([p for p in all_plans if p.anchored_bent])
                         if not candidates:
@@ -905,8 +947,9 @@ class Reconstructor:
                 ref=layer,index
                 if ref in needs_all_paths:
                     pairs=[(i,j) for i in range(len(mine)) for j in range(len(fixed))]
-                elif manual_routes[ref]:
-                    pairs.extend((i,j) for i,via in enumerate(mine) if (via['key'],via['index']) in manual_routes[ref]
+                elif manual_routes.get(ref):
+                    mroutes=manual_routes[ref]
+                    pairs.extend((i,j) for i,via in enumerate(mine) if (via['key'],via['index']) in mroutes
                                  for j in range(len(fixed)) if (i,j) not in primary_pairs)
                 for number,(i,j) in enumerate(pairs):
                     cancel_check();via,anchor=mine[i],fixed[j]
@@ -958,12 +1001,12 @@ class Reconstructor:
         # membership includes enclosure filtering; all-via ownership controls
         # allocation. Existing path identities survive later manual edits.
         binding=defaultdict(list)
-        for row in (*self.settings.reconstruction_intervals,*self.settings.reconstruction_angles):
+        for row in (*self.settings.reconstruction_intervals,*self.settings.reconstruction_angles,*self.settings.reconstruction_via_crossing_overrides):
             binding[row[:3]].append(row[3:])
         keys=[logical_fingerprint((base_key,l,i,trace_widths.get((l,i)),binding[l,i,owner],(l,i) in complex_edits,owner,[(v['key'],v['index']) for v in mine],
                                    [(v['key'],v['index'],v['owner']) for v in all_vias],(l,i) in needs_all_paths,
                                    tuple(sorted((key[3],tuple(sorted(roots))) for key,roots in manual_roots.items()
-                                                if key[:3]==(l,i,owner))),tuple(sorted(added_roots[l,i]))))
+                                                if key[:3]==(l,i,owner))),tuple(sorted(added_roots.get((l,i),())))))
               for l,i,owner,mine,all_vias in groups]
         missing=[(key,task) for key,task in zip(keys,groups) if key not in self.plan_pool]
         from .resources import native_phase_profile

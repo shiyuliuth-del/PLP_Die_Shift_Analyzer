@@ -13,7 +13,7 @@ def wait():
     end=time.monotonic()+180
     while time.monotonic()<end:
         app.processEvents()
-        if not any((w.worker,w.preview_worker,w.preview_pending,w.motion_worker,w.motion_pending,w.hardware_worker,w.transition.timer.isActive(),w.coverage_timer.isActive(),w._coverage_pending,w.viewport_timer.isActive())):break
+        if not any((w.worker,w.preview_worker,w.preview_pending,w.motion_worker,w.motion_pending,w.transition.timer.isActive(),w.coverage_timer.isActive(),w._coverage_pending,w.viewport_timer.isActive())):break
         time.sleep(.002)
     else:raise AssertionError('worker timeout')
     assert not errors,errors

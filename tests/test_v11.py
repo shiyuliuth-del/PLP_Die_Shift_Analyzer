@@ -50,7 +50,7 @@ class V11Tests(unittest.TestCase):
         for method in ('sobol','monte_carlo','quadrature'):
             extents=[];cells=[]
             for k in (1,2,6,12):
-                cfg=ViewSettings(probability_method=method,sample_exponent=10,quadrature_order=11,acceleration='cpu')
+                cfg=ViewSettings(probability_method=method,sample_exponent=10,quadrature_order=11)
                 q=probability_maps(cache,m.bound,roles,replace(p,target_nsigma=k),masks=m.interface_masks,settings=cfg)
                 a=q['maps'][0];extents.append(a['extent']);cells.append(q['cell_um'])
                 self.assertLess(a['edge_probability'],1e-10);self.assertLess(a['convolution_mass_error'],1e-6)
@@ -70,10 +70,10 @@ class V11Tests(unittest.TestCase):
         self.assertEqual(g[g.shape[0]//2,g.shape[1]//2],0);self.assertAlmostEqual(g.sum(),poly.area)
     def test_invalid_deposit_is_rejected_instead_of_silent_truncation(self):
         with self.assertRaisesRegex(ValueError,'质量未守恒'):_deposit((3,3),np.array([[8.,0]]),np.ones(1),np.zeros(2),1)
-    def test_optional_gpu_falls_back_equivalently(self):
+    def test_convolve_matches_scipy_fftconvolve(self):
+        from scipy.signal import fftconvolve
         a=np.arange(80).reshape(8,10);b=np.ones((3,3))
-        with patch('die_shift_studio.acceleration.capabilities',return_value={'backend':'cpu'}):
-            np.testing.assert_allclose(convolve(a,b,backend='cuda'),convolve(a,b,backend='cpu'))
+        np.testing.assert_allclose(convolve(a,b),fftconvolve(a,b,mode='same'))
     def test_parameter_snapshot_does_not_share_editable_rows(self):
         source=[[1,2,3],[4,5,6]];p=Parameters.from_dict(dict(per_die_enabled=True,die_bounds=source))
         source[0][0]=99;self.assertEqual(p.for_die(0).single_bound_x_um,1)

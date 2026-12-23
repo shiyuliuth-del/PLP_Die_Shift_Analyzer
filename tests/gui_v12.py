@@ -9,7 +9,7 @@ from matplotlib.backend_bases import MouseEvent,MouseButton,KeyEvent
 from die_shift_studio.gui import MainWindow,W,QtCore,QtGui
 from die_shift_studio.qt_compat import Qt
 app=W.QApplication([]);tmp=tempfile.TemporaryDirectory();w=MainWindow(jobs_dir=Path(tmp.name)/'Jobs');w.show();errors=[];w.error=lambda x:errors.append(str(x));metrics={}
-def busy():return any((w.worker,w.preview_worker,w.preview_pending,w.motion_worker,w.motion_pending,w.hardware_worker,w.coverage_timer.isActive(),w._coverage_pending,w.transition.timer.isActive(),w.viewport_timer.isActive(),w.mouse_die.pending,w.mouse_die.full_pending,w.mouse_die.idle.isActive(),w.mouse_die.timer.isActive()))
+def busy():return any((w.worker,w.preview_worker,w.preview_pending,w.motion_worker,w.motion_pending,w.coverage_timer.isActive(),w._coverage_pending,w.transition.timer.isActive(),w.viewport_timer.isActive(),w.mouse_die.pending,w.mouse_die.full_pending,w.mouse_die.idle.isActive(),w.mouse_die.timer.isActive()))
 def wait(timeout=120):
     end=time.monotonic()+timeout
     while time.monotonic()<end:

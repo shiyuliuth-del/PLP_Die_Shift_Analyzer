@@ -19,7 +19,6 @@ from die_shift_studio.extreme_filter import ProblemIndex
 from die_shift_studio.statistics import ExtremeCatalog
 from die_shift_studio.settings import ViewSettings
 from die_shift_studio.resources import resource_profile
-from die_shift_studio.acceleration import capabilities
 
 def digest(obj):
     return hashlib.sha256(json.dumps(obj,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()).hexdigest()
@@ -121,7 +120,7 @@ def main():
                       red_states=index_full.total,time_s=seconds,compared=len(samples),red_samples=positives)
             engine.configure_reconstruction(False,cfg)
         drawing=graphics(d,roles,order,p,engine,engine.frame(poses[0]),summary) if a.draw else None
-        out=dict(version=__version__,witnesses_replayed=verified,coupled=coupled,coupled_full=full,graphics=drawing,platform=platform.system(),hardware=resource_profile(),gpu=capabilities(),gds_sha=d.sha256,
+        out=dict(version=__version__,witnesses_replayed=verified,coupled=coupled,coupled_full=full,graphics=drawing,platform=platform.system(),hardware=resource_profile(),gds_sha=d.sha256,
                  shape_count=sum(map(len,d.layers.values())),sigma=6,process_um=[15,15,15],offset=[35,35,1],
                  grid_states=grid.total+1,red_states=index.total,risk_lines=len(summary['lines']),paired_row_count=rows,
                  hashes=dict(lines=digest(sorted((str(ref),v) for ref,v in summary['lines'].items())),red=digest(red),full_rows=digest(actual)),

@@ -121,7 +121,7 @@ def _sweeps(analyzer,plane,grid,progress):
         block=max(1,262144//len(poses))
         for start in range(0,len(xy),block):
             pts=xy[start:start+block]
-            moved=rigid_pose_batch(pts,center,poses,analyzer.settings.acceleration)
+            moved=rigid_pose_batch(pts,center,poses)
             lo=np.minimum(lo,moved.min(axis=(0,1)));hi=np.maximum(hi,moved.max(axis=(0,1)))
             distance=max(distance,np.linalg.norm(moved-pts,axis=2).max())
         guard=64*np.finfo(float).eps*(1+max(abs(lo).max(),abs(hi).max(),abs(center).max()))

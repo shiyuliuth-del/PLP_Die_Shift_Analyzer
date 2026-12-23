@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V160 DieShiftAnalyze 动静区 DXF 导出修复、改图增量保留动静区、重构提速与移除全部显卡/CUDA 加速
+
+导出动静区 DXF 与交互拖拽限位时，须安全跳过已忽略重构（`ignored`）、孤立（`orphan`）、无效选框（`box_invalid`）以及 `cut`/`nominal_extra_cut` 为 `None`、空或点状的分区，严禁触发 `NoneType` 属性崩溃；重新导入包含 `_A/_B/_C` 轮廓的动静区 DXF 时须以 `minimum_edge_um=0.` 保留原始圆角细边避免轮廓失配。当用户手动修改项目文件夹内的源图纸（增删图形、顺序重排、索引偏移、绕向翻转、起点轮换、局部改形、过孔微移或删减 DIE）后重新打开工程时，不得整板废弃既有动静区划分：阶段 1 须通过精确与规范几何指纹精准匹配未变图形并重映射所有索引、过孔引用与 DIE 归属（含删减 DIE 时的部分映射且不得二次重映射）；阶段 2 须以目标级局部求解校验受过孔影响的未变图形及修改/拆分/合并图形，凡保存的切口仍能合法切割铜面且严格分离动/静终端（动区 `A` 不得吞并固定孔或非圆点运动孔）须优先还原为原生可编辑区间（次选校验通过的可编辑 ABC 切口并绑定逐网络 `FixedRules` 线宽），仅确实无法还原的单个图形允许自动重新生成动静区；`validate_hashes()` 须严格校验 `partition_snapshot` 结构与数值合法性。本软件自 V160 起全面采用纯 CPU 多核计算，不得保留任何 CUDA/GPU 驱动、内核、PTX、检测线程、CLI 参数（`--gpu-info`）或界面选项，同时须保持对含 `"acceleration": "cuda"|"auto"|"cpu"` 历史 `.dshift.json` 工程的无报错向后兼容加载。
+
 ## V159 RealDataAnalyse 联动 DieShiftWorkbench V17 启动自动化与会话级并行资源调度
 
 `die_shift_studio/startup_config.py` 对 `real_data` 须向后兼容 V15/V16 启动配置并新增可选 `auto_create_task`、`auto_compute_panel`、`auto_close_on_finish`（缺省与 `auto_compute_panel` 一致）、`workers`（`1～64`）与 `memory_mb`（`128～1048576`）字段，且在启动 JSON 省略或置 `null` 时从环境变量 `PLP_WF_AUTO_CREATE_TASK`、`PLP_WF_AUTO_COMPUTE_PANEL`、`PLP_WF_WORKERS`、`PLP_WF_MEMORY_LIMIT_GB` 兜底读取（缺省、`auto_open=false` 或 `die_shift` 应用下全部关闭/默认；越界或非法值须安全回退默认且不得抛错）。`RealDataAnalyse/gui.py` 在 `open_folder()` 成功后须以会话级方式应用启动 `workers`/`memory_mb`（不得永久覆写 `RealDataAnalyse.project.json` 中已存配置）；当 `auto_create_task=true` 且存在启用且存在的测量文件时须自动切至「任务运行」页并触发一次 `do_import()`（缺文件或失败仅日志/状态栏提示、不崩溃且不继续计算）；当 `auto_compute_panel=true` 且建任务生成有效 SQLite 后须自动触发 `do_run()`，并在正常完成（含 `completed_with_errors`）时严禁弹出阻塞模态完成弹窗，正常落盘 `Output/`、SQLite 账本与日志，且当 `auto_close_on_finish=true` 时经 `closeEvent()` 同步关停联动后端后干净退出（任意阶段失败均保留窗口展示错误信息）。

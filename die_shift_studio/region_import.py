@@ -75,11 +75,17 @@ def portable_sections(reconstruction, layers, compensation, dbu):
     """Preserve seams which cannot be inferred from a one-sided DXF run."""
     rows=[]
     for piece in reconstruction.get('pieces',()):
-        layer=piece['layer']
-        if layer not in layers or round(compensation.get(layer,0.)/dbu) or piece.get('box_invalid'):continue
-        near,far=piece['cut'],piece['nominal_extra_cut']
-        area=piece['nominal_regions']['A']
-        if near.geom_type!='LineString' or far.geom_type!='LineString' or area.is_empty:continue
+        layer=piece.get('layer')
+        if (layer not in layers or round(compensation.get(layer,0.)/dbu)
+                or piece.get('box_invalid') or piece.get('ignored') or piece.get('orphan')):
+            continue
+        near,far=piece.get('cut'),piece.get('nominal_extra_cut')
+        area=(piece.get('nominal_regions') or {}).get('A')
+        if (near is None or far is None or area is None
+                or near.geom_type!='LineString' or far.geom_type!='LineString'
+                or near.is_empty or far.is_empty or area.is_empty
+                or len(near.coords)<2 or len(far.coords)<2):
+            continue
         point=area.representative_point()
         rows.append((layer,point.x,point.y,(near.coords[0],near.coords[-1]),(far.coords[0],far.coords[-1])))
     return rows

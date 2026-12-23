@@ -22,7 +22,7 @@ def patch(ax,g,color,**kw):ax.add_patch(PathPatch(geometry_path(g),facecolor=col
 d,roles,case,cache,con,m,p=small();p=replace(p,single_bound_x_um=35,single_bound_y_um=35,bound_angle_deg=1)
 fig,axes=plt.subplots(1,3,figsize=(11.8,3.7),layout='constrained');audit=[]
 for ax,k in zip(axes,(1,6,12)):
- out=probability_maps(cache,m.bound,roles,replace(p,target_nsigma=k),masks=m.interface_masks,settings=ViewSettings(probability_method='quadrature',quadrature_order=25,acceleration='cpu'))
+ out=probability_maps(cache,m.bound,roles,replace(p,target_nsigma=k),masks=m.interface_masks,settings=ViewSettings(probability_method='quadrature',quadrature_order=25))
  q=out['maps'][0];image=ax.imshow(np.ma.masked_equal(q['probability'],0),extent=q['extent'],origin='lower',cmap=LinearSegmentedColormap.from_list('occupancy',['#f1f6f7','#b7d6df','#397f98']),vmin=0,vmax=1,interpolation='nearest')
  ax.plot(*q['input_envelope'].T,color='#849aa9',ls='--',lw=.8);ax.set(xlim=(-47,47),ylim=(-47,47),xlabel='局部 X / μm',ylabel='局部 Y / μm',title=f'{k}σ · 相同最大幅度 ±35 μm');ax.set_aspect('equal');ax.grid(alpha=.1)
  audit.append(dict(k=k,cell_um=out['cell_um'],integrated_area=q['integrated_area_um2'],edge=q['edge_probability'],mass_error=q['convolution_mass_error']))

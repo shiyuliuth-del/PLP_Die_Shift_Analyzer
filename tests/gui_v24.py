@@ -27,7 +27,7 @@ def wait():
     end=time.monotonic()+180
     while time.monotonic()<end:
         app.processEvents()
-        if not any((w.analysis.worker,w.worker,w.preview_workers,w.preview_pending,w.motion_worker,w.motion_pending,w.hardware_worker,w.coverage_timer.isActive(),
+        if not any((w.analysis.worker,w.worker,w.preview_workers,w.preview_pending,w.motion_worker,w.motion_pending,w.coverage_timer.isActive(),
                     w._coverage_pending,w.viewport_timer.isActive(),w.transition.timer.isActive(),w.mouse_die.timer.isActive(),w.mouse_die.idle.isActive(),w.width_yield.worker,w.width_yield.timer.isActive())):break
         time.sleep(.005)
     else:raise AssertionError('V24 GUI timeout')

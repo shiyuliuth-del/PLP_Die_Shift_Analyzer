@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as tmp:
         until=time.monotonic()+300
         while time.monotonic()<until:
             app.processEvents()
-            if not any((win.worker,win.preview_workers,win.preview_pending,win.motion_worker,win.motion_pending,win.hardware_worker,
+            if not any((win.worker,win.preview_workers,win.preview_pending,win.motion_worker,win.motion_pending,
                         win.transition.timer.isActive(),win.viewport_timer.isActive(),win.coverage_timer.isActive(),win._coverage_pending)):break
             time.sleep(.001)
         else:raise TimeoutError('Qt request timeout')

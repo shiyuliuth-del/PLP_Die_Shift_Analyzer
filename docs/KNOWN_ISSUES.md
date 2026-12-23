@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V160 DieShiftAnalyze 动静区 DXF 导出修复、改图增量保留动静区、重构提速与移除全部显卡/CUDA 加速
+
+手动修改项目内源图纸后的局部动静区恢复依赖工程保存时记录的 `figure_geometry_hashes` 与 `partition_snapshot`：对 V160 及以后保存的工程可覆盖索引偏移、绕向/起点变化、局部改形、过孔微移、删减 DIE 及多区拆分/合并等场景；对 V159 及更早未含快照的旧工程，Stage 1 仍支持未变图形的索引偏移与绕向/起点轮换保留（并对已存 ABC 行做兼容恢复），而被修改图形在首次重开并重新保存后即拥有完整快照能力。自 V160 起已彻底移除显卡/CUDA 加速代码与设置项，旧工程中残留的 `"acceleration": "cuda"` 字段在加载时会被静默忽略且重新保存时自动清理；历史遗留测试 `tests/test_branch_integration.py` 仍有 2 项 NoLock 合并前关于旧授权拦截的断言待后续统一清理。本轮 105 项单元回归（含 `tests/test_v160.py` 18 项专项与审计测试）、`tests/gui_branch_integration.py`、`gd55v1222` 实测导出/回读/乱序核验、两轮共 16 项独立审计修复及 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机打包 EXE（不含 CUDA 资源）与交互流畅度待 CI 及用户侧确认。
+
 ## V159 RealDataAnalyse 联动 DieShiftWorkbench V17 启动自动化与会话级并行资源调度
 
 `auto_compute_panel=true` 须配合 `auto_create_task=true` 使用；若单独设置 `auto_compute_panel=true` 而 `auto_create_task=false`，`RealDataAnalyse` 会在日志与状态栏给出明确提示并保持窗口打开等待人工确认，不会盲目对历史任务启动整版计算。工作台注入的 `workers`/`memory_mb` 按会话级隔离生效（不覆写 `RealDataAnalyse.project.json`），若用户随后在界面中主动改动对应数值框，则解除会话基线隔离并持久化用户手动设定。本轮全部 18 组 185 项回归测试（含 `tests/test_v159.py` 14 项专项与审计回归）、7 项独立审计修复及 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机与 DieShiftWorkbench V17 多实例并行调度及 GerberSlim 自动衔接体验待 CI 与用户侧确认。

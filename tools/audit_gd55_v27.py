@@ -19,16 +19,16 @@ def sample_proof(gds,path):
     model=ContactModel(data,case,roles,case['connections']);p=Parameters()
     runs=[];exact_fn=acceleration.rigid_pose_batch
     for i in range(len(case['dies'])):
-        event=DieEvent(model,p.for_die(i),i,'cpu')
+        event=DieEvent(model,p.for_die(i),i)
         z=bounded_poses(p.for_die(i),len(case['dies']),ViewSettings(sample_exponent=10,random_seed=27+i))
         enabled=event.projections
         results=[];oracle=None
         for label,projections in (('full',[None]*len(enabled)),('projected',enabled)):
             event.projections=projections;count=0
-            def count_batch(xy,center,states,backend):
+            def count_batch(xy,center,states):
                 nonlocal count
                 count+=len(states)
-                return exact_fn(xy,center,states,backend)
+                return exact_fn(xy,center,states)
             started=time.perf_counter()
             with patch.object(acceleration,'rigid_pose_batch',count_batch):safe=event.no_contact(z)
             elapsed=time.perf_counter()-started

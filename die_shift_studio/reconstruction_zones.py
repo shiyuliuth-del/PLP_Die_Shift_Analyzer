@@ -151,6 +151,7 @@ def expand(r,entries):
     def _clone_child(plan,identity,a,b,*,manual=False):
         child=copy.copy(plan);child.cache={};child.pose_memo=OrderedDict();child.memo_bytes=0
         child.identity=identity;child.nominal_first=float(a);child.nominal_second=float(b)
+        child.via_crossing_overrides=(None,None)
         if manual:child.cut_mode='manual'
         return apply_via_crossing(child,via_policies)
 

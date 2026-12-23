@@ -91,6 +91,49 @@ def parts(g):
     return [p for child in getattr(g,'geoms',()) for p in parts(child)]
 
 
+def _fast_single_split(poly, p0, perp, eps, *, starts=None, ends=None, endpoints=None):
+    """Exact O(V) half-plane split for a hole-free simple polygon with 2 line crossings."""
+    if poly.geom_type!='Polygon' or poly.interiors:
+        return None
+    if starts is None or ends is None:
+        coords=shapely.get_coordinates(poly.exterior)
+        if len(coords)<4:return None
+        starts=coords[:-1];ends=coords[1:]
+    elif len(starts)<3:
+        return None
+    d0=(starts-p0)@perp
+    if np.any(np.abs(d0)<=eps):
+        return None
+    d1=np.empty_like(d0)
+    d1[:-1]=d0[1:];d1[-1]=d0[0]
+    cross=np.flatnonzero((d0<0)!=(d1<0))
+    if len(cross)!=2:
+        return None
+    i0,i1=int(cross[0]),int(cross[1])
+    h0=starts[i0]+(d0[i0]/(d0[i0]-d1[i0]))*(ends[i0]-starts[i0])
+    h1=starts[i1]+(d0[i1]/(d0[i1]-d1[i1]))*(ends[i1]-starts[i1])
+    if endpoints is not None and len(endpoints)>=2:
+        e0,e1=endpoints[0],endpoints[-1]
+        snap_eps=max(eps*16,1e-9)
+        if np.linalg.norm(h0-e0)<=snap_eps and np.linalg.norm(h1-e1)<=snap_eps:
+            h0,h1=e0,e1
+        elif np.linalg.norm(h0-e1)<=snap_eps and np.linalg.norm(h1-e0)<=snap_eps:
+            h0,h1=e1,e0
+    n_verts=len(starts)
+    ring_a=np.empty((i1-i0+3,2),dtype=float)
+    ring_a[0]=h0;ring_a[1:i1-i0+1]=starts[i0+1:i1+1];ring_a[-2]=h1;ring_a[-1]=h0
+    tail_len=n_verts-i1-1;head_len=i0+1
+    ring_b=np.empty((tail_len+head_len+3,2),dtype=float)
+    ring_b[0]=h1
+    if tail_len:ring_b[1:1+tail_len]=starts[i1+1:]
+    ring_b[1+tail_len:1+tail_len+head_len]=starts[:head_len]
+    ring_b[-2]=h0;ring_b[-1]=h1
+    pa=shapely.Polygon(ring_a);pb=shapely.Polygon(ring_b)
+    if pa.is_empty or pb.is_empty or not (pa.is_valid and pb.is_valid):
+        return None
+    return (pa,pb) if d0[i0+1]>0 else (pb,pa)
+
+
 def split_blades(geom,blades,tolerance=1e-3):
     """Split a polygon by multiple blades, using simultaneous polygonize for hole-bounded loops."""
     from shapely.ops import polygonize
@@ -156,8 +199,18 @@ def union_region_masks(geometries, tolerance):
 
 
 @lru_cache(maxsize=192)
+def _medial_kdtree(wkb,width):
+    nodes,base=medial_graph(wkb,width)
+    if not len(nodes):return nodes,base,np.empty(0,int),None
+    active=np.array([i for i,row in enumerate(base) if row],dtype=int)
+    tree=cKDTree(nodes[active]) if len(active) else None
+    return nodes,base,active,tree
+
+
+@lru_cache(maxsize=192)
 def medial_graph(wkb,width):
     poly=shapely.from_wkb(wkb)
+    shapely.prepare(poly)
     step=max(float(width)/3,poly.length/3500,1e-4)
     boundary=shapely.segmentize(poly.boundary,step)
     xy=np.unique(shapely.get_coordinates(boundary),axis=0)
@@ -169,10 +222,14 @@ def medial_graph(wkb,width):
     pairs=pairs[inside[pairs].all(axis=1)]
     if not len(pairs):return np.empty((0,2)),()
     segments=shapely.linestrings(nodes[pairs]);pairs=pairs[shapely.covers(poly,segments)]
+    if not len(pairs):return np.empty((0,2)),()
+    diff=nodes[pairs[:,0]]-nodes[pairs[:,1]]
+    lengths=np.hypot(diff[:,0],diff[:,1])
+    keep=lengths>1e-10
+    pairs=pairs[keep];lengths=lengths[keep]
     graph=[[] for _ in nodes]
-    for i,j in pairs:
-        length=float(np.linalg.norm(nodes[i]-nodes[j]))
-        if length>1e-10:graph[i].append((int(j),length));graph[j].append((int(i),length))
+    for (i,j),length in zip(pairs.tolist(),lengths.tolist()):
+        graph[i].append((j,length));graph[j].append((i,length))
     return nodes,tuple(tuple(v) for v in graph)
 
 
@@ -193,37 +250,69 @@ def trace(poly,start,end,width,visibility_budget=None):
     if np.linalg.norm(end-start)<1e-8:return None
     direct=shapely.LineString([start,end])
     if poly.covers(direct):return direct
-    nodes,base=medial_graph(poly.wkb,round(float(width),6))
+    wkb=poly.wkb;w_key=round(float(width),6)
+    nodes,base=medial_graph(wkb,w_key)
     if not len(nodes):
-        direct=shapely.LineString([start,end])
-        if poly.covers(direct):return direct
         from .reconstruction_visibility import trace as fallback
         return fallback(poly,start,end,width,max_edges=visibility_budget)
-    active=np.array([i for i,row in enumerate(base) if row],int)
-    if not len(active):
+    c_nodes,c_base,active,tree=_medial_kdtree(wkb,w_key)
+    if c_nodes is not nodes or c_base is not base:
+        active=np.array([i for i,row in enumerate(base) if row],dtype=int)
+        tree=cKDTree(nodes[active]) if len(active) else None
+    if tree is None:
         from .reconstruction_visibility import trace as fallback
         return fallback(poly,start,end,width,max_edges=visibility_budget)
-    tree=cKDTree(nodes[active]);graph=[list(row) for row in base];graph.extend([[],[]])
-    allxy=np.vstack([nodes,start,end]);src,dst=len(nodes),len(nodes)+1
-    for pos,point in ((src,start),(dst,end)):
-        _,near=tree.query(point,k=min(24,len(active)))
-        for i in active[np.atleast_1d(near)]:
-            if poly.covers(shapely.LineString([point,nodes[i]])):
-                d=float(np.linalg.norm(point-nodes[i]));graph[pos].append((int(i),d));graph[i].append((pos,d))
-    queue=[(0.,src)];dist={src:0.};previous={}
+    src,dst=len(nodes),len(nodes)+1
+    k=min(24,len(active))
+    src_edges=[];dst_edges={}
+    for is_dst,point in ((False,start),(True,end)):
+        _,near=tree.query(point,k=k)
+        idxs=active[np.atleast_1d(near)]
+        pts=nodes[idxs]
+        segs=shapely.linestrings(np.stack((np.broadcast_to(point,pts.shape),pts),axis=1))
+        ok=shapely.covers(poly,segs)
+        if np.any(ok):
+            good_idxs=idxs[ok];good_pts=pts[ok]
+            dists=np.hypot(good_pts[:,0]-point[0],good_pts[:,1]-point[1])
+            if is_dst:
+                for i,d in zip(good_idxs.tolist(),dists.tolist()):dst_edges[i]=d
+            else:
+                for i,d in zip(good_idxs.tolist(),dists.tolist()):src_edges.append((i,d))
+    if not src_edges or not dst_edges:
+        from .reconstruction_visibility import trace as fallback
+        return fallback(poly,start,end,width,max_edges=visibility_budget)
+    # Admissible Euclidean A* on the immutable medial graph (zero per-call graph copy).
+    end_x,end_y=float(end[0]),float(end[1])
+    h_nodes=np.hypot(nodes[:,0]-end_x,nodes[:,1]-end_y)
+    queue=[];dist={src:0.};previous={}
+    for i,d in src_edges:
+        dist[i]=d;previous[i]=src
+        heapq.heappush(queue,(d+float(h_nodes[i]),d,i))
     while queue:
-        d,i=heapq.heappop(queue)
+        _,d,i=heapq.heappop(queue)
         if d!=dist.get(i):continue
         if i==dst:break
-        for j,w in graph[i]:
-            value=d+w
-            if value<dist.get(j,math.inf):dist[j]=value;previous[j]=i;heapq.heappush(queue,(value,j))
+        to_dst=dst_edges.get(i)
+        if to_dst is not None:
+            v=d+to_dst
+            if v<dist.get(dst,math.inf):
+                dist[dst]=v;previous[dst]=i
+                heapq.heappush(queue,(v,v,dst))
+        for j,w in base[i]:
+            v=d+w
+            if v<dist.get(j,math.inf):
+                dist[j]=v;previous[j]=i
+                heapq.heappush(queue,(v+float(h_nodes[j]),v,j))
     if dst not in previous:
         from .reconstruction_visibility import trace as fallback
         return fallback(poly,start,end,width,max_edges=visibility_budget)
     order=[dst]
     while order[-1]!=src:order.append(previous[order[-1]])
-    line=shapely.LineString(allxy[order[::-1]])
+    order.reverse()
+    coords=np.empty((len(order),2),dtype=float)
+    coords[0]=start;coords[-1]=end
+    if len(order)>2:coords[1:-1]=nodes[order[1:-1]]
+    line=shapely.LineString(coords)
     # Remove numerical teeth of the discretised medial axis, without crossing
     # holes or leaving source copper. A rejected simplification retains the graph.
     simple=line.simplify(max(width*.07,1e-4),preserve_topology=False)
@@ -663,29 +752,46 @@ class RoutePlan:
                             fast_side=1 if land_pos else -1
         try:
             if single:
-                _,bounds,_,_,_=self._source_info()
-                pad=float(np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]))+max(self.tolerance*64,10.)
+                _,bounds,_,src_starts,src_ends=self._source_info()
                 n=np.array([-v[1],v[0]])
-                a0=xy[0]-v*pad;a1=xy[-1]+v*pad
-                h1=shapely.Polygon([a0,a1,a1+n*pad,a0+n*pad])
-                h2=shapely.Polygon([a0,a1,a1-n*pad,a0-n*pad])
-                if same_side_reject==1:
-                    p1=parts(shapely.intersection(self.source,h1))
-                    if len(p1)==1:
+                split_eps=max(self.tolerance*1e-4,1e-9)
+                fast_halves=_fast_single_split(
+                    self.source,xy[0],n,split_eps,
+                    starts=src_starts if self.source.geom_type=='Polygon' and not self.source.interiors else None,
+                    ends=src_ends if self.source.geom_type=='Polygon' and not self.source.interiors else None,
+                    endpoints=xy,
+                )
+                prefix_fast_key=('prefix-fast',round(float(s),8),round(float(angle),10),bool(tight))
+                if fast_halves is not None:
+                    if same_side_reject:
                         if len(self.cache)>4096:
                             for old_key in list(self.cache)[:1024]:del self.cache[old_key]
                         self.cache[key]=None;return None
-                    p2=parts(shapely.intersection(self.source,h2))
-                elif same_side_reject==-1:
-                    p2=parts(shapely.intersection(self.source,h2))
-                    if len(p2)==1:
-                        if len(self.cache)>4096:
-                            for old_key in list(self.cache)[:1024]:del self.cache[old_key]
-                        self.cache[key]=None;return None
-                    p1=parts(shapely.intersection(self.source,h1))
+                    self.cache[prefix_fast_key]=True
+                    p1=[fast_halves[0]];p2=[fast_halves[1]]
                 else:
-                    p1=parts(shapely.intersection(self.source,h1))
-                    p2=parts(shapely.intersection(self.source,h2))
+                    self.cache[prefix_fast_key]=False
+                    pad=float(np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]))+max(self.tolerance*64,10.)
+                    a0=xy[0]-v*pad;a1=xy[-1]+v*pad
+                    h1=shapely.Polygon([a0,a1,a1+n*pad,a0+n*pad])
+                    h2=shapely.Polygon([a0,a1,a1-n*pad,a0-n*pad])
+                    if same_side_reject==1:
+                        p1=parts(shapely.intersection(self.source,h1))
+                        if len(p1)==1:
+                            if len(self.cache)>4096:
+                                for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+                            self.cache[key]=None;return None
+                        p2=parts(shapely.intersection(self.source,h2))
+                    elif same_side_reject==-1:
+                        p2=parts(shapely.intersection(self.source,h2))
+                        if len(p2)==1:
+                            if len(self.cache)>4096:
+                                for old_key in list(self.cache)[:1024]:del self.cache[old_key]
+                            self.cache[key]=None;return None
+                        p1=parts(shapely.intersection(self.source,h1))
+                    else:
+                        p1=parts(shapely.intersection(self.source,h1))
+                        p2=parts(shapely.intersection(self.source,h2))
                 if fast_side==1 and len(p1)==1 and len(p2)>=1:
                     result=(p1[0],face,p2[0] if len(p2)==1 else shapely.union_all(p2))
                     if len(self.cache)>4096:
@@ -827,6 +933,7 @@ class RoutePlan:
             crossing,hinge=blade_contact(self.section(a,angles[0]),self.section(b,angles[1]),self.tolerance)
             if crossing:return _cache_none()
         loop_cut=False
+        fast_clean=False
         outer=self.prefix(b,angles[1],tight=tight)
         if outer is None:
             loop=self._loop_partition(a,b,angles) if tight else None
@@ -845,14 +952,21 @@ class RoutePlan:
                 movable=None;pieces=None
                 try:
                     if single_near:
-                        _,bounds,_,_,_=self._source_info()
-                        pad=float(np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]))+max(self.tolerance*64,10.)
                         n=np.array([-v[1],v[0]])
-                        a0=xy[0]-v*pad;a1=xy[-1]+v*pad
-                        h1=shapely.Polygon([a0,a1,a1+n*pad,a0+n*pad])
-                        h2=shapely.Polygon([a0,a1,a1-n*pad,a0-n*pad])
-                        p1=parts(shapely.intersection(moving_plus,h1))
-                        p2=parts(shapely.intersection(moving_plus,h2))
+                        split_eps=max(self.tolerance*1e-4,1e-9)
+                        fast_halves=_fast_single_split(moving_plus,xy[0],n,split_eps,endpoints=xy)
+                        if fast_halves is not None:
+                            p1=[fast_halves[0]];p2=[fast_halves[1]]
+                            fast_clean=bool(self.cache.get(('prefix-fast',round(float(b),8),round(float(angles[1]),10),bool(tight)))
+                                            and self.source.geom_type=='Polygon' and not self.source.interiors)
+                        else:
+                            _,bounds,_,_,_=self._source_info()
+                            pad=float(np.hypot(bounds[2]-bounds[0],bounds[3]-bounds[1]))+max(self.tolerance*64,10.)
+                            a0=xy[0]-v*pad;a1=xy[-1]+v*pad
+                            h1=shapely.Polygon([a0,a1,a1+n*pad,a0+n*pad])
+                            h2=shapely.Polygon([a0,a1,a1-n*pad,a0-n*pad])
+                            p1=parts(shapely.intersection(moving_plus,h1))
+                            p2=parts(shapely.intersection(moving_plus,h2))
                         pieces=[*p1,*p2]
                         if (not tight and moving_plus.geom_type=='Polygon'
                                 and getattr(self,'cluster_moving',None) is None):
@@ -891,10 +1005,12 @@ class RoutePlan:
         area_eps=max(self.tolerance**2,source_area*1e-8)
         diff=abs((a_shape.area+b_shape.area+c.area)-source_area)
         if diff>area_eps:return _cache_none()
-        if diff>area_eps*.1 or not (a_shape.is_valid and b_shape.is_valid and (c.is_empty or c.is_valid)):
+        if diff>area_eps*.1 or (not fast_clean and not (a_shape.is_valid and b_shape.is_valid and (c.is_empty or c.is_valid))):
             union=shapely.union_all([a_shape,b_shape,c])
             if union.symmetric_difference(self.source).area>area_eps:return _cache_none()
-        a_shape,b_shape,c=(clean_overlay(g,self.tolerance) for g in (a_shape,b_shape,c))
+            fast_clean=False
+        if not fast_clean:
+            a_shape,b_shape,c=(clean_overlay(g,self.tolerance) for g in (a_shape,b_shape,c))
         result={'A':a_shape,'B':b_shape,'C':c,'near':near,'far':far,'a':a,'b':b,'angles':angles}
         if hinge is not None:
             eps=max(self.tolerance*.011,1e-8)
@@ -922,10 +1038,15 @@ class RoutePlan:
 
     def _section_width(self,s):
         s_key=round(float(s),8)
+        wkey=('section-w',s_key)
+        if wkey in self.cache:
+            return self.cache[wkey]
         key=('section',s_key,0.0)
         if key in self.cache:
             g=self.cache[key]
-            return None if g is None else g.length
+            w=None if g is None else g.length
+            self.cache[wkey]=w
+            return w
         point=self._point_at(float(s));normal=self.tangent(s);u=np.array([-normal[1],normal[0]])
         _,_,_,starts,ends=self._source_info()
         if len(starts):
@@ -935,7 +1056,8 @@ class RoutePlan:
             eps=max(self.tolerance*1e-4,1e-9)
             if not np.any((np.abs(d0)<=eps)|(np.abs(d1)<=eps)):
                 cross=np.flatnonzero((d0<0)!=(d1<0))
-                if not len(cross):return None
+                if not len(cross):
+                    self.cache[wkey]=None;return None
                 if (len(cross)&1)==0:
                     alpha=d0[cross]/(d0[cross]-d1[cross])
                     hits=starts[cross]+alpha[:,None]*(ends[cross]-starts[cross])
@@ -945,18 +1067,58 @@ class RoutePlan:
                         if hi-lo<=self.tolerance:continue
                         dist=0. if lo<=0.<=hi else (lo if lo>0. else -hi)
                         if best is None or dist<best[0]:best=(dist,float(hi-lo))
-                    return None if best is None else best[1]
+                    w=None if best is None else best[1]
+                    self.cache[wkey]=w
+                    return w
         g=self.section(float(s))
-        return None if g is None else g.length
+        w=None if g is None else g.length
+        self.cache[wkey]=w
+        return w
 
     def width_variation(self,a,b):
         key=('width-profile',float(a),float(b))
         if key in self.cache:return self.cache[key]
+        ts=np.linspace(a,b,9)
+        seg_a=min(len(self.lengths)-1,max(0,int(np.searchsorted(self.marks,float(a),side='right')-1)))
+        seg_b=min(len(self.lengths)-1,max(0,int(np.searchsorted(self.marks,float(b),side='right')-1)))
         widths=[]
-        for t in np.linspace(a,b,9):
-            w=self._section_width(float(t))
-            if w is None:return float('inf')
-            widths.append(w)
+        if seg_a==seg_b and float(a)>=0. and float(b)<=self.length:
+            _,_,_,starts,ends=self._source_info()
+            if len(starts):
+                normal=self.tangent(float(a));u=np.array([-normal[1],normal[0]]);perp=np.array([-u[1],u[0]])
+                s0=starts@perp;s1=ends@perp
+                eps=max(self.tolerance*1e-4,1e-9)
+                for t in ts:
+                    t_f=float(t);s_key=round(t_f,8);wkey=('section-w',s_key)
+                    if wkey in self.cache:
+                        w=self.cache[wkey]
+                    else:
+                        point=self._point_at(t_f);p_dot=float(point@perp)
+                        d0=s0-p_dot;d1=s1-p_dot
+                        if not np.any((np.abs(d0)<=eps)|(np.abs(d1)<=eps)):
+                            cross=np.flatnonzero((d0<0)!=(d1<0))
+                            if not len(cross):w=None
+                            elif (len(cross)&1)==0:
+                                alpha=d0[cross]/(d0[cross]-d1[cross])
+                                hits=starts[cross]+alpha[:,None]*(ends[cross]-starts[cross])
+                                hs=np.sort((hits-point)@u);best=None
+                                for lo,hi in zip(hs[0::2],hs[1::2]):
+                                    if hi-lo<=self.tolerance:continue
+                                    dist=0. if lo<=0.<=hi else (lo if lo>0. else -hi)
+                                    if best is None or dist<best[0]:best=(dist,float(hi-lo))
+                                w=None if best is None else best[1]
+                            else:w=self._section_width(t_f)
+                        else:w=self._section_width(t_f)
+                        self.cache[wkey]=w
+                    if w is None:
+                        self.cache[key]=float('inf');return float('inf')
+                    widths.append(w)
+        if not widths:
+            for t in ts:
+                w=self._section_width(float(t))
+                if w is None:
+                    self.cache[key]=float('inf');return float('inf')
+                widths.append(w)
         lo_w=min(widths)
         value=(max(widths)-lo_w)/max(lo_w,self.tolerance)
         self.cache[key]=value;return value

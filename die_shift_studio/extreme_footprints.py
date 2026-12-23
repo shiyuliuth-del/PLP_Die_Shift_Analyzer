@@ -13,7 +13,7 @@ def extreme_footprints(model,p,progress=lambda *_:None):
     def one(r):
         owner=r['owner'];g=r['poly'];xy=shapely.get_coordinates(g)
         poses=grid.locals[owner]
-        vertices=rigid_pose_batch(xy,model.bound.centers[owner],poses,getattr(model.bound,'acceleration','auto'))
+        vertices=rigid_pose_batch(xy,model.bound.centers[owner],poses)
         copies=shapely.set_coordinates(np.full(len(poses),g,object),vertices.reshape(-1,2))
         shape=shapely.union_all(copies)
         return dict(key=r['key'],index=r['index'],owner=owner,geometry=shape,bounds=shape.bounds,poses=len(copies))
