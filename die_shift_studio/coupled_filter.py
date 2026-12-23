@@ -35,7 +35,7 @@ def reconstruction_edge_scopes(engine,grid,progress):
         scale=float(np.max(abs(corners)))
         for die in sorted(dies):
             pivot=model.bound.centers[die]
-            moved=rigid_pose_batch(corners,pivot,grid.locals[die],recon.settings.acceleration)
+            moved=rigid_pose_batch(corners,pivot,grid.locals[die])
             lo=np.minimum(lo,moved.min(axis=(0,1)));hi=np.maximum(hi,moved.max(axis=(0,1)))
             scale=max(scale,float(np.max(abs(pivot))),float(np.max(abs(moved))))
         pad=8*recon.width_um+4*recon.tol+64*np.finfo(float).eps*(1+scale)

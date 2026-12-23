@@ -41,7 +41,7 @@ def main():
                         'show_annulus_range','show_spacing_range','show_low_width'):
                 assert key in w.setting_fields,key
             assert w.setting_fields['width_yield_method'].currentData()=='grid'
-            assert w.setting_fields['acceleration'].findData('cuda')>=0
+            assert 'acceleration' not in w.setting_fields
             assert hasattr(w,'width_yield') and hasattr(w,'problem_filter')
             assert not any(hasattr(w,k) for k in ('cut_left','cut_right','region_stay','clear_regions'))
             w.load_project(ROOT/'Jobs/示例F_逐芯片幅度与迭代窗口.dshift.json');settle()

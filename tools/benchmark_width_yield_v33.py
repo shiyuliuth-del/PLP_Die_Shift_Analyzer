@@ -21,7 +21,7 @@ def main():
     roles={k:known.get(k,'不参与') for k in data.layers};order=['6/0','5/0','4/0','3/0']
     cache=GeometryCache(data);con=Connections(data,roles,order,cache.geometries)
     case=build_case(data,roles,connections=con);p=Parameters();model=ContactModel(data,case,roles,con,cache,parameters=p)
-    cfg=replace(ViewSettings(),acceleration='cpu')
+    cfg=ViewSettings()
     first=[];start=time.perf_counter()
     def partial(bank):
         if not first:first.append(time.perf_counter()-start)

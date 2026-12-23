@@ -77,7 +77,7 @@ def main():
     modules=archive.open_embedded_archive(pyz).toc
     banned={'cupy','cupyx','cupy_backends','torch','tensorflow','nvidia','jax','jaxlib'}
     assert not {m.split('.')[0] for m in modules}.intersection(banned)
-    assert any(n.replace('\\','/').endswith('die_shift_studio/cuda_kernels.ptx') for n in archive.toc)
+    assert not any(n.replace('\\','/').endswith('die_shift_studio/cuda_kernels.ptx') for n in archive.toc)
     report=json.loads(next((source/'build').rglob('size-report.json')).read_text(encoding='utf8'))
     assert not report['unexpected_cuda_dlls'] and report['exe_bytes']==binary.stat().st_size
     assert 0<report['exe_bytes']<256*2**20,report
@@ -93,12 +93,6 @@ def main():
         exe=install/binary.name;shutil.copy2(binary,exe)
         elapsed=normal_launch(exe,cwd,'Die Shift Analyze '+__version__)
         assert sorted(x.name for x in install.iterdir())==sorted([exe.name,'Jobs','logs'])
-        out=base/'gpu.json'
-        subprocess.run([str(exe),'--gpu-info',str(out)],cwd=cwd,timeout=90,check=True)
-        gpu=json.loads(out.read_text(encoding='utf8'))
-        assert gpu['backend'] in ('cuda','cpu') and 'CuPy' not in gpu['reason'] and 'ImportError' not in gpu['reason'],gpu
-        if gpu['backend']=='cuda':assert gpu['provider']=='NVIDIA Driver' and gpu['operations']
-        print('FROZEN_GPU_PROBE',json.dumps(gpu,ensure_ascii=True),flush=True)
         marker=install/'Jobs'/'用户文件.json';marker.write_bytes(b'{}')
         shutil.rmtree(install/'logs')
         records=[]
@@ -141,8 +135,8 @@ def main():
         frozen_env=dict(env,DIE_SHIFT_PYTHON=str(base/'missing python.exe'))
         # Check both the sibling and dist/ EXE paths with an invalid Python override.
         for folder in (install,source):
-            gpu_out=base/(folder.name+' BAT GPU.json')
-            assert launcher_result(folder,LAUNCHERS[0],['--gpu-info',gpu_out],gpu_out,frozen_env)['backend'] in ('cuda','cpu')
+            smoke_out=base/(folder.name+' BAT SMOKE.json')
+            assert launcher_result(folder,LAUNCHERS[0],['--smoke-test',smoke_out],smoke_out,frozen_env)['status']=='PASS'
         files=sorted((source/'Jobs'/'GD55'/'RealDataAnalyse'/'Excel').glob('*.xlsx'))
         for i,(folder,batch_env) in enumerate(((scripts,env),(install,frozen_env),(source,frozen_env))):
             config,result=base/f'批次 {i}.json',base/f'实测 {i}.json'

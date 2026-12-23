@@ -53,8 +53,7 @@ from .network_rules import InterfaceRules, foreign_groups
 
 
 class DieEvent:
-    def __init__(self,model,p,owner,backend='auto'):
-        self.backend=backend
+    def __init__(self,model,p,owner):
         self.center=np.asarray(model.bound.centers[owner]);self.radii=[]
         self.tol=max(1e-9,model.data.dbu_um*1e-6);self.polys=[];self.obstacles=[];self.levers=[];self.projections=[]
         count=len(model.bound.centers);mu,cov,_=statistical_state(p,count);_,b=mean_and_bounds(p,count)
@@ -128,7 +127,7 @@ class DieEvent:
             from .acceleration import rigid_pose_batch
             xy=shapely.get_coordinates(poly)
             moved=shapely.set_coordinates(np.full(len(pose),poly,object),
-                    rigid_pose_batch(xy,self.center,pose,self.backend).reshape(-1,2))
+                    rigid_pose_batch(xy,self.center,pose).reshape(-1,2))
             safe[indices]=~shapely.dwithin(moved,obstacle,radius+self.tol)
         return safe
 
@@ -146,7 +145,7 @@ def sample_die(model,parameters,cfg,owner,progress=lambda *_:None):
     if math.isinf(p.target_nsigma):return integrate_die(model,parameters,cfg,owner,progress)
     base=dict(die=owner+1,interfaces=sum(r['owner']==owner for r in model.records))
     if base['interfaces']==0:return dict(base,lower=0.,upper=1.,estimate=None,status='无可验证接口',samples=0,unknown=1.)
-    event=DieEvent(model,p,owner,cfg.acceleration);mu,b=mean_and_bounds(p,count);kind,_=event.classify(mu-b,mu+b)
+    event=DieEvent(model,p,owner);mu,b=mean_and_bounds(p,count);kind,_=event.classify(mu-b,mu+b)
     if kind:
         value=float(kind==1)
         return dict(base,lower=value,upper=value,estimate=value,status='整个输入盒已判定',samples=0,unknown=0.)
@@ -177,7 +176,7 @@ def integrate_die(model,parameters,cfg,owner,progress=lambda *_:None):
     p=parameters.for_die(owner);count=len(model.bound.centers)
     base=dict(die=owner+1,interfaces=sum(r['owner']==owner for r in model.records))
     if base['interfaces']==0:return dict(base,lower=0.,upper=1.,estimate=None,status='无可验证接口',boxes=0,unknown=1.)
-    event=DieEvent(model,p,owner,cfg.acceleration)
+    event=DieEvent(model,p,owner)
     mass=PhysicalMass(p,count);lo=mass.mu-mass.b;hi=mass.mu+mass.b
     queue=[];safe=[];hit=[];boxes=0;serial=0
     def push(a,b):

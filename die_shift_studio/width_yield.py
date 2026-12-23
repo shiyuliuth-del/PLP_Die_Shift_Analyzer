@@ -171,7 +171,7 @@ def measure_width_yield(model,params,cfg,cache_group,progress,partial=None):
     if not any(r in ('运动RDL','固定RDL') and len(model.data.layers.get(k,())) for k,r in model.roles.items()):
         raise ValueError('图纸尚未设置 RDL 层')
     if math.isinf(params.target_nsigma):params=replace(params,target_nsigma=0)
-    model.configure_parameters(params);model.bound.acceleration=cfg.acceleration
+    model.configure_parameters(params)
     analyzer=WidthAnalyzer(model,params,cfg,cache_group)
     analyzer.probability=None  # Bounds used solely to fade preview annotations are irrelevant here.
     try:

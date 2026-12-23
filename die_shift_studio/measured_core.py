@@ -110,9 +110,7 @@ class Session:
             with self.lock:
                 if saved[2] in self.instances:self.instances.remove(saved[2])
         model=ContactModel(self.data,self.case,self.roles,self.case['connections'],self.cache,self.motions,p)
-        model.bound.acceleration=self.settings.acceleration
         full_bound=self.cache.bind(self.case,self.motions,list(self.cache.layers),p)
-        full_bound.acceleration=self.settings.acceleration
         with self.lock:plans=clone_plan_pool(self.plan_pool)
         r=Reconstructor(model,p,self.settings,plan_pool=plans,geometry_pool=self.geometry_pool);r.measured_only=True
         self.local.model=(key,model,r,full_bound)
@@ -123,7 +121,6 @@ class Session:
         if saved is not None and saved[0]==self._static_signature(p):
             return saved[3]
         bound=self.cache.bind(self.case,self.motions,list(self.cache.layers),p)
-        bound.acceleration=self.settings.acceleration
         return bound
     def _nominal_wkbs(self):
         if self._nominal_wkb is not None:return self._nominal_wkb

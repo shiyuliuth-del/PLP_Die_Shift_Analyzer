@@ -23,7 +23,7 @@ if __name__=='__main__':
         # Optional OpenSSL tuning must never prevent the window from opening.
         pass
     source_debug = not getattr(sys, 'frozen', False) and str(os.environ.get('DSA_DEBUG', '')).strip().lower() in ('1', 'true', 'yes', 'on')
-    console_mode = source_debug or bool({'--smoke-test', '--gpu-info'}.intersection(sys.argv))
+    console_mode = source_debug or '--smoke-test' in sys.argv
     try:
         from die_shift_studio.frozen_support import prepare_runtime,hide_owned_console,smoke
         from die_shift_studio.reconstruction_workers import enable_spawn
@@ -32,17 +32,9 @@ if __name__=='__main__':
         prepare_runtime()
         parser=argparse.ArgumentParser(description='Die Shift Analyze')
         parser.add_argument('--project');parser.add_argument('--measured-output',action='store_true');parser.add_argument('--ipc-endpoint');parser.add_argument('--smoke-test',help=argparse.SUPPRESS)
-        parser.add_argument('--gpu-info',metavar='FILE',help='write offline GPU self-test results to a JSON file')
         args=parser.parse_args()
         # NoLock branch: skip all license and MachineID checks in both source and frozen modes.
         authorization=None
-        if args.gpu_info:
-            import json
-            from pathlib import Path
-            from die_shift_studio.acceleration import capabilities,graphics_inventory
-            report=dict(capabilities(),adapters=graphics_inventory())
-            Path(args.gpu_info).write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
-            raise SystemExit(0)
         from die_shift_studio.dependencies import verify
         verify(require_klayout=False)
         if args.smoke_test:raise SystemExit(smoke(args.smoke_test))

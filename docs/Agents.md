@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V160 DieShiftAnalyze 动静区 DXF 导出修复、改图增量保留动静区、重构提速与移除全部显卡/CUDA 加速
+
+基于最新 `origin/main`（V159 `72d4b37`，于独立工作目录开发避免干扰并列 RealDataAnalyse 窗口）完成全部 5 项用户需求：复现并根治用户 `REBUG.zip`（`gd55v1222`）动静区 DXF 导出 `NoneType.geom_type` 崩溃及含圆角细边 ABC 回读失配；在 `project_reconcile.py` 与 `gui.py` 实现两阶段按图增量对齐与局部动静区恢复（`figure_geometry_hashes` + `partition_snapshot` + 局部 `vias_by_target` 求解，保留未变与可还原图形的动静区，仅重生确实无法还原的修改图形，`gd55v1222` 全图乱序重排仅 `0.71 s`）；优化 `reconstruction_route.py`（O(V) `_fast_single_split`、`shapely.prepare` + KDTree + 欧氏 A* `trace`、单段宽度批算）与 `reconstruction.py`（冻结查找表恢复 `_try_fixed_plan` 并补齐 `deleted_set` 校验、多路由早停）；彻底删除全部显卡/CUDA 加速文件、运行时、内核、PTX、UI 选项、`--gpu-info` 与测试/CI 引用，同时在 `ViewSettings.from_dict()` 保持旧版 `"acceleration": "cuda"` 工程无缝打开。调用独立只读代码审计子代理（`V160 Code Auditor`）进行初审与复核两轮审查并闭环修复全部 16 项问题（初审 12 项 + 复核 4 项），新增 `tests/test_v160.py`（18 项专项与审计回归测试），通过 105 项单元回归、`tests/gui_branch_integration.py`、`gd55v1222` 实测导出/回读/乱序核验及 `tools/check_contribution.py`。
+
 ## V159 RealDataAnalyse 联动 DieShiftWorkbench V17 启动自动化与会话级并行资源调度
 
 基于最新 `origin/main`（V158 `8a79e5a`，并对照 `PLP_Workflow_Workbench/plp_workflow/adapters.py` V17 协议）完成全部 3 项需求：扩展 `die_shift_studio/startup_config.py` 支持 `auto_create_task`、`auto_compute_panel`、`auto_close_on_finish`、`workers`、`memory_mb` 及 `PLP_WF_AUTO_CREATE_TASK` / `PLP_WF_AUTO_COMPUTE_PANEL` / `PLP_WF_WORKERS` / `PLP_WF_MEMORY_LIMIT_GB` 兜底与越界安全回退；在 `RealDataAnalyse/gui.py` 实现线程安全的 `open_folder()` → `do_import()` → `do_run()` 自动衔接、会话级资源上限隔离、无人值守抑制阻塞完成弹窗及完成后干净退出（异常保留窗口）。调用独立只读代码审计子代理（`Fast V159 Code Auditor`）审查全量 diff 并闭环修复全部 7 项问题，新增 `tests/test_v159.py`（14 项专项与审计回归测试），通过 `tools/check_contribution.py` 及 18 组 185 项全套回归测试。

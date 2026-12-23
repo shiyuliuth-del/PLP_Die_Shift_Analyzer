@@ -56,7 +56,6 @@ class ViewSettings:
     show_low_contact:bool=False
     show_low_width:bool=True
     cache_max_entries:int=2000
-    acceleration:str='auto'
     drc_min_angle_deg:float=90.
     drc_tolerance_um:float=0.1
     # Cut placement: a seam must meet a straight copper edge at least this long,
@@ -206,6 +205,7 @@ class ViewSettings:
     @classmethod
     def from_dict(cls,values=None):
         values=dict(values or {})
+        values.pop('acceleration',None)  # retired GPU/CUDA setting; CPU-only from V160
         old_corner=values.pop('reconstruction_corner_guard_um',0.)
         if not values.get('reconstruction_node_snap_um',0.):
             values['reconstruction_node_snap_um']=old_corner
@@ -278,7 +278,7 @@ class ViewSettings:
         if 'width_yield_method' not in values and values.get('yield_method')=='partition':values['width_yield_method']='grid'
         known={f.name for f in fields(cls)};q=cls(**{k:v for k,v in (values or {}).items() if k in known})
         if not isinstance(q.result_cache_directory,str):raise ValueError('结果临时文件目录必须为文本')
-        choices={'reconstruction_boundary_mode':('perpendicular','wide','balanced'),'reconstruction_style':('linear','c1','c2','arc'),'width_yield_method':('importance','grid'),'yield_method':('monte_carlo','partition'),'acceleration':('auto','cpu','cuda'),'probability_method':('sobol','monte_carlo','quadrature'),
+        choices={'reconstruction_boundary_mode':('perpendicular','wide','balanced'),'reconstruction_style':('linear','c1','c2','arc'),'width_yield_method':('importance','grid'),'yield_method':('monte_carlo','partition'),'probability_method':('sobol','monte_carlo','quadrature'),
                  'ui_scale_percent':UI_SCALE_LEVELS,
                  'space_cmap':('pastel','YlGnBu','BuPu','viridis','cividis'),
                  'space_interpolation':('nearest','bilinear','bicubic'),
@@ -342,7 +342,7 @@ class ViewSettings:
                 self.drc_cut_edge_um,self.drc_cut_bridge_um,'nominal-physical-seams-v129')
 
     def numeric_key(self):
-        return tuple(getattr(self,k) for k in ('drc_checks','acceleration','probability_method','sample_exponent','random_seed',
+        return tuple(getattr(self,k) for k in ('drc_checks','probability_method','sample_exponent','random_seed',
             'quadrature_order','probability_cell_um','angle_bins','space_resolution','contact_box_budget','safe_box_precision','safe_box_budget','safe_box_starts','safe_box_passes','yield_method','yield_sample_exponent','yield_box_budget','yield_tolerance'))
 
     def bind_trace_widths(self,width_for):

@@ -13,7 +13,7 @@ def until(predicate,seconds=60):
   app.processEvents();time.sleep(.004)
   if time.monotonic()>end:raise AssertionError('Scheduler Qt timeout')
  assert not errors,errors
-w.load_project(ROOT/'Jobs/示例K_中段连接与平滑孔盘.dshift.json');until(lambda:not(w.worker or w.hardware_worker));w.setting_fields['animation_enabled'].setChecked(False)
+w.load_project(ROOT/'Jobs/示例K_中段连接与平滑孔盘.dshift.json');until(lambda:not(w.worker));w.setting_fields['animation_enabled'].setChecked(False)
 profile=dict(cpu=8,available_memory_mb=8000,total_memory_mb=16000,workers=6,process_workers=4,cpu_percent=95.)
 release=threading.Event();started=threading.Event();second=threading.Event();calls=[];original=PreviewEngine.frame
 first=np.array([[17.,4.,0.]]);last=np.array([[-13.,6.,0.]])

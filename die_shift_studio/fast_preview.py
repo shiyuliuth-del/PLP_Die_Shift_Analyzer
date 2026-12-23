@@ -76,7 +76,7 @@ class BoundGeometry:
             np.maximum.at(self.owner_radii,owners[valid],radius)
     def transform_points(self,points,owners,states):
         from .acceleration import rigid_points
-        return rigid_points(np.asarray(points),np.asarray(owners),self.centers,np.asarray(states),getattr(self,'acceleration','auto'))
+        return rigid_points(np.asarray(points),np.asarray(owners),self.centers,np.asarray(states))
     def transform(self,states,workers=None,*,keys=None):
         states=np.asarray(states,float)
         def one(key):
@@ -171,7 +171,6 @@ class PreviewEngine:
         self.intermediate=EphemeralCache()
     def configure_deformation(self,enabled,settings):
         """Compatibility for old callers; the retired preview never runs."""
-        self.bound.acceleration=self.contact.bound.acceleration=settings.acceleration
         self.deformer=None;self.deformation_key=(False,'retired-v38')
     def configure_drc(self,enabled,settings):
         key=(bool(enabled),*settings.drc_key())

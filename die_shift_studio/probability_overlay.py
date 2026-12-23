@@ -187,7 +187,7 @@ def _probability_maps(cache,bound,roles,p,exponent=12,masks=None,settings=None,p
     def kernel(shape_bytes,angle):
         local=shapely.from_wkb(shape_bytes)
         result=_footprint(local,angle,cell,cfg.footprint_samples)
-        return convolve(result,translation,mode='full',backend=cfg.acceleration) if deterministic else result
+        return convolve(result,translation,mode='full') if deterministic else result
     def one(item):
         key,index,point,owner,poly,radius=item;c=bound.centers[owner];a=point-c
         if deterministic:
@@ -211,7 +211,7 @@ def _probability_maps(cache,bound,roles,p,exponent=12,masks=None,settings=None,p
             else:
                 hist=_deposit(shape,centers[weight],np.full(len(weight),1/samples),origin,cell)
                 area_integral+=len(weight)/samples*float(footprint.sum())*cell*cell
-                grid+=convolve(hist,footprint,mode='same',backend=cfg.acceleration)
+                grid+=convolve(hist,footprint,mode='same')
         numerical_mass=float(grid.sum()*cell*cell)
         if abs(numerical_mass-area_integral)>max(1e-7,area_integral*1e-8):
             raise ValueError(f'{key} 图形{index+1}概率云边界质量丢失，已停止显示并保留旧结果')

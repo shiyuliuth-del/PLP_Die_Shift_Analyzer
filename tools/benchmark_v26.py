@@ -15,7 +15,6 @@ args=parser.parse_args()
 sys.path.insert(0,str(args.checkout.resolve()))
 import numpy as np
 from die_shift_studio import __version__
-from die_shift_studio.acceleration import capabilities
 from die_shift_studio.core import Parameters,build_case,read_gds,evaluate
 from die_shift_studio.extreme_validation import evaluate_states,frame_status
 from die_shift_studio.fast_preview import GeometryCache,PreviewEngine
@@ -71,7 +70,7 @@ try:
             verify.append(ids)
 finally:e.close()
 out=dict(version=__version__,source_sha256=d.sha256,shape_count=sum(map(len,d.layers.values())),dies=len(z),platform=platform.system(),
-         python=platform.python_version(),hardware=resource_profile(),cuda=capabilities(),openblas_threads=os.environ.get('OPENBLAS_NUM_THREADS'),
+         python=platform.python_version(),hardware=resource_profile(),openblas_threads=os.environ.get('OPENBLAS_NUM_THREADS'),
          pose=[-35,-35,-1],rules_um=[15,15,15],fps=cfg.animation_fps,duration_limit_ms=cfg.animation_duration_ms,
          intermediate_frames=packet['count'],reverse_cached=replay['cached'],timings_s=timings,width_counts=counts,
          scheme_scores=[q['gamma'] for q in r['schemes']],recommendation=r['recommendation']['scheme'],

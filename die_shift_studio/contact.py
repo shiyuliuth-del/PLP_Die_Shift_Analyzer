@@ -85,8 +85,7 @@ class ContactModel:
     def configure_parameters(self,p):
         signature=(p.per_die_enabled,p.rotation_center,p.rotation_x_um,p.rotation_y_um,tuple(tuple(v) for v in p.die_pivots))
         if getattr(self,'_pivot_signature',None)==signature:return
-        backend=getattr(self.bound,'acceleration','auto')
-        self.bound=self.cache.bind(self.case,self.motions,self.bound.keys,p);self.bound.acceleration=backend;self._pivot_signature=signature
+        self.bound=self.cache.bind(self.case,self.motions,self.bound.keys,p);self._pivot_signature=signature
     def spacing(self,record,p):return InterfaceRules(self,p,record).space
     def moved(self,poly,owner,states):
         if owner<0:return poly

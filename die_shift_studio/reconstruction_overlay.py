@@ -1232,9 +1232,10 @@ class CutDrag:
         for row in overlay.pieces():
             ref=(row['layer'],row['index'])
             if ref not in self.state['refs'] or zone_key(row) in edited or row.get('box_invalid'):continue
-            active=row['nominal_regions']['A']
-            if active.is_empty:continue
-            peers[ref].append(dict(A=active,near=row['cut'],far=row['nominal_extra_cut']))
+            active=(row.get('nominal_regions') or {}).get('A')
+            near,far=row.get('cut'),row.get('nominal_extra_cut')
+            if active is None or active.is_empty or near is None or far is None:continue
+            peers[ref].append(dict(A=active,near=near,far=far))
         self.state['zone_limits']={ref:LimitIndex(rows,plan.tolerance) for ref,rows in peers.items()}
         if w.view_settings.reconstruction_align_drag:
             self.state['alignment_input']=(overlay.hit_items,{id(q) for q in linked})

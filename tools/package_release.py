@@ -11,7 +11,7 @@ from die_shift_studio import __version__
 def check_source():
     """Stage a clean test checkout. Test helpers and projects do not enter the release."""
     gui=['gui_smoke','gui_v14','gui_scheduler_v20',
-         'gui_v24','gui_v25','gui_v26','gui_v27','gui_v28','gui_v29','gui_v30','gui_v32','gui_v33','gui_v34','gui_v35','gui_v36','gui_v38','gui_v39','gui_v40','gui_v41','gui_v42','gui_v42_branches','gui_v42_saved_process','gui_v43','gui_v43_process','gui_v44','gui_v44_process','gui_branch_integration','gui_v45','gui_realdata_projects','gui_evaluation_scope','gui_v47']
+         'gui_v24','gui_v25','gui_v26','gui_v27','gui_v28','gui_v29','gui_v30','gui_v33','gui_v34','gui_v35','gui_v36','gui_v38','gui_v39','gui_v40','gui_v41','gui_v42','gui_v42_branches','gui_v42_saved_process','gui_v43','gui_v43_process','gui_v44','gui_v44_process','gui_branch_integration','gui_v45','gui_realdata_projects','gui_evaluation_scope','gui_v47']
     gui.extend(['gui_v49','gui_v49_gd55'])
     gui.extend(['gui_realdata_instances','gui_realdata_errors','gui_sh22_measurements','gui_v59'])
     env=dict(os.environ,QT_QPA_PLATFORM='offscreen',OPENBLAS_NUM_THREADS='1',PYTHONUTF8='1',PYTHONFAULTHANDLER='1')
@@ -59,7 +59,6 @@ def tagged_sources(ref):
                                   'archive','--format=tar',ref],cwd=ROOT)
     with tarfile.open(fileobj=io.BytesIO(tree),mode='r:') as tar:
         files={info.name:tar.extractfile(info).read() for info in tar if info.isfile()}
-    kernels={'die_shift_studio/cuda_kernels.cu','die_shift_studio/cuda_kernels.ptx'}
     root_files={name for name in files if '/' not in name}
     client_files={'RealDataAnalyse/'+n for n in ('__init__.py','main.py','gui.py','excel.py','measurements.py','quadrants.py','backend_template.py','boundary_optimizer.py','layer_runner.py','result_geometry.py','runner.py','sealed_oas.py','storage.py','supplement.py','transport.py','projects.py','conversation.py','instances.py','widgets.py','ws_policy.py','RealDataAnalyse.spec','requirements.txt','README.md')}
     client_files.update('RealDataAnalyse/'+n for n in ('re_project_format.py','rigid_settings.py','rigid_backend.py',
@@ -68,14 +67,14 @@ def tagged_sources(ref):
     from RealDataAnalyse.projects import CASE_INPUTS
     case_files={f'Jobs/{folder}/{name}' for folder, inputs in CASE_INPUTS.items() for name in inputs}
     allowed_root=SOURCE_FILES|{SOURCE_GUIDE}
-    allowed_files=allowed_root|kernels|client_files|case_files|admin_files
+    allowed_files=allowed_root|client_files|case_files|admin_files
     if not SOURCE_FILES <= root_files <= allowed_root or any(
             name not in allowed_files and not (name.startswith('die_shift_studio/') and name.endswith('.py'))
             for name in files):
         raise ValueError('Source export contains unexpected files or is missing required top-level files.')
     required={'die_shift_studio/__init__.py','die_shift_studio/gui.py','die_shift_studio/app_icon.py',
               'die_shift_studio/native_ops.py','die_shift_studio/klayout_worker.py'}
-    if not (required|kernels|client_files|case_files|admin_files).issubset(files):raise ValueError('A required runtime module or GD55 case is missing')
+    if not (required|client_files|case_files|admin_files).issubset(files):raise ValueError('A required runtime module or GD55 case is missing')
     return files
 
 def make_source(out):

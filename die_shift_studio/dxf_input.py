@@ -251,7 +251,8 @@ def load(path, folder, progress=None):
                  dxf_outlines=[[key,kind,list(map(list,line.coords))] for key,groups in contours.items()
                                for kind,paths in groups.items() for line in paths],
                  visibility=dict.fromkeys(roles,True),layer_exports=dict.fromkeys(roles,True),layer_compensation=dict.fromkeys(roles,0.),
-                 settings={'reconstruction_auto':False,'evaluation_scope':'risk'},parameters={'minimum_area_um2':0.})
+                 settings={'reconstruction_auto':False,'evaluation_scope':'risk'},
+                 parameters={'minimum_area_um2':0.,**({'minimum_edge_um':0.} if contours else {})})
     data,project=restore_project_geometry(read_gds(target),project)
     # If terminal layers are present, recover editable transitions from the ABC
     # outline. An ABC-only file still opens as a complete nominal drawing.

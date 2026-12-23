@@ -107,9 +107,8 @@ class V43Tests(unittest.TestCase):
   from die_shift_studio.measured_core import Session,write_gds
   e,d,c=fixture()
   try:
-   s=Session(d,c,e.roles,{},e.p,replace(e.reconstructor.settings,acceleration='cpu'),e.contact.cache)
+   s=Session(d,c,e.roles,{},e.p,e.reconstructor.settings,e.contact.cache)
    s.prepare(lambda *_:None)
-   self.assertEqual(s.model(s.p)[0].bound.acceleration,'cpu')
    from unittest.mock import patch
    from die_shift_studio.reconstruction_route import RoutePlan
    with patch.object(RoutePlan,'choose',side_effect=AssertionError('Prepared equivalent pivot rebuilt routes')):
