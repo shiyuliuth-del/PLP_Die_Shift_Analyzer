@@ -16,8 +16,9 @@ import numpy as np
 import shapely
 from .dxf_export import PairWriter,_handles,_verify,polygon_entities,write_polygon
 from . import dxf_document as doc
-from .region_contract import (EXPORT_ROLES, PUBLIC_KIND, REFERENCE_LAYERS,
-                              overlapping_edges, verify_written_contours)
+from .region_contract import (EXPORT_ROLES, PACKAGE_LAYER, PUBLIC_KIND, REFERENCE_LAYERS,
+                              die_layer_name, overlapping_edges, public_layer_name,
+                              region_layer_base, verify_written_contours)
 
 
 def line_parts(g):
@@ -93,7 +94,7 @@ def partition_ring(ring,masks,edge_policies=(),edge_tolerance=0.,amount=0.):
     points on the very same source edge, so A/B/C joins are identical by design.
     """
     xy=np.asarray(ring.coords)
-    if masks['A'].is_empty and masks['C'].is_empty and not edge_policies:
+    if all(g.is_empty for g in masks.values()) and not edge_policies:
         keep=np.r_[True,np.any(xy[1:]!=xy[:-1],axis=1)]
         pts=xy[keep]
         return [('B',pts)] if len(pts)>=2 else []
@@ -148,8 +149,11 @@ def partition_ring(ring,masks,edge_policies=(),edge_tolerance=0.,amount=0.):
             if np.array_equal(a,b):continue
             records.append((a,b));centers.append((a+b)/2)
             if assignments:center_stations.append(stations[i]+(ts[j]+ts[j+1])*.5*lengths[i])
-    points=shapely.points(centers);kinds=np.full(len(records),'B')
-    for kind in 'CA':
+    points=shapely.points(centers);kinds=np.full(len(records),'B',dtype=object)
+    # Apply moving per-DIE masks first, then deformation 'A' last so transition seams take precedence.
+    ordered_keys=[k for k in sorted(masks) if k!='A']
+    if 'A' in masks:ordered_keys.append('A')
+    for kind in ordered_keys:
         if not masks[kind].is_empty:
             shapely.prepare(masks[kind])
             covered=shapely.covers(masks[kind],points)
@@ -180,12 +184,52 @@ class ContourGroup(NamedTuple):
     closed: bool = False
 
 
+def _resolve_piece_die(piece):
+    die=piece.get('die')
+    if die is not None and int(die)>=0:return int(die)
+    return 0
+
+
+def _block_geom(block, use_live):
+    geom=block.get('geometry') if use_live else None
+    return geom if geom is not None else block['nominal']
+
+
+def _merge_die_masks(c_masks, owner, geom):
+    if geom is None or geom.is_empty:return
+    existing=c_masks.get(owner)
+    c_masks[owner]=geom if existing is None or existing.is_empty else shapely.union_all([existing,geom])
+
+
+def _subtract_from_die_masks(c_masks, geom, *, skip=None):
+    if geom is None or geom.is_empty:return
+    for d in list(c_masks):
+        if d==skip or c_masks[d].is_empty:continue
+        c_masks[d]=c_masks[d].difference(geom)
+
+
 def layer_contours(task):
     key,raw,rows,between,role,options,amount,dbu,minimum_edge,*extra=task;cancel_check()
     endpoint=extra[0] if extra else ()
     polygons=[p for blob in raw for p in shapely.get_parts(shapely.from_wkb(blob)) if not p.is_empty]
     if any(p.geom_type!='Polygon' or not p.is_valid for p in polygons):raise ValueError(f'图层 {key} 的输出几何无效')
     inputs=len(polygons)
+    if role=='芯片边框':
+        dies=sorted(polygons,key=lambda p:(p.centroid.x,p.centroid.y))
+        groups=[]
+        for i,poly in enumerate(dies):
+            if amount:
+                from .output_compensation import sized
+                from .short_edges import contract
+                adjusted,=sized([(poly,)],amount,dbu)
+                adjusted=contract(adjusted,minimum_edge)
+                out_polys=[p for p in shapely.get_parts(adjusted) if not p.is_empty]
+            else:
+                out_polys=[poly]
+            layer_name=die_layer_name(i)
+            for p in out_polys:
+                groups.append(ContourGroup(layer_name,[np.asarray(ring.coords)*options.scale for ring in (p.exterior,*p.interiors)],True))
+        return groups, inputs, len(groups)
     nominal=shapely.union_all(polygons) if amount else None
     if amount and not nominal.is_empty:
         from .output_compensation import sized
@@ -193,8 +237,8 @@ def layer_contours(task):
         adjusted,=sized([(nominal,)],amount,dbu)
         adjusted=contract(adjusted,minimum_edge)
         polygons=[p for p in shapely.get_parts(adjusted) if not p.is_empty]
-    if role in REFERENCE_LAYERS:
-        return [ContourGroup(REFERENCE_LAYERS[role],
+    if role=='封装边框':
+        return [ContourGroup(PACKAGE_LAYER,
                              [np.asarray(ring.coords) * options.scale for ring in (p.exterior, *p.interiors)],
                              True) for p in polygons], inputs, inputs
 
@@ -203,37 +247,99 @@ def layer_contours(task):
     # Unresolved rectangles are diagnostic artwork. They cannot define a _C
     # slice or leave a foreign-classification fragment on the source ring.
     resolved=[q for q in rows if not q.get('box_invalid')]
-    masks={k:shapely.union_all([q['regions'][k] for q in resolved]) for k in 'AC'}
-    from .between_motion import STATIONARY
-    edge_runs={edge['id']:edge for q in resolved for edge in q.get('hinge_edges',()) if edge.get('mode') is not None}
+    resolved_refs={(q.get('layer'),q.get('index')) for q in resolved if q.get('index') is not None}
+    invalid_refs={(q.get('layer'),q.get('index')) for q in rows if q.get('box_invalid') and q.get('index') is not None}-resolved_refs
+    if invalid_refs:
+        between=[b for b in between if b.get('ref') not in invalid_refs]
+        endpoint=[b for b in endpoint if b.get('ref') not in invalid_refs]
+    a_mask=shapely.union_all([q['regions']['A'] for q in resolved if not q['regions']['A'].is_empty])
+    c_lists=defaultdict(list)
+    for q in resolved:
+        c_geom=q['regions']['C']
+        if c_geom is not None and not c_geom.is_empty:
+            c_lists[_resolve_piece_die(q)].append(c_geom)
+    c_masks={d:shapely.union_all(geoms) for d,geoms in c_lists.items()}
+    from .between_motion import STATIONARY,parse_die_mode
+    edge_runs={}
+    for q in resolved:
+        q_die=_resolve_piece_die(q)
+        for edge in q.get('hinge_edges',()):
+            if edge.get('mode') is not None:
+                edge_runs[edge['id']]=(edge,q_die)
     # Apply the policy to the full run on the output outline and add nodes at
     # its two ends. A buffered run would introduce false short layer changes
     # on an adjacent edge at a terminal corner.
-    edge_policies=tuple((edge['nominal'],'C' if edge['mode']!=STATIONARY and edge.get('moves') else 'B',edge.get('endpoint_axes'))
-                        for edge in edge_runs.values())
-    if between:
-        from .between_motion import parse_die_mode
-        middle=shapely.union_all([block['nominal'] for block in between])
-        stationary=shapely.union_all([block['nominal'] for block in between if block['mode']==STATIONARY])
-        moving=shapely.union_all([block['nominal'] for block in between
-                                  if block['mode']!=STATIONARY and (
-                                      (not block.get('floating') and (parse_die_mode(block['mode']) is not None or block['mode']=='max'))
-                                      or block['moves'])])
-        # Internal C is the moving side, written to public DXF layer _A.
-        masks['C']=shapely.union_all([masks['C'].difference(middle),moving])
+    def _edge_kind(edge,q_die):
+        if edge['mode']==STATIONARY:return 'B'
+        d=parse_die_mode(edge['mode'])
+        if d is not None:return f'C:{int(d)}'
+        if not edge.get('moves'):return 'B'
+        d=edge.get('owner')
+        if d is None or int(d)<0:d=q_die
+        return f'C:{int(d)}'
+    use_live=any(q.get('nominal_regions') is not None
+                 and ((q['regions']['C'] is not q['nominal_regions']['C'] and not q['regions']['C'].equals(q['nominal_regions']['C']))
+                      or (q['regions']['A'] is not q['nominal_regions']['A'] and not q['regions']['A'].equals(q['nominal_regions']['A'])))
+                 for q in resolved)
+    edge_policies=tuple((_block_geom(edge,use_live),_edge_kind(edge,q_die),edge.get('endpoint_axes'))
+                        for edge,q_die in edge_runs.values())
+    def _apply_between(blocks):
+        nonlocal a_mask
+        if not blocks:return
+        middle=shapely.union_all([g for block in blocks if not (g:=_block_geom(block,use_live)).is_empty])
+        stationary=shapely.union_all([g for block in blocks if block['mode']==STATIONARY and not (g:=_block_geom(block,use_live)).is_empty])
+        _subtract_from_die_masks(c_masks,middle)
+        for block in blocks:
+            b_geom=_block_geom(block,use_live)
+            if block['mode']==STATIONARY or b_geom.is_empty:continue
+            die_m=parse_die_mode(block['mode'])
+            is_moving=(die_m is not None) or ((not block.get('floating') and block['mode']=='max') or bool(block.get('moves')))
+            if not is_moving:continue
+            if die_m is not None:
+                owner_d=die_m
+            elif block.get('owner') is not None and int(block['owner'])>=0:
+                owner_d=int(block['owner'])
+            else:
+                ref_q=min((q for q in resolved if (q.get('layer'),q.get('index'))==block.get('ref')),
+                          key=lambda q:q['regions']['A'].distance(b_geom),default=None)
+                owner_d=_resolve_piece_die(ref_q) if ref_q is not None else 0
+            _subtract_from_die_masks(c_masks,b_geom,skip=owner_d)
+            _merge_die_masks(c_masks,owner_d,b_geom)
         if not stationary.is_empty:
-            for k in 'AC':masks[k]=masks[k].difference(stationary)
-    if endpoint:
-        ep_follow=shapely.union_all([b['nominal'] for b in endpoint if b.get('custom') and b['mode']=='follow'])
-        ep_static=shapely.union_all([b['nominal'] for b in endpoint if b.get('custom') and b['mode']==STATIONARY])
-        if not ep_follow.is_empty:
-            masks['C']=shapely.union_all([masks['C'],ep_follow])
-        if not ep_static.is_empty:
-            for k in 'AC':masks[k]=masks[k].difference(ep_static)
+            if not a_mask.is_empty:a_mask=a_mask.difference(stationary)
+            _subtract_from_die_masks(c_masks,stationary)
+    def _apply_endpoint(blocks, is_custom):
+        nonlocal a_mask
+        for b in blocks:
+            b_geom=_block_geom(b,use_live)
+            if b_geom.is_empty:continue
+            if b['mode']=='follow':
+                owner_d=int(b['owner']) if b.get('owner') is not None and int(b['owner'])>=0 else 0
+                _subtract_from_die_masks(c_masks,b_geom,skip=owner_d)
+                _merge_die_masks(c_masks,owner_d,b_geom)
+            elif b['mode']==STATIONARY and (is_custom or b.get('kind')=='moving'):
+                if not a_mask.is_empty:a_mask=a_mask.difference(b_geom)
+                _subtract_from_die_masks(c_masks,b_geom)
+    # Apply strict precedence: non-custom between -> non-custom endpoint ->
+    # explicit user custom between -> explicit user custom endpoint.
+    _apply_between([b for b in between if not b.get('custom')])
+    _apply_endpoint([b for b in endpoint if not b.get('custom')],False)
+    _apply_between([b for b in between if b.get('custom')])
+    _apply_endpoint([b for b in endpoint if b.get('custom')],True)
     # A transition face owns all its material. Remove coincident motion masks
     # before projecting seams into the compensation collar.
-    if not masks['A'].is_empty and not masks['C'].is_empty:
-        masks['C']=masks['C'].difference(masks['A'])
+    if not a_mask.is_empty:
+        _subtract_from_die_masks(c_masks,a_mask)
+    # Keep per-DIE masks strictly pairwise disjoint.
+    seen_moving=shapely.Polygon()
+    masks={'A':a_mask}
+    for d in sorted(c_masks):
+        g=c_masks[d]
+        if g.is_empty:continue
+        if not seen_moving.is_empty:g=g.difference(seen_moving)
+        if not g.is_empty:
+            masks[f'C:{d}']=g
+            seen_moving=g if seen_moving.is_empty else shapely.union_all([seen_moving,g])
     if amount>0 and polygons:
         from .output_compensation import extended_masks
         masks=extended_masks(nominal,shapely.union_all(polygons),masks,amount,dbu)
@@ -247,7 +353,7 @@ def layer_contours(task):
         by_layer=defaultdict(list)
         degrees=defaultdict(int)
         for kind,xy in joined_coordinates(assigned):
-            by_layer[base+PUBLIC_KIND[kind]].append(xy)
+            by_layer[public_layer_name(base,kind)].append(xy)
             degrees[tuple(xy[0])]+=1
             degrees[tuple(xy[-1])]+=1
         if any(degree % 2 for degree in degrees.values()):
@@ -285,7 +391,7 @@ def _exclusive_outlines(groups):
         if not cut_edges:
             paths[owner].append(path)
             continue
-        shared.add(groups[owner].layer[:-2])
+        shared.add(region_layer_base(groups[owner].layer))
         start=offsets[n]
         pieces=[]
         for j in cut_edges:
@@ -355,22 +461,75 @@ def _join_block_paths(paths):
     return out
 
 
+def _die_reference_groups(die_entries,options,dbu,minimum_edge,*,die_centroids=None):
+    """Split all chip borders across chip layers into DIE1, DIE2, ... matching build_case order."""
+    from .output_compensation import sized
+    from .short_edges import contract
+    unique=[];inputs=0
+    for key,raw,amount in die_entries:
+        cancel_check()
+        polygons=[p for blob in raw for p in shapely.get_parts(shapely.from_wkb(blob)) if not p.is_empty]
+        if any(p.geom_type!='Polygon' or not p.is_valid for p in polygons):
+            raise ValueError(f'图层 {key} 的输出几何无效')
+        inputs+=len(polygons)
+        for poly in polygons:
+            if any(poly.equals(prev) for prev,_ in unique):continue
+            unique.append((poly,amount))
+    unique.sort(key=lambda item:(item[0].centroid.x,item[0].centroid.y))
+    assigned_indices=list(range(len(unique)))
+    if die_centroids and len(die_centroids)>=len(unique):
+        # Preserve canonical DIE numbering even when only a subset of chip-border layers is exported.
+        used_idx=set()
+        mapped=[]
+        ok=True
+        for poly,_ in unique:
+            cx,cy=poly.centroid.x,poly.centroid.y
+            candidates=[(math.hypot(cx-rx,cy-ry),ri) for ri,(rx,ry) in enumerate(die_centroids) if ri not in used_idx]
+            if not candidates:ok=False;break
+            dist,best=min(candidates)
+            if dist>max(1.,poly.length*1e-4):ok=False;break
+            used_idx.add(best);mapped.append(best)
+        if ok:assigned_indices=mapped
+    groups=[];merged=0
+    for die_idx,(poly,amount) in zip(assigned_indices,unique):
+        cancel_check()
+        layer=die_layer_name(die_idx)
+        if amount:
+            adjusted,=sized([(poly,)],amount,dbu)
+            adjusted=contract(adjusted,minimum_edge)
+            out_polys=[p for p in shapely.get_parts(adjusted) if not p.is_empty]
+        else:
+            out_polys=[poly]
+        merged+=len(out_polys)
+        for p in out_polys:
+            groups.append(ContourGroup(layer,[np.asarray(ring.coords)*options.scale for ring in (p.exterior,*p.interiors)],True))
+    return groups,inputs,merged
+
+
 def _prepare(snapshot,reconstruction,roles,options,progress,compensation=None,dbu=.001):
-    tasks=[]
+    tasks=[];die_entries=[]
     compensation=compensation or {}
     pieces=defaultdict(list);between=defaultdict(list);endpoint=defaultdict(list)
     for piece in reconstruction.get('pieces',()):pieces[piece['layer']].append(piece)
     for block in reconstruction.get('between_blocks',()):between[block['ref'][0]].append(block)
     for block in reconstruction.get('endpoint_blocks',()):endpoint[block['ref'][0]].append(block)
     for key,raw in sorted(snapshot.layers.items()):
-        if roles.get(key) in EXPORT_ROLES:
+        role=roles.get(key)
+        if role=='芯片边框':
             amount=round(compensation.get(key,0.)/dbu)*dbu
-            tasks.append((key,raw,pieces[key],between[key],roles[key],
+            die_entries.append((key,raw,amount))
+        elif role in EXPORT_ROLES:
+            amount=round(compensation.get(key,0.)/dbu)*dbu
+            tasks.append((key,raw,pieces[key],between[key],role,
                           options,amount,dbu,snapshot.minimum_edge_um,endpoint[key]))
     profile=resource_profile()
     largest=max((sum(map(len,task[1])) for task in tasks),default=1)
     profile=dict(profile,workers=min(len(tasks) or 1,geometry_budget(profile,largest)))
     groups=[];inputs=merged=0
+    if die_entries:
+        die_groups,di,dm=_die_reference_groups(die_entries,options,dbu,snapshot.minimum_edge_um,
+                                               die_centroids=reconstruction.get('die_centroids'))
+        groups.extend(die_groups);inputs+=di;merged+=dm
     for n,(rows,i,m) in enumerate(parallel_iter(layer_contours,tasks,profile)):
         groups.extend(rows);inputs+=i;merged+=m
         if progress:progress(round(55*(n+1)/max(1,len(tasks))),f'拆分真实轮廓：{tasks[n][0]}')

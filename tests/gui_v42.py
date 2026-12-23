@@ -91,7 +91,7 @@ try:
   wait();model=ezdxf.readfile(target).modelspace()
   assert model.query('INSERT')
   rows=list(expanded_outlines(model))
-  assert all(closed for layer,_,closed in rows if layer in ('PKG_REF','DIE_REF'))
+  assert all(closed for layer,_,closed in rows if layer in ('PKG_REF','DIE1'))
   outputs.append(sorted((layer,tuple(map(tuple,xy)),closed) for layer,xy,closed in rows))
  assert outputs[0]==outputs[1]
  w.manual_states=None;w.request_preview();wait()

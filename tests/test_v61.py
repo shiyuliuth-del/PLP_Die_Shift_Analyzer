@@ -86,7 +86,7 @@ class V61Tests(unittest.TestCase):
             self.assertFalse(list(model.query('HATCH')))
             lines = []
             for layer, xy, closed in expanded_outlines(model):
-                if layer in ('PKG_REF','DIE_REF'):
+                if layer in ('PKG_REF','DIE1'):
                     self.assertTrue(closed)
                     expected = board if layer == 'PKG_REF' else die
                     self.assertTrue(shapely.LinearRing(xy).equals(expected.exterior))

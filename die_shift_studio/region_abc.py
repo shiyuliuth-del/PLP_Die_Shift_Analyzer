@@ -85,30 +85,115 @@ def entries(r,base):
         cuts=[(x,y,identity,shapely.LineString(left),shapely.LineString(right)) for x,y,identity,left,right in rows]
         blades={line.normalize() for row in cuts for line in row[3:]}
         cells=split_cells(source,blades,r.model.data.dbu_um*16,max(r.model.data.dbu_um*1.05,1e-7))
+        # Pre-resolve active cell index and owner per cut so multi-cut multi-DIE ABC shapes
+        # never allow one DIE's cut to swallow rigid cells across another DIE's cut.
+        cell_adj=defaultdict(set)
+        cell_tol=max(tol*4,1e-4)
+        for ci in range(len(cells)):
+            for cj in range(ci+1,len(cells)):
+                if cells[ci].dwithin(cells[cj],cell_tol):
+                    cell_adj[ci].add(cj);cell_adj[cj].add(ci)
+        cell_owners={
+            ci:sorted({int(v['owner']) for v in moving if cells[ci].intersection(v['poly']).area>tol**2})
+            for ci in range(len(cells))
+        }
+        resolved_cuts=[]
         for x,y,identity,near,far in cuts:
             cancel_check();site=shapely.Point(x,y)
-            active=next((g for g in cells if g.covers(site)),None)
-            if active is None or len(cells)<2:continue
+            active_idx=next((ci for ci,g in enumerate(cells) if g.covers(site)),None)
+            if active_idx is None or len(cells)<2:continue
+            active=cells[active_idx]
             route_info=boundary_route(source,active,near,far,tol)
             if route_info is None:continue
             route,a,b=route_info
             crossing,pin=blade_contact(near,far,tol)
             if crossing:continue
-            owner=int(min(moving,key=lambda v:v['poly'].distance(near))['owner']) if moving else int(np.argmin(np.linalg.norm(r.model.bound.centers-np.asarray([x,y]),axis=1)))
+            # Prefer moving owner whose via lies inside a rigid cell directly touching `near`.
+            near_owners=sorted({
+                o for ci in cell_adj[active_idx]
+                if cells[ci].dwithin(near,cell_tol)
+                for o in cell_owners.get(ci,())
+            })
+            if len(near_owners)==1:
+                owner=near_owners[0]
+            elif moving:
+                owner=int(min(moving,key=lambda v:v['poly'].distance(near))['owner'])
+            else:
+                owner=int(np.argmin(np.linalg.norm(r.model.bound.centers-np.asarray([x,y]),axis=1)))
+            resolved_cuts.append((x,y,identity,near,far,active_idx,active,route,a,b,pin,owner))
+        active_owner_by_cell={item[5]:item[11] for item in resolved_cuts}
+        moving_owners=sorted({int(v['owner']) for v in moving if v['owner']>=0})
+        multi_die_multi_cut=len(resolved_cuts)>1 and len(moving_owners)>1
+        # Precompute per-cut C-side and far-side cell sets so multi-DIE multi-cut
+        # ABC entries receive disjoint scoped `local_source` polygons in branch_regions.
+        cut_c_sets={};cut_local_sets={}
+        if multi_die_multi_cut:
+            by_owner_local=defaultdict(set)
+            for idx_c,(x,y,identity,near,far,active_idx,active,route,a,b,pin,owner) in enumerate(resolved_cuts):
+                seeds=[ci for ci in cell_adj[active_idx]
+                       if cells[ci].dwithin(near,cell_tol) and not cells[ci].dwithin(far,cell_tol)]
+                if not seeds:
+                    start=shapely.Point(route.coords[0]);end=shapely.Point(route.coords[-1])
+                    seeds=[ci for ci in cell_adj[active_idx] if cells[ci].distance(start)<cells[ci].distance(end)]
+                reached=set()
+                stack=list(seeds)
+                while stack:
+                    ci=stack.pop()
+                    if ci==active_idx or ci in reached:continue
+                    cut_o=active_owner_by_cell.get(ci)
+                    if cut_o is not None and cut_o!=owner:continue
+                    c_own=cell_owners.get(ci,())
+                    if any(o!=owner for o in c_own):continue
+                    reached.add(ci)
+                    for nb in cell_adj[ci]:
+                        if nb!=active_idx and nb not in reached:stack.append(nb)
+                far_seeds=[ci for ci in cell_adj[active_idx]
+                           if cells[ci].dwithin(far,cell_tol) and ci not in reached]
+                if not far_seeds:
+                    far_seeds=[ci for ci in cell_adj[active_idx] if ci not in reached]
+                far_reached=set()
+                fstack=list(far_seeds)
+                while fstack:
+                    ci=fstack.pop()
+                    if ci==active_idx or ci in reached or ci in far_reached:continue
+                    far_reached.add(ci)
+                    for nb in cell_adj[ci]:
+                        if nb!=active_idx and nb not in reached and nb not in far_reached:fstack.append(nb)
+                cut_c_sets[idx_c]=reached
+                local_set=reached|{active_idx}|far_reached
+                by_owner_local[owner].update(local_set)
+            for idx_c,item in enumerate(resolved_cuts):
+                cut_local_sets[idx_c]=by_owner_local[item[11]]
+        for idx_c,(x,y,identity,near,far,active_idx,active,route,a,b,pin,owner) in enumerate(resolved_cuts):
             mine=[v for v in moving if v['owner']==owner]
             refs=tuple(sorted((v['key'],v['index']) for v in mine))
             anchors=tuple(v['poly'] for v in fixed)+tuple(v['poly'] for v in moving if v['owner']!=owner)
             land=shapely.union_all([v['poly'] for v in mine]) if mine else EMPTY
-            plan=RoutePlan(*ref,owner,refs,source,route,land,anchors,tol,0.,a,b,cut_mode='manual')
+            local_source=source
+            seam_geom=EMPTY
+            if multi_die_multi_cut:
+                reached=cut_c_sets[idx_c]
+                local_indices=cut_local_sets[idx_c]
+                if len(local_indices)<len(cells):
+                    cand_src=shapely.union_all([cells[ci] for ci in sorted(local_indices)],grid_size=tol)
+                    if cand_src.geom_type=='Polygon' and cand_src.is_valid and not cand_src.is_empty:
+                        local_source=cand_src
+                        excl=[cells[ci] for ci in range(len(cells)) if ci not in local_indices]
+                        if excl:
+                            seam_geom=local_source.boundary.intersection(shapely.union_all(excl).boundary)
+                c=[cells[ci] for ci in sorted(reached)]
+                d=[cells[ci] for ci in sorted(local_indices) if ci!=active_idx and ci not in reached]
+            else:
+                c=[];d=[]
+                start=shapely.Point(route.coords[0]);end=shapely.Point(route.coords[-1])
+                for ci,cell in enumerate(cells):
+                    if ci==active_idx:continue
+                    (c if cell.distance(start)<cell.distance(end) else d).append(cell)
+            plan=RoutePlan(*ref,owner,refs,local_source,route,land,anchors,tol,0.,a,b,cut_mode='manual')
             plan.identity=identity;plan.floating_span=True
             plan.terminal_vias=(tuple(v['poly'] for v in mine),anchors);plan.pad_modes=(False,False)
             plan=plan.with_via_crossing((True,True))
             if key(plan) in deleted:continue
-            c=[];d=[]
-            for cell in cells:
-                if cell is active:continue
-                start=shapely.Point(route.coords[0]);end=shapely.Point(route.coords[-1])
-                (c if cell.distance(start)<cell.distance(end) else d).append(cell)
             angles=[]
             for cut,s in zip((near,far),(a,b)):
                 u,v=np.asarray(cut.coords);t=plan.tangent(s)
@@ -116,8 +201,17 @@ def entries(r,base):
             part=dict(A=active,B=shapely.union_all(d),C=shapely.union_all(c),near=near,far=far,a=a,b=b,
                       angles=tuple(angles),manual_angles=(True,True),via_policy=(True,True))
             if pin is not None:part['hinge']=pin
-            result.append(dict(layer=ref[0],index=ref[1],net=node['net'],owner=owner,refs=refs,source=source,
-                               land=land,anchors=anchors,plan=plan,mine=mine,orphan=False,warning='',
-                               graph_branch=True,independent_cut=True,boxed=True,imported_part=part,
-                               moving_nominal=land,fixed_nominal=shapely.union_all(anchors)))
+            paired_vias=None
+            if not fixed and len(moving_owners)==2 and len(resolved_cuts)==1:
+                other_o=next(o for o in moving_owners if o!=owner)
+                other_v=next((v for v in moving if int(v['owner'])==other_o),None)
+                if mine and other_v is not None:
+                    paired_vias=(((mine[0]['key'],mine[0]['index']),owner),((other_v['key'],other_v['index']),other_o))
+            entry=dict(layer=ref[0],index=ref[1],net=node['net'],owner=owner,refs=refs,source=source,
+                       routing_source=local_source,ownership_seam=seam_geom,
+                       land=land,anchors=anchors,plan=plan,mine=mine,orphan=False,warning='',
+                       graph_branch=True,independent_cut=True,boxed=True,imported_part=part,
+                       moving_nominal=land,fixed_nominal=shapely.union_all(anchors))
+            if paired_vias is not None:entry['paired_vias']=paired_vias
+            result.append(entry)
     return result

@@ -43,12 +43,14 @@ def evaluate(solver,states=ZERO):
 
 def read_outlines(path):
     from ezdxf.disassemble import recursive_decompose
+    from die_shift_studio.region_contract import parse_region_layer
     model=ezdxf.readfile(path).modelspace()
     output={}
     for e in recursive_decompose(model):
-        if not e.dxf.layer.startswith('L2_D0_'):continue
+        parsed=parse_region_layer(e.dxf.layer)
+        if not parsed or parsed[0]!='L2_D0':continue
         assert e.dxftype()=='LWPOLYLINE',e.dxftype()
-        output.setdefault(e.dxf.layer[-1],[]).append(shapely.LineString(e.get_points('xy')))
+        output.setdefault(parsed[1],[]).append(shapely.LineString(e.get_points('xy')))
     return {k:shapely.union_all(v) for k,v in output.items()}
 
 

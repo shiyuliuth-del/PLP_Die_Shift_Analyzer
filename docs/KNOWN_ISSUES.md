@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V161 DieShiftAnalyze 动静区 DXF 多芯片复杂拓扑归类修复与 DIE1/DIE2…、_A_1/_A_2… 分层输出
+
+V161 动静区 DXF 输出将芯片边框由 `DIE_REF` 拆分为 `DIE1`、`DIE2`、`DIE3`…、将固定 RDL 运动侧由 `xxx_A` 拆分为 `xxx_A_1`、`xxx_A_2`、`xxx_A_3`…；外部下游脚本若硬编码读取旧层名 `DIE_REF` 或 `*_A`，需同步适配新正则 `^DIE[1-9]\d*$` 与 `_A_[1-9]\d*$`，而本软件自身导入链路对 V160 及更早历史 DXF（`DIE_REF` / `xxx_A`）保持 100% 向后兼容。若单颗多边形内同时包含两颗以上不同芯片的运动过孔且中间未建立任何 `_C` 形变区（物理上无法同时做不同刚体平移），对应整体铜块仍按既有合同保守保留在静止侧避免虚构错位。历史遗留测试 `tests/test_v38.py::test_two_edits_are_independent_shared_and_persisted`、`tests/test_v39_extra.py::test_multibranch_land_has_independent_shared_intervals_and_point_handles`、`tests/test_v62.py`/`tests/test_v83.py` 中 2 处 `shape_menu.py` 旧 Mock 桩、`tests/test_v75.py::test_sh22_auto_section_and_between_owner_selection` 与 `tests/gui_v42.py` 行 58 缓存断言均为 V160 及之前既有历史用例差异，与本次改动无关。本轮 `tests/test_v161.py` 14 项专项/实测/审计回归测试、70+ 项既有动静区导出/导入/补偿/增量重构回归测试、真实 `Jobs/SH22` 零误分类与往返导入实测、15 项独立代码审计闭环修复及 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机 AutoCAD/KLayout 打开分芯片分层 DXF 的展示体验待用户侧确认。
+
 ## V160 DieShiftAnalyze 动静区 DXF 导出修复、改图增量保留动静区、重构提速与移除全部显卡/CUDA 加速
 
 手动修改项目内源图纸后的局部动静区恢复依赖工程保存时记录的 `figure_geometry_hashes` 与 `partition_snapshot`：对 V160 及以后保存的工程可覆盖索引偏移、绕向/起点变化、局部改形、过孔微移、删减 DIE 及多区拆分/合并等场景；对 V159 及更早未含快照的旧工程，Stage 1 仍支持未变图形的索引偏移与绕向/起点轮换保留（并对已存 ABC 行做兼容恢复），而被修改图形在首次重开并重新保存后即拥有完整快照能力。自 V160 起已彻底移除显卡/CUDA 加速代码与设置项，旧工程中残留的 `"acceleration": "cuda"` 字段在加载时会被静默忽略且重新保存时自动清理；历史遗留测试 `tests/test_branch_integration.py` 仍有 2 项 NoLock 合并前关于旧授权拦截的断言待后续统一清理。本轮 105 项单元回归（含 `tests/test_v160.py` 18 项专项与审计测试）、`tests/gui_branch_integration.py`、`gd55v1222` 实测导出/回读/乱序核验、两轮共 16 项独立审计修复及 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机打包 EXE（不含 CUDA 资源）与交互流畅度待 CI 及用户侧确认。

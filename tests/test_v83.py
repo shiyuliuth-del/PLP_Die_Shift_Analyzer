@@ -259,7 +259,7 @@ class V83Tests(unittest.TestCase):
                 self.assertTrue(any(row[4] == 'follow' for row in w.view_settings.reconstruction_endpoint_overrides))
                 snap = snapshot(w.data, w.geometry_cache, w.current_frame, reconstruction=True)
                 groups, _, _, _ = _prepare(snap, w.current_frame['reconstruction'], w.roles(), DxfSettings(), None, None, w.data.dbu_um)
-                a_lines = [shapely.LineString(xy) for g in groups if g.layer == 'L5_D0_A' for xy in g.paths]
+                a_lines = [shapely.LineString(xy) for g in groups if g.layer == 'L5_D0_A_1' for xy in g.paths]
                 self.assertTrue(any(ln.distance(Point(550, 0)) < 20.0 for ln in a_lines))
             finally:
                 w.close()
@@ -291,13 +291,13 @@ class V83Tests(unittest.TestCase):
                     np.testing.assert_allclose(
                         np.array(b1['geometry'].centroid.coords[0]) - np.array(b1['nominal'].centroid.coords[0]),
                         [10.0, 5.0], atol=1e-6)
-                    # ABC DXF classifies DIE-following between block into _A (L2_D0_A)
+                    # ABC DXF classifies DIE-following between block into _A_1 (L2_D0_A_1)
                     f0_die = r2.frame(np.zeros((2, 3)))
                     snap = snapshot(engine.contact.cache.data, engine.contact.cache,
                                     {'states': np.zeros((2, 3)), 'reconstruction': f0_die},
                                     reconstruction=True)
                     groups, _, _, _ = _prepare(snap, f0_die, engine.contact.roles, DxfSettings(), None, None, engine.contact.cache.data.dbu_um)
-                    a_lines = [shapely.LineString(xy) for g in groups if g.layer == 'L2_D0_A' for xy in g.paths]
+                    a_lines = [shapely.LineString(xy) for g in groups if g.layer == 'L2_D0_A_1' for xy in g.paths]
                     self.assertTrue(any(ln.distance(b1['nominal'].centroid) < 30.0 for ln in a_lines))
 
                     # Verify right-click menu order: 静止不动 -> 跟随DIE1移动 -> 跟随DIE2移动 -> 特殊随动跟随

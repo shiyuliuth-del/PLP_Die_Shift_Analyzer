@@ -70,7 +70,7 @@ class V62Tests(TestCase):
             drawing=ezdxf.readfile(path);model=drawing.modelspace()
             self.assertFalse(drawing.audit().errors)
             outlines=list(model.query('LWPOLYLINE'))
-            self.assertEqual({q.dxf.layer for q in outlines},{'PKG_REF','DIE_REF'})
+            self.assertEqual({q.dxf.layer for q in outlines},{'PKG_REF','DIE1'})
             self.assertTrue(all(q.closed for q in outlines))
             block,=model.query('INSERT')
             self.assertEqual(block.dxf.layer,'L2_D0_B')

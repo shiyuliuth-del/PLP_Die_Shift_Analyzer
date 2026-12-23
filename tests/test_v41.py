@@ -201,11 +201,11 @@ class V41Tests(unittest.TestCase):
             doc=ezdxf.readfile(path);model=doc.modelspace()
             self.assertFalse(doc.audit().errors)
             self.assertEqual(len(model.query('INSERT')),3)
-            self.assertEqual({e.dxf.layer for e in model},{'L5_D0_A','L5_D0_B','L5_D0_C','PKG_REF','DIE_REF'})
+            self.assertEqual({e.dxf.layer for e in model},{'L5_D0_A_1','L5_D0_B','L5_D0_C','PKG_REF','DIE1'})
             lines=[]
             for layer,xy,closed in expanded_outlines(model):
-                if layer in ('PKG_REF','DIE_REF'):self.assertTrue(closed)
-                if layer=='L5_D0_A':self.assertLessEqual(xy[:,0].max(),30)
+                if layer in ('PKG_REF','DIE1'):self.assertTrue(closed)
+                if layer=='L5_D0_A_1':self.assertLessEqual(xy[:,0].max(),30)
                 if layer=='L5_D0_B':self.assertGreaterEqual(xy[:,0].min(),70)
                 if layer=='L5_D0_C':
                     self.assertGreaterEqual(xy[:,0].min(),30)

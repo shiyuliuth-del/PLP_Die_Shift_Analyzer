@@ -53,12 +53,12 @@ class V67Tests(TestCase):
             rows = contours(snapshot, {'pieces':[dict(layer='5/0', regions=regions)]}, roles,
                             DxfSettings(), compensation={'5/0': delta, '127/0': delta})[0]
             layers = {name: shapely.union_all([LineString(xy) for key,xy in rows if key==name])
-                      for name in ('L5_D0_A','L5_D0_B','L5_D0_C')}
+                      for name in ('L5_D0_A_1','L5_D0_B','L5_D0_C')}
             target = box(-delta,-delta,100+delta,20+delta).boundary
             combined = shapely.union_all(list(layers.values()))
             self.assertTrue(combined.equals(target))
             self.assertAlmostEqual(sum(g.length for g in layers.values()), target.length)
-            for a,b,x in (('A','C',30),('B','C',72)):
+            for a,b,x in (('A_1','C',30),('B','C',72)):
                 seam = layers['L5_D0_'+a].intersection(layers['L5_D0_'+b])
                 self.assertEqual(set(map(tuple,shapely.get_coordinates(seam))),{(x,-delta),(x,20+delta)})
             reference,=[LineString(xy) for key,xy in rows if key=='PKG_REF']

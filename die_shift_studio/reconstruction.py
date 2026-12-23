@@ -1,4 +1,6 @@
 
+from collections import defaultdict
+import math
 import numpy as np
 import shapely
 from .session_cache import SessionCache, EphemeralCache
@@ -326,10 +328,11 @@ class Reconstructor:
         self.overlap_um=parameters.annulus_um;self.length_um=self.width_um=self.extra_um=0.
         from .statistics import mean_and_bounds
         die_count=len(model.bound.centers)
+        self._die_mean_bounds=tuple(mean_and_bounds(parameters.for_die(owner),die_count) for owner in range(die_count))
         self.active_dies=frozenset(owner for owner in range(die_count)
-                                   if np.any(mean_and_bounds(parameters.for_die(owner),die_count)[1]>0.))
+                                   if np.any(self._die_mean_bounds[owner][1]>0.))
         self.auto_ignored={};self.auto_following=set();self.safe_vias={};self.die_internal={}
-        self.vias=[];self.stays=[];self.vias_by_target={};self._plans=None;self.manual_quality={};self.manual_masses={}
+        self.vias=[];self.stays=[];self._stays_by_net=defaultdict(list);self.vias_by_target={};self._plans=None;self.manual_quality={};self.manual_masses={}
         self.plan_pool=plan_pool if plan_pool is not None else {}
         self._last_raw_frames={}
         self._nominal_intervals={}
@@ -351,7 +354,7 @@ class Reconstructor:
         self.second_cuts=settings.reconstruction_second_cuts
         self.dropped={(str(l),int(i),normalize_via_refs(v)) for l,i,v in settings.reconstruction_dropped_cuts}
         if reference is not None:
-            self.vias=reference.vias;self.stays=reference.stays;self.vias_by_target=reference.vias_by_target.copy()
+            self.vias=reference.vias;self.stays=reference.stays;self._stays_by_net=reference._stays_by_net;self.vias_by_target=reference.vias_by_target.copy()
             if reference.rules.identity==self.rules.identity and reference.rules._nominal_rows is not None:
                 self.rules._nominal_rows=reference.rules._nominal_rows
             return
@@ -361,7 +364,7 @@ class Reconstructor:
                 if poly.is_empty:continue
                 node=model.nodes[model.ids[key,index]];center=np.asarray(poly.centroid.coords[0],float)
                 item=dict(key=key,index=index,owner=int(node['owner']),poly=poly,center=center,net=int(node['net']))
-                if role=='固定过孔':self.stays.append(item);continue
+                if role=='固定过孔':self.stays.append(item);self._stays_by_net[item['net']].append(item);continue
                 targets=model.connections.fixed_interfaces(key,index)
                 if not targets:continue
                 from .network_rules import for_net
@@ -1429,9 +1432,27 @@ class Reconstructor:
             features.setdefault((q['layer'],q['index']),dict(source=q['source'],pieces=[],net=q['net']))['pieces'].append(q)
         out={};conflicts=0;between_blocks=list(retained_between);endpoint_blocks=list(retained_endpoint)
         from .between_motion import anchor_of,endpoint_modes
+        def _die_bound_amp(die_idx,geom):
+            pt=np.asarray(geom.centroid.coords[0],float) if geom is not None and not geom.is_empty else self.model.bound.centers[die_idx]
+            mu,b=self._die_mean_bounds[die_idx]
+            r_dist=float(np.linalg.norm(pt-self.model.bound.centers[die_idx]))
+            shift=float(np.linalg.norm(np.abs(mu[:2])+b[:2])+2.*r_dist*math.sin(min(math.pi,float(abs(mu[2])+b[2]))*.5))
+            return (shift,float(abs(mu[2])+b[2]))
+        def _pick_multi_die_owner(owners_cand,geom,mode,moves):
+            die_explicit=parse_die_mode(mode)
+            if die_explicit is not None:return die_explicit
+            if statistics_only or mode==STATIONARY or not moves or not owners_cand:return None
+            ordered=sorted(set(owners_cand))
+            if len(ordered)==1:return ordered[0]
+            active=[d for d in ordered if d in self.active_dies]
+            pool=active if active else ordered
+            if mode=='min':
+                return min(pool,key=lambda d:(_die_bound_amp(d,geom),d))
+            return max(pool,key=lambda d:(_die_bound_amp(d,geom),-d))
         for (layer,index),feature in features.items():
             ps=feature['pieces'];source=feature['source']
             between_start=len(between_blocks)
+            endpoint_start=len(endpoint_blocks)
             owners=sorted({q['die'] for q in ps}|{v['owner'] for v in self.vias_by_target.get((layer,index),()) if v['owner']>=0})
             ref_between_overrides=tuple(o for o in getattr(self.settings,'reconstruction_between_overrides',()) if (o[0],o[1])==(layer,index))
             ref_ep_overrides=tuple(o for o in getattr(self.settings,'reconstruction_endpoint_overrides',()) if (o[0],o[1])==(layer,index))
@@ -1480,10 +1501,21 @@ class Reconstructor:
                     die_blk=parse_die_mode(block['mode'])
                     if die_blk is not None:
                         item['moves']=die_blk in self.active_dies
+                        item['owner']=die_blk
                     else:
                         if ref_pose is not None and np.any(ref_pose.base):item['geometry']=transform(item['geometry'],ref_pose.center,ref_pose.base)
                         weight=block['weight']
                         item['moves']=block['mode']!=STATIONARY and bool((q['die'] in self.active_dies and weight>1e-10) or (base_moves and weight<1.-1e-10))
+                        if block['mode']==STATIONARY or (not item['moves'] and not (not block.get('floating') and block['mode']=='max')):
+                            item['owner']=None
+                        elif ref_pose is None:
+                            item['owner']=q['die'] if (weight>1e-10 or block['mode']=='max') else None
+                        elif isinstance(ref_pose,MultiPairFrame):
+                            item['owner']=q['die'] if weight>=1.-1e-10 else _pick_multi_die_owner(sorted(paired_owners),block['nominal'],block['mode'],True)
+                        else:
+                            if weight>=1.-1e-10:item['owner']=q['die']
+                            elif weight<=1e-10:item['owner']=ref_pose.base_owner if ref_pose.base_mode=='follow' else None
+                            else:item['owner']=_pick_multi_die_owner([q['die'],*([] if ref_pose.base_mode!= 'follow' or ref_pose.base_owner<0 else [ref_pose.base_owner])],block['nominal'],block['mode'],True)
                     between_blocks.append(item)
             if isinstance(ref_pose,MultiPairFrame) and ref_pose.nominal_core.area>self.tol**2:
                 from .reconstruction_route import parts
@@ -1507,12 +1539,18 @@ class Reconstructor:
                         p_moves=(active==paired_owners) if p_mode=='min' else p_mode!=STATIONARY and bool(active)
                     else:
                         p_moves=middle_moves
+                    p_owner=_pick_multi_die_owner(owners_pair or sorted(paired_owners),part_core,p_mode,p_moves or (die_mid is not None) or p_mode=='max')
                     posed_core=transform(part_core,pc_center,pc_state) if np.any(pc_state) else part_core
-                    between_blocks.append(dict(ref=(layer,index),id=(layer,index,ax,ay),nominal=part_core,geometry=posed_core,mode=p_mode,custom=p_custom,moves=p_moves))
+                    between_blocks.append(dict(ref=(layer,index),id=(layer,index,ax,ay),nominal=part_core,geometry=posed_core,mode=p_mode,custom=p_custom,moves=p_moves,owner=p_owner))
             if ref_pose is None:
                 shared=ps[0].get('shared_blocks')
-                if shared is None:shared=fixed_between_owners(source,ps,between_blocks[between_start:],(layer,index),self.tol)
-                between_blocks.extend(dict(block) for block in shared)
+                if shared is None:shared=fixed_between_owners(source,ps,between_blocks[between_start:],(layer,index),self.tol,self.vias_by_target.get((layer,index),()))
+                for block in shared:
+                    item=dict(block)
+                    if 'owner' not in item or item.get('candidate_owners'):
+                        cand=item.pop('candidate_owners',()) or sorted({q['die'] for q in ps})
+                        item['owner']=_pick_multi_die_owner(cand,item['nominal'],item['mode'],item.get('moves',False) or (not item.get('floating') and item['mode']=='max'))
+                    between_blocks.append(item)
             stationary=[b for b in between_blocks[between_start:] if b['mode']==STATIONARY]
             if stationary:
                 locked=[b['nominal'] for b in stationary]
@@ -1521,15 +1559,17 @@ class Reconstructor:
                 ps[0]['stationary_regions']=shapely.union_all(locked).difference(mask) if not mask.is_empty else shapely.union_all(locked)
                 for block in stationary:
                     if mask.is_empty or not mask.intersects(block['nominal']):block['geometry']=block['nominal']
-            graph_eps=[b for q in ps for b in q.pop('endpoint_blocks',())]
+            active_ps=[q for q in ps if q.get('route_plan') is not None and not q.get('ignored') and not q.get('box_invalid')]
+            graph_eps=[dict(b) for q in ps for b in q.pop('endpoint_blocks',())]
+            if not active_ps:
+                graph_eps=[]
             if graph_eps:
                 endpoint_blocks.extend(graph_eps)
-            elif (not statistics_only or ref_ep_overrides) and any(q.get('route_plan') is not None and not q.get('ignored') for q in ps):
+            elif (not statistics_only or ref_ep_overrides) and active_ps:
                 from .reconstruction_route import parts
                 mid_union=shapely.union_all([b['nominal'] for b in between_blocks[between_start:]])
                 ep_items=[]
-                for q in ps:
-                    if q.get('route_plan') is None or q.get('ignored'):continue
+                for q in active_ps:
                     if getattr(q['route_plan'],'floating_span',False):continue
                     if 'serial_left' in q and q.get('endpoint_weights',(1.,0.))[0]<1.-1e-10:continue
                     c_nom=q['nominal_regions']['C']
@@ -1537,13 +1577,27 @@ class Reconstructor:
                     for g in parts(c_nom):
                         if g.area>self.tol**2:ep_items.append(('moving','follow',q['die'],g,q))
                 if ref_pose is None:
-                    b_nom=shapely.union_all([q['nominal_regions']['B'] for q in ps if q.get('route_plan') is not None and not q.get('ignored')])
+                    active_a=shapely.union_all([q['nominal_regions']['A'] for q in active_ps if not q['nominal_regions']['A'].is_empty])
+                    active_and_moving=shapely.union_all([q['nominal_regions'][k] for q in active_ps for k in 'AC'])
+                    b_nom=source.difference(active_and_moving) if not active_and_moving.is_empty else shapely.Polygon()
                     if not mid_union.is_empty:b_nom=b_nom.difference(mid_union)
+                    target_vias=[v for v in self.vias_by_target.get((layer,index),()) if v['owner']>=0]
+                    target_stays=[v for v in self._stays_by_net.get(feature['net'],()) if source.intersects(v['poly'])]
+                    rigid_cells_nom=[rc for rc in parts(source.difference(active_a)) if rc.area>self.tol**2] if not active_a.is_empty else []
                     for g in parts(b_nom):
                         if g.area>self.tol**2:
-                            if any(getattr(q.get('route_plan'),'floating_span',False) for q in ps):continue
-                            near_q=min((q for q in ps if q.get('route_plan') is not None),key=lambda q:q['nominal_regions']['A'].distance(g),default=ps[0])
-                            ep_items.append(('fixed',STATIONARY,near_q['die'],g,None))
+                            if any(getattr(q.get('route_plan'),'floating_span',False) for q in active_ps):continue
+                            # Evaluate terminal connectivity on the full connected rigid cell in
+                            # source \ A_union so fragments split only by internal ownership seams
+                            # inherit their DIE's moving ownership rather than turning static.
+                            host=next((rc for rc in rigid_cells_nom if rc.intersects(g) and rc.intersection(g).area>g.area*.5),g)
+                            m_here=sorted({v['owner'] for v in target_vias if host.intersection(v['poly']).area>self.tol**2})
+                            has_stay=any(host.intersection(v['poly']).area>self.tol**2 for v in target_stays)
+                            if len(m_here)==1 and not has_stay:
+                                ep_items.append(('moving','follow',m_here[0],g,None))
+                            else:
+                                near_q=min(active_ps,key=lambda q:q['nominal_regions']['A'].distance(g),default=active_ps[0])
+                                ep_items.append(('fixed',STATIONARY,near_q['die'],g,None))
                 if ep_items:
                     ep_comps={idx:item[3] for idx,item in enumerate(ep_items)}
                     ep_defs={idx:item[1] for idx,item in enumerate(ep_items)}
@@ -1579,21 +1633,104 @@ class Reconstructor:
                             nominal=ep_nom,geometry=ep_geom,owner=ep_owner,
                             moves=(ep_mode=='follow' and ep_owner in self.active_dies),locked=False,
                         ))
-            if not statistics_only and ref_pose is not None and not isinstance(ref_pose,MultiPairFrame):
+            if not statistics_only and ref_pose is not None and not isinstance(ref_pose,MultiPairFrame) and active_ps:
                 base_owner=ref_pose.base_owner
                 other_vias=[v['poly'] for v in self.vias_by_target.get((layer,index),()) if v['owner']==base_owner]
-                if other_vias and base_owner not in {q['die'] for q in ps}:
+                if other_vias and base_owner not in {q['die'] for q in active_ps}:
                     from .reconstruction_route import parts
-                    nominal=shapely.union_all([q['nominal_regions']['B'] for q in ps])
+                    cut_mask=shapely.union_all([q['nominal_regions'][k] for q in active_ps for k in 'AC']
+                                               +[b['nominal'] for b in between_blocks[between_start:]])
+                    nominal=source.difference(cut_mask) if not cut_mask.is_empty else shapely.union_all([q['nominal_regions']['B'] for q in active_ps])
                     blocks=parts(nominal)
                     for block in blocks:
-                        if not any(block.intersection(via).area>self.tol**2 for via in other_vias):continue
+                        if block.area<=self.tol**2 or not any(block.intersection(via).area>self.tol**2 for via in other_vias):continue
                         posed=transform(block,ref_pose.center,ref_pose.base) if np.any(ref_pose.base) else block
                         ax,ay=anchor_of(block)
                         endpoint_blocks.append(dict(ref=(layer,index),id=(layer,index,ax,ay),kind='moving',
                             default_mode='follow',mode=ref_pose.base_mode,custom=ref_pose.base_custom,
                             nominal=block,geometry=posed,owner=base_owner,locked=len(blocks)!=1,
                             moves=ref_pose.base_mode=='follow' and base_owner in self.active_dies))
+            # Universal multi-DIE topology completeness pass: any rigid component of
+            # source \ A_union that carries moving via(s) of a single DIE and no fixed
+            # via must be tracked as a moving endpoint of that DIE (honouring explicit
+            # user overrides and unlocked/custom between_blocks), regardless of
+            # graph/branch/ABC/3-DIE complexity.
+            if not statistics_only:
+                active_pieces=[q for q in active_ps if not q['nominal_regions']['A'].is_empty]
+                if active_pieces:
+                    target_vias=[v for v in self.vias_by_target.get((layer,index),()) if v['owner']>=0]
+                    if target_vias:
+                        from .reconstruction_route import parts
+                        active_union=shapely.union_all([q['nominal_regions']['A'] for q in active_pieces])
+                        rigid_cells=[g for g in parts(source.difference(active_union)) if g.area>self.tol**2]
+                        target_stays=[v for v in self._stays_by_net.get(feature['net'],()) if source.intersects(v['poly'])]
+                        for cell in rigid_cells:
+                            m_owners=sorted({v['owner'] for v in target_vias if cell.intersection(v['poly']).area>self.tol**2})
+                            if len(m_owners)!=1:continue
+                            if any(cell.intersection(v['poly']).area>self.tol**2 for v in target_stays):continue
+                            true_owner=m_owners[0]
+                            # Respect cells explicitly managed by an unlocked or user-customized between_block.
+                            managed_between=any(
+                                (not b.get('locked') or b.get('custom'))
+                                and b['nominal'].intersects(cell)
+                                and (inter:=b['nominal'].intersection(cell).area)>cell.area*.85
+                                and inter>b['nominal'].area*.85
+                                for b in between_blocks[between_start:]
+                            )
+                            if managed_between:continue
+                            # Remove any bogus locked non-custom stationary between_block contained in this moving-via cell.
+                            between_blocks[between_start:]=[
+                                b for b in between_blocks[between_start:]
+                                if not (b.get('locked') and not b.get('custom') and not b.get('moves')
+                                        and b['nominal'].intersects(cell)
+                                        and b['nominal'].intersection(cell).area>b['nominal'].area*.85)
+                            ]
+                            needed=cell
+                            kept_eps=[]
+                            for b in endpoint_blocks[endpoint_start:]:
+                                if not b['nominal'].intersects(cell):
+                                    kept_eps.append(b);continue
+                                inter=b['nominal'].intersection(cell).area
+                                if inter<=self.tol**2:
+                                    kept_eps.append(b);continue
+                                if b.get('custom'):
+                                    kept_eps.append(b)
+                                    needed=needed.difference(b['nominal'])
+                                    continue
+                                # Non-custom superset spanning outside this cell: trim `cell` out of a
+                                # copy rather than overwriting its owner across other rigid cells.
+                                if b['nominal'].area>inter*1.1:
+                                    trimmed=b['nominal'].difference(cell)
+                                    if trimmed.area>self.tol**2:
+                                        b_copy=dict(b,nominal=trimmed)
+                                        b_own=b_copy.get('owner')
+                                        if b_copy['mode']=='follow' and b_own is not None and 0<=b_own<len(states) and np.any(states[b_own]):
+                                            b_copy['geometry']=transform(trimmed,self.model.bound.centers[b_own],states[b_own])
+                                        else:
+                                            b_copy['geometry']=trimmed
+                                        ax_t,ay_t=anchor_of(trimmed)
+                                        b_copy['id']=(layer,index,ax_t,ay_t)
+                                        kept_eps.append(b_copy)
+                                    continue
+                                # Non-custom block contained inside `cell`: keep if already accurate
+                                # moving/follow for true_owner; otherwise discard so `needed` replaces it.
+                                if b['kind']=='moving' and b['owner']==true_owner and b['mode']=='follow':
+                                    kept_eps.append(b)
+                                    needed=needed.difference(b['nominal'])
+                            endpoint_blocks[endpoint_start:]=kept_eps
+                            if needed.area<=self.tol**2:continue
+                            ep_mode,ep_custom=endpoint_modes(self.settings,(layer,index),{0:cell},{0:'follow'},self.tol)[0]
+                            ep_center=self.model.bound.centers[true_owner];ep_state=states[true_owner]
+                            for part_need in parts(needed):
+                                if part_need.area<=self.tol**2:continue
+                                posed_need=transform(part_need,ep_center,ep_state) if (ep_mode=='follow' and np.any(ep_state)) else part_need
+                                ax,ay=anchor_of(part_need)
+                                endpoint_blocks.append(dict(
+                                    ref=(layer,index),id=(layer,index,ax,ay),kind='moving',
+                                    default_mode='follow',mode=ep_mode,custom=ep_custom,
+                                    nominal=part_need,geometry=posed_need,owner=true_owner,locked=False,
+                                    moves=(ep_mode=='follow' and true_owner in self.active_dies),
+                                ))
             replacement=dict(indices=(index,),geometry=geometry,net=feature['net'])
             if not statistics_only:
                 from .reconstruction_route import union_region_masks
@@ -1640,7 +1777,7 @@ class Reconstructor:
             measures=dict(parallel_map(measure,sorted({(q['index'],q['net']) for q in layer_pieces})))
             for q in layer_pieces:
                 if measures[q['index']] is not None:q.update(measures[q['index']]);conflicts+=int(q['conflict'])
-        result=dict(complete=True,reused_sources=len(retained_refs),auto_ignored=self.auto_ignored,rules=dict(width_um=self.rules.width,space_um=self.rules.space,annulus_um=self.p.annulus_um),configuration=self.settings.reconstruction_key(),dbu_um=self.tol,pieces=pieces,replacements=out,between_blocks=tuple(between_blocks),endpoint_blocks=tuple(endpoint_blocks),scope='共同端点按全输入概率参考选择；保持所选样式比较有限候选。未形成有效连接时取消连接段并保留两端；实际工况规则另检。不代表全局最优布线或产线签认。',
+        result=dict(complete=True,reused_sources=len(retained_refs),auto_ignored=self.auto_ignored,rules=dict(width_um=self.rules.width,space_um=self.rules.space,annulus_um=self.p.annulus_um),configuration=self.settings.reconstruction_key(),dbu_um=self.tol,pieces=pieces,replacements=out,between_blocks=tuple(between_blocks),endpoint_blocks=tuple(endpoint_blocks),die_centroids=tuple((float(d.centroid.x),float(d.centroid.y)) for d in self.model.case['dies']),scope='共同端点按全输入概率参考选择；保持所选样式比较有限候选。未形成有效连接时取消连接段并保留两端；实际工况规则另检。不代表全局最优布线或产线签认。',
                     parameters=dict(length_um=0.,width_um=0.,overlap_um=self.p.annulus_um,landing_diameters=AUTO_LANDING_DIAMETERS,shared_nominal=True,connection_style=self.settings.reconstruction_style,boundary_mode=self.settings.reconstruction_boundary_mode),
                     summary=dict(pieces=len(pieces),bridges=sum(not q['bridge'].is_empty for q in pieces),orphans=sum(q['orphan'] for q in pieces),conflicts=conflicts,
                                  warnings=sum(bool(q['warning']) for q in pieces),groups_used=len(features),manual_cuts=sum(q['manual'] for q in pieces),

@@ -1,5 +1,6 @@
 """Physical outline contract for the nominal dynamic/static region DXF."""
 from collections import Counter, defaultdict
+import re
 
 import numpy as np
 import shapely
@@ -7,10 +8,63 @@ import shapely
 from .resources import cancel_check
 
 
-REFERENCE_LAYERS = {'封装边框': 'PKG_REF', '芯片边框': 'DIE_REF'}
+PACKAGE_LAYER = 'PKG_REF'
+REFERENCE_LAYERS = {'封装边框': PACKAGE_LAYER, '芯片边框': 'DIE_REF'}
 EXPORT_ROLES = frozenset((*REFERENCE_LAYERS, '固定RDL'))
 # The solver still uses A for deformation, B for fixed and C for moving copper.
 PUBLIC_KIND = {'A': '_C', 'B': '_B', 'C': '_A'}
+DIE_LAYER_RE = re.compile(r'^DIE([1-9]\d*)$', re.IGNORECASE)
+RDL_REGION_RE = re.compile(r'^(.+)_(?:(A)_([1-9]\d*)|([ABC]))$', re.IGNORECASE)
+
+
+def die_layer_name(index):
+    """Return 1-based DIE border DXF layer name: DIE1, DIE2, DIE3, ..."""
+    return f'DIE{int(index) + 1}'
+
+
+def public_layer_name(base, kind):
+    """Map internal solver kind ('A', 'B', 'C:<die_idx>', or legacy 'C') to public DXF layer."""
+    if kind == 'A':
+        return f'{base}_C'
+    if kind == 'B':
+        return f'{base}_B'
+    if isinstance(kind, str) and kind.startswith('C:'):
+        return f'{base}_A_{int(kind[2:]) + 1}'
+    if kind == 'C':
+        return f'{base}_A_1'
+    raise ValueError(f'未知的动静区内部类别：{kind}')
+
+
+def parse_region_layer(name):
+    """Parse exported or legacy RDL region layer -> (base, kind, die_num_or_None) or None."""
+    match = RDL_REGION_RE.fullmatch(str(name))
+    if not match:
+        return None
+    if match[2] is not None:
+        return match[1], 'A', int(match[3])
+    return match[1], match[4].upper(), None
+
+
+def region_layer_base(name):
+    parsed = parse_region_layer(name)
+    return parsed[0] if parsed is not None else str(name)
+
+
+def is_export_region_layer(name):
+    parsed = parse_region_layer(name)
+    if parsed is None:
+        return False
+    _, kind, die_num = parsed
+    return kind in ('B', 'C') or (kind == 'A' and die_num is not None)
+
+
+def is_export_reference_layer(name):
+    return name == PACKAGE_LAYER or bool(DIE_LAYER_RE.fullmatch(str(name)))
+
+
+def is_reference_layer(name):
+    upper = str(name).upper()
+    return upper in ('PKG_REF', 'RKG_REF', 'DIE_REF') or bool(DIE_LAYER_RE.fullmatch(upper))
 
 
 def overlapping_edges(segments):
@@ -77,7 +131,7 @@ def verify_written_contours(path, *, expected_blocks=None, expected_references=N
                 block_layers[block] = set()
             elif kind == 'ENDBLK':
                 block = None
-            elif kind == 'LWPOLYLINE' and block and attrs[8].endswith(tuple(PUBLIC_KIND.values())):
+            elif kind == 'LWPOLYLINE' and block and is_export_region_layer(attrs[8]):
                 block_layers[block].add(attrs[8])
                 contents[block].append(_outline(fields, attrs, None if allow_closed_blocks else False))
             else:
@@ -88,10 +142,10 @@ def verify_written_contours(path, *, expected_blocks=None, expected_references=N
                 if name in inserts or any(float(attrs.get(k, 0)) for k in (10, 20, 30, 50)) or any(
                         float(attrs.get(k, 1)) != 1 for k in (41, 42, 43, 70, 71)):
                     raise ValueError('动静区块重复插入或位置发生变化')
-                if not layer.endswith(tuple(PUBLIC_KIND.values())):
+                if not is_export_region_layer(layer):
                     raise ValueError('动静区块未插入ABC图层')
                 inserts[name] = layer
-            elif kind == 'LWPOLYLINE' and attrs[8] in REFERENCE_LAYERS.values():
+            elif kind == 'LWPOLYLINE' and is_export_reference_layer(attrs[8]):
                 references.append((attrs[8], _outline(fields, attrs, True)))
             elif (attrs.get(8),kind) in expected_standard:
                 standard[attrs[8],kind]+=1
@@ -121,7 +175,7 @@ def verify_written_contours(path, *, expected_blocks=None, expected_references=N
 
     layers = defaultdict(list)
     for name, layer in inserts.items():
-        layers[layer[:-2]].extend(contents[name])
+        layers[region_layer_base(layer)].extend(contents[name])
     for name, xy in references:
         layers[name].append(xy)
     summary, segments = {}, []

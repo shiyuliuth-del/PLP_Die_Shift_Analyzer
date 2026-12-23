@@ -147,7 +147,7 @@ def display_blade(selected, interfaces, guides, tol):
     return min(candidates,key=lambda g:(g.distance(selected),-g.length),default=selected)
 
 
-def fixed_between_owners(source, rows, blocks, ref, tol):
+def fixed_between_owners(source, rows, blocks, ref, tol, moving_vias=()):
     """Expose stationary copper between cuts on opposite sides of an owner seam."""
     if len({q['die'] for q in rows})<2:return ()
     zones=[(q['die'],q['nominal_regions']['A']) for q in rows
@@ -164,6 +164,7 @@ def fixed_between_owners(source, rows, blocks, ref, tol):
         delta=max(tol**2,cell.length*tol)
         if cell.area<=delta or (not covered.is_empty and cell.difference(covered).area<=delta):continue
         if cell.difference(fixed).area>delta or cell.intersection(moving).area>delta:continue
+        if any(v['owner']>=0 and cell.intersection(v['poly']).area>tol**2 for v in moving_vias):continue
         contact=cell.boundary.buffer(tol*2)
         owners={zones[i][0] for i in tree.query(contact,predicate='intersects')
                 if tree.geometries[i].intersection(contact).length>tol*8}
@@ -302,8 +303,20 @@ def _nominal_graph(r,source,rows):
     # Ownership seams constrain the local solve but have no physical via.
     # Publishing them as endpoints steals hits from the inter-zone copper
     # shared with the neighbouring DIE and misapplies endpoint overrides.
-    ep_candidates={i:rigid[i] for i,weight in orig_known.items() if i<physical_count and rigid[i].area>r.tol**2
-                   and (weight or seam.is_empty or rigid[i].intersection(fixed_vias).area>r.tol**2)}
+    # Likewise, cells anchored solely by another DIE's moving vias are not
+    # stationary fixed endpoints of this DIE; they belong to that other DIE.
+    row_owner=rows[0]['die']
+    row_net=rows[0]['net']
+    stays_net=getattr(r,'_stays_by_net',None)
+    stay_rows=stays_net.get(row_net,()) if stays_net is not None else [v for v in r.stays if v['net']==row_net]
+    real_stays=shapely.union_all([v['poly'] for v in stay_rows if source.intersects(v['poly'])])
+    other_die_vias=shapely.union_all([v['poly'] for v in r.vias_by_target.get(ref,()) if v['owner']>=0 and v['owner']!=row_owner])
+    ep_candidates={
+        i:rigid[i] for i,weight in orig_known.items() if i<physical_count and rigid[i].area>r.tol**2
+        and (weight or ((seam.is_empty or rigid[i].intersection(fixed_vias).area>r.tol**2)
+                        and (other_die_vias.is_empty or rigid[i].intersection(other_die_vias).area<=r.tol**2
+                             or (not real_stays.is_empty and rigid[i].intersection(real_stays).area>r.tol**2))))
+    }
     ep_defaults={i:('follow' if orig_known[i]>=0.5 else STATIONARY) for i in ep_candidates}
     ep_meta=endpoint_modes(r.settings,ref,ep_candidates,ep_defaults,r.tol)
     for i,(ep_mode,ep_custom) in ep_meta.items():
@@ -427,7 +440,12 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 policies[edge['id']]=state
                 die=parse_die_mode(mode)
                 active=getattr(r,'active_dies',())
-                can_move=lambda i: i in die_knots and die_knots[i] in active or i is not None and values[i]>1e-12 and owner in active
+                ref_owner=getattr(reference,'base_owner',-1) if reference is not None else -1
+                can_move=lambda i: (
+                    i in die_knots and die_knots[i] in active
+                    or i is not None and values[i]>1e-12 and owner in active
+                    or i is not None and values[i]<1.-1e-12 and ref_owner>=0 and ref_owner in active
+                )
                 sides=(can_move(cell),can_move(other))
                 edge_moves[edge['id']]=(die in active if die is not None else all(sides) if mode=='min'
                                         else mode!=STATIONARY and any(sides))
@@ -725,7 +743,13 @@ def assemble(r,source,rows,states,reference=None,full_states=None,*,nominal_key=
                 tips=np.asarray(nominal_face.coords)[[0,-1]]
                 tip=int(np.argmin(shapely.distance(shapely.points(tips),pin)))
                 q['posed_hinge']=shapely.Point(posed_faces[nominal_face].coords[tip])
+            def _edge_die(eid):
+                pol=edge_policy.get(eid)
+                if pol==STATIONARY or not edge_moves.get(eid):return None
+                d=parse_die_mode(pol)
+                return d if d is not None else owner
             q['hinge_edges']=tuple(dict(edge,mode=edge_policy.get(edge['id']),moves=edge_moves.get(edge['id']),
+                                       owner=_edge_die(edge['id']),
                                        geometry=built_edges.get(edge['id']) if shifted and edge['id'] in built_edges
                                                 else (moved_cell(edge['nominal'],edge_owner[edge['id']],mesh=bool(changes)) if shifted else edge['nominal']))
                                   for member in members for edge in edge_defs.get(member['route_identity'],())
@@ -875,7 +899,7 @@ def shared_blocks(r,groups,assembled,states,local_states,owner_frames):
         cells=r.branch_nominal.get(key)
         if cells is None:
             existing=[b for q in rows for b in q.get('between_blocks',()) if not b.get('locked')]
-            blocks=fixed_between_owners(rows[0]['source'],rows,existing,ref,r.tol)
+            blocks=fixed_between_owners(rows[0]['source'],rows,existing,ref,r.tol,r.vias_by_target.get(ref,()))
             cells=tuple(b['nominal'] for b in blocks if not any(
                 b['nominal'].intersection(v['poly']).area>r.tol**2 for v in r.stays if v['net']==rows[0]['net']))
             r.branch_nominal.put(key,cells)
@@ -896,7 +920,9 @@ def shared_blocks(r,groups,assembled,states,local_states,owner_frames):
             die=parse_die_mode(mode)
             moves=die in r.active_dies if die is not None else mode!=STATIONARY and bool(set(owners)&r.active_dies)
             published.append(dict(ref=ref,id=(*ref,*anchor_of(cell)),nominal=cell,geometry=transform(cell,origin,state),
-                                  mode=mode,custom=custom,moves=moves,locked=False))
+                                  mode=mode,custom=custom,moves=moves,locked=False,
+                                  owner=die if die is not None else (a if mode!=STATIONARY and moves else None),
+                                  candidate_owners=tuple(owners)))
         if changes:
             work=[]
             for batch in by_owner.values():

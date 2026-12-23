@@ -29,7 +29,7 @@ class V39ExtraTests(unittest.TestCase):
         self.assertTrue(shapes)
         self.assertTrue(all(not np.array_equal(xy[0],xy[-1]) for _,xy in shapes))
         ends={name:[tuple(p) for n,xy in shapes if n==name for p in (xy[0],xy[-1])] for name,_ in shapes}
-        self.assertEqual(set(ends['L5_D0_A']) & set(ends['L5_D0_B']),{(3.5,0.),(3.5,7.)})
+        self.assertEqual(set(ends['L5_D0_A_1']) & set(ends['L5_D0_B']),{(3.5,0.),(3.5,7.)})
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'regions.dxf';write_regions(snap,data,{'5/0':'固定RDL'},path,settings=cfg)
             import ezdxf

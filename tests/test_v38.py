@@ -126,7 +126,7 @@ class V38Tests(unittest.TestCase):
             abc=[LineString(xy) for name,xy in shapes if name.startswith('L5_D0')]
             source=f['reconstruction']['replacements']['5/0'][0]['geometry']
             self.assertLess(shapely.union_all(abc).symmetric_difference(source.boundary).length,1e-6)
-            self.assertEqual({n for n,_ in shapes if n.startswith('L5_D0')},{'L5_D0_A','L5_D0_B','L5_D0_C'})
+            self.assertEqual({n for n,_ in shapes if n.startswith('L5_D0')},{'L5_D0_A_1','L5_D0_B','L5_D0_C'})
             self.assertFalse(any(g.is_ring for g in abc))
             with tempfile.TemporaryDirectory() as tmp:
                 out=Path(tmp)/'区.dxf';write_regions(snap,f['reconstruction'],e.roles,out)
@@ -137,7 +137,7 @@ class V38Tests(unittest.TestCase):
                 doc=ezdxf.readfile(out)
                 self.assertEqual(len(doc.modelspace().query('INSERT')),3)
                 self.assertTrue(all(closed for layer,_,closed in expanded_outlines(doc.modelspace())
-                                    if layer in ('PKG_REF','DIE_REF')))
+                                    if layer in ('PKG_REF','DIE1')))
         finally:e.close()
 
     def test_holes_scale_merge_and_failed_export_preserves_file(self):
