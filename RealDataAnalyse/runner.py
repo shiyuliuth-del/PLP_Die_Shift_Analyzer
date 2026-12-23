@@ -801,21 +801,40 @@ class Runner:
             time.sleep(.25)
         raise TimeoutError('取消仍未到安全点；任务保留，不能开启下一批')
 
-    def batch_request(self, command, args, key, stop):
+    def _setup_rpc_timeout(self):
+        """Return bounded IPC reply timeout for synchronous backend warm-up (session.prepare / batch.begin)."""
+        base = max(15.0, float(getattr(self.transport, 'timeout', 15) or 15))
+        if self.timeout and self.timeout > 0:
+            return max(base, min(float(self.timeout), 300.0))
+        return 300.0
+
+    def batch_request(self, command, args, key, stop, *, timeout=None):
         # DieWarpStudio V11 does not deduplicate operations by request ID.
         # After a lost reply, recover the owned batch before issuing new work.
+        extra = {'timeout': timeout} if (timeout is not None and isinstance(self.transport, Transport)) else {}
         if self._is_diewarp:
-            return self.transport.request(command, args, request_id=key, stop=stop, retries=0)
-        return self.transport.request(command, args, request_id=key, stop=stop)
+            return self.transport.request(command, args, request_id=key, stop=stop, retries=0, **extra)
+        return self.transport.request(command, args, request_id=key, stop=stop, **extra)
 
     @staticmethod
     def _error_brief(exc):
         if isinstance(exc, RemoteError):
-            err = exc.response.get('error') or {}
-            kind = err.get('type') or exc.kind
-            msg = str(err.get('message') or '').splitlines()[0].strip()
-            return f'{kind}: {msg}' if msg else kind
-        text = str(exc).splitlines()[0].strip() if str(exc) else ''
+            resp = exc.response if isinstance(getattr(exc, 'response', None), dict) else {}
+            raw_err = resp.get('error')
+            err = raw_err if isinstance(raw_err, dict) else {}
+            kind = err.get('type') or getattr(exc, 'kind', None) or 'RemoteError'
+            raw_msg = (
+                err.get('message')
+                or (raw_err if isinstance(raw_err, str) else '')
+                or resp.get('message')
+                or resp.get('status')
+                or ''
+            )
+            lines = [ln.strip() for ln in str(raw_msg).splitlines() if ln.strip()]
+            msg = lines[0] if lines else ''
+            return f'{kind}: {msg}' if msg else str(kind)
+        lines = [ln.strip() for ln in str(exc).splitlines() if ln.strip()]
+        text = lines[0] if lines else ''
         return f'{type(exc).__name__}: {text}' if text else type(exc).__name__
 
     @staticmethod
@@ -827,7 +846,9 @@ class Runner:
         if isinstance(exc, RemoteError):
             if exc.kind in ('MemoryError', 'BrokenProcessPool'):
                 return True
-            msg = str((exc.response.get('error') or {}).get('message') or '').lower()
+            resp = exc.response if isinstance(getattr(exc, 'response', None), dict) else {}
+            raw_err = resp.get('error')
+            msg = str(raw_err.get('message') if isinstance(raw_err, dict) else (raw_err or '')).lower()
             if 'bad alloc' in msg or 'bad_alloc' in msg or 'memoryerror' in msg or 'out of memory' in msg:
                 return True
         if isinstance(exc, RuntimeError):
@@ -1166,15 +1187,33 @@ class Runner:
             lanes_requested = max(1, min(self.workers or 64, budget_mb // 256))
         server = ledger.get('server_info', {})
         is_diewarp = self._is_diewarp
+        setup_timeout = self._setup_rpc_timeout()
         configuration = (server.get('instance_id'), str(directory), lanes_requested, self.memory_mb)
         if not configuration[0] or getattr(self, '_configured_server', None) != configuration:
+            cfg_extra = {'timeout': min(setup_timeout, 60.0)} if isinstance(t, Transport) else {}
             t.request('output.configure', {'output_directory': str(directory), 'max_threads': lanes_requested,
-                                           'max_memory_mb': self.memory_mb}, stop=self.stop)
+                                           'max_memory_mb': self.memory_mb}, stop=self.stop, **cfg_extra)
             if is_diewarp:
                 self.phase('准备 DieWarpStudio 求解器')
-                preparing = t.request('session.prepare', stop=self.stop, retries=0)
-                if preparing.get('task_id'):
-                    t.wait_task(preparing['task_id'], self.stop, self.timeout)
+                prep_extra = {'timeout': setup_timeout} if isinstance(t, Transport) else {}
+                try:
+                    preparing = t.request('session.prepare', stop=self.stop, retries=0, **prep_extra)
+                    if preparing.get('task_id'):
+                        if isinstance(t, Transport):
+                            t.wait_task(preparing['task_id'], self.stop, self.timeout,
+                                        poll_timeout=min(setup_timeout, 60.0))
+                        else:
+                            t.wait_task(preparing['task_id'], self.stop, self.timeout)
+                except RemoteError as exc:
+                    # DieWarpStudio's compute.cancel leaves cancel_event set until batch.begin clears it.
+                    # If session.prepare was rejected solely by a stale cancel_event while user did not stop,
+                    # proceed to batch.begin which calls _ensure_model() and clears cancel_event cleanly.
+                    if (not self.stop.is_set()
+                            and isinstance(getattr(exc, 'response', None), dict)
+                            and exc.response.get('status') == 'cancelled'):
+                        self.note('DieWarpStudio 上次取消标记尚未复位，跳过预热并由 batch.begin 自动复位求解器', 'WARNING')
+                    else:
+                        raise
             self._configured_server = configuration
         segments = ledger.get('sealed_segments', [])
         sealed_count = sum(segment['receipt']['cells'] for segment in segments)
@@ -1203,10 +1242,16 @@ class Runner:
             request['rigid_base_mode'] = 'scheme2_best_candidate'
         self.backend_template, self.backend_template_sha256 = self.template, self.template_sha256
         if self.template and is_diewarp:
+            self.phase('校验并转换模板图纸')
             self.backend_template, self.backend_template_sha256, _ = self.warp_template()
         if self.template:
             request.update(template_path=self.backend_template,template_sha256=self.backend_template_sha256)
-        begin = self.batch_request('batch.begin', request, uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, self.stop)['result']
+        if is_diewarp:
+            self.phase('初始化批次与后端计算池（首次加载网格/模板可能需要数十秒）')
+        begin = self.batch_request(
+            'batch.begin', request, uuid.uuid5(uuid.UUID(run), f'begin:{attempt}').hex, self.stop,
+            timeout=setup_timeout,
+        )['result']
         batch = begin['batch_id']
         self._center_translation = (self.production or self._is_supplement) and begin.get('translation_at_die_center') is True
         actual_threads = int(begin.get('threads') or begin.get('workers') or 1)
@@ -1499,6 +1544,7 @@ class Runner:
             reply = self.batch_request(
                 'batch.end', {'batch_id': batch, 'async_seal': True},
                 uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, sealing,
+                timeout=min(setup_timeout, 60.0),
             )
             seal_info['task_id'] = reply['task_id']
             self._pending_seals.append(seal_info)
@@ -1506,7 +1552,10 @@ class Runner:
                 raise ValueError('实际封装数量与待算数量不符')
             return
         self.set_stage(4, 'OAS 分段封存', f'封存第 {seg_no} 段（{completed} 封装）')
-        reply = self.batch_request('batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, sealing)
+        reply = self.batch_request(
+            'batch.end', {'batch_id': batch}, uuid.uuid5(uuid.UUID(run), f'end:{attempt}').hex, sealing,
+            timeout=min(setup_timeout, 60.0),
+        )
         if self._pending_seals:
             self._poll_pending_seals(block=True, submit_polisher=False)
         receipt = t.wait_task(reply['task_id'], sealing, 0)

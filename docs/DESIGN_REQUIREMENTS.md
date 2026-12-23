@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V163 修复 RealDataAnalyse 联动 DieWarpStudio 15 秒预热超时、陈旧取消标记与二级 `list index out of range` 崩溃
+
+`RealDataAnalyse` 的 `Transport` 须支持按调用覆写的 IPC 超时与 `0.25 s` 级 `stop` 取消响应，严禁对同步构建网格、工作池或加载大模板的 `session.prepare` 与 `batch.begin` 硬编码 `15 s` 客户端超时（任务超时为 `0` 时预热类命令上限须达 `300 s`，`DieWarpStudio` 非批量 `wait_task` 轮询默认 `60 s`），同时须保持对历史 3 参 Mock `rpc` 的向后兼容。当 `DieWarpStudio` 因前次 `compute.cancel` 残留 `cancel_event` 使非用户中止场景下的 `session.prepare` 返回 `status='cancelled'` 时，`Runner` 须记录告警并直接交由 `batch.begin` 复位求解器继续运行。`Runner._error_brief()`、`_is_memory_error()`、`RemoteError.__init__()` 与 `gui.py` 错误首行提取在面对 `error=None`、空消息 `""`、纯空白多行或字符串形态 `error` 时均须安全降级，严禁再抛出 `IndexError: list index out of range` 或 `AttributeError`。
+
 ## V162 RealDataAnalyse 单面良率报表 Excel、芯片失效检查 TXT Map 与最终图纸输出/优化深度提速
 
 `RealDataAnalyse` 任一计算后端（`[方案一]DieShiftAnalyze`、`[方案二]DieShiftMethod`、`[方案三]DieWarpStudio` 与 `RigidRunner`）在整版最终 OAS 发布完成后，须在同一个 `Output/` 目录自动输出当前单面（A 面或 B 面）的良率报表 Excel 与芯片失效检查 TXT Map，严禁将另一面文件混入单面运行输出中。良率报表 Excel 须严格遵循 `DSM良率与map模板2.xlsx` 的 `62 × 8` `Sheet1` 结构、单元格格式、汇总/分象限良率指标与样式，缺失的厂务元数据（如 `Machine ID`）须保持留空，所有字符串/文件名须做 XML 控制字符与公式注入净化；TXT Map 须严格遵循 12 行 CRLF 头 + `RowData:` 矩阵格式（4 象限 A 面输出 `*001.txt～*004.txt`、B 面输出 `*011.txt～*014.txt`，非 4 象限输出单份 `.txt`），优先自动发现同面同 Lot 原始机台 TXT Map 按有效行列边界精确叠写 `053`（线宽违例）/ `054`（线距违例）/ `000`（通过）并完整保留原图 `@@@`/`___` 与外围边框，缺失原始机台图时按封装实测坐标自动聚类合成；报告生成须直接复用已完成的 W/S 卡控标记与 DRC 分类结果（严禁增加额外 DRC 复算），在磁盘占用或权限异常时采用改名回退与日志提示且绝不破坏已发布的最终 OAS，并须完整透传 `InterruptedError` 取消信号。最终 OAS 输出与图形优化/压缩提速（C++ GEOS RDP、连通分量变更边包围盒、DBU 整数相对差集缓存 + `1e-9 μm` 接缝防漏守卫、批量展平及阶段 6 中间合图 `join_level=1`）须保证与既有几何容差、同层防碰精度、零 ULP 漂移与最终输出压缩等级严格等价。

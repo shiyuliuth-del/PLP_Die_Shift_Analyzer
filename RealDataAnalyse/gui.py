@@ -1000,7 +1000,7 @@ class Window(W.QMainWindow):
                 self.response.setPlainText(message)
                 self.log_view.appendPlainText(message)
                 self.logger.error('%s', message)
-                first_line = message.splitlines()[0]
+                first_line = (message.splitlines() or [str(exc) or '运行失败'])[0]
                 self.progress.status('已停止 · ' + first_line)
                 self.progress.failed = True
                 if not count_only:

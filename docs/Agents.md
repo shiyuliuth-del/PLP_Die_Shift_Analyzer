@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V163 修复 RealDataAnalyse 联动 DieWarpStudio 15 秒预热超时、陈旧取消标记与二级 `list index out of range` 崩溃
+
+基于最新 `origin/main`（V162 `e5d667c`）复现并根治 RealDataAnalyse 联动 `DieWarpStudio V35` 报错：`13:42:37 -> 13:42:52` 精确 15 秒 `TimeoutError: IPC reply timed out` 与随后的 `IndexError: list index out of range`。定位完整因果链：(1) `DieWarpStudio` 同步 `_batch_begin()`（V35 新增紧间距加密节点叠加补偿/WKB/模型序列化/多进程池拉起与 `_get_warp_plan`）在大板上可超过 RealDataAnalyse 硬编码 15 秒客户端 `Transport.timeout`；(2) 超时触发 `compute.cancel` 后 `DieWarpStudio` 的 `cancel_event` 保持置位直至下次 `batch.begin`，导致重试调用 `session.prepare` 立即返回 `status='cancelled', error=None`，触发 `Runner._error_brief()` 的 `"".splitlines()[0]` 抛出 `IndexError: list index out of range`。在 `transport.py`、`runner.py`、`instances.py`、`gui.py` 完成全链路修复并新增 `tests/test_v163.py`（4 项专项回归，含真实 `local_ipc.Server` 慢 `batch.begin`、长超时 `stop` 响应及连接真实 `DieWarpStudio V35` 取消恢复实测），全部关联回归测试（84+ 项）与 `tools/check_contribution.py` 均验证通过。
+
 ## V162 RealDataAnalyse 单面良率报表 Excel、芯片失效检查 TXT Map 与最终图纸输出/优化深度提速
 
 基于最新 `origin/main`（V161 `df4107d`，全程同步确认 `BEHIND=0`）完成全部 3 项用户需求：对照用户随附模板（`DSM良率与map模板2.xlsx` 与 `map及良率报表.zip`）新增 `RealDataAnalyse/panel_reports.py` 并全链路接入 `ws_policy.py`、`runner.py`、`layer_runner.py`、`rigid_backend.py` 与 `tools/package_release.py`，在大板 OAS 输出完成的同一 `Output/` 目录自动输出单面良率报表 Excel 与芯片失效检查 TXT Map（严格单面隔离、缺失元数据留空、零冗余 DRC 复算）；深度定位并优化最终图纸输出与图形优化/压缩瓶颈（`boundary_optimizer.py` C++ GEOS RDP 9.0× 提速与标量混合优化、`result_geometry.py` 连通分量变更边包围盒 + DBU 整数缓存 + 4 级渐进预筛 + 批量展平、`backend_template.py` 批量 `flatten_packages`、`runner.py` 阶段 6/7 消除双重高压缩），实测真实 16 封装变形 `sh22_quadrants.gds` 整理重写提速 **7.7×～8.8×**（`45.533 s → 5.167 s～5.908 s`，体积 `566.3 KB → 548.8 KB`），64 封装重叠版图提速 **17.7×**（`2.812 s → 0.159 s`），512 封装批量展平仅 **`7.7 ms`**。调用独立只读代码审计子代理（`Fast V161 Code Auditor`）审查全量变更并闭环修复全部 8 项问题（0 P0 / 4 P1 / 4 P2），新增 `tests/test_v162.py`（9 项专项、模板保真、性能与审计回归测试）并同步更新 6 份校验 `Output/` 目录产物的既有测试，全部核心回归测试与 `tools/check_contribution.py` 均验证通过。

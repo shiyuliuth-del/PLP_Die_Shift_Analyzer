@@ -419,11 +419,20 @@ def default_endpoint(backend=BACKEND_DIE_SHIFT):
 
 class RemoteError(RuntimeError):
     def __init__(self, response):
-        self.response = response
-        self.kind = (response.get('error') or {}).get('type', 'RemoteError')
-        error = response.get('error') or {}
-        detail = error.get('message') or response.get('message') or response.get('status') or '服务没有返回详细原因'
-        identity = response.get('task_id') or response.get('id')
+        if isinstance(response, dict):
+            self.response = response
+        else:
+            self.response = {'error': {'type': 'RemoteError', 'message': str(response)}}
+        raw_err = self.response.get('error')
+        if isinstance(raw_err, dict):
+            error = raw_err
+        elif raw_err:
+            error = {'type': 'RemoteError', 'message': str(raw_err)}
+        else:
+            error = {}
+        self.kind = error.get('type') or 'RemoteError'
+        detail = error.get('message') or self.response.get('message') or self.response.get('status') or '服务没有返回详细原因'
+        identity = self.response.get('task_id') or self.response.get('id')
         suffix = f'（任务 {identity}）' if identity else ''
         super().__init__(f'{self.kind} · {detail}{suffix}')
 
@@ -1226,11 +1235,27 @@ class Transport:
         self._cached_descriptor = stamp, descriptor
         return descriptor
 
-    def rpc(self, command, args=None, request_id=None):
+    def _rpc(self, command, args=None, request_id=None, *, timeout=None, stop=None):
+        eff_timeout = self.timeout if timeout is None else max(0.1, float(timeout))
         # Client() authentication itself has no timeout. Bound it too; stuck
         # daemon workers are capped and never keep GUI shutdown alive.
-        if not self.slots.acquire(timeout=self.timeout):
-            raise TimeoutError('IPC连接槽已耗尽；服务可能无响应')
+        if stop is None:
+            if not self.slots.acquire(timeout=eff_timeout):
+                raise TimeoutError('IPC连接槽已耗尽；服务可能无响应')
+        else:
+            slot_deadline = time.monotonic() + eff_timeout
+            acquired = False
+            while True:
+                if stop.is_set():
+                    raise InterruptedError(stop_reason(stop))
+                rem = slot_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if self.slots.acquire(timeout=min(0.25, rem)):
+                    acquired = True
+                    break
+            if not acquired:
+                raise TimeoutError('IPC连接槽已耗尽；服务可能无响应')
         request_id = request_id or uuid.uuid4().hex
         result = queue.Queue(maxsize=1)
         def invoke():
@@ -1242,7 +1267,7 @@ class Transport:
                 update_linked_backend(self)
                 if self.trace:
                     self.trace.record('send', self.endpoint, dict(id=request_id, command=command, args=args or {}, instance=descriptor.get('instance_id')))
-                response = call(self.endpoint, command, args, self.timeout, request_id, descriptor)
+                response = call(self.endpoint, command, args, eff_timeout, request_id, descriptor)
                 if self.trace:
                     self.trace.record('receive', self.endpoint, response)
                 result.put((True, response))
@@ -1253,21 +1278,42 @@ class Transport:
             finally:
                 self.slots.release()
         threading.Thread(target=invoke, name='rda-ipc', daemon=True).start()
-        try:
-            ok, value = result.get(timeout=self.timeout + .5)
-        except queue.Empty:
-            raise TimeoutError('IPC连接、认证或响应超时') from None
+        if stop is None:
+            try:
+                ok, value = result.get(timeout=eff_timeout + .5)
+            except queue.Empty:
+                raise TimeoutError('IPC连接、认证或响应超时') from None
+        else:
+            deadline = time.monotonic() + eff_timeout + .5
+            while True:
+                if stop.is_set():
+                    raise InterruptedError(stop_reason(stop))
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError('IPC连接、认证或响应超时') from None
+                try:
+                    ok, value = result.get(timeout=min(0.25, rem))
+                    break
+                except queue.Empty:
+                    continue
         if not ok:
             raise value
         return value
 
-    def request(self, command, args=None, request_id=None, stop=None, retries=5):
+    def rpc(self, command, args=None, request_id=None, *, timeout=None, stop=None):
+        return self._rpc(command, args, request_id, timeout=timeout, stop=stop)
+
+    def request(self, command, args=None, request_id=None, stop=None, retries=5, timeout=None):
         key = request_id or uuid.uuid4().hex
+        use_native_rpc = type(self).rpc is Transport.rpc and 'rpc' not in self.__dict__
         for attempt in range(retries + 1):
             if stop is not None and stop.is_set():
                 raise InterruptedError(stop_reason(stop))
             try:
-                response = self.rpc(command, args, key)
+                if use_native_rpc:
+                    response = self._rpc(command, args, key, timeout=timeout, stop=stop)
+                else:
+                    response = self.rpc(command, args, key)
             except (OSError, EOFError, TimeoutError, json.JSONDecodeError):
                 if attempt == retries:
                     raise
@@ -1280,7 +1326,9 @@ class Transport:
                             actual_label = BACKEND_DISPLAY_NAMES.get(actual, str(actual))
                             raise BackendMismatch(f'IPC入口属于 {actual_label}，当前选择的是 {backend_display_name(self.backend)}')
                     return response
-                if response.get('error', {}).get('type') != 'Busy' or attempt == retries:
+                raw_err = response.get('error')
+                err_type = raw_err.get('type') if isinstance(raw_err, dict) else None
+                if err_type != 'Busy' or attempt == retries:
                     raise RemoteError(response)
             delay = min(2., .2 * 2**attempt)
             if stop is not None:
@@ -1472,7 +1520,7 @@ class Transport:
             stop.wait(.3)
         raise TimeoutError(f'等待工程ready超时：{last}')
 
-    def wait_task(self, task_id, stop, timeout=0, progress=None, *, batch_poll=False):
+    def wait_task(self, task_id, stop, timeout=0, progress=None, *, batch_poll=False, poll_timeout=None):
         until = time.monotonic() + timeout if timeout else float('inf')
         # A faster bounded cadence is useful for the external backend's
         # package path. Interactive and long-running control commands keep
@@ -1481,8 +1529,16 @@ class Transport:
         changed = time.monotonic()
         previous = None
         delay, max_delay = (.025, .12) if batch_poll else (.05, .25)
+        rpc_poll_timeout = poll_timeout
+        if rpc_poll_timeout is None and not batch_poll and self.backend == BACKEND_DIE_WARP:
+            rpc_poll_timeout = max(self.timeout, 60)
+            if timeout and timeout > 0:
+                rpc_poll_timeout = min(rpc_poll_timeout, max(self.timeout, timeout))
         while time.monotonic() < until:
-            task = self.request('task.get', {'task_id': task_id}, stop=stop)['result']
+            if rpc_poll_timeout is not None:
+                task = self.request('task.get', {'task_id': task_id}, stop=stop, timeout=rpc_poll_timeout)['result']
+            else:
+                task = self.request('task.get', {'task_id': task_id}, stop=stop)['result']
             signature = (task['status'], task.get('progress'), task.get('message'))
             if signature != previous:
                 previous, changed = signature, time.monotonic()

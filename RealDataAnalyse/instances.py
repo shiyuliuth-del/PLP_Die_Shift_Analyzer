@@ -77,7 +77,8 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
                     continue
             # V47 may enable IPC without automatically preparing geometry.
             if project_matches(info, project) and not requested and not info.get('running') and not info.get('preparing_task'):
-                transport.request('session.prepare', stop=stop)
+                prep_extra = {'timeout': max(transport.timeout, 60)} if isinstance(transport, Transport) else {}
+                transport.request('session.prepare', stop=stop, **prep_extra)
                 requested = True
             stop.wait(.25)
         raise TimeoutError('等待工程准备超时')
