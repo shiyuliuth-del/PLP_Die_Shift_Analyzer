@@ -18,6 +18,7 @@ from .supplement import (
 )
 from . import quadrants
 from .re_project_format import is_project as is_layer_project
+from .theory_coords import discover_theory_coords_files, is_theory_coords_excel
 
 SETTINGS = 'RealDataAnalyse.project.json'
 GD55_INPUTS = ('GD55_1105.gds', 'GD55.dshift.json',
@@ -255,7 +256,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
             if json.loads(project.read_bytes()) != data:
                 raise ValueError('工程在重定位期间被修改，请重新打开项目')
             atomic_save(project, repaired)
-    for key in ('template', 'database', 'output'):
+    for key in ('template', 'database', 'output', 'theory_coords'):
         if saved.get(key):
             if key == 'template':
                 saved[key] = format_templates_text(relocated_setting(root, part) for part in split_template_spec(saved[key]))
@@ -328,12 +329,32 @@ def load_folder(folder, backend='DieShiftAnalyze'):
                 directories.append(legacy_excel if legacy_excel.is_dir() else root)
             for directory in die_folders or directories:
                 for path in sorted(directory.iterdir()):
-                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
+                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path):
                         path = inside(directory,path)
                         if path not in known and path not in excluded:
                             files.append(dict(path=str(path),enabled=True))
                             known.add(path)
             die_count = len(die_folders)
+    theory_dirs = [excel]
+    if legacy_excel.is_dir():
+        theory_dirs.append(legacy_excel)
+    if measurement and measurement.get('root'):
+        mroot = Path(measurement['root'])
+        if mroot.is_dir():
+            theory_dirs.append(mroot)
+    theory_dirs.append(root)
+    discovered_theory = discover_theory_coords_files(theory_dirs)
+    theory_coords = ''
+    explicitly_cleared_theory = ('theory_coords' in saved and saved.get('theory_coords') == '')
+    if saved.get('theory_coords'):
+        try:
+            tc_path = theory_coords_file(root, saved['theory_coords'])
+            if tc_path is not None:
+                theory_coords = str(tc_path)
+        except ValueError:
+            theory_coords = ''
+    if not theory_coords and not explicitly_cleared_theory and discovered_theory:
+        theory_coords = str(discovered_theory[0])
     saved_templates = []
     raw_saved_tpl = saved.get('templates') if 'templates' in saved else saved.get('template')
     if raw_saved_tpl:
@@ -362,6 +383,10 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         path = inside(root, item['path'])
         if path.parent in (excel, legacy_excel, *die_folders) and not path.is_file():
             continue
+        if path.is_file() and is_theory_coords_excel(path):
+            if not theory_coords and 'theory_coords' not in saved:
+                theory_coords = str(path)
+            continue
         entry = dict(path=str(path), enabled=bool(item.get('enabled', True)))
         if 'profile' in item:
             entry['profile'] = copy.deepcopy(item['profile'])
@@ -379,7 +404,8 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     if not measurement or not set(profile['columns']).intersection(HEADINGS):
         profile = copy.deepcopy(default_profile if measurement else profile)
     return dict(folder=str(root), workspace=str(workspace), project=str(project), files=normalized,
-                template=template, templates=[str(p) for p in templates], database=str(database), output=str(output),
+                template=template, templates=[str(p) for p in templates], theory_coords=theory_coords,
+                database=str(database), output=str(output),
                 profile=profile, controls=controls, shared_mapping=bool(saved.get('shared_mapping', True)),
                 measurement=measurement, supplement=supplement, excluded_excel=sorted(map(str,excluded)))
 
@@ -462,14 +488,14 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
                 if not directory.is_dir():
                     continue
                 for path in sorted(directory.iterdir()):
-                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx'):
+                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path):
                         resolved = inside(directory, path)
                         if resolved not in seen:
                             seen.add(resolved)
                             discovered.append(resolved)
             if not discovered and not measurement:
                 for path in sorted(root.iterdir()):
-                    if table_file(path) and path.suffix.lower() == '.xlsx':
+                    if table_file(path) and path.suffix.lower() == '.xlsx' and not is_theory_coords_excel(path):
                         resolved = inside(root, path)
                         if resolved not in seen:
                             seen.add(resolved)
@@ -483,17 +509,29 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
                 files.append(entry)
             die_count = len(die_folders)
 
+    theory_dirs = [excel]
+    if legacy_excel.is_dir():
+        theory_dirs.append(legacy_excel)
+    if measurement and measurement.get('root'):
+        mroot = Path(measurement['root'])
+        if mroot.is_dir():
+            theory_dirs.append(mroot)
+    theory_dirs.append(root)
+    discovered_theory = discover_theory_coords_files(theory_dirs)
+    theory_coords = str(discovered_theory[0]) if discovered_theory else ''
+
     templates = discover_templates(root)
     default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
     return dict(
         files=files, measurement=measurement, supplement=supplement, die_count=die_count,
         default_profile=copy.deepcopy(default_profile),
         template=format_templates_text(templates), templates=[str(p) for p in templates],
+        theory_coords=theory_coords,
     )
 
 
 def save_folder(folder, project, files, database, output, profile, controls, shared_mapping=True, template=None,
-                measurement=None, excluded_excel=()):
+                measurement=None, excluded_excel=(), theory_coords=None):
     root = Path(folder).resolve()
     workspace = provision_project(root)
     def relative(path):
@@ -506,11 +544,40 @@ def save_folder(folder, project, files, database, output, profile, controls, sha
     elif len(resolved_templates) > 1:
         payload['templates'] = [relative(p) for p in resolved_templates]
         payload['template'] = '; '.join(payload['templates'])
+    if theory_coords is not None:
+        tc_text = str(theory_coords).strip()
+        if tc_text:
+            tc_path = theory_coords_file(root, tc_text)
+            payload['theory_coords'] = relative(tc_path)
+        else:
+            tc_dirs = [workspace / 'Excel']
+            leg = inside(root, 'Excel')
+            if leg.is_dir():
+                tc_dirs.append(leg)
+            if measurement and measurement.get('root'):
+                mroot = Path(measurement['root'])
+                if mroot.is_dir():
+                    tc_dirs.append(mroot)
+            tc_dirs.append(root)
+            if discover_theory_coords_files(tc_dirs):
+                payload['theory_coords'] = ''
     if measurement:
         payload['measurement'] = {key: value for key, value in measurement.items() if key != 'root'}
     selected = {inside(root,item['path']) for item in files}
     payload['excluded_excel'] = sorted(relative(path) for path in excluded_excel if inside(root, path) not in selected)
     atomic_save(inside(workspace, SETTINGS), payload)
+
+
+def theory_coords_file(root, value):
+    if not value:
+        return None
+    path = inside(root, value)
+    if path.suffix.lower() != '.xlsx' or not path.is_file():
+        raise ValueError(f'理论坐标 Excel 须为已有 .xlsx 文件：{value}')
+    if any(path.is_relative_to(inside(root, directory)) for directory in (
+            'Output', f'{REALDATA_DIRECTORY}/Output')):
+        raise ValueError('理论坐标 Excel 须存放在 Output 目录之外')
+    return path
 
 
 def template_file(root, value):

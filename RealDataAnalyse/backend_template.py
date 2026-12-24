@@ -110,6 +110,7 @@ def merge_templates_into_oas(
     omit_package_cells=(),
     replace_package_cells=(),
     replace_with_original_cells=None,
+    add_unmeasured_original_cells=None,
     original_cell_builder=None,
     flatten_packages=False,
     level=3,
@@ -118,6 +119,7 @@ def merge_templates_into_oas(
     on_progress=None,
 ):
     """Strip omitted ERROR/FAIL packages, replace Spec-1 packages with one shared original Cell,
+    place unmeasured theoretical package positions with that same shared original Cell,
     and/or hierarchically merge GDS/OAS templates into final OAS.
 
     - When ``replace_with_original_cells`` is non-empty (Spec-1 W/S gate fallback), builds ONE shared
@@ -125,6 +127,9 @@ def merge_templates_into_oas(
       copper and diagnostic markers for those package slots, and places references to that single
       shared cell at each package's exact placement origin (preserved even if ``omit_package_cells``
       or ``flatten_packages`` is active).
+    - When ``add_unmeasured_original_cells`` is non-empty (theoretical coordinates sites with no
+      measurement data), reuses that exact same shared ``G_ORIGINAL`` cell and places direct
+      references at each unmeasured ``(x_um, y_um)`` origin on ``TopCell`` in one fast batch.
     - When ``omit_package_cells`` is non-empty (``不输出失效封装``), drops references matching those
       package cell names from ``TopCell`` and prunes their unreferenced cells/subcells so those
       package slots remain completely empty in the output OAS.
@@ -143,14 +148,40 @@ def merge_templates_into_oas(
         orig_map = {str(k): (float(v[0]), float(v[1])) for k, v in replace_with_original_cells if k and v is not None}
     else:
         orig_map = {}
+
+    unmeasured_origins = []
+    seen_unmeasured = set()
+    raw_unmeasured = (
+        add_unmeasured_original_cells.values()
+        if isinstance(add_unmeasured_original_cells, dict)
+        else (add_unmeasured_original_cells or ())
+    )
+    for item in raw_unmeasured:
+        if item is None:
+            continue
+        if (isinstance(item, (tuple, list)) and len(item) == 2
+                and isinstance(item[1], (tuple, list)) and len(item[1]) == 2):
+            origin_xy = (float(item[1][0]), float(item[1][1]))
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            origin_xy = (float(item[0]), float(item[1]))
+        else:
+            continue
+        if not (math.isfinite(origin_xy[0]) and math.isfinite(origin_xy[1])):
+            continue
+        dedup_key = (round(origin_xy[0], 6), round(origin_xy[1], 6))
+        if dedup_key not in seen_unmeasured:
+            seen_unmeasured.add(dedup_key)
+            unmeasured_origins.append(origin_xy)
+
     # Packages actively filled with the shared original drawing are never omitted by omit_error_packages.
     omit_set = {str(name) for name in (omit_package_cells or ()) if name} - set(orig_map)
-    if not templates and not omit_set and not orig_map and not flatten_packages and not force_rewrite:
+    if not templates and not omit_set and not orig_map and not unmeasured_origins and not flatten_packages and not force_rewrite:
         return dict(
             merged_templates=0,
             replaced_packages=0,
             omitted_packages=0,
             replaced_with_original=0,
+            added_unmeasured_original=0,
             original_cell_name='',
         )
     if stop is not None and stop.is_set():
@@ -172,15 +203,18 @@ def merge_templates_into_oas(
                 out_top.add(gdstk.Reference(cell))
 
     replaced_orig_total = 0
+    added_unmeasured_total = 0
     original_cell_name = ''
-    if orig_map:
+    g_orig = None
+    if orig_map or unmeasured_origins:
         if original_cell_builder is None:
-            raise ValueError('替换超规格1封装为原始图形缺少 original_cell_builder')
-        if on_progress:
-            on_progress(f'正在将 {len(orig_map)} 个超规格1封装替换为共享原始图形 Cell')
+            raise ValueError('填充共享原始封装图形缺少 original_cell_builder')
         used_init = {c.name for c in out_lib.cells}
         g_orig = original_cell_builder(out_lib, used_init)
         original_cell_name = g_orig.name
+    if orig_map:
+        if on_progress:
+            on_progress(f'正在将 {len(orig_map)} 个超规格1封装替换为共享原始图形 Cell')
         # Remove existing reconstructed references for these package slots first.
         old_refs = [ref for ref in list(out_top.references) if ref.cell_name in orig_map]
         if old_refs:
@@ -188,15 +222,25 @@ def merge_templates_into_oas(
         old_cells = [c for c in list(out_lib.cells) if c.name in orig_map]
         if old_cells:
             out_lib.remove(*old_cells)
-        for pkg_name, origin_xy in orig_map.items():
-            if flatten_packages:
-                out_top.add(gdstk.Reference(g_orig, origin=origin_xy))
-            else:
+        if flatten_packages:
+            out_top.add(*(gdstk.Reference(g_orig, origin=origin_xy) for origin_xy in orig_map.values()))
+            replaced_orig_total = len(orig_map)
+        else:
+            wrapper_refs = []
+            for pkg_name, origin_xy in orig_map.items():
                 wrapper = out_lib.new_cell(pkg_name)
                 wrapper.add(gdstk.Reference(g_orig, origin=(0.0, 0.0)))
-                out_top.add(gdstk.Reference(wrapper, origin=origin_xy))
-            replaced_orig_total += 1
+                wrapper_refs.append(gdstk.Reference(wrapper, origin=origin_xy))
+                replaced_orig_total += 1
+            if wrapper_refs:
+                out_top.add(*wrapper_refs)
         _prune_unreachable_cells(out_lib, [out_top])
+
+    if unmeasured_origins:
+        if on_progress:
+            on_progress(f'正在为 {len(unmeasured_origins)} 个无量测理论封装位置摆放共享原始封装 Cell（{original_cell_name}）')
+        out_top.add(*(gdstk.Reference(g_orig, origin=origin_xy) for origin_xy in unmeasured_origins))
+        added_unmeasured_total = len(unmeasured_origins)
 
     omitted_total = 0
     if omit_set:
@@ -376,6 +420,7 @@ def merge_templates_into_oas(
         replaced_packages=replaced_total,
         omitted_packages=omitted_total,
         replaced_with_original=replaced_orig_total,
+        added_unmeasured_original=added_unmeasured_total,
         original_cell_name=original_cell_name,
         unmatched_flat_templates=unmatched_flat_templates,
     )

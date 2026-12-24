@@ -44,6 +44,7 @@ from .projects import (
     save_folder,
     template_file,
     template_files,
+    theory_coords_file,
 )
 from .runner import Runner, nominal_limits
 from .storage import Ledger, configure_logging, read_task_metadata
@@ -474,6 +475,17 @@ class Window(W.QMainWindow):
         row.addWidget(self.remove_files)
         row.addStretch()
         excel_files.addLayout(row)
+        theory_form = W.QFormLayout()
+        self.theory_coords = self.path_row(
+            theory_form, '理论坐标Excel', '', '*.xlsx', 'theory_coords',
+            on_pick=self.select_theory_coords,
+        )
+        self.theory_coords.setClearButtonEnabled(True)
+        self.theory_coords.setToolTip(
+            '可选：导入 MapSplitStudio 输出的大板芯片理论位置坐标 Excel（PKG_Coords 工作表）。\n'
+            '大板中无量测数据但理论坐标表有记录的封装，最终输出 OAS 时会在对应位置直接摆放共享原始封装 Cell（G_ORIGINAL）。'
+        )
+        excel_files.addLayout(theory_form)
         self.supplement = None
         self.supplement_label = W.QLabel()
         self.supplement_label.setWordWrap(True)
@@ -615,7 +627,10 @@ class Window(W.QMainWindow):
         self.run_button = W.QPushButton('运行 / 继续补算')
         self.stop_button = W.QPushButton('安全停止')
         self.stop_button.setEnabled(False)
-        for widget in (self.import_button, self.run_button, self.stop_button):
+        self.live_map_button = W.QPushButton('实时Map显示')
+        self.live_map_button.setToolTip('单独弹出窗口实时显示大板全部理论封装边框、有量测边框颜色、处理进度填充图案与 PASS/ERROR/FAIL 状态')
+        self.live_map_window = None
+        for widget in (self.import_button, self.run_button, self.stop_button, self.live_map_button):
             controls.addWidget(widget)
         task_layout.addLayout(controls)
         self.table = W.QTableWidget(0, 6)
@@ -710,6 +725,7 @@ class Window(W.QMainWindow):
         self.import_button.clicked.connect(self.do_import)
         self.run_button.clicked.connect(self.do_run)
         self.stop_button.clicked.connect(self.stop_work)
+        self.live_map_button.clicked.connect(self.open_live_map)
         self.send_button.clicked.connect(self.send)
         self.command.currentTextChanged.connect(self.command_changed)
         prev.clicked.connect(lambda: self.change_page(-1))
@@ -942,7 +958,7 @@ class Window(W.QMainWindow):
         for widget in (self.backend_combo, self.backend_dir_button, self.layer_settings_button, self.connect_button, self.start_button, self.reload_excel_button, self.add_files, self.remove_files,
                        self.folder, self.folder_button, self.import_button, self.run_button, self.send_button,
                        self.command, self.args, self.wait_check,
-                       self.endpoint, self.project, self.database, self.output, self.template, self.profile,
+                       self.endpoint, self.project, self.database, self.output, self.template, self.theory_coords, self.profile,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
                        *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets,
                        self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled,
@@ -1461,6 +1477,7 @@ class Window(W.QMainWindow):
                         config['resume_compress_output'] = frozen.get('compress_output',False)
                         config['resume_omit_error_packages'] = frozen.get('omit_error_packages', False)
                         config['resume_ws_gate'] = frozen.get('ws_gate')
+                        config['resume_theory_coords'] = frozen.get('theory_coords', '')
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     self.logger.warning('读取任务恢复信息失败：%s', exc)
             if link:
@@ -1482,6 +1499,9 @@ class Window(W.QMainWindow):
             self.folder_status(True)
             self.project.setText(config['project'])
             self.template.setText(config['template'])
+            self.theory_coords.setText(
+                config['resume_theory_coords'] if 'resume_theory_coords' in config else config.get('theory_coords', '')
+            )
             self.database.setText(config['database'])
             self.output.setText(config['output'])
             if config.get('resume_endpoint'):
@@ -1553,6 +1573,7 @@ class Window(W.QMainWindow):
             self.table.setRowCount(0)
             if not config.get('controls', {}).get('timeout'):
                 self.timeout.setValue(0)
+            self._refresh_live_map_if_open(force=True, refit=True)
             if config.get('info'):
                 self.accept_info(config['info'])
                 self.button_status(self.start_button, True)
@@ -1694,8 +1715,50 @@ class Window(W.QMainWindow):
             persisted_controls[key] = orig_val
         save_folder(self.project_root, self.project.text(), files, self.database.text(), self.output.text(), profile,
                     persisted_controls, shared_mapping=self.mapping_mode, template=self.template.text().strip(),
-                    measurement=self.measurement, excluded_excel=self.excluded_excel)
+                    measurement=self.measurement, excluded_excel=self.excluded_excel,
+                    theory_coords=self.theory_coords.text().strip())
         return files, profile
+
+    def select_theory_coords(self, path):
+        if self.project_root is None:
+            self.log('请先选择项目文件夹')
+            return
+        root = self.project_root
+        def copy_and_check(stop, progress):
+            from .theory_coords import load_theory_coords_excel
+            loaded = load_theory_coords_excel(path, stop=stop, progress=progress)
+            targets = copy_inputs(root, [path], stop, 'Excel', ('.xlsx',))
+            tc_path = theory_coords_file(root, targets[0])
+            return dict(path=str(tc_path), count=loaded['count'], die_count=loaded.get('die_count', 0))
+        def done(info):
+            self.theory_coords.setText(info['path'])
+            try:
+                self.persist()
+            except (OSError, ValueError) as exc:
+                self.log(exc)
+            self.log(f'已设置芯片理论位置坐标 Excel：{Path(info["path"]).name}（共 {info["count"]} 颗理论封装）')
+            self._refresh_live_map_if_open(force=True, refit=True)
+        self.execute(copy_and_check, done, operation='导入芯片理论位置坐标 Excel')
+
+    def _refresh_live_map_if_open(self, *, force=False, refit=False):
+        win = getattr(self, 'live_map_window', None)
+        if win is not None and win.isVisible():
+            win.refresh_now(force=force, refit=refit)
+
+    def open_live_map(self):
+        if getattr(self, 'live_map_window', None) is None:
+            from .live_map import LiveMapWindow
+            self.live_map_window = LiveMapWindow(
+                lambda: (self.database.text().strip(), self.theory_coords.text().strip()),
+                parent=self,
+            )
+        win = self.live_map_window
+        win.show()
+        if win.isMinimized():
+            win.showNormal()
+        win.raise_()
+        win.activateWindow()
+        win.refresh_now(force=False)
 
     def select_template(self, paths):
         if self.project_root is None:
@@ -1752,6 +1815,7 @@ class Window(W.QMainWindow):
             self.ignore_measurement_failure.setEnabled(bool(self.measurement))
             self.set_files(refreshed['files'])
             self.template.setText(refreshed.get('template', ''))
+            self.theory_coords.setText(refreshed.get('theory_coords', ''))
             self.update_supplement_banner()
             try:
                 self.persist()
@@ -1759,7 +1823,9 @@ class Window(W.QMainWindow):
                 self.log(exc)
             mode_tag = '（补充运行模式）' if self.supplement else ''
             tpl_tag = f'，模板 {len(refreshed.get("templates") or ())} 个' if refreshed.get('templates') else ''
-            self.log(f'已重新读取项目文件{mode_tag}：Excel {len(refreshed["files"])} 个{tpl_tag}')
+            tc_tag = f'，理论坐标 {Path(refreshed["theory_coords"]).name}' if refreshed.get('theory_coords') else ''
+            self.log(f'已重新读取项目文件{mode_tag}：Excel {len(refreshed["files"])} 个{tpl_tag}{tc_tag}')
+            self._refresh_live_map_if_open(force=True, refit=True)
             if self.supplement and self.supplement.get('auto_disabled'):
                 names = '、'.join(Path(p).name for p in self.supplement['auto_disabled'])
                 self.log(f'补充运行模式已自动取消勾选多余表格：{names}')
@@ -1822,27 +1888,43 @@ class Window(W.QMainWindow):
         files, _ = W.QFileDialog.getOpenFileNames(self, '添加各DIE测量表或补充输出Excel', str(self.project_root), pattern)
         if not files:
             return
+        from .theory_coords import is_theory_coords_excel
+        theory_picks = [f for f in files if is_theory_coords_excel(f)]
+        meas_picks = [f for f in files if f not in theory_picks]
         entries = self.file_entries()
         existing = {entry['path'] for entry in entries}
-        def done(paths):
-            for path in paths:
+        def done(result):
+            routed_theory = result.get('theory', [])
+            meas_paths = result.get('measurement', [])
+            for path in meas_paths:
                 self.excluded_excel.discard(Path(path))
                 if path not in existing:
                     entries.append(dict(path=path, enabled=True))
                     existing.add(path)
+            if routed_theory:
+                self.theory_coords.setText(routed_theory[-1])
+                self.log(f'检测到所选文件为芯片理论位置坐标 Excel，已自动填入「理论坐标Excel」：{Path(routed_theory[-1]).name}')
+                self._refresh_live_map_if_open(force=True, refit=True)
             self.set_files(entries)
             self._refresh_supplement_from_entries(entries)
             self.persist()
         root = self.project_root
-        if self.measurement:
+        meas_dest = 'Excel'
+        meas_suffixes = ('.xlsx', '.csv')
+        if self.measurement and meas_picks:
             dies = [path.name for path in folders(self.measurement['root'])]
             name, ok = W.QInputDialog.getItem(self, '选择芯片目录', '芯片名称', dies, 0, False)
             if not ok:
                 return
-            destination = (Path(self.measurement['root']) / name).relative_to(root / REALDATA_DIRECTORY)
-            add = lambda stop, progress: copy_inputs(root, files, stop, destination, SUFFIXES)
-        else:
-            add = lambda stop, progress: copy_inputs(root, files, stop, 'Excel', ('.xlsx', '.csv'))
+            meas_dest = (Path(self.measurement['root']) / name).relative_to(root / REALDATA_DIRECTORY)
+            meas_suffixes = SUFFIXES
+        def add(stop, progress):
+            out = {'measurement': [], 'theory': []}
+            if meas_picks:
+                out['measurement'] = copy_inputs(root, meas_picks, stop, meas_dest, meas_suffixes)
+            if theory_picks:
+                out['theory'] = copy_inputs(root, theory_picks, stop, 'Excel', ('.xlsx',))
+            return out
         self.execute(add, done, operation='添加Excel')
 
     def delete_files(self):
@@ -1880,10 +1962,12 @@ class Window(W.QMainWindow):
             for warning in value.get('warnings', ()):
                 self.log_view.appendPlainText('导入警告 · ' + warning)
             self.persist()
+            self._refresh_live_map_if_open(force=True, refit=True)
         project, measurement, supplement = self.project.text(), self.measurement, self.supplement
         skip_failed = self.ignore_measurement_failure.isChecked()
         endpoint, timeout = self.endpoint.text(), self.timeout.value()
         backend, app_dir = self.current_backend(), self.current_backend_dir() or None
+        theory_coords_path = self.theory_coords.text().strip() or None
         def prepare(stop, progress):
             from .supplement import classify_supplement_table
             eff_supplement = supplement
@@ -1897,7 +1981,8 @@ class Window(W.QMainWindow):
             result = import_files(files, target, dies, workers, stop, progress, profile, profiles,
                                   measurement=measurement, project=project, endpoint=endpoint,
                                   geometry=geometry, supplement=eff_supplement,
-                                  skip_failed_measurements=skip_failed, backend=backend, app_dir=app_dir)
+                                  skip_failed_measurements=skip_failed, backend=backend, app_dir=app_dir,
+                                  theory_coords=theory_coords_path)
             if info is not None:
                 result['info'] = info
             return result
@@ -1910,7 +1995,8 @@ class Window(W.QMainWindow):
             self.log(exc)
             return False
         kwargs = dict(database=self.database.text(), endpoint=self.endpoint.text(), project=self.project.text(), output=self.output.text(),
-                      template=self.template.text().strip(), workers=self.workers.value(), memory_mb=self.memory.value(),
+                      template=self.template.text().strip(), theory_coords=self.theory_coords.text().strip(),
+                      workers=self.workers.value(), memory_mb=self.memory.value(),
                       retries=self.retries.value(), timeout=self.timeout.value(),
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
@@ -1984,6 +2070,7 @@ class Window(W.QMainWindow):
                         kwargs['template'] = format_templates_text(frozen['templates'])
                     else:
                         kwargs['template'] = frozen.get('template', '')
+                    kwargs['theory_coords'] = frozen.get('theory_coords', '')
                 elif 'compress_output' not in frozen and not kwargs['compress_output']:
                     kwargs['compress_output'] = None
             return Runner(**kwargs, stop=stop, progress=progress, trace=self.conversation).run()
@@ -2292,6 +2379,11 @@ class Window(W.QMainWindow):
             self.pending_close = True
             self._closing_backends = True
             try:
+                if getattr(self, 'live_map_window', None) is not None:
+                    try:
+                        self.live_map_window.close()
+                    except Exception:
+                        pass
                 if self.project_root is not None:
                     try:
                         self.persist(check_folder=False)

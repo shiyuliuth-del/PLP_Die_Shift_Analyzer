@@ -173,7 +173,8 @@ class LayerRunner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0, retries=3, timeout=0,
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
-                 templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None, **unused):
+                 templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
+                 theory_coords=None, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
@@ -216,6 +217,9 @@ class LayerRunner:
         self.trace = trace
         self.app_dir = app_dir
         self.on_launch = on_launch
+        self.theory_coords = theory_coords
+        self._theory_meta = None
+        self._unmeasured_original_sites = []
         self.templates = []
         self.template = None
         self.template_sha = expected_template_sha256 if isinstance(expected_template_sha256, str) else None
@@ -508,6 +512,19 @@ class LayerRunner:
                     args['allow_drc_skip'] = True
                 supplement_meta = ledger.get('supplement')
                 is_supplement = isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
+                from .theory_coords import resolve_run_theory_coords
+                self._theory_meta, self._unmeasured_original_sites = resolve_run_theory_coords(
+                    ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+                )
+                if self._theory_meta is not None:
+                    if is_supplement:
+                        self.note('补充运行模式沿用 Template 整板底图，不重复叠加无量测原始封装 Cell')
+                    elif self._unmeasured_original_sites:
+                        self.note(
+                            f'已加载芯片理论位置坐标：理论封装 {self._theory_meta["count"]} 颗，'
+                            f'匹配实测 {self._theory_meta["matched"]} 颗，'
+                            f'待摆共享原始封装 Cell {len(self._unmeasured_original_sites)} 颗'
+                        )
                 post_merge_templates = len(self.templates) >= 2 or (bool(self.templates) and is_supplement)
                 active_single_template = None if post_merge_templates else self.template
                 template_digests = {}
@@ -573,24 +590,34 @@ class LayerRunner:
                         pending = {}
                         exhausted = False
                         pending_rows = []
+                        running_seqs = []
                         last_flush = time.monotonic()
                         flush_batch = max(8, min(32, window))
 
                         def flush_rows():
                             nonlocal last_flush
-                            if not pending_rows:
+                            if not pending_rows and not running_seqs:
                                 return
+                            done_seqs = {row[3] for row in pending_rows}
+                            to_mark_running = [(seq,) for seq in running_seqs if seq not in done_seqs]
                             with ledger.db:
-                                ledger.db.executemany('update packages set state=?,task=?,result=? where seq=?', pending_rows)
-                                ledger.db.execute(
-                                    'insert or replace into meta(key,value) values(?,?),(?,?),(?,?),(?,?),(?,?)',
-                                    ('display_progress', dumps([completed, eff_failed]),
-                                     'effective_error_packages', dumps(eff_errors),
-                                     'effective_failed_packages', dumps(eff_failed),
-                                     'spec1_packages', dumps(spec1_count),
-                                     'elapsed_seconds', dumps(self._current_elapsed())),
-                                )
+                                if to_mark_running:
+                                    ledger.db.executemany(
+                                        "update packages set state='running' where seq=? and state='pending'",
+                                        to_mark_running,
+                                    )
+                                if pending_rows:
+                                    ledger.db.executemany('update packages set state=?,task=?,result=? where seq=?', pending_rows)
+                                    ledger.db.execute(
+                                        'insert or replace into meta(key,value) values(?,?),(?,?),(?,?),(?,?),(?,?)',
+                                        ('display_progress', dumps([completed, eff_failed]),
+                                         'effective_error_packages', dumps(eff_errors),
+                                         'effective_failed_packages', dumps(eff_failed),
+                                         'spec1_packages', dumps(spec1_count),
+                                         'elapsed_seconds', dumps(self._current_elapsed())),
+                                    )
                             pending_rows.clear()
+                            running_seqs.clear()
                             last_flush = time.monotonic()
 
                         try:
@@ -614,7 +641,10 @@ class LayerRunner:
                                         exhausted = True
                                         break
                                     seq, raw = row
+                                    running_seqs.append(seq)
                                     pending[pool.submit(calculate, raw)] = seq
+                                if running_seqs and (len(running_seqs) >= flush_batch or time.monotonic() - last_flush >= .25):
+                                    flush_rows()
                                 done = wait(pending, timeout=.1, return_when=FIRST_COMPLETED).done if pending else []
                                 for future in done:
                                     seq = pending.pop(future)
@@ -672,7 +702,7 @@ class LayerRunner:
                                         text=f'已完成 {completed} / {total}',
                                         stage=self._stage_prefix(),
                                     ))
-                                if pending_rows and (len(pending_rows) >= flush_batch or time.monotonic() - last_flush >= .25 or not pending):
+                                if (pending_rows or running_seqs) and (len(pending_rows) >= flush_batch or time.monotonic() - last_flush >= .25 or not pending):
                                     flush_rows()
                             flush_rows()
                         except BaseException:
@@ -769,7 +799,9 @@ class LayerRunner:
                         if (is_supplement and post_templates) else []
                     )
                     need_flatten = not self.create_cells
-                    if spec1_orig_map or omit_cells or post_templates or need_flatten or self.compact:
+                    unmeasured_sites = [] if is_supplement else list(self._unmeasured_original_sites)
+                    unmeasured_added_count = 0
+                    if spec1_orig_map or omit_cells or post_templates or need_flatten or self.compact or unmeasured_sites:
                         for tpath in post_templates:
                             if sha256(tpath, self.stop) != template_digests[tpath]:
                                 raise ValueError(f'分层补偿期间模板已改变（{Path(tpath).name}），请重新创建任务')
@@ -777,6 +809,8 @@ class LayerRunner:
                         actions = []
                         if spec1_orig_map:
                             actions.append(f'超规格1填充原始图形 {len(spec1_orig_map)} 封装')
+                        if unmeasured_sites:
+                            actions.append(f'无量测理论位摆放原始封装 {len(unmeasured_sites)} 颗')
                         if omit_cells:
                             actions.append(f'留空 {len(omit_cells)} 个失效封装')
                         if need_flatten:
@@ -790,7 +824,7 @@ class LayerRunner:
                         merged_stage = stage.with_name('FinalLayer.oas')
                         orig_builder = (
                             (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, info, used_names=used))
-                            if spec1_orig_map else None
+                            if (spec1_orig_map or unmeasured_sites) else None
                         )
                         post_stats = merge_templates_into_oas(
                             stage,
@@ -800,6 +834,7 @@ class LayerRunner:
                             omit_package_cells=omit_cells,
                             replace_package_cells=replace_cells,
                             replace_with_original_cells=spec1_orig_map,
+                            add_unmeasured_original_cells=unmeasured_sites,
                             original_cell_builder=orig_builder,
                             flatten_packages=need_flatten,
                             level=self.compact_level if self.compact else 0,
@@ -808,10 +843,16 @@ class LayerRunner:
                             on_progress=self.phase,
                         )
                         stage = merged_stage
+                        unmeasured_added_count = int(post_stats.get('added_unmeasured_original', 0) or 0)
                         if post_stats.get('replaced_with_original'):
                             self.note(
                                 f'已按「超出规格1自动填充原始图形」将 {post_stats["replaced_with_original"]} 个超规格1封装'
                                 f'替换为共享原始图形 Cell（{post_stats.get("original_cell_name") or "G_ORIGINAL"}）'
+                            )
+                        if unmeasured_added_count:
+                            self.note(
+                                f'已按芯片理论位置坐标 Excel 为 {unmeasured_added_count} 个无量测封装'
+                                f'在理论位置摆放共享原始封装 Cell（{post_stats.get("original_cell_name") or "G_ORIGINAL"}）'
                             )
                         if post_stats['omitted_packages']:
                             self.note(f'已按「不输出失效封装」从最终 OAS 留空 {post_stats["omitted_packages"]} 个 ERROR/FAIL 封装')
@@ -909,6 +950,7 @@ class LayerRunner:
                         compensation_excel=str(comp_excel) if comp_excel is not None else '',
                         error_excel=str(error_excel) if error_excel is not None else '',
                         error_excel_rows=error_rows,
+                        unmeasured_original_packages=unmeasured_added_count,
                         yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                         txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
                     ))
@@ -934,6 +976,7 @@ class LayerRunner:
                     return dict(
                         state='completed', output=str(self.output), chip_summary=stats,
                         failed_packages=eff_failed, issue_packages=eff_errors, spec1_packages=spec1_count,
+                        unmeasured_original_packages=unmeasured_added_count,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',
@@ -948,6 +991,11 @@ class LayerRunner:
                 except Exception:
                     pass
                 if not finished:
+                    try:
+                        with ledger.db:
+                            ledger.db.execute("update packages set state='pending' where state='running'")
+                    except Exception:
+                        pass
                     ledger.set('state', 'interrupted' if self.stop.is_set() else 'error')
 
 

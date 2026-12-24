@@ -1,0 +1,1611 @@
+"""Real-time interactive panel Map viewer for RealDataAnalyse.
+
+Displays all theoretical package borders across the whole panel (outline only, no fill),
+distinguishes measured packages by border color, distinguishes unprocessed / in-progress /
+completed stages by distinct fill patterns, marks PASS / ERROR / FAIL with distinct colors
+in real time, renders Cartesian XY coordinate axes, and overlays a top-right HUD card with
+status and issue statistics whenever the user clicks a package.
+"""
+from contextlib import closing
+import json
+import math
+from pathlib import Path
+import sqlite3
+
+import numpy as np
+
+from die_shift_studio.qt_compat import QtCore, QtGui, QtWidgets as W
+from .theory_coords import load_theory_coords_excel, match_theory_to_measured
+from .ws_policy import format_ws_pair
+
+# Per-slot visual status codes stored in compact uint8 NumPy array.
+STATUS_UNMEASURED = 0  # Theoretical site without measurement data: outline only, NO fill
+STATUS_PENDING = 1     # Measured, not yet processed: measured border + BDiagPattern hatch
+STATUS_RUNNING = 2     # Measured, currently processing: measured border + DiagCrossPattern hatch
+STATUS_PASS = 3        # Measured, completed PASS: measured border + solid green fill
+STATUS_ERROR = 4       # Measured, completed ERROR (DRC / ws_gate / Spec-1): measured border + solid amber fill
+STATUS_FAIL = 5        # Measured, completed FAIL: measured border + solid red fill
+
+# Visual style constants (shared between map canvas and legend swatches).
+COLOR_CANVAS_BG = '#f8fafc'
+COLOR_AXIS = '#334155'
+COLOR_GRID = '#e2e8f0'
+COLOR_ORIGIN = '#cbd5e1'
+COLOR_BORDER_UNMEASURED = '#8a9bb0'
+COLOR_BORDER_MEASURED = '#1d4ed8'
+COLOR_FILL_PENDING = '#60a5fa'
+COLOR_FILL_RUNNING = '#0284c7'
+COLOR_FILL_PASS = '#22c55e'
+COLOR_FILL_ERROR = '#f59e0b'
+COLOR_FILL_FAIL = '#ef4444'
+COLOR_SELECTED_OUTER = '#9333ea'
+COLOR_SELECTED_INNER = '#facc15'
+
+_DONE_STATES = frozenset({
+    'computed', 'computed_with_issues',
+    'sealing', 'sealing_with_issues',
+    'saved', 'saved_with_issues',
+    'committed', 'committed_with_issues',
+    'error',
+})
+_ISSUE_STATES = frozenset({
+    'computed_with_issues', 'sealing_with_issues',
+    'saved_with_issues', 'committed_with_issues',
+})
+_STATE_CN = {
+    'pending': '未处理（待计算）',
+    'running': '正在处理（计算中）',
+    'computed': '已处理完（已计算）',
+    'computed_with_issues': '已处理完（已计算·含问题）',
+    'sealing': '已处理完（封存中）',
+    'sealing_with_issues': '已处理完（封存中·含问题）',
+    'saved': '已处理完（已封存）',
+    'saved_with_issues': '已处理完（已封存·含问题）',
+    'committed': '已处理完（已输出）',
+    'committed_with_issues': '已处理完（已输出·含问题）',
+    'error': '已处理完（计算异常 FAIL）',
+}
+
+# SQL-side status classification matching classify_package_status / ERROR_FILTER_WHERE / FAIL_FILTER_WHERE
+# identically without transferring 50k JSON blobs into Python on the GUI thread.
+_SQL_NON_PENDING_STATUS = """
+SELECT seq,
+  CASE
+    WHEN state = 'running' THEN 2
+    WHEN state = 'error' THEN 5
+    WHEN state IN (
+      'computed','computed_with_issues','sealing','sealing_with_issues',
+      'saved','saved_with_issues','committed','committed_with_issues'
+    ) THEN
+      CASE
+        WHEN json_valid(result)
+             AND coalesce(json_extract(result,'$.ws_spec1_filled'),0)=0
+             AND (coalesce(json_extract(result,'$.failed_packages'),0)>0
+                  OR coalesce(json_extract(result,'$.connection_failure_count'),0)>0
+                  OR json_extract(result,'$.feasible')=0) THEN 5
+        WHEN state IN ('computed_with_issues','sealing_with_issues','saved_with_issues','committed_with_issues')
+             OR (json_valid(result) AND (
+                 coalesce(json_extract(result,'$.drc_count'),0)>0
+                 OR coalesce(json_extract(result,'$.ws_gate_violation'),0)>0
+                 OR coalesce(json_extract(result,'$.ws_spec1_filled'),0)>0)) THEN 4
+        ELSE 3
+      END
+    ELSE 1
+  END
+FROM packages
+WHERE state != 'pending'
+"""
+
+
+def classify_package_status(state, result_text):
+    """Classify one SQLite ``packages`` row into STATUS_* and a compact issue-count dict.
+
+    Matches ``excel.py`` ``ERROR_FILTER_WHERE`` / ``FAIL_FILTER_WHERE`` semantics exactly:
+    - ``STATUS_PENDING``: pending
+    - ``STATUS_RUNNING``: running
+    - ``STATUS_FAIL``: ``state == 'error'`` or ``failed_packages > 0`` or
+      ``connection_failure_count > 0`` or ``feasible is False`` (excluding ``ws_spec1_filled``)
+    - ``STATUS_ERROR``: not FAIL, and (``*_with_issues`` or ``drc_count > 0`` or
+      ``ws_gate_violation`` or ``ws_spec1_filled``)
+    - ``STATUS_PASS``: completed without FAIL or ERROR
+    """
+    raw_state = str(state or 'pending')
+    if raw_state == 'running':
+        return STATUS_RUNNING, None
+    if raw_state not in _DONE_STATES:
+        return STATUS_PENDING, None
+    if raw_state == 'error':
+        return STATUS_FAIL, dict(error_reason=str(result_text or '计算失败'))
+
+    receipt = None
+    if isinstance(result_text, str) and result_text.startswith('{'):
+        try:
+            parsed = json.loads(result_text)
+            if isinstance(parsed, dict):
+                receipt = parsed
+        except (ValueError, TypeError):
+            receipt = None
+
+    if receipt is not None:
+        spec1 = bool(receipt.get('ws_spec1_filled'))
+        is_fail = (not spec1) and bool(
+            (receipt.get('failed_packages') or 0) > 0
+            or (receipt.get('connection_failure_count') or 0) > 0
+            or receipt.get('feasible') is False
+        )
+        if is_fail:
+            return STATUS_FAIL, receipt
+        is_error = bool(
+            raw_state in _ISSUE_STATES
+            or (receipt.get('drc_count') or 0) > 0
+            or receipt.get('ws_gate_violation')
+            or spec1
+        )
+        if is_error:
+            return STATUS_ERROR, receipt
+        return STATUS_PASS, receipt
+
+    if raw_state in _ISSUE_STATES:
+        return STATUS_ERROR, None
+    return STATUS_PASS, None
+
+
+def _excel_file_sig(path):
+    if not path:
+        return None
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return (str(p.resolve()), st.st_size, st.st_mtime_ns)
+
+
+def _db_file_identity(path):
+    if not path:
+        return None
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return (str(p.resolve()), getattr(st, 'st_dev', 0), getattr(st, 'st_ino', 0), st.st_ctime_ns)
+
+
+def _nice_step(span, target_ticks=6):
+    if not math.isfinite(span) or span <= 0:
+        return 1.0
+    raw = span / max(1, int(target_ticks))
+    exp = math.floor(math.log10(raw))
+    base = 10.0 ** exp
+    frac = raw / base
+    if frac <= 1.0:
+        nice = 1.0
+    elif frac <= 2.0:
+        nice = 2.0
+    elif frac <= 5.0:
+        nice = 5.0
+    else:
+        nice = 10.0
+    return nice * base
+
+
+def _format_tick(value, step):
+    if abs(value) < step * 1e-6:
+        value = 0.0
+    if step >= 1.0:
+        text = f'{value:.0f}'
+    elif step >= 0.1:
+        text = f'{value:.1f}'
+    elif step >= 0.01:
+        text = f'{value:.2f}'
+    else:
+        text = f'{value:.3f}'
+    return '0' if text == '-0' else text
+
+
+def _brush_for_status(status):
+    bs = getattr(QtCore.Qt, 'BrushStyle', QtCore.Qt)
+    if status == STATUS_UNMEASURED:
+        return QtGui.QBrush(bs.NoBrush)
+    if status == STATUS_PENDING:
+        return QtGui.QBrush(QtGui.QColor(COLOR_FILL_PENDING), bs.BDiagPattern)
+    if status == STATUS_RUNNING:
+        return QtGui.QBrush(QtGui.QColor(COLOR_FILL_RUNNING), bs.DiagCrossPattern)
+    if status == STATUS_PASS:
+        return QtGui.QBrush(QtGui.QColor(COLOR_FILL_PASS), bs.SolidPattern)
+    if status == STATUS_ERROR:
+        return QtGui.QBrush(QtGui.QColor(COLOR_FILL_ERROR), bs.SolidPattern)
+    if status == STATUS_FAIL:
+        return QtGui.QBrush(QtGui.QColor(COLOR_FILL_FAIL), bs.SolidPattern)
+    return QtGui.QBrush(bs.NoBrush)
+
+
+class _LegendSwatch(W.QWidget):
+    """Compact icon swatch showing exact border color + fill pattern/color in the legend."""
+
+    def __init__(self, border_color, status, parent=None):
+        super().__init__(parent)
+        self._border = QtGui.QColor(border_color)
+        self._status = status
+        self.setFixedSize(18, 13)
+
+    def paintEvent(self, _event):
+        p = QtGui.QPainter(self)
+        p.fillRect(self.rect(), QtGui.QColor('#ffffff'))
+        rect = QtCore.QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        brush = _brush_for_status(self._status)
+        if self._status == STATUS_RUNNING:
+            p.fillRect(rect, QtGui.QColor('#e0f2fe'))
+        p.setBrush(brush)
+        pen = QtGui.QPen(self._border, 1.6)
+        p.setPen(pen)
+        p.drawRect(rect)
+        p.end()
+
+
+class PanelMapModel:
+    """Bounded-memory panel geometry & live status store backing LiveMapCanvas."""
+
+    def __init__(self):
+        self._ro_db = None
+        self._ro_db_ident = None
+        self._ro_data_version = None
+        self._last_tc_sig = None
+        self._excel_cache_sig = None
+        self._excel_cache_data = None
+        self._geometry_key = None
+        self._revision = 0
+        self.clear()
+
+    def close(self):
+        """Release any persistent read-only SQLite connection (safe for Windows file deletion)."""
+        if self._ro_db is not None:
+            try:
+                self._ro_db.close()
+            except Exception:
+                pass
+            self._ro_db = None
+            self._ro_db_ident = None
+            self._ro_data_version = None
+
+    def clear(self):
+        self.count = 0
+        self.has_theory = False
+        self.theory_count = 0
+        self.measured_count = 0
+        self.unmeasured_count = 0
+        self.source_label = ''
+        self.last_error = ''
+        self.x0 = np.empty(0, dtype=np.float64)
+        self.y0 = np.empty(0, dtype=np.float64)
+        self.x1 = np.empty(0, dtype=np.float64)
+        self.y1 = np.empty(0, dtype=np.float64)
+        self.status = np.empty(0, dtype=np.uint8)
+        self._base_status = np.empty(0, dtype=np.uint8)
+        self.has_measurement = np.empty(0, dtype=np.bool_)
+        self.seqs = np.empty(0, dtype=np.int64)  # 0 means unmeasured theoretical slot
+        self.seq_to_slot = {}
+        self.slot_meta = []  # lightweight tuple per slot: (pkg_id, meas_pkg, quad, row, col, qrow, qcol, is_ref)
+        self.bounds = (0.0, 0.0, 1000.0, 1000.0)
+        self.counts = {
+            STATUS_UNMEASURED: 0,
+            STATUS_PENDING: 0,
+            STATUS_RUNNING: 0,
+            STATUS_PASS: 0,
+            STATUS_ERROR: 0,
+            STATUS_FAIL: 0,
+        }
+        self.db_path = ''
+        self.db_meta = {}
+
+    def _ensure_ro_db(self, db_file):
+        if db_file is None:
+            self.close()
+            return None
+        ident = _db_file_identity(db_file)
+        if ident is None:
+            self.close()
+            return None
+        if self._ro_db is not None and self._ro_db_ident == ident:
+            return self._ro_db
+        self.close()
+        try:
+            conn = sqlite3.connect(db_file.as_uri() + '?mode=ro', uri=True, timeout=0.05)
+            conn.execute('pragma query_only=ON')
+            self._ro_db = conn
+            self._ro_db_ident = ident
+            self._ro_data_version = None
+            return conn
+        except (OSError, sqlite3.Error):
+            self.close()
+            return None
+
+    def _load_excel_cached(self, theory_path):
+        sig = _excel_file_sig(theory_path)
+        if sig is None:
+            self.last_error = f'理论坐标 Excel 不存在或不可访问：{theory_path}'
+            return None
+        if sig == self._excel_cache_sig and self._excel_cache_data is not None:
+            return self._excel_cache_data
+        try:
+            loaded = load_theory_coords_excel(theory_path, verify_sha256=False)
+        except (OSError, ValueError, Exception) as exc:
+            self.last_error = f'理论坐标 Excel 读取失败：{exc}'
+            return None
+        self._excel_cache_sig = sig
+        self._excel_cache_data = loaded
+        return loaded
+
+    @staticmethod
+    def _infer_box_size(positions, meta):
+        bounds = (
+            (meta.get('nominal_geometry') or {}).get('board_bounds_um')
+            or (meta.get('server_info') or {}).get('board_bounds_um')
+        )
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
+            bw = float(bounds[2]) - float(bounds[0])
+            bh = float(bounds[3]) - float(bounds[1])
+            if bw > 0 and bh > 0:
+                return bw, bh
+        if len(positions) >= 2:
+            xs = sorted({round(p[0], 3) for p in positions})
+            ys = sorted({round(p[1], 3) for p in positions})
+            dx = min((xs[i] - xs[i - 1] for i in range(1, len(xs)) if xs[i] - xs[i - 1] > 1.0), default=0.0)
+            dy = min((ys[i] - ys[i - 1] for i in range(1, len(ys)) if ys[i] - ys[i - 1] > 1.0), default=0.0)
+            w = dx * 0.85 if dx > 0 else (dy * 0.85 if dy > 0 else 1000.0)
+            h = dy * 0.85 if dy > 0 else (dx * 0.85 if dx > 0 else 1000.0)
+            return max(10.0, w), max(10.0, h)
+        return 1000.0, 1000.0
+
+    def _finalize_arrays(self, slots_x0, slots_y0, slots_x1, slots_y1, slots_meas, slots_seq, slots_meta):
+        n = len(slots_x0)
+        self.count = n
+        self.x0 = np.asarray(slots_x0, dtype=np.float64)
+        self.y0 = np.asarray(slots_y0, dtype=np.float64)
+        self.x1 = np.asarray(slots_x1, dtype=np.float64)
+        self.y1 = np.asarray(slots_y1, dtype=np.float64)
+        self.has_measurement = np.asarray(slots_meas, dtype=np.bool_)
+        self.seqs = np.asarray(slots_seq, dtype=np.int64)
+        self._base_status = np.where(self.has_measurement, STATUS_PENDING, STATUS_UNMEASURED).astype(np.uint8)
+        self.status = self._base_status.copy()
+        self.slot_meta = slots_meta
+        self.seq_to_slot = {int(seq): idx for idx, seq in enumerate(slots_seq) if seq > 0}
+        self.measured_count = int(np.count_nonzero(self.has_measurement))
+        self.unmeasured_count = n - self.measured_count
+        if n > 0:
+            self.bounds = (
+                float(np.min(self.x0)),
+                float(np.min(self.y0)),
+                float(np.max(self.x1)),
+                float(np.max(self.y1)),
+            )
+        else:
+            self.bounds = (0.0, 0.0, 1000.0, 1000.0)
+        self._recompute_counts()
+
+    def _recompute_counts(self):
+        if self.count == 0:
+            for k in self.counts:
+                self.counts[k] = 0
+            return
+        bc = np.bincount(self.status, minlength=6)
+        for k in range(6):
+            self.counts[k] = int(bc[k])
+
+    def sync(self, database_path='', theory_coords_path='', *, force=False):
+        """Synchronize panel geometry and live SQLite package states cleanly without raising.
+
+        Uses SQLite ``PRAGMA data_version`` (immune to Windows NTFS WAL stat caching) and
+        SQL-side ``CASE``/``json_extract`` status classification so 52k+ package polls stay fast.
+        Returns ``(geometry_changed, status_changed)``.
+        """
+        db_text = str(database_path or '').strip()
+        tc_text = str(theory_coords_path or '').strip()
+        db_file = None
+        if db_text:
+            try:
+                p = Path(db_text).resolve()
+                if p.is_file():
+                    db_file = p
+            except OSError:
+                db_file = None
+        tc_file = None
+        tc_missing_error = ''
+        if tc_text:
+            try:
+                p = Path(tc_text).resolve()
+                if p.is_file():
+                    tc_file = p
+                else:
+                    tc_missing_error = f'理论坐标 Excel 不存在：{tc_text}'
+            except OSError as exc:
+                tc_missing_error = f'理论坐标 Excel 路径无效：{exc}'
+
+        tc_sig = _excel_file_sig(tc_file) if tc_file is not None else None
+        conn = self._ensure_ro_db(db_file)
+        data_ver = None
+        if conn is not None:
+            try:
+                row = conn.execute('pragma data_version').fetchone()
+                data_ver = int(row[0]) if row else None
+            except sqlite3.Error:
+                self.close()
+                conn = None
+
+        if (not force
+                and self._geometry_key is not None
+                and tc_sig == self._last_tc_sig
+                and (conn is None or data_ver == self._ro_data_version)
+                and (db_file is None) == (not self.db_path)
+                and not tc_missing_error):
+            return False, False
+
+        self.last_error = tc_missing_error
+        geom_changed = False
+        status_changed = False
+        if conn is None and tc_file is None:
+            if self.count > 0 or self._geometry_key is not None:
+                err_keep = self.last_error
+                self.clear()
+                self.last_error = err_keep
+                self._geometry_key = ('empty',)
+                self._last_tc_sig = tc_sig
+                self._revision += 1
+                return True, True
+            self._last_tc_sig = tc_sig
+            return False, False
+
+        db_meta = {}
+        run_id = ''
+        pkg_count = 0
+        has_db_theory = False
+        if conn is not None:
+            try:
+                db_meta = {
+                    k: json.loads(v)
+                    for k, v in conn.execute(
+                        "select key, value from meta where key in "
+                        "('run_id','count','theory_coords','nominal_geometry','server_info',"
+                        "'die_names','layer_compensation','state')"
+                    )
+                }
+                run_id = str(db_meta.get('run_id') or '')
+                pkg_count = int(db_meta.get('count') or 0)
+                has_db_theory = bool(
+                    conn.execute(
+                        "select 1 from sqlite_master where type='table' and name='theory_packages'"
+                    ).fetchone()
+                    and conn.execute('select 1 from theory_packages limit 1').fetchone()
+                )
+            except (OSError, ValueError, sqlite3.Error):
+                return False, False
+
+        self.db_path = str(db_file) if (db_file is not None and conn is not None) else ''
+        self.db_meta = db_meta
+
+        db_theory_meta = db_meta.get('theory_coords') if isinstance(db_meta.get('theory_coords'), dict) else None
+        use_db_theory = has_db_theory and (
+            tc_file is None
+            or (db_theory_meta and db_theory_meta.get('path') and Path(db_theory_meta['path']).resolve() == tc_file)
+        )
+        geom_key = (
+            self.db_path,
+            run_id,
+            pkg_count,
+            'db_theory' if use_db_theory else ('excel_theory' if tc_file else 'measured_only'),
+            (db_theory_meta.get('sha256') if db_theory_meta else '') if use_db_theory else tc_sig,
+        )
+
+        if force or geom_key != self._geometry_key:
+            self._rebuild_geometry(conn, db_meta, tc_file, use_db_theory)
+            self._geometry_key = geom_key
+            geom_changed = True
+            status_changed = True
+
+        # Fast SQL-side live status update (no 50k JSON transfers on GUI thread!).
+        if conn is not None and self.seq_to_slot:
+            try:
+                new_status = self._base_status.copy()
+                seq_map = self.seq_to_slot
+                try:
+                    rows = conn.execute(_SQL_NON_PENDING_STATUS).fetchall()
+                    for seq, code in rows:
+                        slot = seq_map.get(seq)
+                        if slot is not None:
+                            new_status[slot] = code
+                except sqlite3.OperationalError:
+                    # Fallback if an old SQLite build lacks json_valid/json_extract.
+                    for seq, state, res in conn.execute("select seq, state, result from packages where state != 'pending'"):
+                        slot = seq_map.get(int(seq))
+                        if slot is not None:
+                            code, _ = classify_package_status(state, res)
+                            new_status[slot] = code
+                if not np.array_equal(new_status, self.status):
+                    self.status = new_status
+                    self._recompute_counts()
+                    status_changed = True
+            except (OSError, ValueError, sqlite3.Error):
+                return geom_changed, status_changed
+
+        self._ro_data_version = data_ver
+        self._last_tc_sig = tc_sig
+        if geom_changed or status_changed:
+            self._revision += 1
+        return geom_changed, status_changed
+
+    def _rebuild_geometry(self, conn, db_meta, tc_file, use_db_theory):
+        slots_x0, slots_y0, slots_x1, slots_y1 = [], [], [], []
+        slots_meas, slots_seq, slots_meta = [], [], []
+        measured_rows = []  # (seq, pkg_name, px, py)
+
+        if conn is not None:
+            try:
+                try:
+                    cur = conn.execute(
+                        "select seq, package, json_extract(payload,'$.position_um[0]'), "
+                        "json_extract(payload,'$.position_um[1]') from packages order by seq"
+                    )
+                    for seq, pkg, px, py in cur:
+                        if px is not None and py is not None:
+                            measured_rows.append((int(seq), str(pkg), float(px), float(py)))
+                except sqlite3.OperationalError:
+                    for seq, pkg, raw_payload in conn.execute('select seq, package, payload from packages order by seq'):
+                        try:
+                            pos = json.loads(raw_payload).get('position_um') if raw_payload else None
+                            if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                                measured_rows.append((int(seq), str(pkg), float(pos[0]), float(pos[1])))
+                        except (TypeError, ValueError):
+                            continue
+                if use_db_theory:
+                    fallback_w, fallback_h = self._infer_box_size([(m[2], m[3]) for m in measured_rows], db_meta)
+                    meas_by_seq = {m[0]: m for m in measured_rows}
+                    matched_seqs = set()
+                    for row in conn.execute(
+                        'select package_id, quadrant, row, col, quad_row, quad_col, '
+                        'package_x_um, package_y_um, width_um, height_um, is_pkg_ref, matched_seq '
+                        'from theory_packages order by idx'
+                    ):
+                        pkg_id, quad, r_i, c_i, qr_i, qc_i, px, py, w, h, is_ref, mseq = row
+                        bw = float(w) if (w and w > 0) else fallback_w
+                        bh = float(h) if (h and h > 0) else fallback_h
+                        slots_x0.append(float(px))
+                        slots_y0.append(float(py))
+                        slots_x1.append(float(px) + bw)
+                        slots_y1.append(float(py) + bh)
+                        if mseq is not None and int(mseq) in meas_by_seq:
+                            seq_i = int(mseq)
+                            matched_seqs.add(seq_i)
+                            slots_meas.append(True)
+                            slots_seq.append(seq_i)
+                            slots_meta.append((str(pkg_id), meas_by_seq[seq_i][1], int(quad), int(r_i), int(c_i), int(qr_i), int(qc_i), int(is_ref)))
+                        else:
+                            slots_meas.append(False)
+                            slots_seq.append(0)
+                            slots_meta.append((str(pkg_id), '', int(quad), int(r_i), int(c_i), int(qr_i), int(qc_i), int(is_ref)))
+                    self.has_theory = True
+                    self.theory_count = len(slots_x0)
+                    for seq_i, pkg_name, px, py in measured_rows:
+                        if seq_i in matched_seqs:
+                            continue
+                        slots_x0.append(px)
+                        slots_y0.append(py)
+                        slots_x1.append(px + fallback_w)
+                        slots_y1.append(py + fallback_h)
+                        slots_meas.append(True)
+                        slots_seq.append(seq_i)
+                        slots_meta.append((pkg_name, pkg_name, 0, -1, -1, -1, -1, 0))
+                    tc_info = db_meta.get('theory_coords') or {}
+                    self.source_label = f'理论坐标：{Path(tc_info.get("path", "")).name}' if tc_info.get('path') else '理论坐标（任务库）'
+                    self._finalize_arrays(slots_x0, slots_y0, slots_x1, slots_y1, slots_meas, slots_seq, slots_meta)
+                    return
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+
+        if tc_file is not None:
+            loaded = self._load_excel_cached(tc_file)
+            if loaded is not None:
+                records = loaded['records']
+                fallback_w, fallback_h = self._infer_box_size([(m[2], m[3]) for m in measured_rows], db_meta)
+                med = loaded.get('median_size_um') or [0.0, 0.0]
+                if med[0] > 0 and med[1] > 0:
+                    fallback_w, fallback_h = float(med[0]), float(med[1])
+                matched = match_theory_to_measured(records, measured_rows, board_size_um=(fallback_w, fallback_h))
+                t2s = matched['matched_theory_to_seq']
+                meas_by_seq = {m[0]: m for m in measured_rows}
+                matched_seqs = set()
+                for rec in records:
+                    px = float(rec['package_x_um'])
+                    py = float(rec['package_y_um'])
+                    bw = float(rec['width_um']) if rec.get('width_um', 0) > 0 else fallback_w
+                    bh = float(rec['height_um']) if rec.get('height_um', 0) > 0 else fallback_h
+                    slots_x0.append(px)
+                    slots_y0.append(py)
+                    slots_x1.append(px + bw)
+                    slots_y1.append(py + bh)
+                    mseq = t2s.get(int(rec['idx']))
+                    if mseq is not None and mseq in meas_by_seq:
+                        matched_seqs.add(mseq)
+                        slots_meas.append(True)
+                        slots_seq.append(mseq)
+                        slots_meta.append((
+                            str(rec['package_id']), meas_by_seq[mseq][1],
+                            int(rec['quadrant']), int(rec['row']), int(rec['col']),
+                            int(rec['quad_row']), int(rec['quad_col']), int(rec['is_pkg_ref']),
+                        ))
+                    else:
+                        slots_meas.append(False)
+                        slots_seq.append(0)
+                        slots_meta.append((
+                            str(rec['package_id']), '',
+                            int(rec['quadrant']), int(rec['row']), int(rec['col']),
+                            int(rec['quad_row']), int(rec['quad_col']), int(rec['is_pkg_ref']),
+                        ))
+                self.has_theory = True
+                self.theory_count = len(records)
+                for seq_i, pkg_name, px, py in measured_rows:
+                    if seq_i in matched_seqs:
+                        continue
+                    slots_x0.append(px)
+                    slots_y0.append(py)
+                    slots_x1.append(px + fallback_w)
+                    slots_y1.append(py + fallback_h)
+                    slots_meas.append(True)
+                    slots_seq.append(seq_i)
+                    slots_meta.append((pkg_name, pkg_name, 0, -1, -1, -1, -1, 0))
+                self.source_label = f'理论坐标：{tc_file.name}'
+                self._finalize_arrays(slots_x0, slots_y0, slots_x1, slots_y1, slots_meas, slots_seq, slots_meta)
+                return
+
+        # Fallback: no valid theoretical coordinates Excel, render imported measured packages.
+        self.has_theory = False
+        self.theory_count = 0
+        bw, bh = self._infer_box_size([(m[2], m[3]) for m in measured_rows], db_meta)
+        for seq_i, pkg_name, px, py in measured_rows:
+            slots_x0.append(px)
+            slots_y0.append(py)
+            slots_x1.append(px + bw)
+            slots_y1.append(py + bh)
+            slots_meas.append(True)
+            slots_seq.append(seq_i)
+            slots_meta.append((pkg_name, pkg_name, 0, -1, -1, -1, -1, 0))
+        self.source_label = '仅实测封装（未载入理论坐标 Excel）'
+        self._finalize_arrays(slots_x0, slots_y0, slots_x1, slots_y1, slots_meas, slots_seq, slots_meta)
+
+    def hit_test(self, wx, wy):
+        """Return slot index containing world point ``(wx, wy)`` in µm, or ``None``."""
+        if self.count == 0:
+            return None
+        mask = (self.x0 <= wx) & (wx <= self.x1) & (self.y0 <= wy) & (wy <= self.y1)
+        hits = np.flatnonzero(mask)
+        if hits.size == 0:
+            return None
+        if hits.size == 1:
+            return int(hits[0])
+        cx = 0.5 * (self.x0[hits] + self.x1[hits])
+        cy = 0.5 * (self.y0[hits] + self.y1[hits])
+        d2 = (cx - wx) ** 2 + (cy - wy) ** 2
+        return int(hits[int(np.argmin(d2))])
+
+    def slot_detail(self, slot_idx):
+        """Build structured status and issue statistics dictionary for one selected slot."""
+        if slot_idx is None or not (0 <= slot_idx < self.count):
+            return None
+        pkg_id, meas_pkg, quad, r_i, c_i, qr_i, qc_i, is_ref = self.slot_meta[slot_idx]
+        x0 = float(self.x0[slot_idx])
+        y0 = float(self.y0[slot_idx])
+        x1 = float(self.x1[slot_idx])
+        y1 = float(self.y1[slot_idx])
+        w = x1 - x0
+        h = y1 - y0
+        cx = 0.5 * (x0 + x1)
+        cy = 0.5 * (y0 + y1)
+        has_meas = bool(self.has_measurement[slot_idx])
+        seq = int(self.seqs[slot_idx])
+        status_code = int(self.status[slot_idx])
+
+        badge_map = {
+            STATUS_UNMEASURED: ('无量测·原图', '#64748b'),
+            STATUS_PENDING: ('未处理', '#3b82f6'),
+            STATUS_RUNNING: ('正在处理', '#0284c7'),
+            STATUS_PASS: ('PASS', '#16a34a'),
+            STATUS_ERROR: ('ERROR', '#d97706'),
+            STATUS_FAIL: ('FAIL', '#dc2626'),
+        }
+        badge_text, badge_color = badge_map.get(status_code, ('未知', '#64748b'))
+
+        detail = dict(
+            slot=int(slot_idx),
+            package_id=pkg_id,
+            measured_package=meas_pkg,
+            seq=seq,
+            has_measurement=has_meas,
+            status_code=status_code,
+            badge_text=badge_text,
+            badge_color=badge_color,
+            quadrant=quad,
+            row=r_i,
+            col=c_i,
+            quad_row=qr_i,
+            quad_col=qc_i,
+            is_pkg_ref=bool(is_ref),
+            origin_um=(x0, y0),
+            center_um=(cx, cy),
+            size_um=(w, h),
+            cell='',
+            raw_state='unmeasured' if not has_meas else 'pending',
+            state_label='无量测数据（输出共享原始封装 Cell）' if not has_meas else '未处理（待计算）',
+            drc_count=0,
+            connection_failure_count=0,
+            failed_packages=0,
+            error_rectangles=0,
+            error2_rectangles=0,
+            bad_ports=0,
+            bad_edges=0,
+            total_issues=0,
+            ws_text='',
+            ws_spec1_filled=False,
+            ws_gate_violation=False,
+            is_layer_backend=False,
+            extra_lines=[],
+        )
+
+        if has_meas and seq > 0 and self.db_path and Path(self.db_path).is_file():
+            try:
+                conn = self._ro_db
+                own = False
+                if conn is None:
+                    conn = sqlite3.connect(Path(self.db_path).as_uri() + '?mode=ro', uri=True, timeout=0.05)
+                    own = True
+                try:
+                    row = conn.execute(
+                        "select package, cell, state, coalesce(result, task, '') from packages where seq=?",
+                        (seq,),
+                    ).fetchone()
+                finally:
+                    if own:
+                        conn.close()
+                if row is not None:
+                    db_pkg, cell_name, raw_state, raw_res = row
+                    detail['measured_package'] = str(db_pkg or meas_pkg)
+                    detail['cell'] = str(cell_name or '')
+                    detail['raw_state'] = str(raw_state or 'pending')
+                    detail['state_label'] = _STATE_CN.get(detail['raw_state'], detail['raw_state'])
+                    live_code, receipt = classify_package_status(raw_state, raw_res)
+                    detail['status_code'] = live_code
+                    detail['badge_text'], detail['badge_color'] = badge_map.get(live_code, ('未知', '#64748b'))
+                    if isinstance(receipt, dict):
+                        if 'error_reason' in receipt and len(receipt) == 1:
+                            detail['failed_packages'] = 1
+                            detail['total_issues'] = 1
+                            detail['extra_lines'].append(f'异常：{receipt["error_reason"][:80]}')
+                        else:
+                            spec1 = bool(receipt.get('ws_spec1_filled'))
+                            ws_viol = bool(receipt.get('ws_gate_violation'))
+                            detail['ws_spec1_filled'] = spec1
+                            detail['ws_gate_violation'] = ws_viol
+                            if spec1:
+                                detail['badge_text'] = '超规格1·原图'
+                            mw = receipt.get('min_width_um')
+                            ms = receipt.get('min_spacing_um')
+                            if mw is not None or ms is not None:
+                                detail['ws_text'] = f'{format_ws_pair(mw, ms)} μm'
+                            if 'feasible' in receipt and 'bad_ports' in receipt:
+                                detail['is_layer_backend'] = True
+                                bad_ports = int(receipt.get('bad_ports', 0) or 0)
+                                bad_edges = int(receipt.get('bad_edges', 0) or 0)
+                                detail['bad_ports'] = bad_ports
+                                detail['bad_edges'] = bad_edges
+                                detail['failed_packages'] = 0 if receipt.get('feasible') else 1
+                                detail['error_rectangles'] = int(receipt.get('error_rectangles', 0) or 0)
+                                detail['error2_rectangles'] = int(receipt.get('error2_rectangles', 0) or 0)
+                                detail['total_issues'] = bad_ports + bad_edges + int(ws_viol or spec1)
+                                min_ov = receipt.get('min_actual_um')
+                                min_ed = receipt.get('min_edge_um')
+                                if min_ov is not None and min_ed is not None:
+                                    detail['extra_lines'].append(
+                                        f'最小 overlap：{float(min_ov):.3f} μm · 边距：{float(min_ed):.3f} μm'
+                                    )
+                            else:
+                                drc = int(receipt.get('drc_count', 0) or 0)
+                                conn_fail = int(receipt.get('connection_failure_count', 0) or 0)
+                                fail_pkgs = int(receipt.get('failed_packages', 0) or 0)
+                                err2 = int(receipt.get('error2_rectangles', 0) or 0)
+                                err_all = int(receipt.get('error_rectangles', 0) or 0)
+                                detail['drc_count'] = drc
+                                detail['connection_failure_count'] = conn_fail
+                                detail['failed_packages'] = fail_pkgs
+                                detail['error_rectangles'] = max(0, err_all - err2)
+                                detail['error2_rectangles'] = err2
+                                detail['total_issues'] = drc + conn_fail + int(ws_viol or spec1)
+                                if receipt.get('use_nominal'):
+                                    detail['extra_lines'].append('策略：原图直出（共享名义封装 Cell）')
+                                elif receipt.get('skip_drc'):
+                                    detail['extra_lines'].append('策略：已按阈值跳过普通 DRC')
+                            if spec1:
+                                detail['extra_lines'].append('已抛弃重构结果并填充共享原始图形 Cell')
+                            elif ws_viol:
+                                detail['extra_lines'].append('线宽/线距超出卡控阈值（计入 ERROR）')
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+        return detail
+
+
+def _rasterize_dense_overview(pr, sx0, sy0, sx1, sy1, st_vis):
+    """Fast vectorized RGBA overview rasterizer for dense zoomed-out views (>6k boxes, <4.5px each)."""
+    pw = max(1, int(math.ceil(pr.width())))
+    ph = max(1, int(math.ceil(pr.height())))
+    left = float(pr.left())
+    top = float(pr.top())
+    buf = np.full((ph, pw, 4), 255, dtype=np.uint8)
+
+    ix0 = np.clip(np.floor(sx0 - left).astype(np.int32), 0, pw - 1)
+    iy0 = np.clip(np.floor(sy0 - top).astype(np.int32), 0, ph - 1)
+    ix1 = np.clip(np.ceil(sx1 - left).astype(np.int32), 0, pw - 1)
+    iy1 = np.clip(np.ceil(sy1 - top).astype(np.int32), 0, ph - 1)
+    ix1 = np.maximum(ix0, ix1)
+    iy1 = np.maximum(iy0, iy1)
+
+    # Border and fill RGB triples in Z-order: unmeasured -> pending -> running -> PASS -> ERROR -> FAIL
+    # so FAIL/ERROR/running sites remain clearly visible on top of dense 52k grids.
+    palette = (
+        (STATUS_UNMEASURED, (138, 155, 176, 255), None),
+        (STATUS_PENDING, (29, 78, 216, 255), (147, 197, 253, 255)),
+        (STATUS_RUNNING, (29, 78, 216, 255), (2, 132, 199, 255)),
+        (STATUS_PASS, (29, 78, 216, 255), (34, 197, 94, 255)),
+        (STATUS_ERROR, (29, 78, 216, 255), (245, 158, 11, 255)),
+        (STATUS_FAIL, (29, 78, 216, 255), (239, 68, 68, 255)),
+    )
+    for code, border_rgba, fill_rgba in palette:
+        sub = np.flatnonzero(st_vis == code)
+        if sub.size == 0:
+            continue
+        x0s = ix0[sub]
+        y0s = iy0[sub]
+        x1s = ix1[sub]
+        y1s = iy1[sub]
+        bcol = np.array(border_rgba, dtype=np.uint8)
+        if fill_rgba is not None:
+            fcol = np.array(fill_rgba, dtype=np.uint8)
+            # Fill interiors for boxes >= 2 px wide/tall, and paint crisp center pixels for 1-2 px boxes.
+            mx = (x0s + x1s) >> 1
+            my = (y0s + y1s) >> 1
+            buf[my, mx] = fcol
+            wide = (x1s - x0s >= 2) & (y1s - y0s >= 2)
+            if np.any(wide):
+                for dx in (1, 2):
+                    m = (x1s - x0s >= dx + 1)
+                    if not np.any(m):
+                        break
+                    buf[my[m], x0s[m] + dx] = fcol
+        # Top/bottom/left/right border pixels
+        buf[y0s, x0s] = bcol
+        buf[y0s, x1s] = bcol
+        buf[y1s, x0s] = bcol
+        buf[y1s, x1s] = bcol
+        if fill_rgba is None:
+            # Unmeasured outline-only: stroke horizontal/vertical border edges without filling interior.
+            buf[y0s, (x0s + x1s) >> 1] = bcol
+            buf[y1s, (x0s + x1s) >> 1] = bcol
+            buf[(y0s + y1s) >> 1, x0s] = bcol
+            buf[(y0s + y1s) >> 1, x1s] = bcol
+    fmt = getattr(QtGui.QImage, 'Format', QtGui.QImage).Format_RGBA8888
+    img = QtGui.QImage(buf.data, pw, ph, pw * 4, fmt)
+    return img.copy()
+
+
+class LiveMapCanvas(W.QWidget):
+    """High-performance interactive 2D panel canvas with XY axes, zoom/pan, and top-right HUD."""
+
+    hoverChanged = QtCore.pyqtSignal(str)
+    selectionChanged = QtCore.pyqtSignal(object)
+
+    MARGIN_LEFT = 72
+    MARGIN_BOTTOM = 42
+    MARGIN_TOP = 16
+    MARGIN_RIGHT = 18
+
+    def __init__(self, model, parent=None):
+        super().__init__(parent)
+        self.model = model
+        self.setMouseTracking(True)
+        self.setFocusPolicy(getattr(QtCore.Qt, 'FocusPolicy', QtCore.Qt).StrongFocus)
+        self.setMinimumSize(520, 380)
+
+        self._scale = 1.0  # pixels per µm
+        self._center_x = 0.0
+        self._center_y = 0.0
+        self._view_initialized = False
+        self._has_user_view = False
+
+        self._pixmap_cache = None
+        self._pixmap_key = None
+
+        self._dragging = False
+        self._drag_moved = False
+        self._drag_start_pos = None
+        self._drag_start_center = None
+        self._drag_offset = (0.0, 0.0)
+
+        self._selected_idx = None
+        self._selected_detail = None
+
+    def plot_rect(self):
+        w = max(40, self.width() - self.MARGIN_LEFT - self.MARGIN_RIGHT)
+        h = max(40, self.height() - self.MARGIN_TOP - self.MARGIN_BOTTOM)
+        return QtCore.QRectF(self.MARGIN_LEFT, self.MARGIN_TOP, w, h)
+
+    def fit_to_panel(self):
+        pr = self.plot_rect()
+        x0, y0, x1, y1 = self.model.bounds
+        span_x = max(1.0, x1 - x0)
+        span_y = max(1.0, y1 - y0)
+        self._center_x = 0.5 * (x0 + x1)
+        self._center_y = 0.5 * (y0 + y1)
+        pad = 0.92
+        self._scale = max(1e-7, min((pr.width() * pad) / span_x, (pr.height() * pad) / span_y))
+        self._view_initialized = True
+        self._has_user_view = False
+        self._drag_offset = (0.0, 0.0)
+        self._invalidate_cache()
+        self.update()
+
+    def _world_to_screen(self, wx, wy, pr=None):
+        if pr is None:
+            pr = self.plot_rect()
+        sx = pr.center().x() + (wx - self._center_x) * self._scale
+        sy = pr.center().y() - (wy - self._center_y) * self._scale
+        return sx, sy
+
+    def _screen_to_world(self, sx, sy, pr=None):
+        if pr is None:
+            pr = self.plot_rect()
+        wx = self._center_x + (sx - pr.center().x()) / self._scale
+        wy = self._center_y - (sy - pr.center().y()) / self._scale
+        return wx, wy
+
+    def _invalidate_cache(self):
+        self._pixmap_cache = None
+        self._pixmap_key = None
+
+    def refresh_view(self, *, refit=False, geom_changed=False):
+        if geom_changed:
+            if self._selected_idx is not None or self._selected_detail is not None:
+                self._selected_idx = None
+                self._selected_detail = None
+                self.selectionChanged.emit(None)
+            self._has_user_view = False
+        if refit or geom_changed or not self._view_initialized:
+            self.fit_to_panel()
+        if self._selected_idx is not None:
+            if self._selected_idx >= self.model.count:
+                self._selected_idx = None
+                self._selected_detail = None
+                self.selectionChanged.emit(None)
+            else:
+                self._selected_detail = self.model.slot_detail(self._selected_idx)
+        self._invalidate_cache()
+        self.update()
+
+    def select_slot(self, idx):
+        if idx is None or not (0 <= idx < self.model.count):
+            self._selected_idx = None
+            self._selected_detail = None
+        else:
+            self._selected_idx = int(idx)
+            self._selected_detail = self.model.slot_detail(self._selected_idx)
+        self.selectionChanged.emit(self._selected_detail)
+        self.update()
+
+    def selected_detail(self):
+        return self._selected_detail
+
+    def selected_info_lines(self):
+        """Format clean human-readable HUD lines for the currently selected package."""
+        d = self._selected_detail
+        if d is None:
+            return []
+        lines = []
+        title_id = d['measured_package'] or d['package_id']
+        if d['measured_package'] and d['package_id'] and d['measured_package'] != d['package_id']:
+            lines.append(f'封装：{title_id}（理论位 {d["package_id"]}）')
+        else:
+            lines.append(f'封装：{title_id}')
+        loc_parts = []
+        if d['quadrant']:
+            loc_parts.append(f'Q{d["quadrant"]}')
+        if d['row'] >= 0 and d['col'] >= 0:
+            loc_parts.append(f'行列({d["row"]},{d["col"]})')
+        if d['quad_row'] >= 0 and d['quad_col'] >= 0:
+            loc_parts.append(f'区内({d["quad_row"]},{d["quad_col"]})')
+        if d['is_pkg_ref']:
+            loc_parts.append('PKG_REF')
+        if loc_parts:
+            lines.append('位置：' + ' · '.join(loc_parts))
+        cx, cy = d['center_um']
+        ox, oy = d['origin_um']
+        w, h = d['size_um']
+        lines.append(f'中心：({cx / 1000.0:.3f}, {cy / 1000.0:.3f}) mm')
+        lines.append(f'原点：({ox:.1f}, {oy:.1f}) μm · {w:.0f}×{h:.0f}')
+        lines.append(f'量测：{"有量测数据" if d["has_measurement"] else "无量测数据"}')
+        lines.append(f'状态：{d["state_label"]}')
+        if d['has_measurement']:
+            if d['cell']:
+                lines.append(f'Cell：{d["cell"]}')
+            if d['status_code'] in (STATUS_PASS, STATUS_ERROR, STATUS_FAIL):
+                lines.append(f'问题总数：{d["total_issues"]} 项')
+                if d['is_layer_backend']:
+                    lines.append(f'孔口未达标：{d["bad_ports"]} 处 · 边距未达标：{d["bad_edges"]} 处')
+                    if d['error_rectangles'] or d['error2_rectangles']:
+                        lines.append(f'ERROR 框：{d["error_rectangles"]} · ERROR2 框：{d["error2_rectangles"]}')
+                else:
+                    lines.append(f'DRC：{d["drc_count"]} 项 · 连接失败：{d["connection_failure_count"]} 项 · FAIL：{d["failed_packages"]}')
+                    lines.append(f'ERROR 框：{d["error_rectangles"]} · ERROR2 框：{d["error2_rectangles"]}')
+                if d['ws_text']:
+                    lines.append(f'最窄 W/S：{d["ws_text"]}')
+            for extra in d['extra_lines']:
+                lines.append(extra)
+        else:
+            lines.append('问题总数：0 项')
+            lines.append('输出：摆放共享原始封装 Cell（G_ORIGINAL）')
+        return lines
+
+    def _render_base_pixmap(self):
+        w = max(1, self.width())
+        h = max(1, self.height())
+        pm = QtGui.QPixmap(w, h)
+        pm.fill(QtGui.QColor(COLOR_CANVAS_BG))
+        painter = QtGui.QPainter(pm)
+        pr = self.plot_rect()
+
+        painter.fillRect(pr, QtGui.QColor('#ffffff'))
+
+        vx0, vy1 = self._screen_to_world(pr.left(), pr.top(), pr)
+        vx1, vy0 = self._screen_to_world(pr.right(), pr.bottom(), pr)
+
+        self._paint_axes_and_grid(painter, pr, vx0, vy0, vx1, vy1)
+
+        painter.save()
+        painter.setClipRect(pr)
+        m = self.model
+        if m.count > 0:
+            vis = np.flatnonzero((m.x1 >= vx0) & (m.x0 <= vx1) & (m.y1 >= vy0) & (m.y0 <= vy1))
+            if vis.size > 0:
+                pcx = pr.center().x()
+                pcy = pr.center().y()
+                sc = self._scale
+                sx0 = pcx + (m.x0[vis] - self._center_x) * sc
+                sx1 = pcx + (m.x1[vis] - self._center_x) * sc
+                sy0 = pcy - (m.y1[vis] - self._center_y) * sc
+                sy1 = pcy - (m.y0[vis] - self._center_y) * sc
+                st_vis = m.status[vis]
+
+                # Dense full-panel overview (>6000 visible boxes and tiny <4.5px boxes):
+                # use fast vectorized RGBA rasterization (~8ms for 52k boxes), while zoomed-in
+                # views use full high-detail vector QPainter patterns.
+                raw_w = sx1 - sx0
+                raw_h = sy1 - sy0
+                dense_overview = (
+                    vis.size > 6000
+                    and float(np.median(raw_w)) < 4.5
+                    and float(np.median(raw_h)) < 4.5
+                )
+                if dense_overview:
+                    overview_img = _rasterize_dense_overview(pr, sx0, sy0, sx1, sy1, st_vis)
+                    painter.drawImage(QtCore.QPointF(pr.left(), pr.top()), overview_img)
+                else:
+                    sw = np.maximum(1.5, raw_w)
+                    sh = np.maximum(1.5, raw_h)
+                    draw_order = (
+                        (STATUS_UNMEASURED, COLOR_BORDER_UNMEASURED, 1.0, False),
+                        (STATUS_PENDING, COLOR_BORDER_MEASURED, 1.15, False),
+                        (STATUS_RUNNING, COLOR_BORDER_MEASURED, 1.35, True),
+                        (STATUS_PASS, COLOR_BORDER_MEASURED, 1.1, False),
+                        (STATUS_ERROR, COLOR_BORDER_MEASURED, 1.25, False),
+                        (STATUS_FAIL, COLOR_BORDER_MEASURED, 1.35, False),
+                    )
+                    for code, border_hex, pen_w, soft_bg in draw_order:
+                        sub = np.flatnonzero(st_vis == code)
+                        if sub.size == 0:
+                            continue
+                        xs = sx0[sub].tolist()
+                        ys = sy0[sub].tolist()
+                        ws = sw[sub].tolist()
+                        hs = sh[sub].tolist()
+                        rects = [QtCore.QRectF(x, y, rw, rh) for x, y, rw, rh in zip(xs, ys, ws, hs)]
+                        if soft_bg:
+                            painter.setPen(getattr(QtCore.Qt, 'PenStyle', QtCore.Qt).NoPen)
+                            painter.setBrush(QtGui.QBrush(QtGui.QColor('#e0f2fe')))
+                            painter.drawRects(rects)
+                        pen = QtGui.QPen(QtGui.QColor(border_hex), pen_w)
+                        pen.setCosmetic(True)
+                        painter.setPen(pen)
+                        painter.setBrush(_brush_for_status(code))
+                        painter.drawRects(rects)
+        else:
+            painter.setPen(QtGui.QColor('#64748b'))
+            align_c = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt).AlignCenter
+            empty_msg = (
+                self.model.last_error
+                if self.model.last_error
+                else '暂无可显示的封装坐标\n请先选择芯片理论位置坐标 Excel 或创建任务'
+            )
+            painter.drawText(pr, align_c, empty_msg)
+        painter.restore()
+
+        painter.setPen(QtGui.QPen(QtGui.QColor('#cbd5e1'), 1.0))
+        painter.setBrush(getattr(QtCore.Qt, 'BrushStyle', QtCore.Qt).NoBrush)
+        painter.drawRect(pr)
+        painter.end()
+        return pm
+
+    def _paint_axes_and_grid(self, painter, pr, vx0, vy0, vx1, vy1):
+        span_x = max(1e-6, vx1 - vx0)
+        span_y = max(1e-6, vy1 - vy0)
+        use_mm = max(span_x, span_y) >= 2000.0
+        unit_scale = 1000.0 if use_mm else 1.0
+        unit_label = 'mm' if use_mm else 'μm'
+
+        step_x_disp = _nice_step(span_x / unit_scale, max(3, int(pr.width() // 110)))
+        step_y_disp = _nice_step(span_y / unit_scale, max(3, int(pr.height() // 75)))
+        step_x = step_x_disp * unit_scale
+        step_y = step_y_disp * unit_scale
+
+        painter.save()
+        painter.setClipRect(pr)
+        pen_style = getattr(QtCore.Qt, 'PenStyle', QtCore.Qt)
+        grid_pen = QtGui.QPen(QtGui.QColor(COLOR_GRID), 1.0, pen_style.DotLine)
+        painter.setPen(grid_pen)
+
+        x_start = math.ceil(vx0 / step_x) * step_x
+        x_ticks = []
+        v = x_start
+        guard = 0
+        while v <= vx1 + step_x * 1e-6 and guard < 60:
+            sx, _ = self._world_to_screen(v, vy0, pr)
+            if pr.left() <= sx <= pr.right():
+                painter.drawLine(QtCore.QPointF(sx, pr.top()), QtCore.QPointF(sx, pr.bottom()))
+                x_ticks.append((sx, v / unit_scale))
+            v += step_x
+            guard += 1
+
+        y_start = math.ceil(vy0 / step_y) * step_y
+        y_ticks = []
+        v = y_start
+        guard = 0
+        while v <= vy1 + step_y * 1e-6 and guard < 60:
+            _, sy = self._world_to_screen(vx0, v, pr)
+            if pr.top() <= sy <= pr.bottom():
+                painter.drawLine(QtCore.QPointF(pr.left(), sy), QtCore.QPointF(pr.right(), sy))
+                y_ticks.append((sy, v / unit_scale))
+            v += step_y
+            guard += 1
+
+        origin_pen = QtGui.QPen(QtGui.QColor('#94a3b8'), 1.0, pen_style.DashLine)
+        painter.setPen(origin_pen)
+        ox_s, oy_s = self._world_to_screen(0.0, 0.0, pr)
+        if pr.left() <= ox_s <= pr.right():
+            painter.drawLine(QtCore.QPointF(ox_s, pr.top()), QtCore.QPointF(ox_s, pr.bottom()))
+        if pr.top() <= oy_s <= pr.bottom():
+            painter.drawLine(QtCore.QPointF(pr.left(), oy_s), QtCore.QPointF(pr.right(), oy_s))
+        painter.restore()
+
+        axis_pen = QtGui.QPen(QtGui.QColor(COLOR_AXIS), 1.4)
+        painter.setPen(axis_pen)
+        painter.drawLine(QtCore.QPointF(pr.left(), pr.bottom()), QtCore.QPointF(pr.right() + 6, pr.bottom()))
+        painter.drawLine(QtCore.QPointF(pr.left(), pr.bottom()), QtCore.QPointF(pr.left(), pr.top() - 6))
+        painter.setBrush(QtGui.QBrush(QtGui.QColor(COLOR_AXIS)))
+        x_arrow = QtGui.QPolygonF([
+            QtCore.QPointF(pr.right() + 8, pr.bottom()),
+            QtCore.QPointF(pr.right() + 1, pr.bottom() - 3.5),
+            QtCore.QPointF(pr.right() + 1, pr.bottom() + 3.5),
+        ])
+        y_arrow = QtGui.QPolygonF([
+            QtCore.QPointF(pr.left(), pr.top() - 8),
+            QtCore.QPointF(pr.left() - 3.5, pr.top() - 1),
+            QtCore.QPointF(pr.left() + 3.5, pr.top() - 1),
+        ])
+        painter.drawPolygon(x_arrow)
+        painter.drawPolygon(y_arrow)
+
+        font = QtGui.QFont(painter.font())
+        font.setPointSize(8)
+        painter.setFont(font)
+        align = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt)
+        for sx, val in x_ticks:
+            painter.drawLine(QtCore.QPointF(sx, pr.bottom()), QtCore.QPointF(sx, pr.bottom() + 4))
+            label_rect = QtCore.QRectF(sx - 36, pr.bottom() + 5, 72, 16)
+            painter.drawText(label_rect, align.AlignHCenter | align.AlignTop, _format_tick(val, step_x_disp))
+
+        for sy, val in y_ticks:
+            painter.drawLine(QtCore.QPointF(pr.left() - 4, sy), QtCore.QPointF(pr.left(), sy))
+            label_rect = QtCore.QRectF(2, sy - 8, pr.left() - 9, 16)
+            painter.drawText(label_rect, align.AlignRight | align.AlignVCenter, _format_tick(val, step_y_disp))
+
+        title_font = QtGui.QFont(font)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.drawText(
+            QtCore.QRectF(pr.left(), pr.bottom() + 21, pr.width(), 18),
+            align.AlignHCenter | align.AlignTop,
+            f'X ({unit_label}) →',
+        )
+        painter.drawText(
+            QtCore.QRectF(4, 1, self.MARGIN_LEFT + 32, 16),
+            align.AlignLeft | align.AlignVCenter,
+            f'↑ Y ({unit_label})',
+        )
+
+    def _paint_selection_and_hud(self, painter):
+        if self._selected_idx is None or self._selected_detail is None or self._selected_idx >= self.model.count:
+            return
+        pr = self.plot_rect()
+        idx = self._selected_idx
+        sx0, sy0 = self._world_to_screen(float(self.model.x0[idx]), float(self.model.y1[idx]), pr)
+        sx1, sy1 = self._world_to_screen(float(self.model.x1[idx]), float(self.model.y0[idx]), pr)
+        rw = max(5.0, sx1 - sx0)
+        rh = max(5.0, sy1 - sy0)
+        cx = 0.5 * (sx0 + sx1) + self._drag_offset[0]
+        cy = 0.5 * (sy0 + sy1) + self._drag_offset[1]
+        sel_rect = QtCore.QRectF(cx - 0.5 * rw, cy - 0.5 * rh, rw, rh)
+
+        painter.save()
+        painter.setClipRect(pr)
+        painter.setBrush(getattr(QtCore.Qt, 'BrushStyle', QtCore.Qt).NoBrush)
+        painter.setPen(QtGui.QPen(QtGui.QColor(COLOR_SELECTED_OUTER), 3.2))
+        painter.drawRect(sel_rect.adjusted(-1.5, -1.5, 1.5, 1.5))
+        painter.setPen(QtGui.QPen(QtGui.QColor(COLOR_SELECTED_INNER), 1.6))
+        painter.drawRect(sel_rect)
+        painter.restore()
+
+        lines = self.selected_info_lines()
+        if not lines:
+            return
+        d = self._selected_detail
+        hint = getattr(QtGui.QPainter, 'RenderHint', QtGui.QPainter).Antialiasing
+        painter.save()
+        painter.setRenderHint(hint, True)
+
+        body_font = QtGui.QFont(painter.font())
+        body_font.setPointSize(9)
+        body_font.setBold(False)
+        title_font = QtGui.QFont(body_font)
+        title_font.setBold(True)
+        fm_body = QtGui.QFontMetrics(body_font)
+        fm_title = QtGui.QFontMetrics(title_font)
+
+        badge_text = d['badge_text']
+        badge_w = fm_title.horizontalAdvance(badge_text) + 16
+        header_w = fm_title.horizontalAdvance(lines[0]) + badge_w + 18
+        body_w = max((fm_body.horizontalAdvance(ln) for ln in lines[1:]), default=0)
+        pad_x, pad_y = 12, 10
+        line_h = max(17, fm_body.height() + 3)
+        card_w = min(max(240, max(header_w, body_w) + 2 * pad_x), max(240, pr.width() - 24))
+        card_h = pad_y * 2 + line_h * len(lines) + 8
+
+        card_x = pr.right() - card_w - 10
+        card_y = pr.top() + 10
+        card_rect = QtCore.QRectF(card_x, card_y, card_w, card_h)
+
+        painter.setBrush(QtGui.QBrush(QtGui.QColor(15, 23, 42, 224)))
+        painter.setPen(QtGui.QPen(QtGui.QColor('#475569'), 1.2))
+        painter.drawRoundedRect(card_rect, 8.0, 8.0)
+
+        align = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt)
+        y_cur = card_y + pad_y
+        painter.setFont(title_font)
+        painter.setPen(QtGui.QColor('#f8fafc'))
+        title_rect = QtCore.QRectF(card_x + pad_x, y_cur, card_w - 2 * pad_x - badge_w - 8, line_h)
+        painter.drawText(title_rect, align.AlignLeft | align.AlignVCenter, lines[0])
+
+        pill_rect = QtCore.QRectF(card_rect.right() - pad_x - badge_w, y_cur + 1, badge_w, line_h - 2)
+        painter.setBrush(QtGui.QBrush(QtGui.QColor(d['badge_color'])))
+        painter.setPen(getattr(QtCore.Qt, 'PenStyle', QtCore.Qt).NoPen)
+        painter.drawRoundedRect(pill_rect, 4.0, 4.0)
+        painter.setPen(QtGui.QColor('#ffffff'))
+        painter.drawText(pill_rect, align.AlignCenter, badge_text)
+
+        y_cur += line_h + 3
+        painter.setPen(QtGui.QPen(QtGui.QColor('#334155'), 1.0))
+        painter.drawLine(QtCore.QPointF(card_x + pad_x, y_cur), QtCore.QPointF(card_rect.right() - pad_x, y_cur))
+        y_cur += 5
+
+        painter.setFont(body_font)
+        for ln in lines[1:]:
+            if ln.startswith('问题总数：') and d.get('total_issues', 0) > 0:
+                painter.setPen(QtGui.QColor('#fbbf24'))
+            elif ln.startswith('异常：'):
+                painter.setPen(QtGui.QColor('#f87171'))
+            else:
+                painter.setPen(QtGui.QColor('#e2e8f0'))
+            row_rect = QtCore.QRectF(card_x + pad_x, y_cur, card_w - 2 * pad_x, line_h)
+            painter.drawText(row_rect, align.AlignLeft | align.AlignVCenter, ln)
+            y_cur += line_h
+
+        painter.restore()
+
+    def paintEvent(self, _event):
+        if not self._view_initialized:
+            self.fit_to_panel()
+        key = (
+            self.width(),
+            self.height(),
+            round(self._scale, 10),
+            round(self._center_x, 4),
+            round(self._center_y, 4),
+            self.model._revision,
+        )
+        if self._pixmap_cache is None or (not self._drag_moved and self._pixmap_key != key):
+            self._pixmap_cache = self._render_base_pixmap()
+            self._pixmap_key = key
+
+        painter = QtGui.QPainter(self)
+        if self._drag_moved and self._drag_offset != (0.0, 0.0):
+            # Smooth 60 FPS pan preview by blitting cached pixmap shifted inside plot_rect.
+            painter.drawPixmap(0, 0, self._pixmap_cache)
+            pr = self.plot_rect()
+            dx, dy = self._drag_offset
+            painter.save()
+            painter.setClipRect(pr)
+            painter.fillRect(pr, QtGui.QColor('#ffffff'))
+            painter.drawPixmap(QtCore.QPointF(dx, dy), self._pixmap_cache)
+            painter.restore()
+            painter.setPen(QtGui.QPen(QtGui.QColor('#cbd5e1'), 1.0))
+            painter.setBrush(getattr(QtCore.Qt, 'BrushStyle', QtCore.Qt).NoBrush)
+            painter.drawRect(pr)
+        else:
+            painter.drawPixmap(0, 0, self._pixmap_cache)
+        self._paint_selection_and_hud(painter)
+        painter.end()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._invalidate_cache()
+        if not self._has_user_view and self.width() > 80 and self.height() > 80:
+            self.fit_to_panel()
+
+    @staticmethod
+    def _event_pos(event):
+        return event.position() if hasattr(event, 'position') else QtCore.QPointF(event.pos())
+
+    def wheelEvent(self, event):
+        pr = self.plot_rect()
+        pos = self._event_pos(event)
+        if not pr.contains(pos):
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.22 if delta > 0 else (1.0 / 1.22)
+        wx_before, wy_before = self._screen_to_world(pos.x(), pos.y(), pr)
+        new_scale = max(1e-7, min(50.0, self._scale * factor))
+        self._scale = new_scale
+        self._center_x = wx_before - (pos.x() - pr.center().x()) / self._scale
+        self._center_y = wy_before + (pos.y() - pr.center().y()) / self._scale
+        self._has_user_view = True
+        self._invalidate_cache()
+        self.update()
+        event.accept()
+
+    def mousePressEvent(self, event):
+        mb = getattr(QtCore.Qt, 'MouseButton', QtCore.Qt)
+        if event.button() in (mb.LeftButton, mb.MiddleButton):
+            self._dragging = True
+            self._drag_moved = False
+            self._drag_start_pos = self._event_pos(event)
+            self._drag_start_center = (self._center_x, self._center_y)
+            self._drag_offset = (0.0, 0.0)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        pos = self._event_pos(event)
+        pr = self.plot_rect()
+        if self._dragging and self._drag_start_pos is not None:
+            dx = pos.x() - self._drag_start_pos.x()
+            dy = pos.y() - self._drag_start_pos.y()
+            if abs(dx) > 4 or abs(dy) > 4:
+                self._drag_moved = True
+            if self._drag_moved:
+                self._drag_offset = (dx, dy)
+                self._has_user_view = True
+                self.update()
+                event.accept()
+                return
+        if pr.contains(pos):
+            wx, wy = self._screen_to_world(pos.x(), pos.y(), pr)
+            hit = self.model.hit_test(wx, wy)
+            if hit is not None:
+                pkg_id, meas_pkg = self.model.slot_meta[hit][0], self.model.slot_meta[hit][1]
+                label = meas_pkg or pkg_id
+                self.hoverChanged.emit(f'指针：X={wx / 1000.0:.3f} mm, Y={wy / 1000.0:.3f} mm · 封装：{label}')
+            else:
+                self.hoverChanged.emit(f'指针：X={wx / 1000.0:.3f} mm, Y={wy / 1000.0:.3f} mm')
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        mb = getattr(QtCore.Qt, 'MouseButton', QtCore.Qt)
+        if self._dragging and event.button() in (mb.LeftButton, mb.MiddleButton):
+            was_click = (event.button() == mb.LeftButton) and (not self._drag_moved)
+            was_drag = self._drag_moved
+            dx, dy = self._drag_offset
+            start_center = self._drag_start_center
+            self._dragging = False
+            self._drag_moved = False
+            self._drag_start_pos = None
+            self._drag_offset = (0.0, 0.0)
+            if was_drag and start_center is not None:
+                self._center_x = start_center[0] - dx / self._scale
+                self._center_y = start_center[1] + dy / self._scale
+                self._invalidate_cache()
+                self.update()
+            elif was_click:
+                pos = self._event_pos(event)
+                pr = self.plot_rect()
+                if pr.contains(pos):
+                    wx, wy = self._screen_to_world(pos.x(), pos.y(), pr)
+                    hit = self.model.hit_test(wx, wy)
+                    self.select_slot(hit)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        mb = getattr(QtCore.Qt, 'MouseButton', QtCore.Qt)
+        if event.button() == mb.LeftButton:
+            pos = self._event_pos(event)
+            pr = self.plot_rect()
+            if pr.contains(pos):
+                wx, wy = self._screen_to_world(pos.x(), pos.y(), pr)
+                if self.model.hit_test(wx, wy) is None:
+                    self.fit_to_panel()
+                    event.accept()
+                    return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event):
+        key_enum = getattr(QtCore.Qt, 'Key', QtCore.Qt)
+        if event.key() == key_enum.Key_Escape:
+            self.select_slot(None)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class LiveMapWindow(W.QDialog):
+    """Non-modal real-time panel map popup window opened from the Task Run tab."""
+
+    def __init__(self, source_provider, parent=None):
+        super().__init__(parent)
+        self._source_provider = source_provider
+        self.model = PanelMapModel()
+
+        flags = getattr(QtCore.Qt, 'WindowType', QtCore.Qt)
+        self.setWindowFlags(
+            flags.Window
+            | flags.WindowMinimizeButtonHint
+            | flags.WindowMaximizeButtonHint
+            | flags.WindowCloseButtonHint
+        )
+        self.setWindowTitle('实时Map显示 · 大板理论封装与计算状态')
+        self.resize(1080, 760)
+
+        layout = W.QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+
+        top_bar = W.QHBoxLayout()
+        self.fit_button = W.QPushButton('适应整版')
+        self.refresh_button = W.QPushButton('手动刷新')
+        self.clear_selection_button = W.QPushButton('清除选中')
+        self.summary_label = W.QLabel('正在载入大板坐标…')
+        self.summary_label.setStyleSheet('QLabel { color: #1e293b; font-weight: bold; }')
+        top_bar.addWidget(self.fit_button)
+        top_bar.addWidget(self.refresh_button)
+        top_bar.addWidget(self.clear_selection_button)
+        top_bar.addSpacing(8)
+        top_bar.addWidget(self.summary_label, 1)
+        layout.addLayout(top_bar)
+
+        legend_frame = W.QFrame()
+        legend_frame.setStyleSheet(
+            'QFrame { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 5px; }'
+        )
+        legend_layout = W.QHBoxLayout(legend_frame)
+        legend_layout.setContentsMargins(10, 4, 10, 4)
+        legend_layout.setSpacing(12)
+        legend_items = (
+            (COLOR_BORDER_UNMEASURED, STATUS_UNMEASURED, '无量测理论位（仅边框·填原图）'),
+            (COLOR_BORDER_MEASURED, STATUS_PENDING, '有量测·未处理（蓝框+斜纹）'),
+            (COLOR_BORDER_MEASURED, STATUS_RUNNING, '正在处理（蓝框+交叉网格）'),
+            (COLOR_BORDER_MEASURED, STATUS_PASS, '已完成 PASS（绿实心）'),
+            (COLOR_BORDER_MEASURED, STATUS_ERROR, '已完成 ERROR（橙实心）'),
+            (COLOR_BORDER_MEASURED, STATUS_FAIL, '已完成 FAIL（红实心）'),
+        )
+        for border_hex, status_code, caption in legend_items:
+            pair = W.QHBoxLayout()
+            pair.setSpacing(4)
+            pair.addWidget(_LegendSwatch(border_hex, status_code, legend_frame))
+            lbl = W.QLabel(caption, legend_frame)
+            lbl.setStyleSheet('QLabel { color: #334155; font-size: 11px; border: none; background: transparent; }')
+            pair.addWidget(lbl)
+            legend_layout.addLayout(pair)
+        legend_layout.addStretch(1)
+        layout.addWidget(legend_frame)
+
+        self.canvas = LiveMapCanvas(self.model, self)
+        layout.addWidget(self.canvas, 1)
+
+        bottom_bar = W.QHBoxLayout()
+        self.hover_label = W.QLabel('操作提示：滚轮缩放 · 左键/中键拖拽平移 · 单击封装查看右上角状态与问题统计 · 双击空白适应整版')
+        self.hover_label.setStyleSheet('QLabel { color: #475569; font-size: 11px; }')
+        self.source_label = W.QLabel('')
+        self.source_label.setStyleSheet('QLabel { color: #64748b; font-size: 11px; }')
+        bottom_bar.addWidget(self.hover_label, 1)
+        bottom_bar.addWidget(self.source_label)
+        layout.addLayout(bottom_bar)
+
+        self.fit_button.clicked.connect(self.canvas.fit_to_panel)
+        self.refresh_button.clicked.connect(lambda: self.refresh_now(force=True))
+        self.clear_selection_button.clicked.connect(lambda: self.canvas.select_slot(None))
+        self.canvas.hoverChanged.connect(self.hover_label.setText)
+
+        self._poll_timer = QtCore.QTimer(self)
+        self._poll_timer.setInterval(600)
+        self._poll_timer.timeout.connect(self._on_timer)
+
+    def _update_summary_text(self):
+        m = self.model
+        c = m.counts
+        if m.count == 0:
+            if m.last_error:
+                self.summary_label.setText(m.last_error)
+                self.summary_label.setStyleSheet('QLabel { color: #b91c1c; font-weight: bold; }')
+            else:
+                self.summary_label.setText('未检测到理论坐标或已导入封装')
+                self.summary_label.setStyleSheet('QLabel { color: #1e293b; font-weight: bold; }')
+            self.source_label.setText('')
+            return
+        head = f'理论总数 {m.theory_count}' if m.has_theory else f'已导入 {m.count}'
+        warn_suffix = f' · 警告：{m.last_error}' if m.last_error else ''
+        self.summary_label.setStyleSheet('QLabel { color: #1e293b; font-weight: bold; }')
+        self.summary_label.setText(
+            f'{head} · 有量测 {m.measured_count} · 无量测(原图) {m.unmeasured_count} | '
+            f'未处理 {c[STATUS_PENDING]} · 处理中 {c[STATUS_RUNNING]} · '
+            f'PASS {c[STATUS_PASS]} · ERROR {c[STATUS_ERROR]} · FAIL {c[STATUS_FAIL]}{warn_suffix}'
+        )
+        self.source_label.setText(m.source_label)
+
+    def refresh_now(self, *, force=False, refit=False):
+        try:
+            db_path, tc_path = self._source_provider()
+            geom_changed, status_changed = self.model.sync(db_path, tc_path, force=force)
+        except Exception as exc:
+            self.model.last_error = f'地图刷新异常：{exc}'
+            geom_changed, status_changed = False, False
+        self._update_summary_text()
+        if geom_changed or status_changed or refit:
+            self.canvas.refresh_view(refit=refit or geom_changed, geom_changed=geom_changed)
+        return geom_changed, status_changed
+
+    def _on_timer(self):
+        if not self.isVisible():
+            return
+        self.refresh_now(force=False)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_now(force=False)
+        if not self._poll_timer.isActive():
+            self._poll_timer.start()
+
+    def hideEvent(self, event):
+        self._poll_timer.stop()
+        self.model.close()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._poll_timer.stop()
+        self.model.close()
+        super().closeEvent(event)

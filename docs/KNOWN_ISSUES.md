@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V164 RealDataAnalyse 芯片理论位置坐标 Excel（无量测位原图 Cell 摆放）与「实时Map显示」交互窗口
+
+芯片理论位置坐标 Excel 遵循 `MapSplitStudio` 的 `PKG_Coords` 契约，以封装左下角原点 `(package_x_um, package_y_um)` 与实测任务 `position_um` 做 `O(N)` 一对一空间最近邻匹配（默认容差严格小于半颗封装尺寸以防跨邻误匹配）；若加载的理论坐标 Excel 与实测大板坐标体系完全不重合（匹配数为 `0`），系统会在导入警告与日志中明确提示核对文件而不静默崩溃。在补充运行模式下，因 `Template/` 已承载上一轮完整大板底图，运行器主动跳过无量测位 `G_ORIGINAL` 叠加（仅在「实时Map显示」中展示全板理论框架）。当大板封装数超过 6,000 且整版缩览单颗封装小于 `4.5 px` 时，「实时Map显示」自动启用向量化 RGBA 缩览渲染保障 52,224 封装流畅缩放/刷新，放大检视局部后自动切换高细节矢量填充图案。本轮全部 81 项单元与 GUI 回归测试（含 `tests/test_v164.py` 11 项专项、52k 性能及 8 项独立审计修复回归）与 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机大板交互显示与 `MapSplitStudio` + `DieShiftWorkbench` 联调观感待 CI 及用户侧确认。
+
 ## V163 修复 RealDataAnalyse 联动 DieWarpStudio 15 秒预热超时、陈旧取消标记与二级 `list index out of range` 崩溃
 
 `RealDataAnalyse` 现已对 `DieWarpStudio` 的 `session.prepare` 与同步 `batch.begin` 提供最高 `300 s` 可随时取消的预热等待，并能在 `DieWarpStudio` 因上次 `compute.cancel` 残留 `cancel_event` 导致 `session.prepare` 返回 `cancelled` 时自动交由 `batch.begin` 复位。后续建议同步在 `DieWarpStudio` 仓库侧补充两项改进以进一步提升体验：(1) 在 `measured_server.py` 的 `session.prepare` 入口清除陈旧 `cancel_event`；(2) 将 `_ensure_model()` 耗时 FEM 网格/LU 构建移出持有 `self.lock` 的临界区（改用独立模型构建锁）以免阻塞 `info`/`task.get`。本轮全部专项测试（含连接真实本地 `DieWarpStudio V35` 的取消恢复实测）、关联回归套件与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 实机大板联调体验待用户侧确认。
