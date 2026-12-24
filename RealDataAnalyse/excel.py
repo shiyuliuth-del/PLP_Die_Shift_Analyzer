@@ -122,7 +122,8 @@ def import_summary(board, accepted, skipped, substituted):
 
 def import_files(paths, database, die_count, workers, stop, progress=lambda _: None, profile=None, profiles=None,
                  measurement=None, project=None, endpoint=None, geometry=None, ignore_measurement_failure=None,
-                 *, skip_failed_measurements=None, backend='DieShiftAnalyze', app_dir=None, supplement=None):
+                 *, skip_failed_measurements=None, backend='DieShiftAnalyze', app_dir=None, supplement=None,
+                 theory_coords=None):
     """Build a new journal atomically; errors never create a runnable partial run."""
     profile = profile or DEFAULT_PROFILE
     if ignore_measurement_failure is not None and type(ignore_measurement_failure) is not bool:
@@ -140,6 +141,12 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         raise ValueError('独立列映射包含未选择的Excel')
     if not isinstance(profile, dict):
         raise ValueError('共用列映射须为对象')
+
+    theory_coords_text = str(theory_coords).strip() if theory_coords else ''
+    loaded_theory = None
+    if theory_coords_text:
+        from .theory_coords import load_theory_coords_excel
+        loaded_theory = load_theory_coords_excel(theory_coords_text, stop=stop, progress=progress)
 
     # Detect Supplement Mode (explicit flag or Output ERROR/compensation tables in paths).
     from .supplement import build_supplement_packages, classify_supplement_table
@@ -168,6 +175,7 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         cache = task_root / 'Cache' / 'Imports'
         cache.mkdir(parents=True, exist_ok=True)
         built = build_supplement_packages(paths, die_count, geometry=geometry, stop=stop, progress=progress)
+        theory_summary = None
         from die_shift_studio.worker_health import SafeTemporaryDirectory
         with SafeTemporaryDirectory(prefix='.rda-import-', dir=cache) as temp:
             stage = Path(temp) / 'run.sqlite'
@@ -189,6 +197,17 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                 ledger.set('die_count', built['die_count'])
                 ledger.set('count', len(built['packages']))
                 ledger.set('state', 'imported')
+                if loaded_theory is not None:
+                    from .theory_coords import store_theory_coords_in_ledger
+                    board_sz = None
+                    bnds = (geometry or {}).get('board_bounds_um')
+                    if isinstance(bnds, (list, tuple)) and len(bnds) == 4:
+                        board_sz = (float(bnds[2]) - float(bnds[0]), float(bnds[3]) - float(bnds[1]))
+                    theory_summary, _ = store_theory_coords_in_ledger(ledger, loaded_theory, board_size_um=board_sz)
+                    ledger.event(
+                        f'已载入芯片理论位置坐标 Excel：{Path(theory_summary["path"]).name} · '
+                        f'理论封装 {theory_summary["count"]} 颗，匹配待补充封装 {theory_summary["matched"]} 颗'
+                    )
                 comp_tag = '（含方案二补偿基底信息）' if built['supplement']['has_compensation_report'] else ''
                 summary = f'补充运行模式导入完成：共 {len(built["packages"])} 个待补充 ERROR/FAIL 封装 · {built["die_count"]} DIE{comp_tag}'
                 ledger.event(summary)
@@ -201,13 +220,16 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         seq = len(built['packages'])
         progress(dict(text=summary, import_summary=True, current=seq, total=seq))
         progress(dict(text=summary, current=seq, total=seq))
-        return dict(
+        res_supp = dict(
             packages=seq,
             dies=built['die_count'],
             database=str(database),
             supplement=built['supplement'],
             warnings=[],
         )
+        if theory_summary is not None:
+            res_supp['theory_coords'] = theory_summary
+        return res_supp
 
     for current in [profiles.get(str(path), profile) for path in paths]:
         if not isinstance(current, dict) or type(current.get('header_row')) is not int or current['header_row'] < 1:
@@ -351,7 +373,39 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                     ledger.event(f'导入记录有 {warning_count} 条警告，完整明细见任务数据库 events 表', 'WARNING')
             else:
                 seq = join_legacy(ledger.db, sources, die_count, stop, progress)
+            theory_summary = None
+            if loaded_theory is not None:
+                from .theory_coords import store_theory_coords_in_ledger
+                board_sz = None
+                bnds = (geometry or {}).get('board_bounds_um')
+                if isinstance(bnds, (list, tuple)) and len(bnds) == 4:
+                    board_sz = (float(bnds[2]) - float(bnds[0]), float(bnds[3]) - float(bnds[1]))
+                theory_summary, _ = store_theory_coords_in_ledger(ledger, loaded_theory, board_size_um=board_sz)
+                if loaded_theory.get('die_count') and loaded_theory['die_count'] != die_count:
+                    warn(
+                        f'理论坐标 Excel 记录 die_count={loaded_theory["die_count"]}，与工程 DIE 数量 {die_count} 不同，'
+                        '将以封装原点坐标匹配为准'
+                    )
+                if seq > 0 and theory_summary['matched'] == 0:
+                    warn(
+                        f'理论坐标 Excel 中 0 个封装位置与实测封装匹配（实测 {seq} 颗均未命中理论位），'
+                        '请核对大板坐标系或是否选错了理论坐标文件'
+                    )
+                elif theory_summary['unmatched_measured'] > 0:
+                    warn(
+                        f'有 {theory_summary["unmatched_measured"]} 个实测封装未在理论坐标 Excel 中找到对应理论位'
+                    )
+                ledger.event(
+                    f'芯片理论位置坐标 Excel：{Path(theory_summary["path"]).name} · '
+                    f'理论总数 {theory_summary["count"]}，匹配实测 {theory_summary["matched"]}，'
+                    f'无量测待摆原始封装 Cell {theory_summary["unmeasured"]}'
+                )
             summary = import_summary(board if four_quadrants else None,seq,skipped if geometry else 0,counts['substituted'])
+            if theory_summary is not None:
+                summary += (
+                    f'\n理论坐标统计 · 理论封装 {theory_summary["count"]}，有量测匹配 {theory_summary["matched"]}，'
+                    f'无量测（将摆放共享原始封装 Cell）{theory_summary["unmeasured"]}'
+                )
             ledger.event(summary)
             ledger.set('sources', sorted(sources, key=lambda x: (x['die'], x['path'])))
             ledger.set('profile', profile)
@@ -368,9 +422,16 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
             raise InterruptedError('已停止导入；未发布任务数据库')
         __import__('os').link(stage, database)
     details = f' · 跳过 {skipped_packages} 封装 · {warning_count} 条警告' if geometry and (skipped_packages or warning_count) else ''
+    if theory_summary is not None:
+        details += f' · 理论位 {theory_summary["count"]}（无量测原图 {theory_summary["unmeasured"]}）'
     progress(dict(text=summary,import_summary=True,current=seq,total=seq))
     progress(dict(text=f'导入完成 · {len(paths)}文件 · {seq}封装 · {die_count} DIE{details}', current=seq, total=seq))
     result = dict(packages=seq, dies=die_count, database=str(database))
+    if theory_summary is not None:
+        result['theory_coords'] = theory_summary
+        if not geometry and warning_preview:
+            result['warnings'] = warning_preview
+            result['warning_count'] = warning_count
     if geometry:
         result.update(die_names=order, skipped_packages=skipped, warning_count=warning_count,
                       warnings=warning_preview, repaired_rows=sum(source['repaired_rows'] for source in sources),
@@ -483,6 +544,7 @@ SPEC1_FILTER_WHERE = (
 
 _PACKAGE_STATE_LABELS = {
     'pending': '待计算',
+    'running': '计算中',
     'computed': '已计算',
     'computed_with_issues': '已计算（含问题）',
     'sealing': '封存中',

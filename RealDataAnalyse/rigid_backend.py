@@ -119,7 +119,7 @@ def project_info(project):
                 project=str(Path(project).resolve()),instance_id='local-layer-compensation',
                 die_count=len(dies),board_bounds_um=list(doc.frame(cfg.pkg_layer).bounds),
                 dies=[dict(die=i+1,center_um=list(center(d)),bounds_um=list(d.bounds)) for i,d in enumerate(dies)],
-                source=doc.path,source_sha256=sha256(doc.path),config=str(config_path(project)))
+                source=doc.path,top_cell=doc.top_name,source_sha256=sha256(doc.path),config=str(config_path(project)))
 
 
 class LocalTransport:
@@ -306,13 +306,14 @@ def engine_hashes():
 class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
-                 omit_error_packages=False,**kwargs):
+                 omit_error_packages=False,theory_coords=None,**kwargs):
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
         self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
         self.progress=progress; self.workers=min(8,workers or min(4,os.cpu_count() or 1))
         self.template=template;self.templates=templates;self.create_cells=create_cells
         if type(omit_error_packages) is not bool:raise ValueError('不输出失效封装须为布尔值')
         self.omit_error_packages=omit_error_packages
+        self.theory_coords=theory_coords
         if self.output.suffix.lower()!='.oas':raise ValueError('制造图纸输出须为 .oas')
         if any(bypass_limits) or any(skip_drc_limits):raise ValueError('分层补偿逐封装完整校核，不支持原图直出或跳过校核阈值')
 
@@ -343,6 +344,15 @@ class RigidRunner:
             ledger.set('state','running');ledger.set('display_progress',[0,0])
             jobs=ledger.db.execute('select seq,package,payload from packages order by seq').fetchall()
             if not jobs:raise ValueError('任务没有封装记录')
+            from .theory_coords import resolve_run_theory_coords
+            _theory_meta, unmeasured_sites = resolve_run_theory_coords(
+                ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+            )
+            is_supplement = bool(ledger.get('supplement'))
+            if is_supplement:
+                unmeasured_sites = []
+            with ledger.db:
+                ledger.db.execute("update packages set state='pending',task=null,result=null")
             self.progress(f'分层刚体补偿 · {len(jobs)} 个封装 · {self.workers} 个计算进程 · 0.05 μm / 0.05° 网格')
             from die_shift_studio.worker_health import SafeTemporaryDirectory, register_pool, stop_pool, unregister_pool
             with SafeTemporaryDirectory(prefix='run-',dir=cache) as scratch:
@@ -350,6 +360,8 @@ class RigidRunner:
                 pool=register_pool(ProcessPoolExecutor(max_workers=self.workers,mp_context=multiprocessing.get_context('spawn'),
                                          initializer=_init_worker,initargs=(self.project,settings,str(marker))))
                 completed_ok=False
+                running_buf=[]
+                last_running_flush=time.monotonic()
                 try:
                     while index<len(jobs) or pending:
                         if self.stop.is_set():marker.touch();raise InterruptedError('已停止；原输出未替换')
@@ -357,9 +369,16 @@ class RigidRunner:
                             seq,package,raw=jobs[index];index+=1
                             payload=json.loads(raw);path=str(stage/f'{seq}.oas')
                             future=pool.submit(_solve_package,seq,package,payload,path);pending[future]=(seq,path)
+                            running_buf.append(seq)
+                        if running_buf and (len(running_buf)>=max(4,self.workers) or time.monotonic()-last_running_flush>=.25 or index>=len(jobs)):
+                            with ledger.db:
+                                ledger.db.executemany("update packages set state='running' where seq=? and state='pending'",((s,) for s in running_buf))
+                            running_buf.clear();last_running_flush=time.monotonic()
                         done,_=wait(pending,timeout=.25,return_when=FIRST_COMPLETED)
                         for future in done:
                             seq,path=pending.pop(future);record=future.result();results.append(record)
+                            if seq in running_buf:
+                                running_buf.remove(seq)
                             with ledger.db:
                                 ledger.db.execute('update packages set state=?,result=? where seq=?',
                                                   ('computed' if record['feasible'] else 'computed_with_issues',dumps(record),seq))
@@ -372,6 +391,12 @@ class RigidRunner:
                                                text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
                     completed_ok=True
                 finally:
+                    if not completed_ok or self.stop.is_set():
+                        try:
+                            with ledger.db:
+                                ledger.db.execute("update packages set state='pending' where state='running'")
+                        except Exception:
+                            pass
                     ledger.set('elapsed_seconds',round(elapsed_base+max(0.0,time.monotonic()-run_started),2))
                     if pending or self.stop.is_set():marker.touch()
                     if completed_ok and not self.stop.is_set():
@@ -406,16 +431,34 @@ class RigidRunner:
                         for cell in template_lib.top_level():panel.add(gdstk.Reference(cell,magnification=scale))
                         snapshot['template_sha256']=sha256(path,self.stop)
                 staged=stage/'panel.oas';lib.write_oas(staged,validation='crc32')
-                if resolved_templates and (len(resolved_templates) > 1 or ledger.get('supplement')):
+                unmeasured_added_count = 0
+                if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites:
                     from .backend_template import merge_templates_into_oas
-                    replace_cells = [r['cell'] for r in results] if ledger.get('supplement') else []
+                    from .ws_policy import build_original_cell_in_library
+                    replace_cells = [r['cell'] for r in results] if is_supplement else []
+                    post_tpls = resolved_templates if (len(resolved_templates) > 1 or is_supplement) else []
+                    p_info = project_info(self.project) if unmeasured_sites else None
+                    orig_builder = (
+                        (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, p_info, used_names=used))
+                        if unmeasured_sites else None
+                    )
                     merged_staged = stage / 'panel_merged.oas'
-                    merge_templates_into_oas(
-                        staged, resolved_templates, merged_staged, self.stop,
-                        replace_package_cells=replace_cells, level=0, compact=False,
+                    merge_stats = merge_templates_into_oas(
+                        staged, post_tpls, merged_staged, self.stop,
+                        replace_package_cells=replace_cells,
+                        add_unmeasured_original_cells=unmeasured_sites,
+                        original_cell_builder=orig_builder,
+                        level=0, compact=False,
                     )
                     staged = merged_staged
-                    snapshot['template_digests'] = {str(p): sha256(p, self.stop) for p in resolved_templates}
+                    unmeasured_added_count = int(merge_stats.get('added_unmeasured_original', 0) or 0)
+                    if unmeasured_added_count:
+                        self.progress(
+                            f'已按芯片理论位置坐标 Excel 为 {unmeasured_added_count} 个无量测封装'
+                            f'在理论位置摆放共享原始封装 Cell（{merge_stats.get("original_cell_name") or "G_ORIGINAL"}）'
+                        )
+                    if post_tpls:
+                        snapshot['template_digests'] = {str(p): sha256(p, self.stop) for p in post_tpls}
                 else:
                     verified=gdstk.read_oas(staged)
                     if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
@@ -437,6 +480,7 @@ class RigidRunner:
                 manifest=dict(snapshot,run_id=run_id,database=str(self.database),output=str(self.output),
                               output_sha256=sha256(staged,self.stop),packages=len(results),passed_packages=len(results)-failed,
                               failed_packages=failed,skip_packages=ledger.get('skipped_packages',0),
+                              unmeasured_original_packages=unmeasured_added_count,
                               angle_convention=settings.get('input_angle_direction','ccw'),tolerance_um=.01,
                               search_step_um=.05,search_step_deg=.05,fail_policy='omit_package_copper_and_mark_FAIL',
                               checks='nominal-owner actual via enclosure and RDL package clearance; not full manufacturing DRC')
@@ -483,6 +527,7 @@ class RigidRunner:
                     self.progress(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}')
                 ledger.set('failed_packages',failed);ledger.set('state','completed')
                 ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
+                                          unmeasured_original_packages=unmeasured_added_count,
                                           error_excel=str(error_excel) if error_excel is not None else '',
                                           error_excel_rows=error_rows,
                                           yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
@@ -494,6 +539,7 @@ class RigidRunner:
                               + (f'；良率报表：{panel_reports["yield_excel"]}（Map {len(panel_reports["txt_maps"])} 份）' if panel_reports is not None else ''))
                 return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
                             failed_packages=failed,passed_packages=len(results)-failed,
+                            unmeasured_original_packages=unmeasured_added_count,
                             error_excel=str(error_excel) if error_excel is not None else '',
                             yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                             txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [])

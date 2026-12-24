@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V164 RealDataAnalyse 芯片理论位置坐标 Excel（无量测位原图 Cell 摆放）与「实时Map显示」交互窗口
+
+`RealDataAnalyse` 须提供「理论坐标Excel」输入（兼容 `MapSplitStudio` 输出的 `PKG_Coords` 工作表及 `*_pkg_coords.xlsx` 格式），支持手动浏览选择与在项目目录/`RealDataAnalyse/Excel/`/测量目录内自动发现，且严禁将理论坐标 Excel 误识别为实测偏移表或阻断二层 DIE 目录自动发现；该模块与打包配置均不得引入被 `RealDataAnalyse.spec` 排除的 `scipy`/`pandas` 依赖。对理论坐标 Excel 中有坐标记录但无对应实测数据的封装位，三大计算后端（`[方案一]DieShiftAnalyze`、`[方案二]DieShiftMethod`、`[方案三]DieWarpStudio`）及 `RigidRunner` 在非补充运行模式下须于最终 OAS 中在精确理论原点 `(package_x_um, package_y_um)` 自动摆放唯一共享的未偏移原始封装 Cell（`G_ORIGINAL`，遵循工程导出层与图层补偿，与超规格1原图共用同一 Cell，且兼容「结果自动建Cell」开关与「不输出失效封装」）；补充运行模式须沿用 `Template/` 既有的整版底图，严禁重复叠加无量测 `G_ORIGINAL`；任务续算配置校验未通过前严禁修改既有账本，且用户显式清空理论坐标输入时须同步清理账本中陈旧的 `theory_packages`。在「任务运行」页「安全停止」按钮右侧须提供「实时Map显示」按钮（任务运行期间保持可点击），点击弹出独立非模态窗口：绘制整版全部理论封装的空心边框（无填充），以独立边框颜色标示具备量测数据的封装，以不同填充图案明确区分未处理（斜纹）、正在处理（交叉网格）与已处理完（实心），绘制带刻度的笛卡尔 XY 坐标轴，并以不同实心颜色实时标记 `PASS` / `ERROR` / `FAIL`；用户左键点击选中任意封装后，窗口画布右上角须叠加显示该封装的状态与问题数量统计卡片；窗口须具备损坏/锁定文件异常容错、`PRAGMA data_version` 实时更新、中止/异常不残留 `running` 状态与 5 万+ 封装流畅渲染交互能力。
+
 ## V163 修复 RealDataAnalyse 联动 DieWarpStudio 15 秒预热超时、陈旧取消标记与二级 `list index out of range` 崩溃
 
 `RealDataAnalyse` 的 `Transport` 须支持按调用覆写的 IPC 超时与 `0.25 s` 级 `stop` 取消响应，严禁对同步构建网格、工作池或加载大模板的 `session.prepare` 与 `batch.begin` 硬编码 `15 s` 客户端超时（任务超时为 `0` 时预热类命令上限须达 `300 s`，`DieWarpStudio` 非批量 `wait_task` 轮询默认 `60 s`），同时须保持对历史 3 参 Mock `rpc` 的向后兼容。当 `DieWarpStudio` 因前次 `compute.cancel` 残留 `cancel_event` 使非用户中止场景下的 `session.prepare` 返回 `status='cancelled'` 时，`Runner` 须记录告警并直接交由 `batch.begin` 复位求解器继续运行。`Runner._error_brief()`、`_is_memory_error()`、`RemoteError.__init__()` 与 `gui.py` 错误首行提取在面对 `error=None`、空消息 `""`、纯空白多行或字符串形态 `error` 时均须安全降级，严禁再抛出 `IndexError: list index out of range` 或 `AttributeError`。

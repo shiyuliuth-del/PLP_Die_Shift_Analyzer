@@ -29,12 +29,17 @@ def table_file(path):
 
 def measurement_root(excel):
     """Find the DIE directory level, including an archive's enclosing folder."""
+    from .theory_coords import is_theory_coords_excel
+
+    def _is_measurement_table(path):
+        return table_file(path) and not is_theory_coords_excel(path)
+
     root = Path(excel)
     while True:
         children = [path for path in folders(root) if not path.is_symlink()]
-        if any(any(map(table_file, child.iterdir())) for child in children):
+        if any(any(map(_is_measurement_table, child.iterdir())) for child in children):
             return root
-        if any(table_file(path) for path in root.iterdir()):
+        if any(_is_measurement_table(path) for path in root.iterdir()):
             return None
         if len(children) != 1:
             break

@@ -255,7 +255,7 @@ class Runner:
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
                  create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
-                 templates=None, omit_error_packages=False, ws_gate=None):
+                 templates=None, omit_error_packages=False, ws_gate=None, theory_coords=None):
         backend = normalize_backend(backend)
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
@@ -334,6 +334,9 @@ class Runner:
         self._has_scheme2_base = False
         self._rigid_base_enabled = False
         self._rigid_base_geom = None
+        self.theory_coords = theory_coords
+        self._theory_meta = None
+        self._unmeasured_original_sites = []
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -1894,7 +1897,7 @@ class Runner:
             (self._needs_post_package_cells or (not self.result_options and self._needs_package_cells))
             and not self.create_cells
         )
-        return bool(self._post_merge_templates or need_flatten)
+        return bool(self._post_merge_templates or need_flatten or (self._unmeasured_original_sites and not self._is_supplement))
 
     def _advance_join(self, segments, *, final=False):
         """Stream verified ready segments into a background O(1)-RAM C++ CBLOCK assembler."""
@@ -1997,7 +2000,8 @@ class Runner:
             (self._needs_post_package_cells or (not self.result_options and self._needs_package_cells))
             and not self.create_cells
         )
-        if not spec1_orig_map and not omit_cells and not post_templates and not need_flatten:
+        unmeasured_sites = [] if self._is_supplement else list(self._unmeasured_original_sites)
+        if not spec1_orig_map and not omit_cells and not post_templates and not need_flatten and not unmeasured_sites:
             return stage, digest, receipt
         for tpath in post_templates:
             expected = self.template_digests.get(tpath)
@@ -2011,7 +2015,7 @@ class Runner:
         server_info = self.ledger.get('server_info') or {}
         orig_builder = (
             (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, server_info, used_names=used))
-            if spec1_orig_map else None
+            if (spec1_orig_map or unmeasured_sites) else None
         )
         stats = merge_templates_into_oas(
             stage,
@@ -2021,6 +2025,7 @@ class Runner:
             omit_package_cells=omit_cells,
             replace_package_cells=replace_cells,
             replace_with_original_cells=spec1_orig_map,
+            add_unmeasured_original_cells=unmeasured_sites,
             original_cell_builder=orig_builder,
             flatten_packages=need_flatten,
             level=level,
@@ -2036,6 +2041,13 @@ class Runner:
             self.note(
                 f'已按「超出规格1自动填充原始图形」将 {stats["replaced_with_original"]} 个超规格1封装'
                 f'替换为共享原始图形 Cell（{stats.get("original_cell_name") or "G_ORIGINAL"}）'
+            )
+        if stats.get('added_unmeasured_original'):
+            receipt['unmeasured_original_packages'] = stats['added_unmeasured_original']
+            receipt['original_cell_name'] = stats.get('original_cell_name', '')
+            self.note(
+                f'已按芯片理论位置坐标 Excel 为 {stats["added_unmeasured_original"]} 个无量测封装'
+                f'在理论位置摆放共享原始封装 Cell（{stats.get("original_cell_name") or "G_ORIGINAL"}）'
             )
         if stats['omitted_packages']:
             receipt['omitted_error_packages'] = stats['omitted_packages']
@@ -2383,6 +2395,7 @@ class Runner:
                 'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
                 'issue_packages': eff_errors, 'failed_packages': eff_failed,
                 'spec1_packages': ledger.get('spec1_packages', 0),
+                'unmeasured_original_packages': int((pub.get('receipt') or {}).get('unmeasured_original_packages', 0) or 0),
                 'error_rectangles': ledger.get('error_rectangles', 0),
                 'error2_rectangles': ledger.get('error2_rectangles', 0)}
 
@@ -2445,6 +2458,12 @@ class Runner:
                 self._post_merge_templates = len(self.templates) >= 2 or (bool(self.templates) and self._is_supplement)
                 if self._post_merge_templates:
                     self.template = None
+                from .theory_coords import commit_run_theory_coords, prepare_run_theory_coords
+                theory_plan = prepare_run_theory_coords(
+                    ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+                )
+                self._theory_meta = theory_plan['summary']
+                self._unmeasured_original_sites = list(theory_plan['sites'])
                 config = dict(endpoint=self.endpoint, project=self.project, output=str(self.output))
                 if not self.create_cells:
                     config['create_cells'] = False
@@ -2463,6 +2482,9 @@ class Runner:
                 ws_entry = ws_gate_config_entry(self.ws_gate)
                 if ws_entry is not None:
                     config['ws_gate'] = ws_entry
+                if self._theory_meta is not None:
+                    config['theory_coords'] = self._theory_meta['path']
+                    config['theory_coords_sha256'] = self._theory_meta['sha256']
                 if self._post_merge_templates:
                     digests = {}
                     for tpath in self.templates:
@@ -2492,6 +2514,17 @@ class Runner:
                     self.backend_cells = self.create_cells or self._needs_package_cells
                 if previous and previous != config:
                     raise ValueError('继续任务须使用原入口、工程、输出路径、阈值和结果图纸设置')
+                # Only mutate theory_packages / meta['theory_coords'] AFTER config compatibility passes.
+                self._theory_meta, self._unmeasured_original_sites = commit_run_theory_coords(ledger, theory_plan)
+                if self._theory_meta is not None:
+                    if self._is_supplement:
+                        self.note('补充运行模式沿用 Template 整板底图，不重复叠加无量测原始封装 Cell')
+                    elif self._unmeasured_original_sites:
+                        self.note(
+                            f'已加载芯片理论位置坐标：理论封装 {self._theory_meta["count"]} 颗，'
+                            f'匹配实测 {self._theory_meta["matched"]} 颗，'
+                            f'待摆共享原始封装 Cell {len(self._unmeasured_original_sites)} 颗'
+                        )
                 if not ledger.get('config'):
                     ledger.set('previous_output', file_stamp(self.output) if self.output.is_file() else None)
                     # Config is the initialization commit marker; cancellation
