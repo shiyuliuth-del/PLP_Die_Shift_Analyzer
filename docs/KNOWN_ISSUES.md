@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V165 RealDataAnalyse 完全无窗口模式（Headless CLI）与 AI 对接文档
+
+在 Windows 打包版（`RealDataAnalyse_V*.exe`，PyInstaller `console=False`）下以无窗口模式运行时，须直接调用 `RealDataAnalyse_V*.exe --headless ...`（或源码 `python RealDataAnalyse/main.py --headless ...`），不可通过 `RealDataAnalyze_RUN.bat` 间接拉起（`.bat` 使用 `start ""` / `pythonw.exe` 异步启动桌面 GUI 且不等待退出码）；自动化系统通过管道捕获 `stdout` 时建议同步传入 `--log`、`--status-file` 与 `--result` 以获得最强跨平台可观测性。与 GUI 规则一致，使用 `[方案二]DieShiftMethod`（`LayerCompensation`）时 `-o/--output` 输出路径须位于所选项目文件夹内部。本轮全部测试（含拦截 `PyQt5`/`PyQt6`/`RealDataAnalyse.gui` 的真实子进程零 Qt 验证、`tests/test_v165.py` 7 组端到端与 17 项审计回归测试，以及 V157～V164 关联回归套件）与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 打包 EXE 实机 `AttachConsole(-1)` 交互台与 `DieShiftWorkbench` 托管无窗口联调待 CI 及用户侧确认。
+
 ## V164 RealDataAnalyse 芯片理论位置坐标 Excel（无量测位原图 Cell 摆放）与「实时Map显示」交互窗口
 
 芯片理论位置坐标 Excel 遵循 `MapSplitStudio` 的 `PKG_Coords` 契约，以封装左下角原点 `(package_x_um, package_y_um)` 与实测任务 `position_um` 做 `O(N)` 一对一空间最近邻匹配（默认容差严格小于半颗封装尺寸以防跨邻误匹配）；若加载的理论坐标 Excel 与实测大板坐标体系完全不重合（匹配数为 `0`），系统会在导入警告与日志中明确提示核对文件而不静默崩溃。在补充运行模式下，因 `Template/` 已承载上一轮完整大板底图，运行器主动跳过无量测位 `G_ORIGINAL` 叠加（仅在「实时Map显示」中展示全板理论框架）。当大板封装数超过 6,000 且整版缩览单颗封装小于 `4.5 px` 时，「实时Map显示」自动启用向量化 RGBA 缩览渲染保障 52,224 封装流畅缩放/刷新，放大检视局部后自动切换高细节矢量填充图案。本轮全部 81 项单元与 GUI 回归测试（含 `tests/test_v164.py` 11 项专项、52k 性能及 8 项独立审计修复回归）与 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机大板交互显示与 `MapSplitStudio` + `DieShiftWorkbench` 联调观感待 CI 及用户侧确认。

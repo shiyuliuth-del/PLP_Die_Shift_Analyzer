@@ -69,6 +69,8 @@ SQLite WAL/FULL保存输入摘要/源行号、任务状态、回执及事件；�
 
 自动化兼容原有入口：`python RealDataAnalyse/main.py --import-data import.json --result imported.json`，导入JSON字段为paths、database、die_count、workers及可选profile、profiles（文件绝对路径到独立映射的字典）；随后 `--run config.json --result result.json`，运行JSON字段为database、endpoint、project、output及workers、memory_mb、retries、timeout。EXE接受相同参数。这些无界面接口保持兼容已有完整路径配置。
 
+**完全无窗口模式（V165+）**：支持通过 `RealDataAnalyse_V*.exe --headless ...` 或 `python RealDataAnalyse/main.py --headless ...` 以严格零 Qt 方式直接执行项目体检（`--inspect`）、导入（`--action import`）、整版运行/续算（`--action auto|import-and-run|run`、`--resume`），支持 `--config` 配置文件（兼容 `RealDataAnalyse.startup.json` `"headless": true`）、`--log-format text|jsonl`、单文件日志 `--log`、原子 `--status-file`、原子 `--result` 与 `--cancel-file` 安全停止。完整参数与对接协议见 [HEADLESS_INTEGRATION_GUIDE.md](HEADLESS_INTEGRATION_GUIDE.md)。
+
 图形界面启动支持同目录 JSON 自动打开工程配置（`RealDataAnalyse.startup.json` / `RealDataAnalyze.startup.json` 或共用 `startup_config.json`，详见根目录 `docs/V149_使用说明.md`），并支持可选命令行参数 `--project <项目文件夹或工程JSON>`；未检测到配置文件时保持原有默认启动状态，无界面批处理模式忽略该配置。
 
 ## 实时命令和输出整理
