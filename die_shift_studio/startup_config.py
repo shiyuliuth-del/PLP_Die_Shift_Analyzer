@@ -61,6 +61,7 @@ _BACKEND_DIRS_KEYS = ('backend_dirs', 'backend_directories')
 _AUTO_CREATE_TASK_KEYS = ('auto_create_task',)
 _AUTO_COMPUTE_PANEL_KEYS = ('auto_compute_panel',)
 _AUTO_CLOSE_ON_FINISH_KEYS = ('auto_close_on_finish',)
+_HEADLESS_KEYS = ('headless', 'no_gui')
 _WORKERS_KEYS = ('workers', 'max_workers')
 _MEMORY_MB_KEYS = ('memory_mb', 'max_memory_mb')
 
@@ -111,7 +112,7 @@ _BACKEND_DIR_KEY_ALIASES = {
     'scheme3': 'DieWarpStudio',
 }
 _RDA_SETTINGS_FILE = 'realdataanalyse.project.json'
-_RDA_PROJECT_SUFFIXES = ('.dshift.json', '.dwarp.json', '.dmethod.json', '.re_gds.json')
+_RDA_PROJECT_SUFFIXES = ('.dshift.json', '.dwarp.json', '.dmethod.json', '.re_gds.json', '.lcomp.json')
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,7 @@ class StartupConfig:
     auto_create_task: bool = False
     auto_compute_panel: bool = False
     auto_close_on_finish: bool = False
+    headless: bool = False
     workers: int | None = None
     memory_mb: int | None = None
     explicit_disable: bool = False
@@ -577,6 +579,10 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
     # or no project is specified (e.g., blank Workbench launch).
     initial_tab = _parse_initial_tab(section, top, filename=path.name, warnings=warnings)
     backend_dirs = _parse_backend_dirs(section, top, path.parent, filename=path.name, warnings=warnings)
+    headless = (
+        _resolve_bool_field(section, top, _HEADLESS_KEYS, False, field='headless', filename=path.name, warnings=warnings)
+        if app == 'real_data' else False
+    )
 
     # Determine enable flag: section overrides top-level; defaults to True when omitted.
     enabled = _resolve_bool_field(section, top, _ENABLE_KEYS, True, field='auto_open', filename=path.name, warnings=warnings)
@@ -586,6 +592,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             enabled=False,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            headless=headless,
             explicit_disable=True,
             warning='；'.join(warnings),
         )
@@ -606,6 +613,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             enabled=False,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            headless=headless,
             warning='；'.join(warnings),
         )
     if not isinstance(proj_val, str):
@@ -615,6 +623,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             enabled=False,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            headless=headless,
             warning='；'.join(warnings),
         )
 
@@ -629,6 +638,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            headless=headless,
             warning='；'.join(warnings),
         )
 
@@ -642,6 +652,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     raw_project=raw_project,
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
+                    headless=headless,
                     warning='；'.join(warnings),
                 )
             target = resolve_project_path(target)
@@ -653,6 +664,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     raw_project=raw_project,
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
+                    headless=headless,
                     warning='；'.join(warnings),
                 )
             _validate_die_shift_project_file(target)
@@ -665,6 +677,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     raw_project=raw_project,
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
+                    headless=headless,
                     warning='；'.join(warnings),
                 )
             if not _has_real_data_project(target):
@@ -675,6 +688,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     raw_project=raw_project,
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
+                    headless=headless,
                     warning='；'.join(warnings),
                 )
     except (OSError, UnicodeError, ValueError) as exc:
@@ -685,6 +699,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            headless=headless,
             warning='；'.join(warnings),
         )
 
@@ -747,6 +762,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         auto_create_task=auto_create_task,
         auto_compute_panel=auto_compute_panel,
         auto_close_on_finish=auto_close_on_finish,
+        headless=headless,
         workers=workers,
         memory_mb=memory_mb,
         warning='；'.join(warnings),

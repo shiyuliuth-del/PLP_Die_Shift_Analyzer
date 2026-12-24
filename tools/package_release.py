@@ -60,7 +60,7 @@ def tagged_sources(ref):
     with tarfile.open(fileobj=io.BytesIO(tree),mode='r:') as tar:
         files={info.name:tar.extractfile(info).read() for info in tar if info.isfile()}
     root_files={name for name in files if '/' not in name}
-    client_files={'RealDataAnalyse/'+n for n in ('__init__.py','main.py','gui.py','excel.py','live_map.py','measurements.py','panel_reports.py','quadrants.py','backend_template.py','boundary_optimizer.py','layer_runner.py','result_geometry.py','runner.py','sealed_oas.py','storage.py','supplement.py','theory_coords.py','transport.py','projects.py','conversation.py','instances.py','widgets.py','ws_policy.py','RealDataAnalyse.spec','requirements.txt','README.md')}
+    client_files={'RealDataAnalyse/'+n for n in ('__init__.py','main.py','gui.py','headless.py','excel.py','live_map.py','measurements.py','panel_reports.py','quadrants.py','backend_template.py','boundary_optimizer.py','layer_runner.py','result_geometry.py','runner.py','sealed_oas.py','storage.py','supplement.py','theory_coords.py','transport.py','projects.py','conversation.py','instances.py','widgets.py','ws_policy.py','RealDataAnalyse.spec','requirements.txt','README.md','HEADLESS_INTEGRATION_GUIDE.md')}
     client_files.update('RealDataAnalyse/'+n for n in ('re_project_format.py','rigid_settings.py','rigid_backend.py',
                          'rigid_engine/__init__.py','rigid_engine/core.py','rigid_engine/dual.py','RE项目接入.md'))
     admin_files={'LicenseManager/'+n for n in ('main.py','manager.py','LicenseManager.spec','README.md')}

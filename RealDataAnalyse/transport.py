@@ -29,18 +29,24 @@ BACKEND_DISPLAY_NAMES = {
 
 _BACKEND_ALIAS_MAP = {
     'dieshiftanalyze': BACKEND_DIE_SHIFT,
+    '方案一': BACKEND_DIE_SHIFT,
+    'scheme1': BACKEND_DIE_SHIFT,
     '方案一dieshiftanalyze': BACKEND_DIE_SHIFT,
     '[方案一]dieshiftanalyze': BACKEND_DIE_SHIFT,
     '【方案一】dieshiftanalyze': BACKEND_DIE_SHIFT,
     'layercompensation': BACKEND_LAYER,
     'dieshiftmethod': BACKEND_LAYER,
     'dieshiftmethod2': BACKEND_LAYER,
+    '方案二': BACKEND_LAYER,
+    'scheme2': BACKEND_LAYER,
     '方案二dieshiftmethod': BACKEND_LAYER,
     '[方案二]dieshiftmethod': BACKEND_LAYER,
     '【方案二】dieshiftmethod': BACKEND_LAYER,
     '方案二layercompensation': BACKEND_LAYER,
     '[方案二]layercompensation': BACKEND_LAYER,
     'diewarpstudio': BACKEND_DIE_WARP,
+    '方案三': BACKEND_DIE_WARP,
+    'scheme3': BACKEND_DIE_WARP,
     '方案三diewarpstudio': BACKEND_DIE_WARP,
     '[方案三]diewarpstudio': BACKEND_DIE_WARP,
     '【方案三】diewarpstudio': BACKEND_DIE_WARP,
@@ -967,6 +973,18 @@ def unregister_linked_backend(transport):
         return
     with _LINKED_LOCK:
         _LINKED_BACKENDS[:] = [rec for rec in _LINKED_BACKENDS if not _record_matches_transport(rec, transport)]
+
+
+def detach_linked_backends():
+    """Detach all tracked linked backends and disarm the atexit shutdown hook (for --keep-backends)."""
+    with _LINKED_LOCK:
+        count = len(_LINKED_BACKENDS)
+        _LINKED_BACKENDS.clear()
+    try:
+        atexit.unregister(_atexit_shutdown_linked_backends)
+    except Exception:
+        pass
+    return count
 
 
 def has_linked_backends():
