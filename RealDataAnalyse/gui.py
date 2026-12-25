@@ -510,7 +510,8 @@ class Window(W.QMainWindow):
         self.theory_coords.setClearButtonEnabled(True)
         self.theory_coords.setToolTip(
             '可选：导入 MapSplitStudio 输出的大板芯片理论位置坐标 Excel（PKG_Coords 工作表）。\n'
-            '大板中无量测数据但理论坐标表有记录的封装，最终输出 OAS 时会在对应位置直接摆放共享原始封装 Cell（G_ORIGINAL）。'
+            '启用后默认严格按该 Excel 理论坐标摆放全部有/无量测封装（保留实测封装内部各 DIE 偏移），消除格点错位；\n'
+            '大板中无量测数据但理论坐标表有记录的封装，最终输出 OAS 时会在对应理论位置摆放共享原始封装 Cell（G_ORIGINAL）。'
         )
         excel_files.addLayout(theory_form)
         self.supplement = None

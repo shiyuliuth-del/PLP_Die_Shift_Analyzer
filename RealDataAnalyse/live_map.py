@@ -481,7 +481,7 @@ class PanelMapModel:
                     for k, v in conn.execute(
                         "select key, value from meta where key in "
                         "('run_id','count','theory_coords','nominal_geometry','server_info',"
-                        "'die_names','layer_compensation','state')"
+                        "'die_names','layer_compensation','state','supplement')"
                     )
                 }
                 run_id = str(db_meta.get('run_id') or '')
@@ -509,8 +509,12 @@ class PanelMapModel:
             pkg_count,
             'db_theory' if use_db_theory else ('excel_theory' if tc_file else 'measured_only'),
             (
-                (db_theory_meta.get('sha256'), db_theory_meta.get('align_version'))
-                if db_theory_meta else ('', None)
+                (
+                    db_theory_meta.get('sha256'),
+                    db_theory_meta.get('align_version'),
+                    db_theory_meta.get('placement_mode'),
+                )
+                if db_theory_meta else ('', None, None)
             ) if use_db_theory else tc_sig,
         )
 
@@ -636,17 +640,60 @@ class PanelMapModel:
                 med = loaded.get('median_size_um') or [0.0, 0.0]
                 if med[0] > 0 and med[1] > 0:
                     fallback_w, fallback_h = float(med[0]), float(med[1])
-                matched = match_theory_to_measured(records, measured_rows, board_size_um=(fallback_w, fallback_h))
+                supp_meta = db_meta.get('supplement')
+                is_supp = isinstance(supp_meta, dict) and supp_meta.get('mode') == 'supplement'
+                match_rows = measured_rows
+                if conn is not None and measured_rows and not is_supp:
+                    anchor_rows = []
+                    try:
+                        try:
+                            cur = conn.execute(
+                                "select seq, package, "
+                                "coalesce(json_extract(payload,'$.measured_position_um[0]'), json_extract(payload,'$.position_um[0]')), "
+                                "coalesce(json_extract(payload,'$.measured_position_um[1]'), json_extract(payload,'$.position_um[1]')) "
+                                "from packages order by seq"
+                            )
+                            for seq, pkg, ax, ay in cur:
+                                if ax is not None and ay is not None:
+                                    fx, fy = float(ax), float(ay)
+                                    if math.isfinite(fx) and math.isfinite(fy):
+                                        anchor_rows.append((int(seq), str(pkg), fx, fy))
+                        except sqlite3.OperationalError:
+                            for seq, pkg, raw_payload in conn.execute('select seq, package, payload from packages order by seq'):
+                                try:
+                                    pl = json.loads(raw_payload) if raw_payload else None
+                                    if not isinstance(pl, dict):
+                                        continue
+                                    pos = pl.get('measured_position_um')
+                                    if not (isinstance(pos, (list, tuple)) and len(pos) == 2):
+                                        pos = pl.get('position_um')
+                                    if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                                        fx, fy = float(pos[0]), float(pos[1])
+                                        if math.isfinite(fx) and math.isfinite(fy):
+                                            anchor_rows.append((int(seq), str(pkg), fx, fy))
+                                except (TypeError, ValueError):
+                                    continue
+                    except (OSError, ValueError, sqlite3.Error):
+                        anchor_rows = []
+                    if anchor_rows:
+                        match_rows = anchor_rows
+                matched = match_theory_to_measured(records, match_rows, board_size_um=(fallback_w, fallback_h))
                 t2s = matched['matched_theory_to_seq']
-                placements, _ = align_unmeasured_theory_positions(
-                    conn, records, t2s, measured_rows,
-                    board_size_um=(fallback_w, fallback_h), tolerance_um=matched['tolerance_um'],
-                )
-                meas_by_seq = {m[0]: m for m in measured_rows}
+                placements = None
+                if is_supp and measured_rows:
+                    placements, _ = align_unmeasured_theory_positions(
+                        conn, records, t2s, measured_rows,
+                        board_size_um=(fallback_w, fallback_h), tolerance_um=matched['tolerance_um'],
+                    )
+                meas_by_seq = {m[0]: m for m in match_rows}
                 matched_seqs = set()
                 for rec in records:
                     r_idx = int(rec['idx'])
-                    px, py, _ = placements.get(r_idx, (float(rec['package_x_um']), float(rec['package_y_um']), 'raw'))
+                    if placements is not None:
+                        px, py, _ = placements.get(r_idx, (float(rec['package_x_um']), float(rec['package_y_um']), 'raw'))
+                    else:
+                        px = float(rec['package_x_um'])
+                        py = float(rec['package_y_um'])
                     bw = float(rec['width_um']) if rec.get('width_um', 0) > 0 else fallback_w
                     bh = float(rec['height_um']) if rec.get('height_um', 0) > 0 else fallback_h
                     slots_x0.append(px)
@@ -673,7 +720,7 @@ class PanelMapModel:
                         ))
                 self.has_theory = True
                 self.theory_count = len(records)
-                for seq_i, pkg_name, px, py in measured_rows:
+                for seq_i, pkg_name, px, py in match_rows:
                     if seq_i in matched_seqs:
                         continue
                     slots_x0.append(px)

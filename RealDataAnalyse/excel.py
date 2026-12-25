@@ -203,7 +203,9 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                     bnds = (geometry or {}).get('board_bounds_um')
                     if isinstance(bnds, (list, tuple)) and len(bnds) == 4:
                         board_sz = (float(bnds[2]) - float(bnds[0]), float(bnds[3]) - float(bnds[1]))
-                    theory_summary, _ = store_theory_coords_in_ledger(ledger, loaded_theory, board_size_um=board_sz)
+                    theory_summary, _ = store_theory_coords_in_ledger(
+                        ledger, loaded_theory, board_size_um=board_sz, snap_measured=False,
+                    )
                     ledger.event(
                         f'已载入芯片理论位置坐标 Excel：{Path(theory_summary["path"]).name} · '
                         f'理论封装 {theory_summary["count"]} 颗，匹配待补充封装 {theory_summary["matched"]} 颗'
@@ -375,12 +377,14 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                 seq = join_legacy(ledger.db, sources, die_count, stop, progress)
             theory_summary = None
             if loaded_theory is not None:
-                from .theory_coords import store_theory_coords_in_ledger
+                from .theory_coords import format_alignment_note, store_theory_coords_in_ledger
                 board_sz = None
                 bnds = (geometry or {}).get('board_bounds_um')
                 if isinstance(bnds, (list, tuple)) and len(bnds) == 4:
                     board_sz = (float(bnds[2]) - float(bnds[0]), float(bnds[3]) - float(bnds[1]))
-                theory_summary, _ = store_theory_coords_in_ledger(ledger, loaded_theory, board_size_um=board_sz)
+                theory_summary, _ = store_theory_coords_in_ledger(
+                    ledger, loaded_theory, board_size_um=board_sz, snap_measured=True,
+                )
                 if loaded_theory.get('die_count') and loaded_theory['die_count'] != die_count:
                     warn(
                         f'理论坐标 Excel 记录 die_count={loaded_theory["die_count"]}，与工程 DIE 数量 {die_count} 不同，'
@@ -395,16 +399,17 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                     warn(
                         f'有 {theory_summary["unmatched_measured"]} 个实测封装未在理论坐标 Excel 中找到对应理论位'
                     )
+                align_note = format_alignment_note(theory_summary)
                 ledger.event(
                     f'芯片理论位置坐标 Excel：{Path(theory_summary["path"]).name} · '
                     f'理论总数 {theory_summary["count"]}，匹配实测 {theory_summary["matched"]}，'
-                    f'无量测待摆原始封装 Cell {theory_summary["unmeasured"]}'
+                    f'无量测待摆原始封装 Cell {theory_summary["unmeasured"]}{align_note}'
                 )
             summary = import_summary(board if four_quadrants else None,seq,skipped if geometry else 0,counts['substituted'])
             if theory_summary is not None:
                 summary += (
                     f'\n理论坐标统计 · 理论封装 {theory_summary["count"]}，有量测匹配 {theory_summary["matched"]}，'
-                    f'无量测（将摆放共享原始封装 Cell）{theory_summary["unmeasured"]}'
+                    f'无量测（将摆放共享原始封装 Cell）{theory_summary["unmeasured"]}{format_alignment_note(theory_summary)}'
                 )
             ledger.event(summary)
             ledger.set('sources', sorted(sources, key=lambda x: (x['die'], x['path'])))

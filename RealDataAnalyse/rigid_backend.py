@@ -354,22 +354,26 @@ class RigidRunner:
             elapsed_base = float(ledger.get('elapsed_seconds', 0.0) or 0.0)
             run_started = time.monotonic()
             ledger.set('state','running');ledger.set('display_progress',[0,0])
-            jobs=ledger.db.execute('select seq,package,payload from packages order by seq').fetchall()
-            if not jobs:raise ValueError('任务没有封装记录')
+            supplement_meta = ledger.get('supplement')
+            is_supplement = isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
             from .theory_coords import format_alignment_note, resolve_run_theory_coords
             _theory_meta, unmeasured_sites = resolve_run_theory_coords(
                 ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+                is_supplement=is_supplement, allow_snap_when_computed=True,
             )
-            is_supplement = bool(ledger.get('supplement'))
             if is_supplement:
                 unmeasured_sites = []
-            elif _theory_meta is not None and unmeasured_sites:
+                if _theory_meta is not None:
+                    self.progress('补充运行模式沿用 Template 整板底图，保持原封装坐标且不重复叠加无量测原始封装 Cell')
+            elif _theory_meta is not None:
                 self.progress(
                     f'已加载芯片理论位置坐标：理论封装 {_theory_meta["count"]} 颗，'
                     f'匹配实测 {_theory_meta["matched"]} 颗，'
                     f'待摆共享原始封装 Cell {len(unmeasured_sites)} 颗'
                     f'{format_alignment_note(_theory_meta)}'
                 )
+            jobs=ledger.db.execute('select seq,package,payload from packages order by seq').fetchall()
+            if not jobs:raise ValueError('任务没有封装记录')
             with ledger.db:
                 ledger.db.execute("update packages set state='pending',task=null,result=null")
             self.progress(f'分层刚体补偿 · {len(jobs)} 个封装 · {self.workers} 个计算进程 · 0.05 μm / 0.05° 网格')
@@ -445,7 +449,7 @@ class RigidRunner:
                     panel.add(gdstk.Reference(cell,origin=record['position_um']))
                     emitted_count += 1
                 if resolved_templates:
-                    if len(resolved_templates) == 1 and not ledger.get('supplement'):
+                    if len(resolved_templates) == 1 and not is_supplement:
                         path=resolved_templates[0]
                         template_lib=(gdstk.read_gds if path.suffix.lower()=='.gds' else gdstk.read_oas)(path)
                         scale=template_lib.unit*1e6

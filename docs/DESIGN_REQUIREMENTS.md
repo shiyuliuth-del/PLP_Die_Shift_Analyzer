@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V169 RealDataAnalyse 默认严格按理论坐标 Excel（`PKG_Coords`）摆放全部封装
+
+当 `RealDataAnalyse` 启用 `MapSplitStudio` 输出的芯片理论位置坐标 Excel（`PKG_Coords`）且不处于补充运行模式时，默认须采用严格理论坐标摆放模式（`strict_theory_coords`，`ALIGN_VERSION = 3`）：通过 Pass-1 + Pass-2 形变辅助匹配完成理论封装与实测封装的一对一关联后，全部匹配的有量测封装（`packages.payload['position_um']`）与全部无量测封装（`G_ORIGINAL`）均须严格摆放于 Excel 中对应的 `(package_x_um, package_y_um)`（零拼缝误差、零相邻重叠），同时将实测原始原点无损保存在 `measured_position_um` 中且严禁修改各封装内部芯片局部偏移 `dies`（`dx_um / dy_um / angle_deg`）或向后端 `batch.submit` 透传 `measured_position_um`。三大计算后端（`Runner`、`LayerRunner`、`RigidRunner`）、`excel.py`、无窗口 CLI 与「实时Map显示」（`live_map.py`）须保持严格一致；首次运行前显式清空（`theory_coords=''`）或更换理论坐标 Excel 时须以原始 `measured_position_um` 重新匹配并无损恢复未匹配/清空封装的原坐标。补充运行模式（`is_supplement=True`）严禁改写实测封装坐标以保持与既有 `Template/` 底图对齐；若恢复的是预 V169 且已有实测坐标封存分段的 `Runner` 中途任务，须自动回退至 `warped_fallback` 并明确告警，严禁在中途切换坐标系割裂前后分段；`prepare_run_theory_coords()` 在冻结配置校验通过前须严格保持只读。
+
 ## V168 RealDataAnalyse 有/无量测封装大板坐标系对齐与停止输出 `*_ERROR.xlsx`
 
 `RealDataAnalyse` 在使用 `MapSplitStudio` 导出的芯片理论位置坐标 Excel（`PKG_Coords`）为无量测封装摆放共享原始封装 Cell（`G_ORIGINAL`）及在「实时Map显示」渲染整板边框时，必须将无量测理论坐标精确对齐至实测封装所在的物理大板坐标系，消除因 EMC 缩水或大板非线性翘曲造成的有/无量测交界错位或重叠：四象限测量数据须在 `board_sites` 持久化与实测封装同口径的 `placement_um` 并优先精确匹配（同时通过成对中位差兼容历史 10 列 `board_sites` 旧账本）；无 `board_sites` 或未命中位须基于已匹配 `(CAD 理论 → 实测)` 点对按条件数、单步 IRLS、同掩膜 RMS、物理尺度/四角雅可比及外推域守卫拟合分象限/整板 `quadratic`/`affine`/`shift` 形变模型（退化象限回退全局模型，理想无形变网格与纯随机零均值抖动保持 `raw` 原坐标不动）；预 V168 账本续算时须在不违反冻结配置前提下自动完成只读校验与延迟提交升级。自 V168 起，全部计算后端（`[方案一]DieShiftAnalyze`、`[方案二]DieShiftMethod`、`[方案三]DieWarpStudio`、`RigidRunner`）及无窗口 CLI 完成整版输出后均不再自动生成 `<输出名>_ERROR.xlsx`（也不发射 `[OUTPUT] ERROR_EXCEL=` 标记），发布时须自动归档并清理输出目录中历史遗留的 `*_ERROR.xlsx` 并清空账本中陈旧 `error_excel` 字段，同时继续完整输出良率报表 Excel、芯片失效检查 TXT Map 及方案二补偿报表 Excel；底层 `export_error_excel`/`parse_error_excel` 工具函数保留以向后兼容历史补充运行模式。
