@@ -528,7 +528,7 @@ class LayerRunner:
                     args['allow_drc_skip'] = True
                 supplement_meta = ledger.get('supplement')
                 is_supplement = isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
-                from .theory_coords import resolve_run_theory_coords
+                from .theory_coords import format_alignment_note, resolve_run_theory_coords
                 self._theory_meta, self._unmeasured_original_sites = resolve_run_theory_coords(
                     ledger, self.theory_coords, stop=self.stop, progress=self.progress,
                 )
@@ -540,6 +540,7 @@ class LayerRunner:
                             f'已加载芯片理论位置坐标：理论封装 {self._theory_meta["count"]} 颗，'
                             f'匹配实测 {self._theory_meta["matched"]} 颗，'
                             f'待摆共享原始封装 Cell {len(self._unmeasured_original_sites)} 颗'
+                            f'{format_alignment_note(self._theory_meta)}'
                         )
                 post_merge_templates = len(self.templates) >= 2 or (bool(self.templates) and is_supplement)
                 active_single_template = None if post_merge_templates else self.template
@@ -928,24 +929,23 @@ class LayerRunner:
                         self.note('任务启动时的旧目标图纸已不存在，直接发布新结果', 'INFO')
                     report = publish_panel(stage, self.output, report_source, self.stop)
                     finished = True
-                    self.phase('最终 OAS 已落盘 · 正在输出 ERROR 与补偿报告', stage_fraction=0.35)
+                    self.phase('最终 OAS 已落盘 · 正在输出补偿报告与良率报表', stage_fraction=0.35)
                     with ledger.db:
                         ledger.db.execute("update packages set state=case when state='computed_with_issues' then 'committed_with_issues' else 'committed' end")
-                    error_excel = None
-                    error_rows = 0
+                    # Archive any stale legacy *_ERROR.xlsx from older versions; V168+ no longer emits *_ERROR.xlsx.
                     try:
-                        from .excel import error_excel_path, export_error_excel
+                        from .excel import error_excel_path
                         prev_excel = error_excel_path(self.output)
                         if prev_excel.is_file():
                             history_dir = cache / 'History' / owner
                             history_dir.mkdir(parents=True, exist_ok=True)
                             try:
                                 archive_file(prev_excel, history_dir / prev_excel.name, self.stop)
+                                prev_excel.unlink(missing_ok=True)
                             except OSError:
                                 pass
-                        error_excel, error_rows = export_error_excel(ledger, self.output, log=self.note)
-                    except Exception as exc:
-                        self.note(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                    except Exception:
+                        pass
                     comp_excel = None
                     try:
                         comp_excel = publish_compensation_xlsx(
@@ -976,8 +976,8 @@ class LayerRunner:
                     ledger.set('layer_native_output', dict(
                         output=str(self.output), compensation_report=str(report), output_mode='per_layer_cells',
                         compensation_excel=str(comp_excel) if comp_excel is not None else '',
-                        error_excel=str(error_excel) if error_excel is not None else '',
-                        error_excel_rows=error_rows,
+                        error_excel='',
+                        error_excel_rows=0,
                         unmeasured_original_packages=unmeasured_added_count,
                         yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                         txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
@@ -985,8 +985,6 @@ class LayerRunner:
                     stats = ledger.completion_counts()
                     from .storage import completion_text
                     self.note('完成报告\n' + completion_text(stats))
-                    if error_excel is not None:
-                        self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
                     if comp_excel is not None:
                         self.note(f'方案二补偿报告 Excel 已输出：{comp_excel}')
                     if panel_reports is not None:
@@ -1009,7 +1007,7 @@ class LayerRunner:
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',
                         compensation_excel=str(comp_excel) if comp_excel is not None else '',
-                        error_excel=str(error_excel) if error_excel is not None else '',
+                        error_excel='',
                         yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                         txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
                     )

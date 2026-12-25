@@ -247,7 +247,7 @@ class TestV165HeadlessMode(unittest.TestCase):
             self.assertRegex(log_text, r'\[STAGE\] \[1/8\]')
             self.assertRegex(log_text, r'\[PROGRESS\] PROGRESS 100%')
             self.assertRegex(log_text, r'\[OUTPUT\] OUTPUT_OAS=')
-            self.assertRegex(log_text, r'\[OUTPUT\] ERROR_EXCEL=')
+            self.assertNotRegex(log_text, r'\[OUTPUT\] ERROR_EXCEL=')
             self.assertRegex(log_text, r'\[OUTPUT\] YIELD_EXCEL=')
             self.assertRegex(log_text, r'\[OUTPUT\] RESULT_JSON=')
             self.assertRegex(log_text, r'\[STATUS\] STATUS 完成')

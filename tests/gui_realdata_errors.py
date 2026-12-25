@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory(prefix='rda-error-output-') as temp:
  try:
   completed=subprocess.run(command+['--run',str(config),'--result',str(result)],timeout=1500)
   outcome=json.loads(result.read_text());assert completed.returncode==0 and outcome['state']=='completed',outcome
-  assert verify_crc(output) and sorted(p.name for p in output.parent.iterdir())==sorted([output.name,f'{output.stem}_ERROR.xlsx',f'{output.stem}.xlsx',f'{output.stem}_001.txt'])
+  assert verify_crc(output) and sorted(p.name for p in output.parent.iterdir())==sorted([output.name,f'{output.stem}.xlsx',f'{output.stem}_001.txt'])
   with closing(sqlite3.connect(database)) as db:
    rows=[(seq,package,json.loads(payload),json.loads(receipt),state) for seq,package,payload,receipt,state in db.execute('select seq,package,payload,result,state from packages order by seq')]
   assert len(rows)==count and all(row[4].startswith('committed') for row in rows)

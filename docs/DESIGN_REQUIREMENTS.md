@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V168 RealDataAnalyse 有/无量测封装大板坐标系对齐与停止输出 `*_ERROR.xlsx`
+
+`RealDataAnalyse` 在使用 `MapSplitStudio` 导出的芯片理论位置坐标 Excel（`PKG_Coords`）为无量测封装摆放共享原始封装 Cell（`G_ORIGINAL`）及在「实时Map显示」渲染整板边框时，必须将无量测理论坐标精确对齐至实测封装所在的物理大板坐标系，消除因 EMC 缩水或大板非线性翘曲造成的有/无量测交界错位或重叠：四象限测量数据须在 `board_sites` 持久化与实测封装同口径的 `placement_um` 并优先精确匹配（同时通过成对中位差兼容历史 10 列 `board_sites` 旧账本）；无 `board_sites` 或未命中位须基于已匹配 `(CAD 理论 → 实测)` 点对按条件数、单步 IRLS、同掩膜 RMS、物理尺度/四角雅可比及外推域守卫拟合分象限/整板 `quadratic`/`affine`/`shift` 形变模型（退化象限回退全局模型，理想无形变网格与纯随机零均值抖动保持 `raw` 原坐标不动）；预 V168 账本续算时须在不违反冻结配置前提下自动完成只读校验与延迟提交升级。自 V168 起，全部计算后端（`[方案一]DieShiftAnalyze`、`[方案二]DieShiftMethod`、`[方案三]DieWarpStudio`、`RigidRunner`）及无窗口 CLI 完成整版输出后均不再自动生成 `<输出名>_ERROR.xlsx`（也不发射 `[OUTPUT] ERROR_EXCEL=` 标记），发布时须自动归档并清理输出目录中历史遗留的 `*_ERROR.xlsx` 并清空账本中陈旧 `error_excel` 字段，同时继续完整输出良率报表 Excel、芯片失效检查 TXT Map 及方案二补偿报表 Excel；底层 `export_error_excel`/`parse_error_excel` 工具函数保留以向后兼容历史补充运行模式。
+
 ## V167 RealDataAnalyse 整体工程内容加权进度条与可选界面严格按需惰性运算
 
 `RealDataAnalyse` 图形进度条与无窗口 CLI（`stdout`/`--log`/`status.json`）均须共用同一按实际全部工程内容加权的进度模型（`RealDataAnalyse/progress_model.py`），不得采用阶段等宽切分，亦严禁在多段大板首段封存时提前跳至阶段末段并卡死：8 阶段后端（`DieShiftAnalyze`/`DieWarpStudio`）全部封装的批量计算与分段封存须占整条进度条 `92%`（`1% → 93%`，按全板已完成与已封存封装数连续单调推进），6 阶段后端（`LayerCompensation`/`RigidRunner`）批量计算须占 `93%`（`1% → 94%`），准备与后处理/报告阶段按真实比重平滑补齐至 `100%`；无 `stage_index` 的队列等待提示严禁改变进度值，方案二全板重算须从 `0%` 起步不得沿用旧 `display_progress`，可续算后端续算须按真实已封存进度起步。所有可选可视化与辅助监控功能（如「实时Map显示」）须遵循严格按需惰性原则：用户未主动打开（含无窗口模式、关闭后或最小化状态）时不得启动定时轮询、不得占用常驻画布/数组/Excel 缓存内存，且计算后端须通过线程安全标志跳过派发期 `state='running'` SQLite 写入；用户运行中途主动打开时须立即在上升沿回填当前在途封装并实时刷新，按 `Esc` 或点击关闭须完整释放内存与句柄并支持再次打开；主窗口任务表在空闲态不得持有常驻 SQLite 句柄（防 Windows 删除/归档锁冲突），隐藏/最小化/非任务页时停止查询，运行期按 `PRAGMA data_version` 变更驱动并节流刷新。

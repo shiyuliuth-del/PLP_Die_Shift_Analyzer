@@ -2028,13 +2028,11 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     elapsed = round(max(0.0, time.monotonic() - started_mono), 2)
 
     out_oas = run_res.get('output', '')
-    err_xlsx = run_res.get('error_excel', '')
     comp_xlsx = run_res.get('compensation_excel', '')
     yield_xlsx = run_res.get('yield_excel', '')
     txt_maps = list(run_res.get('txt_maps') or [])
 
     runlog.output('OUTPUT_OAS', out_oas)
-    runlog.output('ERROR_EXCEL', err_xlsx)
     runlog.output('COMPENSATION_EXCEL', comp_xlsx)
     runlog.output('YIELD_EXCEL', yield_xlsx)
     for tm in txt_maps:
@@ -2058,7 +2056,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
 
     outputs_map = {
         'output_oas': out_oas,
-        'error_excel': err_xlsx,
+        'error_excel': '',
         'compensation_excel': comp_xlsx,
         'yield_excel': yield_xlsx,
         'txt_maps': txt_maps,

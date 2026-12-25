@@ -84,7 +84,7 @@ def run_case(root):
             assert published['state'] == 'completed' and verify_crc(output)
             top, = gdstk.read_oas(output).top_level()
             assert {ref.cell_name for ref in top.references} == {f'Package_{i:09d}' for i in range(1,batch_size+1)}
-            assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, f'{output.stem}_ERROR.xlsx', f'{output.stem}.xlsx', f'{output.stem}_001.txt'])
+            assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, f'{output.stem}.xlsx', f'{output.stem}_001.txt'])
             with closing(sqlite3.connect(database)) as db:
                 assert db.execute("select count(*) from packages where state in ('committed','committed_with_issues')").fetchone() == (batch_size,)
                 end = json.loads(db.execute("select value from meta where key='publish'").fetchone()[0])
@@ -141,7 +141,7 @@ def run_case(root):
                                          create_cells=True, compress_output=True,
                                          bypass_limits=[2.22209,2,.2], skip_drc_limits=[2.5,2,.2]))
         assert published['state'] == 'completed' and verify_crc(output)
-        assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, f'{output.stem}_ERROR.xlsx'])
+        assert sorted(p.name for p in output.parent.iterdir()) == sorted([output.name, f'{output.stem}.xlsx', f'{output.stem}_001.txt'])
         lib = gdstk.read_oas(output)
         dbu = lib.precision / lib.unit
         top, = lib.top_level()

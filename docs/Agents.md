@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V168 RealDataAnalyse 有/无量测封装大板坐标系对齐修复与停止输出 `*_ERROR.xlsx`
+
+基于最新 `origin/main`（V167 `15650f1`，核验 `BEHIND=0`）完成两项用户需求：(1) 针对 `CPGD181PQ0A12` 原图 DXF 与四象限实测扫描包精确定位 `ΔX=+61.374 μm / ΔY=-85.821 μm` 错位根因——确认 `MapSplitStudio` 输出的 `PKG_Coords.xlsx` 严格对齐 CAD DXF（`0.0000 μm`），错位来自解键合大板真实 EMC 缩水与非线性翘曲（`-137～-401 ppm`）导致实测封装位于机台实测坐标系而无量测 `G_ORIGINAL` 仍用未形变 CAD 坐标；在 `quadrants.py`、`theory_coords.py`、`live_map.py`、`runner.py`、`layer_runner.py`、`rigid_backend.py` 落地三级坐标对齐与旧库无缝升级，真实 `CPGD181` 52,224 封装 1,648 处有/无量测交界步距连续性误差降至 `0.100 / 0.000 μm`（无 `board_sites` 仅二阶曲面拟合最大偏差 `0.071 μm`）；(2) 全后端及无窗口 CLI 停止自动输出 `*_ERROR.xlsx`（保留良率报表 Excel、芯片失效 TXT Map 与方案二补偿 Excel，历史残留旧 `*_ERROR.xlsx` 自动归档）。调用独立只读代码审计子代理（`Fast V168 Code Auditor`）审查全量变更并闭环修复全部 10 项问题（4 P1 / 6 P2：同掩膜 RMS 公平比较与 IRLS 掩膜复位、退化象限回退全局模型、补全 3 份旧测试、自定义目录归档旧 `*_ERROR.xlsx` 与清空陈旧 `publish.error_excel`、成对中位差去 `board_size_um` 依赖、`n=1` 禁平移/纯弯翘放行/四角雅可比守卫、空 `theory_packages` 回退重载、`LiveMap` SQLite 容错、`_finalize_seal` 阶段号保稳与 `gui.py` `_sealed_packages` 同步及文档/测试补全），新增 `tests/test_v168.py`（8 项专项与审计回归），全部 10 个测试套件（79 项测试）与 `tools/check_contribution.py` 均验证通过。
+
 ## V167 RealDataAnalyse 整体工程内容加权进度条与可选界面严格按需惰性运算
 
 基于最新 `origin/main`（V166 `da7cc43`，核验 `BEHIND=0`）完成全部 2 项用户需求：新增共享零 Qt 模块 `RealDataAnalyse/progress_model.py` 并全链路接入 `gui.py`、`headless.py`、`runner.py`、`layer_runner.py`、`rigid_backend.py` 与 `tools/package_release.py`，按全部工程内容实际占比（大板批量计算+封存占 92%～93%）连续驱动图形进度条（1 位小数平滑百分比）与无窗口 CLI 进度，彻底根治多段首段封存即跳 80% 并冻结的问题；重构「实时Map显示」与主窗口任务表为严格按需惰性计算（未打开实时 Map 时三大后端跳过派发期 `state='running'` SQLite 同步写，中途打开上升沿即时回填，最小化即停轮询并关库，关闭及按 `Esc` 彻底释放内存缓存；任务表空闲态零文件句柄签名防 Windows 锁，运行期 `PRAGMA data_version` 变更驱动+节流）。调用独立只读代码审计子代理（`Fast V167 Code Auditor`）审查全量变更并闭环修复全部 8 项问题（含 `GlobalRunQueue` 无阶段号提示防误跳 99%、方案二重算清零防锁死 94%/99%、`headless.py` 续算 `stage_index=1` 权重防污染、Windows 空闲零句柄防锁、上升沿回填在途封装、`QDialog.reject()` `Esc` 释放内存与重开兼容及 `ProgressBar.begin()` 复位），新增 `tests/test_v167.py`，全部关联回归套件与 `tools/check_contribution.py` 均验证通过。

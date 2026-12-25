@@ -15,7 +15,11 @@ import sqlite3
 import numpy as np
 
 from die_shift_studio.qt_compat import QtCore, QtGui, QtWidgets as W
-from .theory_coords import load_theory_coords_excel, match_theory_to_measured
+from .theory_coords import (
+    align_unmeasured_theory_positions,
+    load_theory_coords_excel,
+    match_theory_to_measured,
+)
 from .ws_policy import format_ws_pair
 
 # Per-slot visual status codes stored in compact uint8 NumPy array.
@@ -504,7 +508,10 @@ class PanelMapModel:
             run_id,
             pkg_count,
             'db_theory' if use_db_theory else ('excel_theory' if tc_file else 'measured_only'),
-            (db_theory_meta.get('sha256') if db_theory_meta else '') if use_db_theory else tc_sig,
+            (
+                (db_theory_meta.get('sha256'), db_theory_meta.get('align_version'))
+                if db_theory_meta else ('', None)
+            ) if use_db_theory else tc_sig,
         )
 
         if force or geom_key != self._geometry_key:
@@ -571,10 +578,19 @@ class PanelMapModel:
                     fallback_w, fallback_h = self._infer_box_size([(m[2], m[3]) for m in measured_rows], db_meta)
                     meas_by_seq = {m[0]: m for m in measured_rows}
                     matched_seqs = set()
+                    tp_cols = {
+                        str(r[1]).lower()
+                        for r in conn.execute('pragma table_info(theory_packages)').fetchall()
+                    }
+                    has_place_cols = 'place_x_um' in tp_cols and 'place_y_um' in tp_cols
+                    xy_expr = (
+                        'coalesce(place_x_um, package_x_um), coalesce(place_y_um, package_y_um)'
+                        if has_place_cols else 'package_x_um, package_y_um'
+                    )
                     for row in conn.execute(
-                        'select package_id, quadrant, row, col, quad_row, quad_col, '
-                        'package_x_um, package_y_um, width_um, height_um, is_pkg_ref, matched_seq '
-                        'from theory_packages order by idx'
+                        f'select package_id, quadrant, row, col, quad_row, quad_col, '
+                        f'{xy_expr}, width_um, height_um, is_pkg_ref, matched_seq '
+                        f'from theory_packages order by idx'
                     ):
                         pkg_id, quad, r_i, c_i, qr_i, qc_i, px, py, w, h, is_ref, mseq = row
                         bw = float(w) if (w and w > 0) else fallback_w
@@ -622,18 +638,22 @@ class PanelMapModel:
                     fallback_w, fallback_h = float(med[0]), float(med[1])
                 matched = match_theory_to_measured(records, measured_rows, board_size_um=(fallback_w, fallback_h))
                 t2s = matched['matched_theory_to_seq']
+                placements, _ = align_unmeasured_theory_positions(
+                    conn, records, t2s, measured_rows,
+                    board_size_um=(fallback_w, fallback_h), tolerance_um=matched['tolerance_um'],
+                )
                 meas_by_seq = {m[0]: m for m in measured_rows}
                 matched_seqs = set()
                 for rec in records:
-                    px = float(rec['package_x_um'])
-                    py = float(rec['package_y_um'])
+                    r_idx = int(rec['idx'])
+                    px, py, _ = placements.get(r_idx, (float(rec['package_x_um']), float(rec['package_y_um']), 'raw'))
                     bw = float(rec['width_um']) if rec.get('width_um', 0) > 0 else fallback_w
                     bh = float(rec['height_um']) if rec.get('height_um', 0) > 0 else fallback_h
                     slots_x0.append(px)
                     slots_y0.append(py)
                     slots_x1.append(px + bw)
                     slots_y1.append(py + bh)
-                    mseq = t2s.get(int(rec['idx']))
+                    mseq = t2s.get(r_idx)
                     if mseq is not None and mseq in meas_by_seq:
                         matched_seqs.add(mseq)
                         slots_meas.append(True)

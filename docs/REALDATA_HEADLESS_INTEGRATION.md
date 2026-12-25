@@ -9,7 +9,7 @@
 ## 1. 模式特性与核心保证
 
 - **零 GUI / 零 Qt 依赖启动**：无窗口模式下**不导入 PyQt5 / PyQt6**、不创建任何窗口或模态对话框；即使发生未捕获异常，Windows 下也**绝不弹出 `MessageBoxW`**。
-- **全流程命令行控制**：一条命令即可完成「检查项目 → 导入实测/补充/理论坐标 Excel → 启动隐藏计算后端 → 整版计算与封存 → 图形优化与无量测原图摆放 → 输出 OAS / ERROR Excel / 方案二补偿 Excel / 良率报表 Excel / 芯片失效 TXT Map → 自动关停全部联动后端进程」。
+- **全流程命令行控制**：一条命令即可完成「检查项目 → 导入实测/补充/理论坐标 Excel → 启动隐藏计算后端 → 整版计算与封存 → 图形优化与无量测原图摆放 → 输出 OAS / 方案二补偿 Excel / 良率报表 Excel / 芯片失效 TXT Map → 自动关停全部联动后端进程」。
 - **四路结构化反馈**：
   1. `stdout` 实时流式日志（支持可读且正则可解析的 `text` 与机器原生 `jsonl` 两种格式）；
   2. 单文件截断式 UTF-8 运行日志（`--log` / `REALDATA_LOG_PATH`）；
@@ -76,7 +76,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 | `--backend-dir` | 目录路径 | 自动发现 | 显式指定当前后端 EXE/源码所在目录（覆盖环境变量与自动发现；目录无效立即返回退出码 `2`） |
 | `--endpoint` | 文件路径 | 后端默认 | 显式指定后端 IPC 入口文件 |
 | `--database` | `.sqlite` 路径 | 自动生成/项目库 | 任务账本路径（命令行相对路径按 CWD 解析；`import` 时不得已存在；`run`/`auto` 时存在未完成库即续算） |
-| `-o`, `--output` | `.oas` 路径 | `<项目>/RealDataAnalyse/Output/<项目名>.oas` | 最终输出 OAS 路径（配套 `*_ERROR.xlsx`、良率 Excel、TXT Map 同目录输出；注意：**方案二 `LayerCompensation` 要求输出路径必须位于所选项目文件夹内**） |
+| `-o`, `--output` | `.oas` 路径 | `<项目>/RealDataAnalyse/Output/<项目名>.oas` | 最终输出 OAS 路径（配套良率报表 Excel、芯片失效 TXT Map 及方案二补偿 Excel 同目录输出；V168 起不再自动生成 `*_ERROR.xlsx`；注意：**方案二 `LayerCompensation` 要求输出路径必须位于所选项目文件夹内**） |
 | `--resume` / `--no-resume` | 开关 | 关闭 | 在 `--action auto`/`run` 下优先查找项目默认库或 `Tasks/*.sqlite` 中最新未完成任务数据库进行零重算续算；`--no-resume` 可覆盖 JSON 中的 `resume: true` |
 
 ### 3.2 输入与工艺策略覆盖参数
@@ -215,7 +215,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 - **状态行**：`\[STATUS\] STATUS (启动|运行中|完成|失败|已取消|退出)(?:\s*·\s*(.*))?$`
 - **阶段行**：`\[STAGE\] (.+)$`
 - **进度行**：`\[PROGRESS\] PROGRESS (\d{1,3})%(?:\s*·\s*(.*))?$`
-- **产物行**：`\[OUTPUT\] (OUTPUT_OAS|ERROR_EXCEL|COMPENSATION_EXCEL|YIELD_EXCEL|TXT_MAP|TASK_DATABASE|RESULT_JSON)=(.+)$`
+- **产物行**：`\[OUTPUT\] (OUTPUT_OAS|COMPENSATION_EXCEL|YIELD_EXCEL|TXT_MAP|TASK_DATABASE|RESULT_JSON)=(.+)$`
 
 示例输出：
 ```text
@@ -227,7 +227,6 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 2026-12-24 21:10:08 [PROGRESS] PROGRESS 35% · [3/8] 批量计算封装 · 已完成 320/400 · ERROR 4 · FAIL 0 · W/S:11.52/12.10
 2026-12-24 21:10:15 [STAGE] [8/8] 本轮任务完成 · 共 400 封装 · 最终 OAS 已保存
 2026-12-24 21:10:15 [OUTPUT] OUTPUT_OAS=D:\Jobs\SH22\RealDataAnalyse\Output\SH22.oas
-2026-12-24 21:10:15 [OUTPUT] ERROR_EXCEL=D:\Jobs\SH22\RealDataAnalyse\Output\SH22_ERROR.xlsx
 2026-12-24 21:10:15 [OUTPUT] YIELD_EXCEL=D:\Jobs\SH22\RealDataAnalyse\Output\SH22-A.xlsx
 2026-12-24 21:10:15 [OUTPUT] TXT_MAP=D:\Jobs\SH22\RealDataAnalyse\Output\SH22001.txt
 2026-12-24 21:10:15 [OUTPUT] TASK_DATABASE=D:\Jobs\SH22\RealDataAnalyse\Tasks\measurements.sqlite
@@ -268,7 +267,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
   "result_path": "D:/Jobs/SH22/result.json",
   "outputs": {
     "output_oas": "D:/Jobs/SH22/RealDataAnalyse/Output/SH22.oas",
-    "error_excel": "D:/Jobs/SH22/RealDataAnalyse/Output/SH22_ERROR.xlsx",
+    "error_excel": "",
     "compensation_excel": "",
     "yield_excel": "D:/Jobs/SH22/RealDataAnalyse/Output/SH22-A.xlsx",
     "txt_maps": ["D:/Jobs/SH22/RealDataAnalyse/Output/SH22001.txt"],

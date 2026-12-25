@@ -409,7 +409,7 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
 
     db.execute('create table board_sites(package text primary key, quadrant integer, region_row integer, '
                'region_col integer, board_row integer, board_col integer, pkg_center_mm text, listed_chips text, '
-               'reference_chip text, skip_reason text)')
+               'reference_chip text, skip_reason text, placement_um text)')
     db.execute('create table board_chips(package text, device_chip text, die integer, data text, '
                'source text, line integer, primary key(package,device_chip))')
     stats = Counter(grid_sites=0, sites_with_chips=0, sites_without_chips=0)
@@ -510,8 +510,10 @@ def ingest(db, paths, names, primary, sidecars, reference, profiles, profile, ge
                     tally['empty' if (q,r,c) in listed_sites else 'missing'] += 1
                 glob_r = r + (height if q in (3, 4) else 0)
                 glob_c = c + (width if q in (1, 4) else 0)
-                db.execute('insert into board_sites values(?,?,?,?,?,?,?,?,?,?)',
-                           (package, q, r, c, glob_r, glob_c, dumps(center), dumps(listed), ref, reason))
+                ref_placement = placements.get(ref) if ref is not None else None
+                db.execute('insert into board_sites values(?,?,?,?,?,?,?,?,?,?,?)',
+                           (package, q, r, c, glob_r, glob_c, dumps(center), dumps(listed), ref, reason,
+                            dumps(list(ref_placement)) if ref_placement is not None else None))
                 if reason:
                     if listed:
                         warn(f'已跳过封装 {package}：{reason}')
