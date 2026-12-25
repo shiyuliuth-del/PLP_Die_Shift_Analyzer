@@ -1,5 +1,9 @@
 # 当前设计合同
 
+## V167 RealDataAnalyse 整体工程内容加权进度条与可选界面严格按需惰性运算
+
+`RealDataAnalyse` 图形进度条与无窗口 CLI（`stdout`/`--log`/`status.json`）均须共用同一按实际全部工程内容加权的进度模型（`RealDataAnalyse/progress_model.py`），不得采用阶段等宽切分，亦严禁在多段大板首段封存时提前跳至阶段末段并卡死：8 阶段后端（`DieShiftAnalyze`/`DieWarpStudio`）全部封装的批量计算与分段封存须占整条进度条 `92%`（`1% → 93%`，按全板已完成与已封存封装数连续单调推进），6 阶段后端（`LayerCompensation`/`RigidRunner`）批量计算须占 `93%`（`1% → 94%`），准备与后处理/报告阶段按真实比重平滑补齐至 `100%`；无 `stage_index` 的队列等待提示严禁改变进度值，方案二全板重算须从 `0%` 起步不得沿用旧 `display_progress`，可续算后端续算须按真实已封存进度起步。所有可选可视化与辅助监控功能（如「实时Map显示」）须遵循严格按需惰性原则：用户未主动打开（含无窗口模式、关闭后或最小化状态）时不得启动定时轮询、不得占用常驻画布/数组/Excel 缓存内存，且计算后端须通过线程安全标志跳过派发期 `state='running'` SQLite 写入；用户运行中途主动打开时须立即在上升沿回填当前在途封装并实时刷新，按 `Esc` 或点击关闭须完整释放内存与句柄并支持再次打开；主窗口任务表在空闲态不得持有常驻 SQLite 句柄（防 Windows 删除/归档锁冲突），隐藏/最小化/非任务页时停止查询，运行期按 `PRAGMA data_version` 变更驱动并节流刷新。
+
 ## V166 DieShiftAnalyze 启动配置原生支持 DieShiftWorkbench「图层定义」卡片
 
 `DieShiftAnalyze` 加载启动配置文件（`Die_Shift_Analyze.startup.json`、`startup_config.json` 或 `PLP_WF_STARTUP_CONFIG`）时，除原有 `project` 与 `auto_open` 外，须原生支持 `DieShiftWorkbench`「图层定义」卡片传入的可选顶层（及 `Die_Shift_Analyze` 分节覆写）字段：`roles`（`dict[str, str]`）、`layer_order`（`list[str]`，按表从上到下即实物由下到上）、`visibility`（`dict[str, bool]`）、`layer_exports`（`dict[str, bool]`）、`layer_compensation`（`dict[str, float]`，单位 `μm`，显式 `0.0` 须能覆盖已有非零值或新图 RDL 默认 `+1.5 μm`）及 `layer_definition`（`dict`，须拒绝 `NaN`/`Infinity` 非有限数值，原样随工程保存与重载，缺失时不注入该键）。打开新建图纸（`.gds`/`.gdsii`/`.oas`/`.oasis` 或空白启动后首次打开）或已有 `.dshift.json` 工程后，仅覆写已传入字段，省略字段须严格保留原工程设置或新建图纸默认值；若 `roles` 或 `layer_order` 实际发生变更，须同步清除陈旧 `partition_snapshot` 与 `saved_results` 缓存（避免跨角色错配与无效恢复），并在 `refresh_jobs()` 后正确武装自动保存；遇源 GDS 未对齐变更时严禁覆写原 `.dshift.json`；损坏图纸自动打开须静默在日志与状态栏告警而不弹阻塞框。`--measured-output`/`--ipc-endpoint` 实测联动模式须继续加载 CLI `--project` 并严格跳过启动图层覆写；启动配置中已指定 `project`（含 `auto_open: false` 或路径无效）时，其图层覆写严禁泄漏至其他无关工程；缺失全部 6 项字段时行为须与 V165 100% 一致，且 `RealDataAnalyse` 须零告警忽略上述字段并保持零额外打包依赖。

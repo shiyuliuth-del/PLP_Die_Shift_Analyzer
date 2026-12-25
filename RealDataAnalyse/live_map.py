@@ -269,6 +269,16 @@ class PanelMapModel:
             self._ro_db_ident = None
             self._ro_data_version = None
 
+    def release_memory(self):
+        """Release SQLite handle, parsed Excel cache, and all panel geometry arrays when viewer is closed."""
+        self.close()
+        self._last_tc_sig = None
+        self._excel_cache_sig = None
+        self._excel_cache_data = None
+        self._geometry_key = None
+        self._revision += 1
+        self.clear()
+
     def clear(self):
         self.count = 0
         self.has_theory = False
@@ -968,6 +978,18 @@ class LiveMapCanvas(W.QWidget):
         self._pixmap_cache = None
         self._pixmap_key = None
 
+    def release_memory(self):
+        """Release cached pixmap and selection state when the viewer window is closed."""
+        self._pixmap_cache = None
+        self._pixmap_key = None
+        self._selected_idx = None
+        self._selected_detail = None
+        self._view_initialized = False
+        self._has_user_view = False
+        self._dragging = False
+        self._drag_moved = False
+        self._drag_offset = (0.0, 0.0)
+
     def refresh_view(self, *, refit=False, geom_changed=False):
         if geom_changed:
             if self._selected_idx is not None or self._selected_detail is not None:
@@ -1476,9 +1498,10 @@ class LiveMapCanvas(W.QWidget):
 class LiveMapWindow(W.QDialog):
     """Non-modal real-time panel map popup window opened from the Task Run tab."""
 
-    def __init__(self, source_provider, parent=None):
+    def __init__(self, source_provider, parent=None, *, active_event=None):
         super().__init__(parent)
         self._source_provider = source_provider
+        self._active_event = active_event
         self.model = PanelMapModel()
 
         flags = getattr(QtCore.Qt, 'WindowType', QtCore.Qt)
@@ -1589,23 +1612,64 @@ class LiveMapWindow(W.QDialog):
             self.canvas.refresh_view(refit=refit or geom_changed, geom_changed=geom_changed)
         return geom_changed, status_changed
 
+    def _set_active(self, active: bool):
+        evt = self._active_event
+        if evt is not None:
+            if active:
+                evt.set()
+            else:
+                evt.clear()
+
+    def is_actively_viewing(self) -> bool:
+        return bool(self.isVisible() and not self.isMinimized())
+
     def _on_timer(self):
-        if not self.isVisible():
+        if not self.is_actively_viewing():
             return
         self.refresh_now(force=False)
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.isMinimized():
+            self._set_active(False)
+            self._poll_timer.stop()
+            return
+        self._set_active(True)
         self.refresh_now(force=False)
         if not self._poll_timer.isActive():
             self._poll_timer.start()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        ev_type = getattr(QtCore.QEvent, 'Type', QtCore.QEvent)
+        if event.type() == ev_type.WindowStateChange:
+            if self.isMinimized():
+                self._poll_timer.stop()
+                self._set_active(False)
+                self.model.close()
+            elif self.isVisible():
+                self._set_active(True)
+                self.refresh_now(force=False)
+                if not self._poll_timer.isActive():
+                    self._poll_timer.start()
+
     def hideEvent(self, event):
         self._poll_timer.stop()
+        self._set_active(False)
         self.model.close()
         super().hideEvent(event)
 
-    def closeEvent(self, event):
+    def _release_on_close(self):
         self._poll_timer.stop()
-        self.model.close()
+        self._set_active(False)
+        self.model.release_memory()
+        self.canvas.release_memory()
+
+    def reject(self):
+        # Ensure pressing Escape runs the exact same memory/timer cleanup as clicking Close.
+        self._release_on_close()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._release_on_close()
         super().closeEvent(event)

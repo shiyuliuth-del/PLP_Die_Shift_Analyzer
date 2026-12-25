@@ -46,6 +46,7 @@ from .projects import (
     template_files,
     theory_coords_file,
 )
+from .progress_model import format_progress_percent, overall_progress_units, parse_stage_tag
 from .runner import Runner, nominal_limits
 from .storage import Ledger, configure_logging, read_task_metadata
 from .transport import (
@@ -172,6 +173,9 @@ class ProgressBar(W.QProgressBar):
         self.min_width_um = None
         self.min_spacing_um = None
         self.package_label = ''
+        self._completed_packages = 0
+        self._sealed_packages = 0
+        self._total_packages = 0
         self.clock_timer = QtCore.QTimer(self)
         self.clock_timer.setTimerType(getattr(QtCore.Qt, 'TimerType', QtCore.Qt).PreciseTimer)
         self.clock_timer.setInterval(1000)
@@ -195,7 +199,7 @@ class ProgressBar(W.QProgressBar):
         painter.drawText(rect.adjusted(8, 0, -8, 0), alignment, self.fontMetrics().elidedText(label, elide, rect.width() - 16))
 
     def label(self, fraction, *, include_end=False):
-        percent = f'{round(fraction * 100)}% · ' if self.maximum() > 1 and (not self.count_only or self.value() > 0) else ''
+        percent = f'{format_progress_percent(fraction)} · ' if self.maximum() > 1 and (not self.count_only or self.value() > 0) else ''
         elapsed = int(self.base_elapsed + (time.monotonic() - self.started)) if self.started is not None else int(self.elapsed)
         started = time.strftime('%H:%M:%S', time.localtime(self.start_time)) if self.start_time is not None else '--:--:--'
         duration = f'{elapsed // 3600:02d}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}'
@@ -227,6 +231,10 @@ class ProgressBar(W.QProgressBar):
         self.min_width_um = None
         self.min_spacing_um = None
         self.package_label = ''
+        self._completed_packages = 0
+        self._sealed_packages = 0
+        self._total_packages = 0
+        self.setValue(0)
         self.clock_timer.start()
 
     def sync_elapsed(self, elapsed_seconds):
@@ -262,24 +270,24 @@ class ProgressBar(W.QProgressBar):
             self.min_spacing_um = float(min_spacing_um)
 
     @staticmethod
-    def stage_value(stage_index, stage_total, stage_fraction=0.0):
-        frac = max(0.0, min(1.0, float(stage_fraction or 0.0)))
-        bands = {
-            8: {1: (0, 100), 2: (100, 300), 3: (300, 8000), 4: (8000, 8200),
-                5: (8200, 9100), 6: (9100, 9800), 7: (9800, 9950), 8: (10000, 10000)},
-            6: {1: (0, 100), 2: (100, 300), 3: (300, 8600),
-                4: (8600, 9600), 5: (9600, 9950), 6: (10000, 10000)},
-        }.get(stage_total, {})
-        span = bands.get(stage_index)
-        if span is None:
-            return 0
-        lo, hi = span
-        return round(lo + (hi - lo) * frac)
+    def stage_value(stage_index, stage_total, stage_fraction=0.0, *, completed=0, total=0, sealed=None):
+        return overall_progress_units(
+            stage_index=stage_index,
+            stage_total=stage_total,
+            stage_fraction=stage_fraction,
+            completed=completed,
+            total=total,
+            sealed=sealed,
+        )
 
     def package_status(self, completed, total, published, failed_packages=0, error_packages=None, *,
-                       stage=None, min_width_um=None, min_spacing_um=None,
+                       stage=None, sealed=None, min_width_um=None, min_spacing_um=None,
                        spec1_packages=None, show_spec1=None):
         self.count_only = True
+        self._completed_packages = max(self._completed_packages, int(completed or 0)) if total else 0
+        self._total_packages = max(0, int(total or 0))
+        if sealed is not None:
+            self._sealed_packages = max(self._sealed_packages, int(sealed or 0)) if total else 0
         self.package_label = f'已完成 {completed} / {total}'
         self.failed_packages = failed_packages
         if spec1_packages is not None:
@@ -295,11 +303,22 @@ class ProgressBar(W.QProgressBar):
         if published:
             fill = 10000
         elif stage:
-            band_hi = 8600 if '/6]' in str(stage) else 8200
-            fill = 300 + round((band_hi - 300) * completed / max(1, total)) if total else 0
-            fill = max(self.value(), min(fill, band_hi))
+            s_idx, s_tot = parse_stage_tag(stage)
+            if s_idx <= 0:
+                s_idx = 3
+            if s_tot <= 0:
+                s_tot = 6 if '/6]' in str(stage) else 8
+            eff_sealed = self._sealed_packages if s_tot == 8 else None
+            fill = overall_progress_units(
+                stage_index=s_idx,
+                stage_total=s_tot,
+                completed=completed,
+                total=total,
+                sealed=eff_sealed,
+            )
+            fill = max(self.value(), fill)
         else:
-            fill = min(round(10000 * completed / max(1, total)), 9900) if total else 0
+            fill = overall_progress_units(stage_index=0, completed=completed, total=total)
         display = f'{stage} · {self.package_label}' if stage else self.package_label
         self.status(display, fill, 10000)
 
@@ -326,6 +345,14 @@ class Window(W.QMainWindow):
         self._startup_backend_dirs = {}
         self._startup_resource_baseline = {}
         self._applying_startup_resources = False
+        self._live_map_active = threading.Event()
+        self._task_ro_conn = None
+        self._task_ro_ident = None
+        self._task_ro_data_version = None
+        self._task_last_idle_sig = None
+        self._task_last_query_key = None
+        self._task_last_refresh_mono = 0.0
+        self._task_last_total = 0
         self.page = 0
         self.project_root = None
         self.measurement = None
@@ -737,7 +764,7 @@ class Window(W.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(500)
         self.timer.timeout.connect(self.refresh_visible_tasks)
-        tabs.currentChanged.connect(self.refresh_visible_tasks)
+        tabs.currentChanged.connect(self._on_tab_changed)
         self.task_table_source = None
         self.task_table_rows = ()
         self.timer.start()
@@ -876,6 +903,7 @@ class Window(W.QMainWindow):
                     message['current'], message['total'], message['published'],
                     message.get('failed_packages', 0), message.get('error_packages'),
                     stage=message.get('stage'),
+                    sealed=message.get('sealed'),
                     min_width_um=message.get('min_width_um'),
                     min_spacing_um=message.get('min_spacing_um'),
                     spec1_packages=message.get('spec1_packages'),
@@ -888,7 +916,14 @@ class Window(W.QMainWindow):
                 if message.get('text') and str(message['text']).startswith('['):
                     self._last_stage = str(message['text']).split(' · ')[0]
                 self.progress.update_ws(message.get('min_width_um'), message.get('min_spacing_um'))
-                mark = ProgressBar.stage_value(index, total, frac)
+                if int(index or 0) > 0:
+                    comp = message['completed'] if 'completed' in message else self.progress._completed_packages
+                    tot = message['total'] if ('completed' in message and message.get('total')) else self.progress._total_packages
+                    sld = message['sealed'] if 'sealed' in message else (self.progress._sealed_packages if total == 8 else None)
+                    mark = ProgressBar.stage_value(index, total, frac, completed=comp, total=tot, sealed=sld)
+                else:
+                    # Unstaged advisory phase (e.g. GlobalRunQueue waiting) must NEVER jump the progress bar!
+                    mark = self.progress.value()
                 suffix = f' · {self.progress.package_label}' if self.progress.package_label else ''
                 self.progress.status(f'{message["text"]}{suffix}', max(self.progress.value(), mark), 10000)
                 self.log_view.appendPlainText(time.strftime('%H:%M:%S ') + message['text'])
@@ -1029,7 +1064,10 @@ class Window(W.QMainWindow):
             self.worker = None
             self.hide_backend_spinner(force=True)
             self.busy(False)
-            self.refresh()
+            self._close_task_ro_conn()
+            self._task_last_idle_sig = None
+            if not self.pending_close and not getattr(self, '_closed', False) and self.isVisible() and not self.isMinimized() and self.task_tab.isVisible():
+                self.refresh(force=True)
             worker.deleteLater()
             if self.pending_close:
                 self.close()
@@ -1436,6 +1474,8 @@ class Window(W.QMainWindow):
     def open_folder(self, folder, link=True, *, automation=None):
         if self.worker:
             return
+        self._close_task_ro_conn()
+        self._task_last_idle_sig = None
         if self.project_root is not None:
             try:
                 self.persist(check_folder=False)
@@ -1742,7 +1782,7 @@ class Window(W.QMainWindow):
 
     def _refresh_live_map_if_open(self, *, force=False, refit=False):
         win = getattr(self, 'live_map_window', None)
-        if win is not None and win.isVisible():
+        if win is not None and win.isVisible() and not win.isMinimized():
             win.refresh_now(force=force, refit=refit)
 
     def open_live_map(self):
@@ -1751,6 +1791,7 @@ class Window(W.QMainWindow):
             self.live_map_window = LiveMapWindow(
                 lambda: (self.database.text().strip(), self.theory_coords.text().strip()),
                 parent=self,
+                active_event=self._live_map_active,
             )
         win = self.live_map_window
         win.show()
@@ -1939,6 +1980,8 @@ class Window(W.QMainWindow):
             self.log(exc)
 
     def do_import(self, _checked=False, *, on_finished=None):
+        self._close_task_ro_conn()
+        self._task_last_idle_sig = None
         try:
             files, profile = self.persist()
             workspace = inside(self.project_root, REALDATA_DIRECTORY)
@@ -2032,10 +2075,23 @@ class Window(W.QMainWindow):
             saved_ws = meta.get('min_ws')
             mw = saved_ws[0] if isinstance(saved_ws, list) and len(saved_ws) == 2 else None
             ms = saved_ws[1] if isinstance(saved_ws, list) and len(saved_ws) == 2 else None
-            progress(dict(current=completed, total=meta.get('count',0), package_count=True, published=False,
-                          failed_packages=failed, error_packages=errors,
-                          spec1_packages=spec1, show_spec1=is_spec1_strategy(active_ws),
-                          min_width_um=mw, min_spacing_um=ms))
+            is_layer_backend = kwargs.get('backend') == 'LayerCompensation'
+            stage_total = 6 if is_layer_backend else 8
+            if is_layer_backend:
+                # LayerRunner always recomputes the entire panel from 0 (never resumes prior display_progress).
+                progress(dict(current=0, sealed=0,
+                              total=meta.get('count', 0), package_count=True, published=False,
+                              stage=f'[1/{stage_total}] 核对配置与输入',
+                              failed_packages=0, error_packages=0,
+                              spec1_packages=0, show_spec1=is_spec1_strategy(active_ws)))
+            else:
+                prior_sealed = sum(seg.get('receipt', {}).get('cells', 0) for seg in (meta.get('sealed_segments') or []))
+                progress(dict(current=max(completed, prior_sealed), sealed=prior_sealed,
+                              total=meta.get('count', 0), package_count=True, published=False,
+                              stage=f'[1/{stage_total}] 核对配置与输入',
+                              failed_packages=failed, error_packages=errors,
+                              spec1_packages=spec1, show_spec1=is_spec1_strategy(active_ws),
+                              min_width_um=mw, min_spacing_um=ms))
             is_supp_task = bool(isinstance(meta.get('supplement'), dict) and meta['supplement'].get('mode') == 'supplement')
             if is_supp_task:
                 if selected != sorted(p['path'] for p in meta.get('sources', [])) or self_die != meta.get('die_count'):
@@ -2047,10 +2103,10 @@ class Window(W.QMainWindow):
                 raise ValueError('Excel勾选、列映射、DIE数量或测量失败选项与任务记录不符，请先创建新任务')
             from .storage import sha256
             inputs = [*meta.get('sources', []), *meta.get('coordinate_sources', [])]
-            stage_total = 6 if kwargs.get('backend') == 'LayerCompensation' else 8
             for index, source in enumerate(inputs, 1):
-                progress(dict(phase=True, text=f'[1/{stage_total}] 核对配置与输入 · 核对测量输入 {index}/{len(inputs)} · {Path(source["path"]).name}',
-                              current=index - 1, total=len(inputs)))
+                progress(dict(phase=True, stage_index=1, stage_total=stage_total,
+                              stage_fraction=(index - 1) / max(1, len(inputs)),
+                              text=f'[1/{stage_total}] 核对配置与输入 · 核对测量输入 {index}/{len(inputs)} · {Path(source["path"]).name}'))
                 if sha256(source['path'], stop) != source['sha256']:
                     raise ValueError('测量输入已修改，请先校验并创建新任务')
             if frozen and frozen.get('project') == kwargs['project']:
@@ -2073,7 +2129,8 @@ class Window(W.QMainWindow):
                     kwargs['theory_coords'] = frozen.get('theory_coords', '')
                 elif 'compress_output' not in frozen and not kwargs['compress_output']:
                     kwargs['compress_output'] = None
-            return Runner(**kwargs, stop=stop, progress=progress, trace=self.conversation).run()
+            return Runner(**kwargs, stop=stop, progress=progress, trace=self.conversation,
+                          track_running_state=self._live_map_active).run()
         self_die = self.dies.value()
         measurement = self.measurement
         skip_failed = self.ignore_measurement_failure.isChecked()
@@ -2229,7 +2286,7 @@ class Window(W.QMainWindow):
 
     def change_page(self, step):
         self.page = max(0, self.page + step)
-        self.refresh()
+        self.refresh(force=True)
 
     def toggle_table_filter(self, kind, checked):
         if checked:
@@ -2239,7 +2296,7 @@ class Window(W.QMainWindow):
                 other.setChecked(False)
                 other.blockSignals(False)
         self.page = 0
-        self.refresh()
+        self.refresh(force=True)
 
     def _table_filter_mode(self):
         if self.filter_fail.isChecked():
@@ -2256,27 +2313,120 @@ class Window(W.QMainWindow):
     def _format_coord(payload_data, offset):
         return format_package_coord(payload_data, offset)
 
-    def refresh_visible_tasks(self):
-        if self.task_tab.isVisible():
-            self.refresh()
+    @staticmethod
+    def _db_file_sig(path):
+        """Zero-handle filesystem signature (db + wal) so idle GUI never holds Windows file locks."""
+        try:
+            resolved = path.resolve()
+            st = resolved.stat()
+            wal = Path(str(resolved) + '-wal')
+            try:
+                wst = wal.stat()
+                wkey = (wst.st_size, wst.st_mtime_ns)
+            except OSError:
+                wkey = None
+            return (str(resolved), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, wkey)
+        except OSError:
+            return None
 
-    def refresh(self):
+    def _close_task_ro_conn(self):
+        conn = getattr(self, '_task_ro_conn', None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._task_ro_conn = None
+            self._task_ro_ident = None
+            self._task_ro_data_version = None
+
+    def _ensure_task_ro_conn(self, path):
+        import sqlite3
+        try:
+            st = path.stat()
+            ident = (str(path.resolve()), st.st_dev, st.st_ino)
+        except OSError:
+            self._close_task_ro_conn()
+            return None, None
+        if self._task_ro_conn is not None and self._task_ro_ident == ident:
+            return self._task_ro_conn, ident
+        self._close_task_ro_conn()
+        conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)
+        conn.execute('pragma query_only=ON')
+        self._task_ro_conn = conn
+        self._task_ro_ident = ident
+        self._task_ro_data_version = None
+        return conn, ident
+
+    def _on_tab_changed(self, *_unused):
+        if not self.isVisible() or self.isMinimized() or not self.task_tab.isVisible():
+            self._close_task_ro_conn()
+            return
+        # Switching directly to Task Run tab refreshes immediately without waiting for periodic throttle.
+        self.refresh(force=True)
+
+    def refresh_visible_tasks(self, *_unused):
+        if not self.isVisible() or self.isMinimized() or not self.task_tab.isVisible():
+            self._close_task_ro_conn()
+            return
+        if self.worker is not None:
+            filter_mode = self._table_filter_mode()
+            min_gap = 3.0 if (filter_mode and self._task_last_total > 2000) else 1.5
+            if time.monotonic() - self._task_last_refresh_mono < min_gap:
+                return
+        self.refresh(force=False)
+
+    def refresh(self, *, force=True):
         path = Path(self.database.text())
         if not path.is_file():
+            self._close_task_ro_conn()
+            self._task_last_idle_sig = None
+            self._task_last_query_key = None
+            self._task_last_total = 0
             self.task_table_source = None
             self.task_table_rows = ()
             self.table.setRowCount(0)
             self.page_label.clear()
             return
-        # Read-only connection: viewing an arbitrary file cannot create schema.
+        # During an active worker run, keep a persistent RO connection + PRAGMA data_version
+        # to catch WAL updates even when Windows NTFS mtime lags. When idle (worker is None),
+        # never hold an open SQLite handle so Windows can freely delete/archive the DB and -wal/-shm.
         import sqlite3
         filter_mode = self._table_filter_mode()
+        active_run = self.worker is not None
         try:
-            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
+            if active_run:
+                db, ident = self._ensure_task_ro_conn(path)
+                if db is None:
+                    return
+                dv_row = db.execute('pragma data_version').fetchone()
+                data_ver = dv_row[0] if dv_row else None
+                query_key = (ident, self.page, filter_mode)
+                if (not force and data_ver is not None and data_ver == self._task_ro_data_version
+                        and query_key == self._task_last_query_key):
+                    return
+                close_after = False
+                idle_sig = None
+            else:
+                self._close_task_ro_conn()
+                idle_sig = self._db_file_sig(path)
+                if idle_sig is None:
+                    return
+                ident = idle_sig[:3]
+                query_key = (ident, self.page, filter_mode)
+                if not force and idle_sig == self._task_last_idle_sig and query_key == self._task_last_query_key:
+                    return
+                db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=.05)
+                db.execute('pragma query_only=ON')
+                data_ver = None
+                close_after = True
+            self._task_last_refresh_mono = time.monotonic()
+            try:
                 meta = {k: json.loads(v) for k, v in db.execute(
                     "select key,value from meta where key in ('count','die_names','state','skipped_packages',"
                     "'import_warning_count','layer_compensation','board_summary','nominal_geometry','server_info')")}
                 total_count = meta.get('count', 0)
+                self._task_last_total = int(total_count or 0)
                 if filter_mode == 'fail':
                     where = FAIL_FILTER_WHERE
                     count = db.execute(f'select count(*) from packages where {where}').fetchone()[0]
@@ -2300,6 +2450,17 @@ class Window(W.QMainWindow):
                         "select seq,package,cell,state,coalesce(result,task,''),payload from packages "
                         "where seq>? order by seq limit 200",
                         (self.page * 200,)).fetchall()
+            finally:
+                if close_after:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+            if active_run:
+                self._task_ro_data_version = data_ver
+            else:
+                self._task_last_idle_sig = idle_sig
+            self._task_last_query_key = (ident, self.page, filter_mode)
             names = tuple(meta.get('die_names', ()))
             center_offset = self._package_center_offset(meta)
             source = path, self.page, names, filter_mode, center_offset
@@ -2335,7 +2496,7 @@ class Window(W.QMainWindow):
                                     + (f' · 跳过{skipped}封装' if skipped else '')
                                     + (f' · {warnings}条导入警告' if warnings else ''))
         except (OSError, ValueError, TypeError, sqlite3.Error):
-            pass
+            self._close_task_ro_conn()
 
     @staticmethod
     def die_text(pose, names=()):
@@ -2363,7 +2524,33 @@ class Window(W.QMainWindow):
                 self.conversation.set_display(False)
         return super().eventFilter(obj, event)
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        kinds = getattr(QtCore.QEvent, 'Type', QtCore.QEvent)
+        if event.type() == kinds.WindowStateChange:
+            timer = getattr(self, 'timer', None)
+            conv_timer = getattr(self, 'conversation_timer', None)
+            if self.isMinimized():
+                if timer is not None:
+                    timer.stop()
+                if conv_timer is not None:
+                    conv_timer.stop()
+                self._close_task_ro_conn()
+            elif not getattr(self, '_closed', False):
+                if timer is not None and not timer.isActive():
+                    timer.start()
+                if conv_timer is not None and getattr(self, 'conversation_tab', None) is not None and self.conversation_tab.isVisible():
+                    conv_timer.start()
+                if hasattr(self, 'task_tab'):
+                    self.refresh_visible_tasks()
+
+    def hideEvent(self, event):
+        self._close_task_ro_conn()
+        super().hideEvent(event)
+
     def flush_conversation(self):
+        if self.isMinimized():
+            return
         lines = self.conversation.drain(80)
         if lines:self.conversation_view.appendPlainText('\n'.join(lines))
 
@@ -2379,6 +2566,9 @@ class Window(W.QMainWindow):
             self.pending_close = True
             self._closing_backends = True
             try:
+                self.timer.stop()
+                self._close_task_ro_conn()
+                self._live_map_active.clear()
                 if getattr(self, 'live_map_window', None) is not None:
                     try:
                         self.live_map_window.close()
