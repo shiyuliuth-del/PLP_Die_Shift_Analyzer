@@ -1136,10 +1136,14 @@ class Runner:
             sealed_eff_failed = prior_failed + counts.get('effective_failed_packages', counts['failed_packages'])
         ledger.seal_segment(segments, new_sealed, sealed_eff_failed, seqs=seal.get('seqs'))
         self.sealed_count = max(self.sealed_count, new_sealed)
-        self.report_packages(
-            max(self.completed_count, new_sealed), self.failed_count, self.error_count,
-            spec1_packages=self.spec1_count,
-        )
+        cur_stage = self._stage[0] if self._stage[0] in (3, 4) else 4
+        self.progress(dict(
+            phase=True, stage_index=cur_stage, stage_total=self.TOTAL_STAGES,
+            text=f'[{cur_stage}/{self.TOTAL_STAGES}] OAS 分段封存校验 · 已封存 {self.sealed_count}/{self.total} 封装',
+            completed=max(self.completed_count, self.sealed_count),
+            sealed=self.sealed_count, total=self.total,
+            min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
+        ))
         recovery = ledger.get('recovery_limits')
         if recovery and recovery.get('recycle_backend'):
             ledger.set('recovery_limits', dict(recovery, recycle_backend=False))
@@ -2361,20 +2365,27 @@ class Runner:
                         f'旧Output附属文件暂无法归档（{extra.name}：{self._error_brief(exc)}），最终 OAS 已成功保存',
                         'WARNING',
                     )
+        else:
+            # Even for custom non-Output directories, archive any stale legacy *_ERROR.xlsx (V168+ no longer emits it).
+            try:
+                from .excel import error_excel_path
+                prev_err = error_excel_path(self.output)
+                if prev_err.is_file():
+                    archive = self.cache / 'History' / ledger.get('run_id') / 'OtherOutputFiles'
+                    archive.mkdir(parents=True, exist_ok=True)
+                    destination = archive / prev_err.name
+                    if destination.exists():
+                        destination = archive / (uuid.uuid4().hex + '_' + prev_err.name)
+                    atomic_replace(prev_err, destination, self.stop, replace_fn=os.replace, attempts=4)
+                    self.note(f'旧 ERROR 筛选表已归档：{prev_err.name} → {destination}')
+            except Exception:
+                pass
         with ledger.db:
             ledger.db.execute("update packages set state=case when state in ('computed_with_issues','saved_with_issues','committed_with_issues') then 'committed_with_issues' else 'committed' end")
-        self.phase('最终 OAS 已落盘 · 正在输出 ERROR 筛选表', stage_fraction=0.45)
-        error_excel = None
-        error_rows = 0
-        try:
-            from .excel import export_error_excel
-            error_excel, error_rows = export_error_excel(ledger, self.output, log=self.note)
-            record['error_excel'] = str(error_excel)
-            record['error_excel_rows'] = error_rows
-            ledger.set('publish', record)
-        except Exception as exc:
-            self.note(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
-        self.phase('正在输出良率报表与芯片失效检查 Map', stage_fraction=0.75)
+        record['error_excel'] = ''
+        record['error_excel_rows'] = 0
+        ledger.set('publish', record)
+        self.phase('最终 OAS 已落盘 · 正在输出良率报表与芯片失效检查 Map', stage_fraction=0.55)
         panel_reports = None
         try:
             from .panel_reports import export_panel_reports
@@ -2398,8 +2409,6 @@ class Runner:
         nominal=ledger.get('nominal_packages',0)
         self.set_stage(8, '本轮任务完成', f'共 {ledger.get("count")} 封装 · 最终 OAS 已保存')
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}')
-        if error_excel is not None:
-            self.note(f'ERROR 筛选表已输出：{error_excel}（{error_rows} 行）')
         if panel_reports is not None:
             self.note(f'良率报表已输出：{panel_reports["yield_excel"]}；芯片失效检查 Map {len(panel_reports["txt_maps"])} 份')
         serious = ledger.get('error2_rectangles', 0)
@@ -2430,7 +2439,7 @@ class Runner:
             eff_failed = ledger.get('failed_packages', 0)
         pub = ledger.get('publish') or {}
         return {'state': 'completed', 'output': str(self.output), 'chip_summary': stats,
-                'error_excel': pub.get('error_excel', ''),
+                'error_excel': '',
                 'yield_excel': pub.get('yield_excel', ''),
                 'txt_maps': pub.get('txt_maps', []),
                 'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
@@ -2565,10 +2574,12 @@ class Runner:
                     if self._is_supplement:
                         self.note('补充运行模式沿用 Template 整板底图，不重复叠加无量测原始封装 Cell')
                     elif self._unmeasured_original_sites:
+                        from .theory_coords import format_alignment_note
                         self.note(
                             f'已加载芯片理论位置坐标：理论封装 {self._theory_meta["count"]} 颗，'
                             f'匹配实测 {self._theory_meta["matched"]} 颗，'
                             f'待摆共享原始封装 Cell {len(self._unmeasured_original_sites)} 颗'
+                            f'{format_alignment_note(self._theory_meta)}'
                         )
                 if not ledger.get('config'):
                     ledger.set('previous_output', file_stamp(self.output) if self.output.is_file() else None)

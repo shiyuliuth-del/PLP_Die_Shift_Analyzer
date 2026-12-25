@@ -649,11 +649,13 @@ class V154Tests(unittest.TestCase):
             self.assertEqual(refs1, {'Package_000000001', 'Package_000000003'})
             self.assertNotIn('Package_000000002', {c.name for c in lib1.cells})
             self.assertNotIn('Package_000000004', {c.name for c in lib1.cells})
-            err_rows1 = parse_error_excel(error_excel_path(out1))['rows']
-            self.assertEqual([r['cell'] for r in err_rows1], ['Package_000000002', 'Package_000000004'])
+            self.assertFalse(error_excel_path(out1).exists())
+            self.assertTrue(Path(res1['yield_excel']).is_file())
             saved_err_excel = ws / 'Excel' / 'omit_cells_ERROR.xlsx'
             saved_err_excel.parent.mkdir(parents=True, exist_ok=True)
-            saved_err_excel.write_bytes(error_excel_path(out1).read_bytes())
+            export_error_excel(db1, ws / 'Excel' / 'omit_cells.oas')
+            err_rows1 = parse_error_excel(saved_err_excel)['rows']
+            self.assertEqual([r['cell'] for r in err_rows1], ['Package_000000002', 'Package_000000004'])
 
             # 2) Runner with create_cells=False + omit_error_packages=True -> flattened OAS still omits failed packages!
             db2 = _make_db('omit_flat.sqlite')
@@ -697,7 +699,9 @@ class V154Tests(unittest.TestCase):
             refs_s = [r.cell_name for r in lib_s.top_level()[0].references]
             self.assertEqual(sorted(refs_s), ['Package_000000001', 'Package_000000002', 'Package_000000003'])
             self.assertNotIn('Package_000000004', {c.name for c in lib_s.cells})
-            self.assertEqual([r['cell'] for r in parse_error_excel(error_excel_path(out_supp))['rows']], ['Package_000000004'])
+            self.assertFalse(error_excel_path(out_supp).exists())
+            supp_err_tmp, _ = export_error_excel(supp_db, root / 'tmp_supp_check.oas')
+            self.assertEqual([r['cell'] for r in parse_error_excel(supp_err_tmp)['rows']], ['Package_000000004'])
 
             # 4) LayerRunner ([方案二]DieShiftMethod): publishes BOTH _ERROR.xlsx AND _compensation.xlsx,
             #    respects omit_error_packages=True, AND merges multi-templates!
@@ -778,8 +782,9 @@ class V154Tests(unittest.TestCase):
                 self.assertIsInstance(lr, LayerRunner)
                 lres = lr.run()
 
-            # Both Output/<stem>_ERROR.xlsx and Output/<stem>_compensation.xlsx are published directly in Output/!
-            self.assertTrue(error_excel_path(out_layer).is_file())
+            # V168+: Output/<stem>_ERROR.xlsx is NOT emitted; compensation Excel and Yield Excel ARE published!
+            self.assertFalse(error_excel_path(out_layer).exists())
+            self.assertTrue(Path(lres['yield_excel']).is_file())
             self.assertTrue(compensation_excel_path(out_layer).is_file())
             self.assertEqual(Path(lres['compensation_excel']), compensation_excel_path(out_layer))
             parsed_comp = parse_compensation_report(compensation_excel_path(out_layer))
@@ -976,8 +981,11 @@ class V154Tests(unittest.TestCase):
             )
             out_lsi = ws / 'Output' / 'layer_sinfo.oas'
             with patch('RealDataAnalyse.layer_runner.connect', return_value=(_TinyLayerBackend(), sinfo, False)):
-                Runner(db_lsi, 'unused', root / 'demo.dshift.json', out_lsi, 1, backend=BACKEND_LAYER).run()
-            parsed_lsi = parse_error_excel(error_excel_path(out_lsi))
+                res_lsi = Runner(db_lsi, 'unused', root / 'demo.dshift.json', out_lsi, 1, backend=BACKEND_LAYER).run()
+            self.assertFalse(error_excel_path(out_lsi).exists())
+            self.assertTrue(Path(res_lsi['yield_excel']).is_file())
+            lsi_err_tmp, _ = export_error_excel(db_lsi, root / 'tmp_lsi_check.oas')
+            parsed_lsi = parse_error_excel(lsi_err_tmp)
             # Center = (2000 + 700, 1000 + 500) = (2700, 1500), NOT raw origin (2000, 1000)!
             self.assertAlmostEqual(parsed_lsi['rows'][0]['coord_um'][0], 2700.0, places=3)
             self.assertAlmostEqual(parsed_lsi['rows'][0]['coord_um'][1], 1500.0, places=3)

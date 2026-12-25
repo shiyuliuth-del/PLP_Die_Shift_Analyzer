@@ -356,13 +356,20 @@ class RigidRunner:
             ledger.set('state','running');ledger.set('display_progress',[0,0])
             jobs=ledger.db.execute('select seq,package,payload from packages order by seq').fetchall()
             if not jobs:raise ValueError('任务没有封装记录')
-            from .theory_coords import resolve_run_theory_coords
+            from .theory_coords import format_alignment_note, resolve_run_theory_coords
             _theory_meta, unmeasured_sites = resolve_run_theory_coords(
                 ledger, self.theory_coords, stop=self.stop, progress=self.progress,
             )
             is_supplement = bool(ledger.get('supplement'))
             if is_supplement:
                 unmeasured_sites = []
+            elif _theory_meta is not None and unmeasured_sites:
+                self.progress(
+                    f'已加载芯片理论位置坐标：理论封装 {_theory_meta["count"]} 颗，'
+                    f'匹配实测 {_theory_meta["matched"]} 颗，'
+                    f'待摆共享原始封装 Cell {len(unmeasured_sites)} 颗'
+                    f'{format_alignment_note(_theory_meta)}'
+                )
             with ledger.db:
                 ledger.db.execute("update packages set state='pending',task=null,result=null")
             self.progress(f'分层刚体补偿 · {len(jobs)} 个封装 · {self.workers} 个计算进程 · 0.05 μm / 0.05° 网格')
@@ -522,23 +529,19 @@ class RigidRunner:
                     ledger.db.execute("update packages set state=case when state='computed' then 'committed' else 'committed_with_issues' end")
                 self.progress(dict(phase=True,stage_index=5,stage_total=6,stage_fraction=0.5,
                                    completed=len(results),total=len(jobs),
-                                   text='[5/6] 原子替换与报告发布 · 正在输出 ERROR、良率报表与芯片失效检查 Map'))
-                error_excel = None
-                error_rows = 0
+                                   text='[5/6] 原子替换与报告发布 · 正在输出良率报表与芯片失效检查 Map'))
+                # Archive any stale legacy *_ERROR.xlsx from older versions; V168+ no longer emits *_ERROR.xlsx.
                 try:
-                    from .excel import error_excel_path, export_error_excel
+                    from .excel import error_excel_path
                     prev_excel = error_excel_path(self.output)
                     if prev_excel.is_file():
                         history = cache / 'History'; history.mkdir(exist_ok=True)
                         try:
-                            shutil.copy2(prev_excel, history / (self.output.stem + '_ERROR_' + run_id[:10] + '.xlsx'))
+                            shutil.move(str(prev_excel), str(history / (self.output.stem + '_ERROR_' + run_id[:10] + '.xlsx')))
                         except OSError:
                             pass
-                    error_excel, error_rows = export_error_excel(
-                        ledger, self.output, log=lambda msg, level='INFO': self.progress(msg),
-                    )
-                except Exception as exc:
-                    self.progress(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{exc}')
+                except Exception:
+                    pass
                 panel_reports = None
                 try:
                     from .panel_reports import export_panel_reports
@@ -552,18 +555,17 @@ class RigidRunner:
                 ledger.set('failed_packages',failed);ledger.set('state','completed')
                 ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
                                           unmeasured_original_packages=unmeasured_added_count,
-                                          error_excel=str(error_excel) if error_excel is not None else '',
-                                          error_excel_rows=error_rows,
+                                          error_excel='',
+                                          error_excel_rows=0,
                                           yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                                           txt_maps=panel_reports['txt_maps'] if panel_reports is not None else []))
                 ledger.set('display_progress',[len(results),failed])
                 self.progress(dict(current=len(results),total=len(results),package_count=True,published=True,failed_packages=failed))
                 self.progress(f'已保存：{self.output}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}'
-                              + (f'；ERROR 表：{error_excel}（{error_rows} 行）' if error_excel is not None else '')
                               + (f'；良率报表：{panel_reports["yield_excel"]}（Map {len(panel_reports["txt_maps"])} 份）' if panel_reports is not None else ''))
                 return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
                             failed_packages=failed,passed_packages=len(results)-failed,
                             unmeasured_original_packages=unmeasured_added_count,
-                            error_excel=str(error_excel) if error_excel is not None else '',
+                            error_excel='',
                             yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                             txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [])

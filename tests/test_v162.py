@@ -379,7 +379,7 @@ class TestV162PanelReports(unittest.TestCase):
             self.assertTrue(Path(res['txt_maps'][0]).is_file())
             self.assertEqual(
                 sorted(p.name for p in out_oas.parent.iterdir()),
-                ['demo_panel.oas', 'demo_panel.xlsx', 'demo_panel_001.txt', 'demo_panel_ERROR.xlsx'],
+                ['demo_panel.oas', 'demo_panel.xlsx', 'demo_panel_001.txt'],
             )
             wb = openpyxl.load_workbook(res['yield_excel'], data_only=False)
             ws = wb['Sheet1']

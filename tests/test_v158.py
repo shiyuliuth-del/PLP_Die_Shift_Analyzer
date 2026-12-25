@@ -706,7 +706,11 @@ class TestV158Scheme1EndToEnd(unittest.TestCase):
                 win.timer.stop()
                 win.close()
                 app.processEvents()
-            err_xlsx = Path(result['error_excel'])
+            from RealDataAnalyse.excel import error_excel_path, export_error_excel
+            self.assertEqual(result['error_excel'], '')
+            self.assertFalse(error_excel_path(out_path).exists())
+            self.assertTrue(Path(result['yield_excel']).is_file())
+            err_xlsx, _ = export_error_excel(db_path, out_path)
             self.assertTrue(err_xlsx.is_file())
             wb = openpyxl.load_workbook(err_xlsx, read_only=True)
             sheet_rows = list(wb.active.iter_rows(values_only=True))

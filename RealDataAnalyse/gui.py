@@ -573,7 +573,7 @@ class Window(W.QMainWindow):
         self.ignore_measurement_failure.setToolTip('勾选时跳过有芯片测量失败的封装。不勾选时采用失败行填写的 X/Y 偏移与旋转角。')
         self.omit_error_packages = W.QCheckBox('不输出失效封装')
         self.omit_error_packages.setChecked(False)
-        self.omit_error_packages.setToolTip('勾选后，存在 ERROR 或 FAIL 的封装直接不输出到最终结果 OAS 中（该封装位留空），任务表与 *_ERROR.xlsx 仍完整保留记录。')
+        self.omit_error_packages.setToolTip('勾选后，存在 ERROR 或 FAIL 的封装直接不输出到最终结果 OAS 中（该封装位留空），任务表仍完整保留记录。')
         self.create_cells = W.QCheckBox('结果自动建Cell')
         self.create_cells.setChecked(False)
         self.create_cells.setToolTip('勾选时每个封装建一个 Cell，并在其中引用已压缩或共享的公共图形。关闭时直接输出到结果顶层。')
@@ -919,6 +919,8 @@ class Window(W.QMainWindow):
                 if int(index or 0) > 0:
                     comp = message['completed'] if 'completed' in message else self.progress._completed_packages
                     tot = message['total'] if ('completed' in message and message.get('total')) else self.progress._total_packages
+                    if 'sealed' in message and message['sealed'] is not None:
+                        self.progress._sealed_packages = max(self.progress._sealed_packages, int(message['sealed'] or 0))
                     sld = message['sealed'] if 'sealed' in message else (self.progress._sealed_packages if total == 8 else None)
                     mark = ProgressBar.stage_value(index, total, frac, completed=comp, total=tot, sealed=sld)
                 else:
@@ -2168,7 +2170,7 @@ class Window(W.QMainWindow):
                 errors=max(failed, spec1, value.get('issue_packages', 0))
                 spec1_part = f' / 超规格1(原始图形) {spec1}' if spec1 else ''
                 if kwargs.get('omit_error_packages'):
-                    detail_line = '未达标封装已按「不输出失效封装」在最终 OAS 中留空（超规格1已填原始图形；详见 *_ERROR.xlsx 与 *_compensation.xlsx）。'
+                    detail_line = '未达标封装已按「不输出失效封装」在最终 OAS 中留空（超规格1已填原始图形；详见任务表、良率报表与 *_compensation.xlsx）。'
                 else:
                     detail_line = '未达标封装保留搜索到的最接近补偿方案，并标注 FAIL / ERROR。'
                 self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-errors)} / ERROR {errors} / FAIL {failed}{spec1_part}\n{detail_line}')

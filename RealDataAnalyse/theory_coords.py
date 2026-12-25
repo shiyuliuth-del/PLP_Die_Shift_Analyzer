@@ -9,12 +9,14 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
+import sqlite3
 import threading
 
 from .storage import dumps, sha256
 
 THEORY_SHEET_NAME = 'PKG_Coords'
 THEORY_REQUIRED_COLUMNS = ('package_id', 'package_x_um', 'package_y_um')
+ALIGN_VERSION = 2
 _THEORY_DISQUALIFYING_HEADERS = frozenset({
     'dx_um', 'dy_um', 'angle_deg', '是否成功', '封装ID', 'panel_x_um', 'panel_y_um',
     '理论坐标X', '实际坐标X', '各DIE偏移（μm / °）',
@@ -466,6 +468,56 @@ def match_theory_to_measured(theory_records, measured_items, *, board_size_um=No
         matched_theory_to_seq[tidx] = seq
         matched_seq_to_theory[seq] = tidx
 
+    # Pass 2 (warp-assisted rescue): if a high-warp panel has small packages whose corner
+    # shrinkage exceeds the initial tolerance, fit the smooth warp from Pass 1 matches and
+    # rescue remaining unmatched sites without widening tolerance on unwarped grids.
+    remaining_measured = [item for item in measured_items if int(item[0]) not in matched_seq_to_theory]
+    if remaining_measured and len(matched_theory_to_seq) >= 6:
+        remaining_theory = [rec for rec in theory_records if int(rec['idx']) not in matched_theory_to_seq]
+        if remaining_theory:
+            warp_models = _fit_panel_warp_models(theory_records, matched_theory_to_seq, measured_items)
+            if warp_models is not None:
+                w_grid = defaultdict(list)
+                for rec in remaining_theory:
+                    idx = int(rec['idx'])
+                    wx, wy, _ = _predict_panel_warp(
+                        warp_models, float(rec['package_x_um']), float(rec['package_y_um']),
+                        int(rec.get('quadrant', 0) or 0),
+                    )
+                    w_grid[(math.floor(wx / cell_step), math.floor(wy / cell_step))].append((idx, wx, wy))
+                rescue_cands = []
+                for item in remaining_measured:
+                    seq = int(item[0])
+                    px = float(item[2])
+                    py = float(item[3])
+                    if not (math.isfinite(px) and math.isfinite(py)):
+                        continue
+                    gx = math.floor(px / cell_step)
+                    gy = math.floor(py / cell_step)
+                    best_local = []
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            bucket = w_grid.get((gx + dx, gy + dy))
+                            if not bucket:
+                                continue
+                            for tidx, wx, wy in bucket:
+                                ddx = wx - px
+                                ddy = wy - py
+                                d2 = ddx * ddx + ddy * ddy
+                                if d2 <= tol2:
+                                    best_local.append((d2, tidx, seq))
+                    if len(best_local) == 1:
+                        rescue_cands.append(best_local[0])
+                    elif best_local:
+                        best_local.sort()
+                        rescue_cands.extend(best_local[:4])
+                rescue_cands.sort(key=lambda t: (t[0], t[1], t[2]))
+                for _d2, tidx, seq in rescue_cands:
+                    if tidx in matched_theory_to_seq or seq in matched_seq_to_theory:
+                        continue
+                    matched_theory_to_seq[tidx] = seq
+                    matched_seq_to_theory[seq] = tidx
+
     unmeasured_records = [rec for rec in theory_records if int(rec['idx']) not in matched_theory_to_seq]
     unmatched_measured_seqs = [int(item[0]) for item in measured_items if int(item[0]) not in matched_seq_to_theory]
     return dict(
@@ -475,6 +527,488 @@ def match_theory_to_measured(theory_records, measured_items, *, board_size_um=No
         unmatched_measured_seqs=unmatched_measured_seqs,
         tolerance_um=tol,
     )
+
+
+def _fit_group_warp(t_pts, m_pts):
+    """Fit a safeguarded smooth displacement model D(tx, ty) = measured - theory (pure numpy).
+
+    Hierarchy: identity ('raw') -> constant median shift ('shift') -> affine ('affine')
+    -> 2nd-order quadratic ('quadratic'), with condition-number guards, 1-step IRLS outlier
+    trimming, physical scale bounds, and safe per-point extrapolation limits.
+    """
+    import numpy as np
+
+    n = len(t_pts)
+    if n <= 0:
+        return None
+    T = np.asarray(t_pts, dtype=np.float64)
+    M = np.asarray(m_pts, dtype=np.float64)
+    D = M - T
+    if not (np.all(np.isfinite(T)) and np.all(np.isfinite(D))):
+        return None
+
+    max_raw = float(np.max(np.abs(D)))
+    if max_raw <= 1e-6:
+        return dict(kind='raw', n=n, max_raw=max_raw, rms=0.0)
+
+    med_d = np.median(D, axis=0)
+    shift_res = np.linalg.norm(D - med_d, axis=1)
+    shift_rms = float(np.sqrt(np.mean(shift_res ** 2)))
+    shift_norm = float(np.linalg.norm(med_d))
+    # Require >= 2 observations for a global shift so a single noisy/bad row cannot move the panel.
+    use_shift = bool(
+        n >= 2
+        and shift_norm > 0.5
+        and (
+            shift_rms <= 0.35 * shift_norm
+            or (n >= 4 and shift_norm >= 3.0 * shift_rms / math.sqrt(n))
+        )
+    )
+
+    xmin, ymin = float(T[:, 0].min()), float(T[:, 1].min())
+    xmax, ymax = float(T[:, 0].max()), float(T[:, 1].max())
+    sx = xmax - xmin
+    sy = ymax - ymin
+    cx = 0.5 * (xmin + xmax)
+    cy = 0.5 * (ymin + ymax)
+    hx = 0.5 * sx if sx > 1.0 else 0.0
+    hy = 0.5 * sy if sy > 1.0 else 0.0
+
+    model = dict(
+        kind='shift' if use_shift else 'raw',
+        n=n,
+        max_raw=max_raw,
+        med_d=(float(med_d[0]), float(med_d[1])),
+        use_shift=use_shift,
+        cx=cx, cy=cy, hx=hx, hy=hy,
+        aff_coef=None,
+        quad_coef=None,
+        rms=shift_rms if use_shift else float(np.sqrt(np.mean(np.sum(D * D, axis=1)))),
+    )
+
+    if n < 6 or hx <= 0.0 or hy <= 0.0:
+        return model
+
+    u = (T[:, 0] - cx) / hx
+    v = (T[:, 1] - cy) / hy
+    X_aff = np.column_stack([np.ones(n, dtype=np.float64), u, v])
+    aff_ok = False
+    c_aff = None
+    try:
+        if float(np.linalg.cond(X_aff)) < 1e3:
+            c_aff, *_ = np.linalg.lstsq(X_aff, D, rcond=None)
+            r_aff = np.linalg.norm(X_aff @ c_aff - D, axis=1)
+            cand_inliers = r_aff <= max(5.0 * float(np.median(r_aff)), 2.0)
+            min_aff_inliers = max(6, int(math.ceil(0.85 * n)))
+            inliers_aff = np.ones(n, dtype=bool)
+            if int(cand_inliers.sum()) >= min_aff_inliers and int(cand_inliers.sum()) < n:
+                if float(np.linalg.cond(X_aff[cand_inliers])) < 1e3:
+                    c_aff, *_ = np.linalg.lstsq(X_aff[cand_inliers], D[cand_inliers], rcond=None)
+                    r_aff = np.linalg.norm(X_aff @ c_aff - D, axis=1)
+                    inliers_aff = cand_inliers
+
+            d_dx_x = float(c_aff[1, 0]) / hx
+            d_dx_y = float(c_aff[2, 0]) / hy
+            d_dy_x = float(c_aff[1, 1]) / hx
+            d_dy_y = float(c_aff[2, 1]) / hy
+            scale_x = math.hypot(1.0 + d_dx_x, d_dy_x)
+            scale_y = math.hypot(d_dx_y, 1.0 + d_dy_y)
+            shear = abs(d_dx_y + d_dy_x)
+            # Compare affine RMS and shift RMS on the EXACT SAME inlier mask!
+            med_inliers = np.median(D[inliers_aff], axis=0)
+            shift_rms_inliers = float(np.sqrt(np.mean(np.linalg.norm(D[inliers_aff] - med_inliers, axis=1) ** 2)))
+            aff_rms = float(np.sqrt(np.mean(r_aff[inliers_aff] ** 2)))
+
+            if (0.95 <= scale_x <= 1.05 and 0.95 <= scale_y <= 1.05 and shear <= 0.05
+                    and shift_rms_inliers > 1e-9
+                    and aff_rms < 0.70 * shift_rms_inliers
+                    and ((shift_rms_inliers - aff_rms) > 0.5 or aff_rms < 0.25 * shift_rms_inliers)):
+                model['aff_coef'] = c_aff
+                model['kind'] = 'affine'
+                model['rms'] = aff_rms
+                aff_ok = True
+    except np.linalg.LinAlgError:
+        c_aff = None
+
+    if n < 20:
+        return model
+
+    X_quad = np.column_stack([np.ones(n, dtype=np.float64), u, v, u * u, u * v, v * v])
+    try:
+        if float(np.linalg.cond(X_quad)) >= 1e4:
+            return model
+        c_quad, *_ = np.linalg.lstsq(X_quad, D, rcond=None)
+    except np.linalg.LinAlgError:
+        return model
+
+    r_quad = np.linalg.norm(X_quad @ c_quad - D, axis=1)
+    cand_q = r_quad <= max(5.0 * float(np.median(r_quad)), 1.0)
+    min_q_inliers = max(20, int(math.ceil(0.85 * n)))
+    inliers_q = np.ones(n, dtype=bool)
+    if int(cand_q.sum()) >= min_q_inliers and int(cand_q.sum()) < n:
+        try:
+            if float(np.linalg.cond(X_quad[cand_q])) < 1e4:
+                c_quad, *_ = np.linalg.lstsq(X_quad[cand_q], D[cand_q], rcond=None)
+                r_quad = np.linalg.norm(X_quad @ c_quad - D, axis=1)
+                inliers_q = cand_q
+        except np.linalg.LinAlgError:
+            inliers_q = np.ones(n, dtype=bool)
+
+    # Verify local Jacobian stays physically sane across all 4 domain corners (+/-1, +/-1).
+    for cu, cv in ((-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)):
+        ddx_x = float(c_quad[1, 0] + 2.0 * c_quad[3, 0] * cu + c_quad[4, 0] * cv) / hx
+        ddx_y = float(c_quad[2, 0] + c_quad[4, 0] * cu + 2.0 * c_quad[5, 0] * cv) / hy
+        ddy_x = float(c_quad[1, 1] + 2.0 * c_quad[3, 1] * cu + c_quad[4, 1] * cv) / hx
+        ddy_y = float(c_quad[2, 1] + c_quad[4, 1] * cu + 2.0 * c_quad[5, 1] * cv) / hy
+        q_sx = math.hypot(1.0 + ddx_x, ddy_x)
+        q_sy = math.hypot(ddx_y, 1.0 + ddy_y)
+        q_sh = abs(ddx_y + ddy_x)
+        if not (0.90 <= q_sx <= 1.10 and 0.90 <= q_sy <= 1.10 and q_sh <= 0.10):
+            return model
+
+    # Compare quadratic RMS against the best lower-order baseline on the EXACT SAME inliers_q mask!
+    quad_rms = float(np.sqrt(np.mean(r_quad[inliers_q] ** 2)))
+    if aff_ok and model['aff_coef'] is not None:
+        base_rms_q = float(np.sqrt(np.mean(np.linalg.norm(X_aff[inliers_q] @ model['aff_coef'] - D[inliers_q], axis=1) ** 2)))
+    else:
+        med_q = np.median(D[inliers_q], axis=0)
+        base_rms_q = float(np.sqrt(np.mean(np.linalg.norm(D[inliers_q] - med_q, axis=1) ** 2)))
+
+    if (base_rms_q > 1e-9
+            and quad_rms < 0.75 * base_rms_q
+            and quad_rms < 25.0
+            and ((base_rms_q - quad_rms) > 0.05 or quad_rms < 0.25 * base_rms_q)):
+        model['quad_coef'] = c_quad
+        model['kind'] = 'quadratic'
+        model['rms'] = quad_rms
+    return model
+
+
+def _eval_group_warp(model, tx, ty):
+    """Evaluate a fitted group warp model at CAD origin ``(tx, ty)`` -> ``(px, py, source)``."""
+    if model is None or model.get('kind') == 'raw':
+        return float(tx), float(ty), 'raw'
+    tx = float(tx)
+    ty = float(ty)
+    max_allowed = max(500.0, 3.0 * float(model['max_raw']) + 50.0)
+    hx = float(model.get('hx', 0.0))
+    hy = float(model.get('hy', 0.0))
+    if hx > 0.0 and hy > 0.0:
+        u = (tx - float(model['cx'])) / hx
+        v = (ty - float(model['cy'])) / hy
+        c_quad = model.get('quad_coef')
+        if c_quad is not None and abs(u) <= 1.6 and abs(v) <= 1.6:
+            dx = float(
+                c_quad[0, 0] + c_quad[1, 0] * u + c_quad[2, 0] * v
+                + c_quad[3, 0] * u * u + c_quad[4, 0] * u * v + c_quad[5, 0] * v * v
+            )
+            dy = float(
+                c_quad[0, 1] + c_quad[1, 1] * u + c_quad[2, 1] * v
+                + c_quad[3, 1] * u * u + c_quad[4, 1] * u * v + c_quad[5, 1] * v * v
+            )
+            if math.isfinite(dx) and math.isfinite(dy) and math.hypot(dx, dy) <= max_allowed:
+                return tx + dx, ty + dy, 'quadratic'
+        c_aff = model.get('aff_coef')
+        if c_aff is not None and abs(u) <= 4.0 and abs(v) <= 4.0:
+            dx = float(c_aff[0, 0] + c_aff[1, 0] * u + c_aff[2, 0] * v)
+            dy = float(c_aff[0, 1] + c_aff[1, 1] * u + c_aff[2, 1] * v)
+            if math.isfinite(dx) and math.isfinite(dy) and math.hypot(dx, dy) <= max_allowed:
+                return tx + dx, ty + dy, 'affine'
+    if model.get('use_shift'):
+        dx, dy = model['med_d']
+        return tx + dx, ty + dy, 'shift'
+    return tx, ty, 'raw'
+
+
+def _fit_panel_warp_models(theory_records, matched_theory_to_seq, measured_items):
+    """Build per-quadrant and panel-wide warp models from matched ``(theory -> measured)`` pairs."""
+    if not matched_theory_to_seq:
+        return None
+    meas_by_seq = {int(item[0]): (float(item[2]), float(item[3])) for item in measured_items}
+    by_quad_t = defaultdict(list)
+    by_quad_m = defaultdict(list)
+    all_t = []
+    all_m = []
+    for rec in theory_records:
+        seq = matched_theory_to_seq.get(int(rec['idx']))
+        if seq is None or seq not in meas_by_seq:
+            continue
+        tx, ty = float(rec['package_x_um']), float(rec['package_y_um'])
+        mx, my = meas_by_seq[seq]
+        all_t.append((tx, ty))
+        all_m.append((mx, my))
+        q = int(rec.get('quadrant', 0) or 0)
+        if q in (1, 2, 3, 4):
+            by_quad_t[q].append((tx, ty))
+            by_quad_m[q].append((mx, my))
+    if not all_t:
+        return None
+    global_model = _fit_group_warp(all_t, all_m)
+    quad_models = {}
+    for q in (1, 2, 3, 4):
+        if len(by_quad_t[q]) >= 6:
+            qm = _fit_group_warp(by_quad_t[q], by_quad_m[q])
+            if qm is not None:
+                quad_models[q] = qm
+    if global_model is None and not quad_models:
+        return None
+    return dict(global_model=global_model, quad_models=quad_models)
+
+
+_WARP_RANK = {'raw': 0, 'shift': 1, 'affine': 2, 'quadratic': 3}
+
+
+def _predict_panel_warp(warp_models, tx, ty, quadrant=0):
+    if warp_models is None:
+        return float(tx), float(ty), 'raw'
+    qm = warp_models['quad_models'].get(int(quadrant or 0))
+    gm = warp_models.get('global_model')
+    if qm is not None:
+        qpx, qpy, qsrc = _eval_group_warp(qm, tx, ty)
+        if qsrc in ('quadratic', 'affine') or float(qm.get('max_raw', 0.0)) <= 1e-6:
+            return qpx, qpy, qsrc
+        if gm is not None:
+            gpx, gpy, gsrc = _eval_group_warp(gm, tx, ty)
+            if _WARP_RANK.get(gsrc, 0) > _WARP_RANK.get(qsrc, 0):
+                return gpx, gpy, gsrc
+        return qpx, qpy, qsrc
+    return _eval_group_warp(gm, tx, ty)
+
+
+def _extract_unmeasured_board_sites(db, measured_items, *, board_size_um=None):
+    """Return unmeasured four-quadrant ``board_sites`` placements ``[(pkg, quad, x_um, y_um), ...]``.
+
+    Prefers the exact ``placement_um`` column recorded by ``quadrants.py`` (V168+), and
+    recovers exact placement from ``pkg_center_mm`` + verified median frame offset on
+    legacy pre-V168 ledgers.
+    """
+    if db is None:
+        return []
+    try:
+        has_table = db.execute(
+            "select 1 from sqlite_master where type='table' and name='board_sites'"
+        ).fetchone()
+        if not has_table:
+            return []
+
+        cols = {str(r[1]).lower() for r in db.execute('pragma table_info(board_sites)').fetchall()}
+        has_placement_col = 'placement_um' in cols
+        meas_by_pkg = {str(item[1]): (float(item[2]), float(item[3])) for item in measured_items}
+
+        if has_placement_col:
+            rows = db.execute(
+                'select package, quadrant, pkg_center_mm, placement_um from board_sites'
+            ).fetchall()
+        else:
+            rows = [
+                (pkg, q, ctr, None)
+                for pkg, q, ctr in db.execute('select package, quadrant, pkg_center_mm from board_sites').fetchall()
+            ]
+    except sqlite3.Error:
+        return []
+    if not rows:
+        return []
+
+    # Fast path: placement_um column is populated directly.
+    direct_unmeasured = []
+    missing_placement_rows = []
+    for pkg, q, ctr_s, place_s in rows:
+        pkg_s = str(pkg)
+        q_i = int(q or 0)
+        if place_s:
+            try:
+                pos = json.loads(place_s)
+                if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                    px, py = float(pos[0]), float(pos[1])
+                    if math.isfinite(px) and math.isfinite(py):
+                        if pkg_s not in meas_by_pkg:
+                            direct_unmeasured.append((pkg_s, q_i, px, py))
+                        continue
+            except (TypeError, ValueError):
+                pass
+        missing_placement_rows.append((pkg_s, q_i, ctr_s))
+
+    if not missing_placement_rows:
+        return direct_unmeasured
+
+    # Legacy recovery path (pre-V168 board_sites without placement_um):
+    # derive exact paired frame offset between pkg_center_mm*1000 and measured position_um
+    # (any constant half-board shift cancels algebraically, so board_size_um is not required).
+    parsed_centers = []
+    paired_offsets = []
+    for pkg, q, ctr_s, _ in rows:
+        if not ctr_s:
+            continue
+        try:
+            ctr = json.loads(ctr_s)
+            if not (isinstance(ctr, (list, tuple)) and len(ctr) == 2):
+                continue
+            rx = float(ctr[0]) * 1000.0
+            ry = float(ctr[1]) * 1000.0
+            if not (math.isfinite(rx) and math.isfinite(ry)):
+                continue
+        except (TypeError, ValueError):
+            continue
+        pkg_s = str(pkg)
+        q_i = int(q or 0)
+        parsed_centers.append((pkg_s, q_i, rx, ry))
+        mpos = meas_by_pkg.get(pkg_s)
+        if mpos is not None:
+            paired_offsets.append((mpos[0] - rx, mpos[1] - ry))
+
+    if not paired_offsets:
+        return direct_unmeasured
+    xs_sorted = sorted(dx for dx, _ in paired_offsets)
+    ys_sorted = sorted(dy for _, dy in paired_offsets)
+    ox = xs_sorted[len(xs_sorted) // 2]
+    oy = ys_sorted[len(ys_sorted) // 2]
+    max_res = max(math.hypot(dx - ox, dy - oy) for dx, dy in paired_offsets)
+    if max_res > 1.0:
+        # Inconsistent center-to-origin relationship; defer to fitted panel warp instead.
+        return direct_unmeasured
+
+    seen = {item[0] for item in direct_unmeasured}
+    for pkg_s, q_i, rx, ry in parsed_centers:
+        if pkg_s not in meas_by_pkg and pkg_s not in seen:
+            seen.add(pkg_s)
+            direct_unmeasured.append((pkg_s, q_i, rx + ox, ry + oy))
+    return direct_unmeasured
+
+
+def align_unmeasured_theory_positions(
+    db, theory_records, matched_theory_to_seq, measured_items, *, board_size_um=None, tolerance_um=None,
+):
+    """Align theoretical CAD coordinates into the measured panel's coordinate frame.
+
+    Returns ``(placements_by_idx, align_summary)`` where ``placements_by_idx`` maps
+    ``int(idx) -> (place_x_um, place_y_um, align_source)`` for EVERY record in
+    ``theory_records``:
+      - Matched measured sites record their matched measured ``position_um`` (``'measured'``).
+      - Unmeasured sites prefer:
+          1. Exact machine-registered ``board_sites`` placement (``'board_sites'``) in
+             four-quadrant datasets (0.000 um jump against measured neighbors),
+          2. Safeguarded per-quadrant / global smooth warp fitted from matched pairs
+             (``'quadratic'`` / ``'affine'`` / ``'shift'``),
+          3. Raw CAD ``(package_x_um, package_y_um)`` (``'raw'``) when unwarped or no matches.
+    """
+    meas_by_seq = {int(item[0]): (float(item[2]), float(item[3])) for item in measured_items}
+    tol = float(tolerance_um) if (tolerance_um is not None and tolerance_um > 0) else _infer_match_tolerance(
+        theory_records, board_size_um=board_size_um,
+    )
+    tol2 = tol * tol
+    cell_step = max(tol, 1.0)
+
+    warp_models = _fit_panel_warp_models(theory_records, matched_theory_to_seq, measured_items)
+
+    placements = {}
+    unmeasured_preds = []  # (idx, quad, tx, ty, pred_x, pred_y, warp_src)
+    for rec in theory_records:
+        idx = int(rec['idx'])
+        tx = float(rec['package_x_um'])
+        ty = float(rec['package_y_um'])
+        seq = matched_theory_to_seq.get(idx)
+        if seq is not None and seq in meas_by_seq:
+            mx, my = meas_by_seq[seq]
+            placements[idx] = (mx, my, 'measured')
+            continue
+        q = int(rec.get('quadrant', 0) or 0)
+        wx, wy, wsrc = _predict_panel_warp(warp_models, tx, ty, quadrant=q)
+        placements[idx] = (wx, wy, wsrc)
+        unmeasured_preds.append((idx, q, tx, ty, wx, wy, wsrc))
+
+    # Tier 1: match unmeasured sites to exact machine-registered board_sites (four-quadrant mode).
+    bs_unmeasured = _extract_unmeasured_board_sites(db, measured_items, board_size_um=board_size_um) if unmeasured_preds else []
+    if bs_unmeasured:
+        bs_grid = defaultdict(list)
+        for bidx, (_pkg, bq, bx, by) in enumerate(bs_unmeasured):
+            bs_grid[(math.floor(bx / cell_step), math.floor(by / cell_step))].append((bidx, bq, bx, by))
+        cands = []
+        for idx, tq, _tx, _ty, wx, wy, _wsrc in unmeasured_preds:
+            gx = math.floor(wx / cell_step)
+            gy = math.floor(wy / cell_step)
+            best_local = []
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    bucket = bs_grid.get((gx + dx, gy + dy))
+                    if not bucket:
+                        continue
+                    for bidx, bq, bx, by in bucket:
+                        if tq in (1, 2, 3, 4) and bq in (1, 2, 3, 4) and bq != tq:
+                            continue
+                        ddx = bx - wx
+                        ddy = by - wy
+                        d2 = ddx * ddx + ddy * ddy
+                        if d2 <= tol2:
+                            best_local.append((d2, idx, bidx, bx, by))
+            if len(best_local) == 1:
+                cands.append(best_local[0])
+            elif best_local:
+                best_local.sort()
+                cands.extend(best_local[:4])
+        cands.sort(key=lambda t: (t[0], t[1], t[2]))
+        used_t = set()
+        used_b = set()
+        for _d2, tidx, bidx, bx, by in cands:
+            if tidx in used_t or bidx in used_b:
+                continue
+            used_t.add(tidx)
+            used_b.add(bidx)
+            placements[tidx] = (bx, by, 'board_sites')
+
+    counts = defaultdict(int)
+    max_correction_um = 0.0
+    for rec in theory_records:
+        idx = int(rec['idx'])
+        if idx in matched_theory_to_seq:
+            continue
+        px, py, src = placements[idx]
+        counts[src] += 1
+        corr = math.hypot(px - float(rec['package_x_um']), py - float(rec['package_y_um']))
+        if corr > max_correction_um:
+            max_correction_um = corr
+
+    max_model_rms = 0.0
+    if warp_models is not None:
+        qms = warp_models.get('quad_models') or {}
+        if qms:
+            for qm in qms.values():
+                max_model_rms = max(max_model_rms, float(qm.get('rms', 0.0)))
+        else:
+            gm = warp_models.get('global_model')
+            if gm is not None:
+                max_model_rms = max(max_model_rms, float(gm.get('rms', 0.0)))
+
+    align_summary = dict(
+        board_sites_count=int(counts['board_sites']),
+        quadratic_count=int(counts['quadratic']),
+        affine_count=int(counts['affine']),
+        shift_count=int(counts['shift']),
+        raw_count=int(counts['raw']),
+        max_correction_um=round(max_correction_um, 4),
+        model_rms_um=round(max_model_rms, 4),
+    )
+    return placements, align_summary
+
+
+def format_alignment_note(meta_summary):
+    """Return a concise Chinese log suffix describing unmeasured coordinate alignment, or ''."""
+    if not isinstance(meta_summary, dict):
+        return ''
+    info = meta_summary.get('align_summary')
+    if not isinstance(info, dict):
+        return ''
+    max_corr = float(info.get('max_correction_um') or 0.0)
+    if max_corr <= 0.01:
+        return ''
+    parts = []
+    if info.get('board_sites_count'):
+        parts.append(f'四象限实测网格精确对齐 {int(info["board_sites_count"])} 颗')
+    fit_cnt = int(info.get('quadratic_count') or 0) + int(info.get('affine_count') or 0) + int(info.get('shift_count') or 0)
+    if fit_cnt:
+        parts.append(f'形变模型对齐 {fit_cnt} 颗')
+    if not parts:
+        return ''
+    return f'（已对齐至实测大板坐标系：{"、".join(parts)}，最大校正 {max_corr:.2f} μm）'
 
 
 def _extract_measured_positions(db):
@@ -521,17 +1055,61 @@ def ensure_theory_table(db):
             height_um real,
             is_pkg_ref integer default 0,
             die_count integer default 0,
-            matched_seq integer
+            matched_seq integer,
+            place_x_um real,
+            place_y_um real,
+            align_source text
         )
     ''')
+    existing_cols = {str(r[1]).lower() for r in db.execute('pragma table_info(theory_packages)').fetchall()}
+    if 'place_x_um' not in existing_cols:
+        db.execute('alter table theory_packages add column place_x_um real')
+    if 'place_y_um' not in existing_cols:
+        db.execute('alter table theory_packages add column place_y_um real')
+    if 'align_source' not in existing_cols:
+        db.execute('alter table theory_packages add column align_source text')
     db.execute('create index if not exists theory_matched_seq on theory_packages(matched_seq)')
+
+
+def _load_records_from_ledger(db):
+    """Reconstruct theoretical record dicts from an existing ``theory_packages`` table."""
+    has_table = db.execute(
+        "select 1 from sqlite_master where type='table' and name='theory_packages'"
+    ).fetchone()
+    if not has_table:
+        return []
+    out = []
+    for row in db.execute(
+        'select idx,package_id,quadrant,row,col,quad_row,quad_col,'
+        'package_x_um,package_y_um,center_x_um,center_y_um,width_um,height_um,'
+        'is_pkg_ref,die_count from theory_packages order by idx'
+    ):
+        out.append(dict(
+            idx=int(row[0]),
+            package_id=str(row[1]),
+            quadrant=int(row[2] or 0),
+            row=int(row[3] or 0),
+            col=int(row[4] or 0),
+            quad_row=int(row[5] or 0),
+            quad_col=int(row[6] or 0),
+            package_x_um=float(row[7]),
+            package_y_um=float(row[8]),
+            center_x_um=float(row[9]),
+            center_y_um=float(row[10]),
+            width_um=float(row[11] or 0.0),
+            height_um=float(row[12] or 0.0),
+            is_pkg_ref=int(row[13] or 0),
+            die_count=int(row[14] or 0),
+        ))
+    return out
 
 
 def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
     """Persist theoretical package sites and measured-site matching into SQLite ledger.
 
     Returns the compact metadata dict saved under ``meta['theory_coords']`` along with
-    the list of unmeasured site records.
+    the list of unmeasured site records (each enriched with aligned ``place_x_um``,
+    ``place_y_um``, ``align_source``).
     """
     db = ledger.db
     ensure_theory_table(db)
@@ -545,10 +1123,16 @@ def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
     records = loaded['records']
     matched = match_theory_to_measured(records, measured, board_size_um=board_size_um)
     t2s = matched['matched_theory_to_seq']
+    placements, align_summary = align_unmeasured_theory_positions(
+        db, records, t2s, measured, board_size_um=board_size_um, tolerance_um=matched['tolerance_um'],
+    )
 
-    rows = [
-        (
-            int(r['idx']),
+    rows = []
+    for r in records:
+        r_idx = int(r['idx'])
+        px_align, py_align, asrc = placements.get(r_idx, (float(r['package_x_um']), float(r['package_y_um']), 'raw'))
+        rows.append((
+            r_idx,
             str(r['package_id']),
             int(r['quadrant']),
             int(r['row']),
@@ -563,10 +1147,11 @@ def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
             float(r['height_um']),
             int(r['is_pkg_ref']),
             int(r['die_count']),
-            t2s.get(int(r['idx'])),
-        )
-        for r in records
-    ]
+            t2s.get(r_idx),
+            float(px_align),
+            float(py_align),
+            str(asrc),
+        ))
     summary = dict(
         path=loaded['path'],
         sha256=loaded['sha256'],
@@ -579,6 +1164,8 @@ def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
         panel_bounds_um=loaded.get('panel_bounds_um', [0.0, 0.0, 0.0, 0.0]),
         median_size_um=loaded.get('median_size_um', [0.0, 0.0]),
         tolerance_um=matched['tolerance_um'],
+        align_version=ALIGN_VERSION,
+        align_summary=align_summary,
     )
     with db:
         db.execute('delete from theory_packages')
@@ -586,26 +1173,40 @@ def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
             'insert into theory_packages('
             'idx,package_id,quadrant,row,col,quad_row,quad_col,'
             'package_x_um,package_y_um,center_x_um,center_y_um,width_um,height_um,'
-            'is_pkg_ref,die_count,matched_seq) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            'is_pkg_ref,die_count,matched_seq,place_x_um,place_y_um,align_source) '
+            'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             rows,
         )
         db.execute('insert or replace into meta values(?,?)', ('theory_coords', dumps(summary)))
-    return summary, matched['unmeasured_records']
+    unmeasured_enriched = []
+    for r in matched['unmeasured_records']:
+        r_idx = int(r['idx'])
+        px_align, py_align, asrc = placements.get(r_idx, (float(r['package_x_um']), float(r['package_y_um']), 'raw'))
+        unmeasured_enriched.append(dict(r, place_x_um=px_align, place_y_um=py_align, align_source=asrc))
+    return summary, unmeasured_enriched
 
 
 def read_unmeasured_theory_sites(db):
-    """Return ``[(package_id, (package_x_um, package_y_um)), ...]`` for unmeasured theoretical sites."""
+    """Return ``[(package_id, (place_x_um, place_y_um)), ...]`` for unmeasured theoretical sites."""
     has_table = db.execute(
         "select 1 from sqlite_master where type='table' and name='theory_packages'"
     ).fetchone()
     if not has_table:
         return []
+    cols = {str(r[1]).lower() for r in db.execute('pragma table_info(theory_packages)').fetchall()}
+    if 'place_x_um' in cols and 'place_y_um' in cols:
+        sql = (
+            'select package_id, coalesce(place_x_um, package_x_um), coalesce(place_y_um, package_y_um) '
+            'from theory_packages where matched_seq is null order by idx'
+        )
+    else:
+        sql = (
+            'select package_id, package_x_um, package_y_um '
+            'from theory_packages where matched_seq is null order by idx'
+        )
     return [
         (str(pkg_id), (float(px), float(py)))
-        for pkg_id, px, py in db.execute(
-            'select package_id, package_x_um, package_y_um from theory_packages '
-            'where matched_seq is null order by idx'
-        )
+        for pkg_id, px, py in db.execute(sql)
     ]
 
 
@@ -619,6 +1220,49 @@ def clear_theory_coords_in_ledger(ledger):
         if has_table:
             db.execute('delete from theory_packages')
         db.execute("delete from meta where key='theory_coords'")
+
+
+def _build_realign_plan(ledger, stored, *, board_size_um=None):
+    """Read-only upgrade of a pre-V168 stored theory_packages table into aligned coordinates."""
+    records = _load_records_from_ledger(ledger.db)
+    if not records:
+        return dict(action='keep', summary=stored, sites=[], loaded=None, board_size_um=board_size_um)
+    measured = _extract_measured_positions(ledger.db)
+    eff_board_sz = board_size_um
+    if eff_board_sz is None:
+        meta_part = {
+            k: json.loads(v)
+            for k, v in ledger.db.execute("select key, value from meta where key in ('nominal_geometry','server_info')")
+        }
+        eff_board_sz = _board_size_from_meta(meta_part)
+    matched = match_theory_to_measured(records, measured, board_size_um=eff_board_sz)
+    t2s = matched['matched_theory_to_seq']
+    placements, align_summary = align_unmeasured_theory_positions(
+        ledger.db, records, t2s, measured, board_size_um=eff_board_sz, tolerance_um=matched['tolerance_um'],
+    )
+    summary = dict(
+        stored,
+        count=len(records),
+        matched=len(t2s),
+        unmeasured=len(matched['unmeasured_records']),
+        unmatched_measured=len(matched['unmatched_measured_seqs']),
+        tolerance_um=matched['tolerance_um'],
+        align_version=ALIGN_VERSION,
+        align_summary=align_summary,
+    )
+    sites = []
+    for r in matched['unmeasured_records']:
+        px_align, py_align, _ = placements.get(int(r['idx']), (float(r['package_x_um']), float(r['package_y_um']), 'raw'))
+        sites.append((str(r['package_id']), (float(px_align), float(py_align))))
+    return dict(
+        action='realign',
+        summary=summary,
+        sites=sites,
+        loaded=None,
+        board_size_um=eff_board_sz,
+        matched_t2s=t2s,
+        placements=placements,
+    )
 
 
 def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=None, board_size_um=None):
@@ -636,6 +1280,8 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
             raise FileNotFoundError(f'理论坐标 Excel 不存在：{path}')
         if sha256(path, stop) != stored.get('sha256'):
             raise ValueError(f'理论坐标 Excel 已修改（{path.name}），请重新创建任务')
+        if int(stored.get('align_version') or 0) != ALIGN_VERSION:
+            return _build_realign_plan(ledger, stored, board_size_um=board_size_um)
         return dict(
             action='keep',
             summary=stored,
@@ -662,10 +1308,15 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
     if (isinstance(stored, dict)
             and stored.get('path') and Path(stored['path']).resolve() == path
             and stored.get('sha256') == current_sha):
-        has_rows = ledger.db.execute(
-            "select 1 from sqlite_master where type='table' and name='theory_packages'"
-        ).fetchone()
+        has_rows = bool(
+            ledger.db.execute(
+                "select 1 from sqlite_master where type='table' and name='theory_packages'"
+            ).fetchone()
+            and ledger.db.execute('select 1 from theory_packages limit 1').fetchone()
+        )
         if has_rows:
+            if int(stored.get('align_version') or 0) != ALIGN_VERSION:
+                return _build_realign_plan(ledger, stored, board_size_um=board_size_um)
             return dict(
                 action='keep',
                 summary=stored,
@@ -684,11 +1335,16 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
         }
         eff_board_sz = _board_size_from_meta(meta_part)
     matched = match_theory_to_measured(loaded['records'], measured, board_size_um=eff_board_sz)
+    t2s = matched['matched_theory_to_seq']
+    placements, align_summary = align_unmeasured_theory_positions(
+        ledger.db, loaded['records'], t2s, measured,
+        board_size_um=eff_board_sz, tolerance_um=matched['tolerance_um'],
+    )
     summary = dict(
         path=loaded['path'],
         sha256=loaded['sha256'],
         count=len(loaded['records']),
-        matched=len(matched['matched_theory_to_seq']),
+        matched=len(t2s),
         unmeasured=len(matched['unmeasured_records']),
         unmatched_measured=len(matched['unmatched_measured_seqs']),
         die_count=loaded.get('die_count', 0),
@@ -696,11 +1352,13 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
         panel_bounds_um=loaded.get('panel_bounds_um', [0.0, 0.0, 0.0, 0.0]),
         median_size_um=loaded.get('median_size_um', [0.0, 0.0]),
         tolerance_um=matched['tolerance_um'],
+        align_version=ALIGN_VERSION,
+        align_summary=align_summary,
     )
-    sites = [
-        (str(r['package_id']), (float(r['package_x_um']), float(r['package_y_um'])))
-        for r in matched['unmeasured_records']
-    ]
+    sites = []
+    for r in matched['unmeasured_records']:
+        px_align, py_align, _ = placements.get(int(r['idx']), (float(r['package_x_um']), float(r['package_y_um']), 'raw'))
+        sites.append((str(r['package_id']), (float(px_align), float(py_align))))
     return dict(action='store', summary=summary, sites=sites, loaded=loaded, board_size_um=eff_board_sz)
 
 
@@ -713,8 +1371,28 @@ def commit_run_theory_coords(ledger, plan):
         summary, unmeasured = store_theory_coords_in_ledger(
             ledger, plan['loaded'], board_size_um=plan.get('board_size_um'),
         )
-        sites = [(str(r['package_id']), (float(r['package_x_um']), float(r['package_y_um']))) for r in unmeasured]
+        sites = [
+            (str(r['package_id']), (float(r.get('place_x_um', r['package_x_um'])), float(r.get('place_y_um', r['package_y_um']))))
+            for r in unmeasured
+        ]
         return summary, sites
+    if action == 'realign':
+        ensure_theory_table(ledger.db)
+        t2s = plan.get('matched_t2s') or {}
+        placements = plan.get('placements') or {}
+        updates = [
+            (t2s.get(int(idx)), float(px), float(py), str(src), int(idx))
+            for idx, (px, py, src) in placements.items()
+        ]
+        summary = plan.get('summary')
+        with ledger.db:
+            ledger.db.executemany(
+                'update theory_packages set matched_seq=?, place_x_um=?, place_y_um=?, align_source=? where idx=?',
+                updates,
+            )
+            if summary is not None:
+                ledger.db.execute('insert or replace into meta values(?,?)', ('theory_coords', dumps(summary)))
+        return summary, list(plan.get('sites') or ())
     if action == 'clear':
         clear_theory_coords_in_ledger(ledger)
         return None, []
