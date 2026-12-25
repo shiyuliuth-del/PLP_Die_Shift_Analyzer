@@ -156,7 +156,7 @@ def main(argv=None):
     args = parser.parse_args(raw_argv)
     # NoLock branch: skip all license and MachineID checks in both source and frozen modes.
     from RealDataAnalyse.gui import launch
-    return launch(project=args.project) if args.project else launch()
+    return launch(project=args.project, layer_definition=args.layer_definition)
 
 
 if __name__ == '__main__':

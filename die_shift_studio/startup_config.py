@@ -71,6 +71,7 @@ _VISIBILITY_KEYS = ('visibility',)
 _LAYER_EXPORTS_KEYS = ('layer_exports',)
 _LAYER_COMPENSATION_KEYS = ('layer_compensation',)
 _LAYER_DEFINITION_KEYS = ('layer_definition',)
+_LAYER_DEFINITION_FILE_KEYS = ('layer_definition_file', 'layerdef_path', 'layer_def_file', 'layer_definition_path')
 _DIE_SHIFT_DRAWING_SUFFIXES = ('.gds', '.gdsii', '.oas', '.oasis')
 _GDS_LAYER_KEY_RE = re.compile(r'^\d+/\d+$')
 
@@ -160,6 +161,7 @@ class StartupConfig:
     layer_exports: dict[str, bool] | None = None
     layer_compensation: dict[str, float] | None = None
     layer_definition: dict | None = None
+    layer_definition_path: Path | None = None
     warning: str = ''
 
     @property
@@ -708,6 +710,63 @@ def _parse_layer_definition(section, top, *, filename, warnings):
     return deepcopy(raw_val)
 
 
+def _parse_layer_definition_file(section, top, base_dir, *, filename, warnings, project_base=None):
+    found, raw_val = _pick_field_value(section, top, _LAYER_DEFINITION_FILE_KEYS)
+    if not found or raw_val is None:
+        return None
+    if not isinstance(raw_val, str):
+        warnings.append(f'启动配置 {filename} 中 layer_definition_file 字段须为字符串，已忽略。')
+        return None
+    text = raw_val.strip()
+    if not text:
+        return None
+    if '\x00' in text:
+        warnings.append(f'启动配置 {filename} 中 layer_definition_file 包含非法空字符，已忽略。')
+        return None
+    hint = stored_path(text).expanduser()
+    if bool(hint.drive) and not bool(hint.root):
+        warnings.append(f'启动配置 {filename} 中 layer_definition_file 不支持相对盘符路径，已忽略。')
+        return None
+    try:
+        if hint.is_absolute():
+            resolved = hint.resolve()
+        else:
+            cand_proj = (project_base / hint).resolve() if project_base is not None else None
+            resolved = cand_proj if (cand_proj is not None and cand_proj.is_file()) else (base_dir / hint).resolve()
+    except OSError as exc:
+        warnings.append(f'启动配置 {filename} 中 layer_definition_file 路径无法解析，已忽略：{exc}')
+        return None
+    return resolved
+
+
+def _load_layer_definition_from_file(def_path, *, filename, warnings, require_layers_list=True):
+    if def_path is None:
+        return None
+    if not def_path.is_file():
+        warnings.append(f'启动配置 {filename} 指定的图层定义文件不存在，已忽略：{def_path}')
+        return None
+    try:
+        if def_path.stat().st_size > 16 * 1024 * 1024:
+            warnings.append(f'启动配置 {filename} 指定的图层定义文件体积超过 16 MB，已忽略：{def_path.name}')
+            return None
+        loaded_ld = json.loads(def_path.read_text(encoding='utf-8-sig'))
+    except (OSError, UnicodeError, ValueError) as exc:
+        warnings.append(f'启动配置 {filename} 指定的图层定义文件读取失败，已忽略：{exc}')
+        return None
+    if not isinstance(loaded_ld, dict) or _has_nonfinite_float(loaded_ld):
+        warnings.append(f'启动配置 {filename} 指定的图层定义文件格式无效或含非有限数值，已忽略：{def_path.name}')
+        return None
+    candidate = loaded_ld
+    if not isinstance(loaded_ld.get('layers'), list) and isinstance(loaded_ld.get('layer_definition'), dict):
+        candidate = loaded_ld['layer_definition']
+    if require_layers_list:
+        layers = candidate.get('layers')
+        if not (isinstance(layers, list) and any(isinstance(r, dict) for r in layers)):
+            warnings.append(f'启动配置 {filename} 指定的图层定义文件缺少有效的 layers 列表，已忽略：{def_path.name}')
+            return None
+    return deepcopy(candidate)
+
+
 def apply_startup_layer_overrides(project, cfg, *, available_layers=None, auto_roles=None, is_new_project=False):
     """Apply optional DieShiftWorkbench layer-definition overrides onto a project dict.
 
@@ -889,6 +948,28 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         _resolve_bool_field(section, top, _HEADLESS_KEYS, False, field='headless', filename=path.name, warnings=warnings)
         if app == 'real_data' else False
     )
+    # Extract target project raw string early so relative layer_definition_file paths
+    # can resolve against the target project folder as well as the startup JSON directory,
+    # and callers always know whether this config targets a specific project.
+    sec_proj_matches = _lookup_all(section, _PROJECT_KEYS)
+    top_proj_matches = _lookup_all(top, _PROJECT_KEYS)
+    proj_matches = sec_proj_matches if sec_proj_matches else top_proj_matches
+    proj_val = proj_matches[0][1] if proj_matches else None
+    if isinstance(proj_val, str):
+        raw_project = proj_val.strip()
+    elif proj_val is not None:
+        raw_project = str(proj_val)
+    else:
+        raw_project = ''
+    project_base_hint = None
+    if raw_project and '\x00' not in raw_project:
+        try:
+            pb = resolve_startup_folder(raw_project, base_dir=path.parent, allow_cwd=False)
+            if pb is not None and pb.is_dir():
+                project_base_hint = pb
+        except Exception:
+            project_base_hint = None
+
     layer_fields = {}
     if app == 'die_shift':
         parsed_roles, implied_exports = _parse_roles(section, top, filename=path.name, warnings=warnings)
@@ -906,6 +987,13 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             parsed_exports = merged_exports
         parsed_comp = _parse_layer_compensation(section, top, filename=path.name, warnings=warnings)
         parsed_def = _parse_layer_definition(section, top, filename=path.name, warnings=warnings)
+        parsed_def_path = _parse_layer_definition_file(
+            section, top, path.parent, filename=path.name, warnings=warnings, project_base=project_base_hint,
+        )
+        if parsed_def is None and parsed_def_path is not None:
+            parsed_def = _load_layer_definition_from_file(
+                parsed_def_path, filename=path.name, warnings=warnings, require_layers_list=False,
+            )
         layer_fields = dict(
             roles=parsed_roles,
             layer_order=parsed_order,
@@ -913,22 +1001,28 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             layer_exports=parsed_exports,
             layer_compensation=parsed_comp,
             layer_definition=parsed_def,
+            layer_definition_path=parsed_def_path,
         )
-
-    # Extract target project raw string before checking auto_open so callers
-    # always know whether this config targets a specific project (prevents
-    # project-bound layer overrides from leaking onto unrelated openings when
-    # auto_open is false or the target path is invalid).
-    sec_proj_matches = _lookup_all(section, _PROJECT_KEYS)
-    top_proj_matches = _lookup_all(top, _PROJECT_KEYS)
-    proj_matches = sec_proj_matches if sec_proj_matches else top_proj_matches
-    proj_val = proj_matches[0][1] if proj_matches else None
-    if isinstance(proj_val, str):
-        raw_project = proj_val.strip()
-    elif proj_val is not None:
-        raw_project = str(proj_val)
     else:
-        raw_project = ''
+        parsed_def = _parse_layer_definition(section, top, filename=path.name, warnings=warnings)
+        # Shared startup_config.json may carry an arbitrary die_shift-only layer_definition stub
+        # without a plp_layer_definition.v1 'layers' list; ignore it cleanly for real_data.
+        if parsed_def is not None and not (
+            isinstance(parsed_def.get('layers'), list)
+            and any(isinstance(r, dict) for r in parsed_def['layers'])
+        ):
+            parsed_def = None
+        parsed_def_path = _parse_layer_definition_file(
+            section, top, path.parent, filename=path.name, warnings=warnings, project_base=project_base_hint,
+        )
+        if parsed_def is None and parsed_def_path is not None:
+            parsed_def = _load_layer_definition_from_file(
+                parsed_def_path, filename=path.name, warnings=warnings, require_layers_list=True,
+            )
+        layer_fields = dict(
+            layer_definition=parsed_def,
+            layer_definition_path=parsed_def_path,
+        )
 
     # Determine enable flag: section overrides top-level; defaults to True when omitted.
     enabled = _resolve_bool_field(section, top, _ENABLE_KEYS, True, field='auto_open', filename=path.name, warnings=warnings)

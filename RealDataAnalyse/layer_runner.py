@@ -13,6 +13,11 @@ import uuid
 
 from .storage import GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, dumps, file_matches, file_stamp, sha256
 from .instances import connect
+from .layer_def_common import (
+    extract_required_via_route_layers,
+    inject_missing_via_route_into_g_common,
+    resolve_layer_definition,
+)
 from .ws_policy import (
     build_original_cell_in_library,
     evaluate_package_ws,
@@ -174,7 +179,7 @@ class LayerRunner:
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
                  templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
-                 theory_coords=None, track_running_state=False, **unused):
+                 theory_coords=None, track_running_state=False, layer_definition=None, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
@@ -220,6 +225,19 @@ class LayerRunner:
         self.theory_coords = theory_coords
         self._theory_meta = None
         self._unmeasured_original_sites = []
+        self.layer_definition = layer_definition
+        from die_shift_studio.jobs import REALDATA_DIRECTORY
+        proj_parent = Path(self.project).parent
+        out_root = self.output.parent.parent if self.output.parent.name.lower() == 'output' else proj_parent
+        if out_root.name == REALDATA_DIRECTORY:
+            out_root = out_root.parent
+        self._project_root = out_root if out_root.is_dir() else proj_parent
+        self._layer_definition, self._layer_def_source = resolve_layer_definition(
+            self.project,
+            explicit_layer_def=layer_definition,
+            project_root=self._project_root,
+        )
+        self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
         self.templates = []
         self.template = None
         self.template_sha = expected_template_sha256 if isinstance(expected_template_sha256, str) else None
@@ -832,12 +850,17 @@ class LayerRunner:
                     need_flatten = not self.create_cells
                     unmeasured_sites = [] if is_supplement else list(self._unmeasured_original_sites)
                     unmeasured_added_count = 0
-                    if spec1_orig_map or omit_cells or post_templates or need_flatten or self.compact or unmeasured_sites:
+                    injected_common_layers = []
+                    need_layer_def_check = bool(self._required_via_route_layers)
+                    if (spec1_orig_map or omit_cells or post_templates or need_flatten
+                            or self.compact or unmeasured_sites or need_layer_def_check):
                         for tpath in post_templates:
                             if sha256(tpath, self.stop) != template_digests[tpath]:
                                 raise ValueError(f'分层补偿期间模板已改变（{Path(tpath).name}），请重新创建任务')
                         from .backend_template import merge_templates_into_oas
                         actions = []
+                        if need_layer_def_check:
+                            actions.append(f'核对图层定义 {len(self._required_via_route_layers)} 层写入 G_COMMON')
                         if spec1_orig_map:
                             actions.append(f'超规格1填充原始图形 {len(spec1_orig_map)} 封装')
                         if unmeasured_sites:
@@ -854,9 +877,48 @@ class LayerRunner:
                             self.phase('正在整理最终分层 OAS（' + ' / '.join(actions) + '）', stage_fraction=0.8)
                         merged_stage = stage.with_name('FinalLayer.oas')
                         orig_builder = (
-                            (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, info, used_names=used))
+                            (lambda out_lib, used: build_original_cell_in_library(
+                                out_lib, self.project, info, used_names=used,
+                                layer_definition=self._layer_definition, project_root=self._project_root,
+                            ))
                             if (spec1_orig_map or unmeasured_sites) else None
                         )
+                        extra_common_injector = None
+                        if need_layer_def_check:
+                            excluded_cells = set(omit_cells) | set(spec1_orig_map)
+                            surviving_positions = {}
+                            for cname, raw_payload, raw_res in ledger.db.execute(
+                                'select cell, payload, result from packages order by seq'
+                            ):
+                                if cname in excluded_cells:
+                                    continue
+                                try:
+                                    rec_obj = json.loads(raw_res) if raw_res else {}
+                                except (TypeError, ValueError):
+                                    rec_obj = {}
+                                # LayerRunner uses output_policy='retain_best_candidate': only exclude FAIL
+                                # packages whose copper was explicitly omitted (retained_failed_geometry is False).
+                                if isinstance(rec_obj, dict) and (
+                                    (rec_obj.get('feasible') is False or (rec_obj.get('failed_packages') or 0) > 0)
+                                    and rec_obj.get('retained_failed_geometry') is False
+                                ):
+                                    continue
+                                try:
+                                    pos = json.loads(raw_payload).get('position_um')
+                                except (TypeError, ValueError):
+                                    pos = None
+                                if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                                    surviving_positions[cname] = (float(pos[0]), float(pos[1]))
+                            extra_common_injector = lambda out_lib, out_top: inject_missing_via_route_into_g_common(
+                                out_lib,
+                                out_top,
+                                self.project,
+                                info,
+                                self._required_via_route_layers,
+                                surviving_package_positions=surviving_positions,
+                                layer_definition=self._layer_definition,
+                                project_root=self._project_root,
+                            )
                         post_stats = merge_templates_into_oas(
                             stage,
                             post_templates,
@@ -867,13 +929,30 @@ class LayerRunner:
                             replace_with_original_cells=spec1_orig_map,
                             add_unmeasured_original_cells=unmeasured_sites,
                             original_cell_builder=orig_builder,
+                            extra_common_injector=extra_common_injector,
                             flatten_packages=need_flatten,
                             level=self.compact_level if self.compact else 0,
                             compact=self.compact,
                             force_rewrite=self.compact,
                             on_progress=self.phase,
                         )
-                        stage = merged_stage
+                        if post_stats.get('empty_source_common_layers'):
+                            empty_names = '、'.join(post_stats['empty_source_common_layers'])
+                            self.note(
+                                f'图层定义中的以下过孔/线路层在源图纸内无有效图形，仅保留图层名元数据：{empty_names}',
+                                'WARNING',
+                            )
+                        if post_stats.get('rewrote_oas', True):
+                            stage = merged_stage
+                        injected_common_layers = list(post_stats.get('injected_common_layers') or [])
+                        if injected_common_layers:
+                            common_cname = post_stats.get('injected_common_cell') or 'G_COMMON'
+                            src_tag = f'（来源：{self._layer_def_source}）' if self._layer_def_source else ''
+                            self.note(
+                                f'已按图层定义{src_tag}将未参与重构的 {len(injected_common_layers)} 个过孔/线路层'
+                                f'（{"、".join(injected_common_layers)}）写入共享 Cell {common_cname}'
+                                f'（共 {post_stats.get("injected_common_polygons", 0)} 图元）'
+                            )
                         unmeasured_added_count = int(post_stats.get('added_unmeasured_original', 0) or 0)
                         if post_stats.get('replaced_with_original'):
                             self.note(
@@ -984,6 +1063,7 @@ class LayerRunner:
                         error_excel='',
                         error_excel_rows=0,
                         unmeasured_original_packages=unmeasured_added_count,
+                        injected_common_layers=injected_common_layers,
                         yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                         txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
                     ))
@@ -1008,6 +1088,7 @@ class LayerRunner:
                         state='completed', output=str(self.output), chip_summary=stats,
                         failed_packages=eff_failed, issue_packages=eff_errors, spec1_packages=spec1_count,
                         unmeasured_original_packages=unmeasured_added_count,
+                        injected_common_layers=injected_common_layers,
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',

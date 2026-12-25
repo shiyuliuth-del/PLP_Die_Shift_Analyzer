@@ -344,6 +344,8 @@ class Window(W.QMainWindow):
         self._syncing_create_cells = False
         self._startup_backend_dirs = {}
         self._startup_resource_baseline = {}
+        self._startup_layer_definition = None
+        self._startup_layer_def_folder = None
         self._applying_startup_resources = False
         self._live_map_active = threading.Event()
         self._task_ro_conn = None
@@ -510,8 +512,8 @@ class Window(W.QMainWindow):
         self.theory_coords.setClearButtonEnabled(True)
         self.theory_coords.setToolTip(
             '可选：导入 MapSplitStudio 输出的大板芯片理论位置坐标 Excel（PKG_Coords 工作表）。\n'
-            '启用后默认严格按该 Excel 理论坐标摆放全部有/无量测封装（保留实测封装内部各 DIE 偏移），消除格点错位；\n'
-            '大板中无量测数据但理论坐标表有记录的封装，最终输出 OAS 时会在对应理论位置摆放共享原始封装 Cell（G_ORIGINAL）。'
+            '有量测数据的封装严格保持原始实测大板位置不变；无量测数据但理论坐标表有记录的封装，\n'
+            '会自动对齐位移至实测大板坐标系并在对应位置摆放共享原始封装 Cell（G_ORIGINAL）。'
         )
         excel_files.addLayout(theory_form)
         self.supplement = None
@@ -1124,6 +1126,17 @@ class Window(W.QMainWindow):
             return True
         return False
 
+    def set_startup_layer_definition(self, layer_def, folder=None):
+        """Attach a session-local layer_definition passed via DieShiftWorkbench startup JSON."""
+        self._startup_layer_definition = copy.deepcopy(layer_def) if isinstance(layer_def, dict) else None
+        if folder is not None:
+            try:
+                self._startup_layer_def_folder = Path(folder).expanduser().resolve()
+            except OSError:
+                self._startup_layer_def_folder = None
+        else:
+            self._startup_layer_def_folder = None
+
     def set_startup_backend_dirs(self, mapping):
         """Store session-level backend directory hints from startup config without overwriting QSettings."""
         updated = {}
@@ -1535,6 +1548,12 @@ class Window(W.QMainWindow):
             nonlocal accepted
             accepted = True
             self.project_root = Path(config['folder'])
+            cur_folder_resolved = self.project_root.resolve()
+            if self._startup_layer_def_folder is not None and self._startup_layer_def_folder != cur_folder_resolved:
+                self._startup_layer_definition = None
+                self._startup_layer_def_folder = None
+            elif self._startup_layer_definition is not None and self._startup_layer_def_folder is None:
+                self._startup_layer_def_folder = cur_folder_resolved
             self.measurement = config.get('measurement')
             self.supplement = config.get('supplement')
             self.excluded_excel = set(map(Path,config['excluded_excel']))
@@ -1602,6 +1621,22 @@ class Window(W.QMainWindow):
             if self.supplement and self.supplement.get('auto_disabled'):
                 names = '、'.join(Path(p).name for p in self.supplement['auto_disabled'])
                 self.log(f'补充运行模式已自动取消勾选多余表格：{names}')
+            try:
+                from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
+                ld_obj, ld_src = resolve_layer_definition(
+                    config['project'],
+                    explicit_layer_def=self._startup_layer_definition,
+                    project_root=self.project_root,
+                )
+                vr_layers = extract_required_via_route_layers(ld_obj)
+                if vr_layers:
+                    src_tag = f'（来源：{ld_src}）' if ld_src else ''
+                    self.log(
+                        f'已识别图层定义{src_tag}：共 {len(vr_layers)} 个过孔/线路层'
+                        f'（未参与重构层将在输出 OAS 时自动写入 G_COMMON）'
+                    )
+            except Exception:
+                pass
             resuming = config.get('resume_options') is not None
             options = config.get('resume_options') if resuming else config['controls'].get('result_options', {})
             self.optimize_drawing.setChecked(options.get('optimize_drawing', False if resuming else True))
@@ -2050,6 +2085,7 @@ class Window(W.QMainWindow):
                       omit_error_packages=self.omit_error_packages.isChecked(),
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),
+                      layer_definition=self._startup_layer_definition,
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
         if self.current_backend() == 'LayerCompensation':
             kwargs.update(
@@ -2641,10 +2677,14 @@ def _is_foreign_default_endpoint(endpoint_text, backend):
     return any(default_endpoint(other).parent == parent for other in BACKENDS if other != backend)
 
 
-def apply_startup_config(window, *, project=None, base_dir=None):
-    """Apply CLI --project or executable-adjacent startup JSON auto-open config."""
+def apply_startup_config(window, *, project=None, base_dir=None, layer_definition=None):
+    """Apply CLI --project / --layer-definition or executable-adjacent startup JSON auto-open config."""
     root = base_dir if base_dir is not None else installation()
-    from die_shift_studio.startup_config import load_startup_config
+    from die_shift_studio.startup_config import (
+        load_env_automation_defaults,
+        load_startup_config,
+        resolve_startup_folder,
+    )
     cfg = None
     if base_dir is None:
         env_cfg = (os.environ.get('PLP_WF_STARTUP_CONFIG') or '').strip()
@@ -2657,11 +2697,34 @@ def apply_startup_config(window, *, project=None, base_dir=None):
                 cfg = None
     if cfg is None:
         cfg = load_startup_config('real_data', base_dir=root)
+
+    def _startup_layer_def_matches(target_folder):
+        if not cfg.layer_definition:
+            return False
+        if cfg.project is not None:
+            return cfg.project.resolve() == target_folder.resolve()
+        if cfg.raw_project:
+            cfg_base = cfg.config_path.parent if cfg.config_path is not None else root
+            raw_target = resolve_startup_folder(cfg.raw_project, base_dir=cfg_base, allow_cwd=False)
+            return raw_target is not None and raw_target.resolve() == target_folder.resolve()
+        return not cfg.explicit_disable
+
+    cli_layer_def = None
+    if isinstance(layer_definition, dict):
+        cli_layer_def = layer_definition
+    elif isinstance(layer_definition, (str, Path)) and str(layer_definition).strip():
+        try:
+            from .layer_def_common import load_layer_definition_file
+            cli_layer_def = load_layer_definition_file(str(layer_definition).strip())
+        except (OSError, ValueError) as exc:
+            warn_ld = f'启动参数指定的图层定义文件无效，已忽略：{exc}'
+            window.logger.warning('%s', warn_ld)
+            window.log(warn_ld)
+
     if project:
         if cfg.backend_dirs:
             window.set_startup_backend_dirs(cfg.backend_dirs)
         window.apply_initial_tab(cfg.initial_tab)
-        from die_shift_studio.startup_config import load_env_automation_defaults, resolve_startup_folder
         target = resolve_startup_folder(str(project), base_dir=root, allow_cwd=True)
         if target is None:
             msg = f'启动参数指定的项目文件夹不存在，已按默认状态启动：{project}'
@@ -2669,6 +2732,10 @@ def apply_startup_config(window, *, project=None, base_dir=None):
             window.log(msg)
             window.progress.status(msg)
             return None
+        if cli_layer_def is not None:
+            window.set_startup_layer_definition(cli_layer_def, target)
+        elif _startup_layer_def_matches(target):
+            window.set_startup_layer_definition(cfg.layer_definition, target)
         cli_auto = None
         if cfg.enabled:
             if (cfg.auto_create_task or cfg.auto_compute_panel
@@ -2697,6 +2764,18 @@ def apply_startup_config(window, *, project=None, base_dir=None):
         window.progress.status(cfg.warning)
     if cfg.backend_dirs:
         window.set_startup_backend_dirs(cfg.backend_dirs)
+    if cli_layer_def is not None:
+        window.set_startup_layer_definition(cli_layer_def, cfg.project)
+    elif cfg.layer_definition:
+        if cfg.project is not None:
+            window.set_startup_layer_definition(cfg.layer_definition, cfg.project)
+        elif cfg.raw_project:
+            cfg_base = cfg.config_path.parent if cfg.config_path is not None else root
+            raw_target = resolve_startup_folder(cfg.raw_project, base_dir=cfg_base, allow_cwd=False)
+            if raw_target is not None:
+                window.set_startup_layer_definition(cfg.layer_definition, raw_target)
+        else:
+            window.set_startup_layer_definition(cfg.layer_definition, None)
     window.apply_initial_tab(cfg.initial_tab)
     if cfg.enabled and cfg.project is not None:
         if cfg.backend:
@@ -2742,12 +2821,12 @@ def apply_startup_config(window, *, project=None, base_dir=None):
     return cfg
 
 
-def launch(project=None):
+def launch(project=None, *, layer_definition=None):
     app = W.QApplication.instance() or W.QApplication([])
     app.setApplicationName('RealDataAnalyse')
     from die_shift_studio.app_icon import window_icon
     app.setWindowIcon(window_icon(green=True))
     window = Window()
     window.show()
-    apply_startup_config(window, project=project)
+    apply_startup_config(window, project=project, layer_definition=layer_definition)
     return app.exec() if hasattr(app, 'exec') else app.exec_()

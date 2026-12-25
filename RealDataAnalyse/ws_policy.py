@@ -292,10 +292,15 @@ def _size_layer_polygons(polygons_xy, amount_um, dbu_um):
     return out
 
 
-def _resolve_project_source_and_options(project_path, server_info=None):
+def _resolve_project_source_and_options(project_path, server_info=None, *, layer_definition=None, project_root=None):
     """Extract source GDS/OAS path, top cell, export layers, compensation, and board origin."""
     from die_shift_studio.jobs import stored_path
     from die_shift_studio.output_compensation import normalize as normalize_compensation
+    from .layer_def_common import (
+        extract_border_layers_from_layer_def,
+        extract_required_via_route_layers,
+        resolve_layer_definition,
+    )
 
     proj_file = Path(project_path).resolve()
     proj = json.loads(proj_file.read_text(encoding='utf-8-sig')) if proj_file.is_file() else {}
@@ -324,6 +329,11 @@ def _resolve_project_source_and_options(project_path, server_info=None):
 
     top_name = proj.get('top_cell') or proj.get('top_name') or proj.get('top') or info.get('top_cell') or None
 
+    resolved_ldef, _ = resolve_layer_definition(
+        proj_file, explicit_layer_def=layer_definition, project_root=project_root,
+    )
+    required_vr = extract_required_via_route_layers(resolved_ldef) if resolved_ldef else []
+
     export_layers = None
     if isinstance(proj.get('layer_exports'), dict) and proj['layer_exports']:
         export_layers = {str(k) for k, on in proj['layer_exports'].items() if on}
@@ -337,9 +347,22 @@ def _resolve_project_source_and_options(project_path, server_info=None):
             str(k) for k, role in roles_norm.items()
             if default_export(role) or old_roles.get(k) == EXPORT_ONLY
         }
+    if required_vr and export_layers is not None:
+        export_layers = set(export_layers) | {r['layer_key'] for r in required_vr}
 
     raw_comp = proj.get('layer_compensation')
     compensation = normalize_compensation(raw_comp) if isinstance(raw_comp, dict) and raw_comp else {}
+    for r in required_vr:
+        lk = r['layer_key']
+        comp_v = float(r.get('compensation_um') or 0.0)
+        if str(r.get('reconstruct') or '').strip() in ('', '不参与'):
+            # Non-reconstructed layers are governed by layer_definition (allowing explicit override or 0.0).
+            if comp_v:
+                compensation[lk] = comp_v
+            else:
+                compensation.pop(lk, None)
+        elif lk not in compensation and comp_v:
+            compensation[lk] = comp_v
     if export_layers is not None:
         compensation = {k: v for k, v in compensation.items() if k in export_layers}
 
@@ -349,6 +372,8 @@ def _resolve_project_source_and_options(project_path, server_info=None):
         board_origin = (float(bounds[0]), float(bounds[1]))
 
     border_layers = set()
+    if resolved_ldef:
+        border_layers.update(extract_border_layers_from_layer_def(resolved_ldef))
     roles = proj.get('roles')
     if isinstance(roles, dict):
         for k, role in roles.items():
@@ -372,6 +397,12 @@ def _resolve_project_source_and_options(project_path, server_info=None):
             if len(parts) == 2 and parts[0].strip().isdigit() and parts[1].strip().isdigit():
                 border_layers.add((int(parts[0]), int(parts[1])))
 
+    layer_def_names = {
+        (int(r['layer']), int(r['datatype'])): str(r['name'])
+        for r in required_vr
+        if r.get('name')
+    }
+
     return dict(
         source_path=source_path,
         top_name=top_name,
@@ -379,21 +410,26 @@ def _resolve_project_source_and_options(project_path, server_info=None):
         compensation=compensation,
         board_origin=board_origin,
         border_layers=border_layers,
+        layer_def_names=layer_def_names,
     )
 
 
 def build_original_cell_in_library(out_lib, project_path, server_info=None, *,
-                                   cell_name=ORIGINAL_CELL_NAME, used_names=None):
+                                   cell_name=ORIGINAL_CELL_NAME, used_names=None,
+                                   layer_definition=None, project_root=None):
     """Build ONE shared nominal original package Cell in ``out_lib`` with origin at (0, 0).
 
-    Includes configured project export layers and signed layer compensation (matching
-    project nominal output), translated by ``-board_origin`` so placing the Cell at each
-    package's ``position_um`` aligns identically across all three backends.
+    Includes configured project export layers, all via/route layers declared in
+    ``layer_definition``, and signed layer compensation (matching project nominal output),
+    translated by ``-board_origin`` so placing the Cell at each package's ``position_um``
+    aligns identically across all three backends.
     """
     import gdstk
     import numpy as np
 
-    spec = _resolve_project_source_and_options(project_path, server_info)
+    spec = _resolve_project_source_and_options(
+        project_path, server_info, layer_definition=layer_definition, project_root=project_root,
+    )
     src_path = spec['source_path']
     reader = gdstk.read_gds if src_path.suffix.lower() in ('.gds', '.gdsii') else gdstk.read_oas
     src_lib = reader(str(src_path), unit=out_lib.unit)
@@ -461,10 +497,13 @@ def build_original_cell_in_library(out_lib, project_path, server_info=None, *,
         clone.origin = (float(clone.origin[0]) - ox, float(clone.origin[1]) - oy)
         cell.add(clone)
 
+    merged_names = dict(out_lib.layer_names)
     if src_lib.layer_names:
-        merged_names = dict(out_lib.layer_names)
         for lk, names in src_lib.layer_names.items():
             merged_names.setdefault(lk, names)
+    for lk, lname in (spec.get('layer_def_names') or {}).items():
+        merged_names.setdefault(lk, (lname, ''))
+    if merged_names != out_lib.layer_names:
         out_lib.layer_names = merged_names
 
     return cell

@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V171 RealDataAnalyse 图层定义全量过孔/线路层自动入 `G_COMMON`、实时 Map 小缩放显示优化与有量测原位/无量测对齐恢复
+
+`RealDataAnalyse` 已完整开放 `DieShiftWorkbench`「图层定义 → RealDataAnalyse」接入契约（支持 `RealDataAnalyse.startup.json` 内联 `layer_definition`、`layer_definition_file`/`layerdef_path`、`--layer-definition` 及项目 `RealDataAnalyse/LayerDef/*.layerdef.json` 自动发现）；`DieShiftAnalyze`（`.dshift.json`）与 `DieShiftMethod`（`.dmethod.json`/`.re_gds.json`）内嵌的 `layer_definition` 现已即刻自动生效，对于不内嵌 `layer_definition` 的 `[方案三]DieWarpStudio`（`.dwarp.json`），后续在 `DieShiftWorkbench` 侧连线「图层定义 → RealDataAnalyse」并将 `layer_definition` 或 `.layerdef.json` 写入 `RealDataAnalyse.startup.json` 或投递至项目 `RealDataAnalyse/LayerDef/` 即可无缝自动补齐全部未参与重构的过孔与线路层。坐标策略方面，V171 已彻底回退有量测封装至原始实测位置并仅对齐位移无量测封装；对于 `CPGD181PQ0A12` 类存在真实 EMC 物理缩水的大板，因实测物理网格步距（约 `1749.3 × 2503.8 μm`）固有略小于理想单颗封装尺寸（`1750.0 × 2505.0 μm`），相邻封装拼缝处仍存在约 `0.7～1.2 μm` 的物理缩水固有步距差（有量测与无量测交界处与相邻有量测封装完全一致，步距连续性误差 `≤ 0.2 μm`）。本轮全部 139 项单元与集成回归测试（112 项 RealDataAnalyse + 5 项 V170 + 13 项 V166 + 9 项 V153）、全部 5 项 P1 与 10+ 项 P2 独立审计闭环修复及 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机大板输出、KLayout `G_COMMON` 图层查验与实时 Map 缩览观感待 CI 及用户侧确认。
+
 ## V170 DieShiftAnalyze 工作流联动自动切换左侧「工艺」菜单与默认偏移/旋转参数更新
 
 `DieShiftAnalyze` 左侧控制面板的自动切页仅作用于正常桌面启动（包含 `Die_Shift_Analyze.startup.json`、`startup_config.json`、`PLP_WF_STARTUP_CONFIG`、`PLP_WF_INITIAL_TAB` 与普通 CLI `--project`），在 `--measured-output`、`--ipc-endpoint` 或 `remote_locked` 实测后台模式下刻意保持默认「偏移」页而不受工作台环境变量影响。`Parameters` 默认单/多芯片偏移幅度调整为 `15.0 μm`（旋转保持 `1.0°`）后，仅对新建空白会话、直接导入的新 GDS/DXF 及「重置工程」生效，历史上所有已保存的 `.dshift.json` 工程均已显式持久化完整 `parameters` 字段，重新打开时原样保留不受影响。本轮全部 65 项单元与 GUI 回归测试（含新增 `tests/test_v170.py`、修复后的 `tests/test_v8.py` 以及 V149/V153/V157/V159/V160/V161/V165/V166 关联套件）、3 项独立审计闭环修复与 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机与 `DieShiftWorkbench` 联动自动切页观感待 CI 及用户侧确认。
