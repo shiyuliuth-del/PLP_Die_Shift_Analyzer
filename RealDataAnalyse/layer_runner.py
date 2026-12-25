@@ -531,17 +531,21 @@ class LayerRunner:
                 from .theory_coords import format_alignment_note, resolve_run_theory_coords
                 self._theory_meta, self._unmeasured_original_sites = resolve_run_theory_coords(
                     ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+                    is_supplement=is_supplement, allow_snap_when_computed=True,
                 )
                 if self._theory_meta is not None:
                     if is_supplement:
-                        self.note('补充运行模式沿用 Template 整板底图，不重复叠加无量测原始封装 Cell')
-                    elif self._unmeasured_original_sites:
+                        self.note('补充运行模式沿用 Template 整板底图，保持原封装坐标且不重复叠加无量测原始封装 Cell')
+                    else:
                         self.note(
                             f'已加载芯片理论位置坐标：理论封装 {self._theory_meta["count"]} 颗，'
                             f'匹配实测 {self._theory_meta["matched"]} 颗，'
                             f'待摆共享原始封装 Cell {len(self._unmeasured_original_sites)} 颗'
                             f'{format_alignment_note(self._theory_meta)}'
                         )
+                        align_warn = (self._theory_meta.get('align_summary') or {}).get('warning')
+                        if align_warn:
+                            self.note(align_warn, 'WARNING')
                 post_merge_templates = len(self.templates) >= 2 or (bool(self.templates) and is_supplement)
                 active_single_template = None if post_merge_templates else self.template
                 template_digests = {}
@@ -585,6 +589,7 @@ class LayerRunner:
                 def calculate(raw):
                     nonlocal local
                     payload = json.loads(raw)
+                    payload.pop('measured_position_um', None)
                     payload.pop('scheme2_compensation', None)
                     payload.pop('rigid_base', None)
                     from .runner import apply_thresholds

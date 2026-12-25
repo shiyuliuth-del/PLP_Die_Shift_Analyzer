@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V169 RealDataAnalyse 默认严格按理论坐标 Excel（`PKG_Coords`）摆放全部封装
+
+自 V169 起，启用 `MapSplitStudio` `PKG_Coords.xlsx` 时默认将所有有量测封装与无量测 `G_ORIGINAL` 封装严格摆放于 Excel 的理想 CAD 坐标（`0.000000 μm` 拼缝误差，同时完整保留每颗实测封装内部的局部 DIE 偏移与旋转重构）。若需对预 V169 已运行一半（已存在旧版实测坐标封存分段）的 `Runner` 任务继续执行，软件会为防止分段间出现 60+ μm 错位而安全沿用旧实测坐标系并输出明确警告；如需将此类旧任务切换至 V169 严格 Excel 坐标，请重新创建任务后运行（方案二因整板重算会自动无缝升级）。补充运行模式仍保持上一轮 `Template/` 底图对应封装原点，不会擅自改写原坐标。本轮全部 88 项单元与集成回归测试（含 `tests/test_v169.py` 9 项专项与全部 6 项独立审计回归、真实 `CPGD181PQ0A12` 52,224 封装与局部 OAS 零误差拼缝验证及 `tools/check_contribution.py`）均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机大板输出与 KLayout 放大检视待 CI 及用户侧确认。
+
 ## V168 RealDataAnalyse 有/无量测封装大板坐标系对齐与停止输出 `*_ERROR.xlsx`
 
 对于同时存在 `Template/`（如原始 CAD `玻璃MARK`/`镭射MARK` 边框）与大板缩水/翘曲的实测项目，本版本将无量测封装（`G_ORIGINAL`）对齐至与有量测封装完全一致的物理大板实测坐标系（交界连续性误差 `≤ 0.1 μm`），避免测量区与无量测边缘区之间出现数十至上百微米的错位阶梯或重叠；若大板缩水极小或为理想 CAD 网格，无量测封装保持原始 CAD 坐标零扰动。V168 起全后端不再自动生成 `*_ERROR.xlsx`，需查看单颗问题明细时可在 GUI 任务表使用「筛选ERROR / 筛选FAIL」或在无窗口模式查阅 SQLite 任务库与良率报表 Excel / 芯片失效检查 TXT Map；若用户仍需对历史运行产生的 `*_ERROR.xlsx` 执行补充运行模式，现有导入与解析逻辑保持 100% 兼容。本轮全部 79 项单元与集成回归测试（含 `tests/test_v168.py` 8 项专项与全部 10 项审计回归、真实 `CPGD181PQ0A12` 52,224 封装坐标核验及 `tools/check_contribution.py`）均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机大板输出与 KLayout 叠加检视待 CI 及用户侧确认。

@@ -16,7 +16,9 @@ from .storage import dumps, sha256
 
 THEORY_SHEET_NAME = 'PKG_Coords'
 THEORY_REQUIRED_COLUMNS = ('package_id', 'package_x_um', 'package_y_um')
-ALIGN_VERSION = 2
+ALIGN_VERSION = 3
+PLACEMENT_MODE_STRICT = 'strict_theory_coords'
+PLACEMENT_MODE_WARPED = 'warped_fallback'
 _THEORY_DISQUALIFYING_HEADERS = frozenset({
     'dx_um', 'dy_um', 'angle_deg', '是否成功', '封装ID', 'panel_x_um', 'panel_y_um',
     '理论坐标X', '实际坐标X', '各DIE偏移（μm / °）',
@@ -50,7 +52,23 @@ def _finite_float(value, field_name, *, limit=1e9):
         raise ValueError(f'{field_name} 必须为有限数值')
     if not math.isfinite(num) or abs(num) > limit:
         raise ValueError(f'{field_name} 超出有限坐标范围 ±{limit:g}')
-    return num
+    return 0.0 if num == 0.0 else num
+
+
+def _parse_xy_pair(val):
+    """Safely parse a finite 2D coordinate ``(x, y)`` rejecting booleans, NaN/Inf, and normalizing ``-0.0``."""
+    if not isinstance(val, (list, tuple)) or len(val) != 2:
+        return None
+    if isinstance(val[0], bool) or isinstance(val[1], bool):
+        return None
+    try:
+        px = float(val[0])
+        py = float(val[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return None
+    return (0.0 if px == 0.0 else px, 0.0 if py == 0.0 else py)
 
 
 def _optional_float(value, field_name, *, limit=1e9):
@@ -812,22 +830,28 @@ def _extract_unmeasured_board_sites(db, measured_items, *, board_size_um=None):
     # Fast path: placement_um column is populated directly.
     direct_unmeasured = []
     missing_placement_rows = []
+    frame_mismatch = False
     for pkg, q, ctr_s, place_s in rows:
         pkg_s = str(pkg)
         q_i = int(q or 0)
         if place_s:
             try:
-                pos = json.loads(place_s)
-                if isinstance(pos, (list, tuple)) and len(pos) == 2:
-                    px, py = float(pos[0]), float(pos[1])
-                    if math.isfinite(px) and math.isfinite(py):
-                        if pkg_s not in meas_by_pkg:
-                            direct_unmeasured.append((pkg_s, q_i, px, py))
-                        continue
+                pos = _parse_xy_pair(json.loads(place_s))
+                if pos is not None:
+                    px, py = pos
+                    mpos = meas_by_pkg.get(pkg_s)
+                    if mpos is not None:
+                        if math.hypot(px - mpos[0], py - mpos[1]) > 1.0:
+                            frame_mismatch = True
+                    else:
+                        direct_unmeasured.append((pkg_s, q_i, px, py))
+                    continue
             except (TypeError, ValueError):
                 pass
         missing_placement_rows.append((pkg_s, q_i, ctr_s))
 
+    if frame_mismatch:
+        return []
     if not missing_placement_rows:
         return direct_unmeasured
 
@@ -991,12 +1015,22 @@ def align_unmeasured_theory_positions(
 
 
 def format_alignment_note(meta_summary):
-    """Return a concise Chinese log suffix describing unmeasured coordinate alignment, or ''."""
+    """Return a concise Chinese log suffix describing coordinate placement/alignment, or ''."""
     if not isinstance(meta_summary, dict):
         return ''
     info = meta_summary.get('align_summary')
     if not isinstance(info, dict):
         return ''
+    mode = info.get('mode') or meta_summary.get('placement_mode')
+    if mode == PLACEMENT_MODE_STRICT:
+        snapped = int(info.get('snapped_measured_count') or 0)
+        matched_cnt = int(meta_summary.get('matched') or info.get('matched_exact_count') or 0)
+        max_snap = float(info.get('max_measured_snap_um') or info.get('max_correction_um') or 0.0)
+        if matched_cnt == 0 and snapped == 0:
+            return '（理论坐标 Excel 与实测封装 0 匹配，仅无量测理论位按 Excel 坐标摆放）'
+        if snapped > 0 and max_snap > 0.01:
+            return f'（已严格按理论坐标 Excel 摆放全部有/无量测封装：校正 {snapped} 颗实测封装原点，最大偏差 {max_snap:.2f} μm）'
+        return '（已严格按理论坐标 Excel 摆放全部有/无量测封装）'
     max_corr = float(info.get('max_correction_um') or 0.0)
     if max_corr <= 0.01:
         return ''
@@ -1011,17 +1045,226 @@ def format_alignment_note(meta_summary):
     return f'（已对齐至实测大板坐标系：{"、".join(parts)}，最大校正 {max_corr:.2f} μm）'
 
 
-def _extract_measured_positions(db):
+def _ledger_has_computed_or_sealed(ledger):
+    """Return True if the ledger already has sealed segments or any non-pending package."""
+    if ledger.get('sealed_segments'):
+        return True
+    try:
+        row = ledger.db.execute("select 1 from packages where state != 'pending' limit 1").fetchone()
+        return bool(row)
+    except sqlite3.Error:
+        return False
+
+
+def _extract_measured_positions(db, *, prefer_original=True):
     items = []
     for seq, pkg, raw_payload in db.execute('select seq, package, payload from packages order by seq'):
+        if not raw_payload:
+            continue
         try:
-            payload = json.loads(raw_payload) if raw_payload else {}
-            pos = payload.get('position_um')
-            if isinstance(pos, (list, tuple)) and len(pos) == 2:
-                items.append((int(seq), str(pkg), float(pos[0]), float(pos[1])))
+            payload = json.loads(raw_payload)
         except (TypeError, ValueError):
             continue
+        if not isinstance(payload, dict):
+            continue
+        pos = _parse_xy_pair(payload.get('measured_position_um')) if prefer_original else None
+        if pos is None:
+            pos = _parse_xy_pair(payload.get('position_um'))
+        if pos is not None:
+            items.append((int(seq), str(pkg), pos[0], pos[1]))
     return items
+
+
+def _compute_strict_placements(records, matched_theory_to_seq, measured_items):
+    """Build strict PKG_Coords Excel placements for ALL theoretical sites & matched measured packages.
+
+    Pure / read-only: does not mutate the database.
+    Returns ``(placements_by_idx, align_summary, seq_to_theory_xy)``.
+    """
+    meas_by_seq = {int(item[0]): (float(item[2]), float(item[3])) for item in measured_items}
+    placements = {}
+    seq_to_theory_xy = {}
+    max_measured_snap_um = 0.0
+    snapped_measured_count = 0
+
+    for rec in records:
+        r_idx = int(rec['idx'])
+        tx = float(rec['package_x_um'])
+        ty = float(rec['package_y_um'])
+        tx = 0.0 if tx == 0.0 else tx
+        ty = 0.0 if ty == 0.0 else ty
+        placements[r_idx] = (tx, ty, 'theory_excel')
+        seq = matched_theory_to_seq.get(r_idx)
+        if seq is not None:
+            seq_i = int(seq)
+            seq_to_theory_xy[seq_i] = (tx, ty)
+            mpos = meas_by_seq.get(seq_i)
+            if mpos is not None:
+                dist_um = math.hypot(tx - mpos[0], ty - mpos[1])
+                if dist_um > max_measured_snap_um:
+                    max_measured_snap_um = dist_um
+                if dist_um > 1e-6:
+                    snapped_measured_count += 1
+
+    unmeasured_exact_count = len(records) - len(matched_theory_to_seq)
+    align_summary = dict(
+        mode=PLACEMENT_MODE_STRICT,
+        snapped_measured_count=int(snapped_measured_count),
+        matched_exact_count=int(len(matched_theory_to_seq)),
+        unmeasured_exact_count=int(unmeasured_exact_count),
+        max_measured_snap_um=round(max_measured_snap_um, 4),
+        board_sites_count=0,
+        quadratic_count=0,
+        affine_count=0,
+        shift_count=0,
+        raw_count=int(unmeasured_exact_count),
+        max_correction_um=round(max_measured_snap_um, 4),
+        model_rms_um=0.0,
+    )
+    return placements, align_summary, seq_to_theory_xy
+
+
+def _apply_measured_snap_updates_in_tx(db, seq_to_theory_xy):
+    """Atomically snap matched measured ``packages.payload['position_um']`` to strict Excel coords.
+
+    Must be invoked inside an active SQLite transaction. Preserves each package's original machine
+    origin under ``measured_position_um`` (leaving local ``dies`` offsets untouched) and restores
+    any previously-snapped package that is no longer matched in ``seq_to_theory_xy``.
+    """
+    updates = []
+    for seq, raw_payload in db.execute('select seq, payload from packages order by seq').fetchall():
+        if not raw_payload:
+            continue
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        seq_i = int(seq)
+        cur_xy = _parse_xy_pair(payload.get('position_um'))
+        if seq_i in seq_to_theory_xy:
+            new_xy = _parse_xy_pair(seq_to_theory_xy[seq_i])
+            if new_xy is None:
+                continue
+            new_pos = [new_xy[0], new_xy[1]]
+            orig_xy = _parse_xy_pair(payload.get('measured_position_um'))
+            if orig_xy is None:
+                orig_xy = cur_xy
+            orig_pos = [orig_xy[0], orig_xy[1]] if orig_xy is not None else None
+            changed = False
+            if orig_pos is not None and (
+                abs(new_pos[0] - orig_pos[0]) > 1e-9 or abs(new_pos[1] - orig_pos[1]) > 1e-9
+            ):
+                if payload.get('measured_position_um') != orig_pos:
+                    payload['measured_position_um'] = orig_pos
+                    changed = True
+            elif 'measured_position_um' in payload:
+                payload.pop('measured_position_um', None)
+                changed = True
+            if cur_xy is None or abs(cur_xy[0] - new_pos[0]) > 1e-12 or abs(cur_xy[1] - new_pos[1]) > 1e-12:
+                payload['position_um'] = new_pos
+                changed = True
+            if changed:
+                updates.append((dumps(payload), seq_i))
+        elif 'measured_position_um' in payload:
+            orig_xy = _parse_xy_pair(payload.pop('measured_position_um'))
+            if orig_xy is not None:
+                payload['position_um'] = [orig_xy[0], orig_xy[1]]
+            updates.append((dumps(payload), seq_i))
+    if updates:
+        db.executemany('update packages set payload=? where seq=?', updates)
+    return len(updates)
+
+
+def _restore_measured_positions_in_tx(db):
+    """Restore ``position_um`` from ``measured_position_um`` for all packages inside an active tx."""
+    updates = []
+    for seq, raw_payload in db.execute(
+        "select seq, payload from packages where instr(payload, 'measured_position_um') > 0 order by seq"
+    ).fetchall():
+        if not raw_payload:
+            continue
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and 'measured_position_um' in payload:
+            orig_xy = _parse_xy_pair(payload.pop('measured_position_um'))
+            if orig_xy is not None:
+                payload['position_um'] = [orig_xy[0], orig_xy[1]]
+            updates.append((dumps(payload), int(seq)))
+    if updates:
+        db.executemany('update packages set payload=? where seq=?', updates)
+    return len(updates)
+
+
+def _decide_run_placement(
+    ledger,
+    records,
+    matched_theory_to_seq,
+    measured_anchor,
+    *,
+    is_supplement=False,
+    allow_snap_when_computed=False,
+    board_size_um=None,
+    tolerance_um=None,
+):
+    """Choose strict PKG_Coords placement (default) or safe warped fallback for mid-run/supplement.
+
+    Pure / read-only: returns ``(placements, align_summary, placement_mode, snap_measured, seq_to_theory_xy)``.
+    """
+    if is_supplement:
+        measured_cur = _extract_measured_positions(ledger.db, prefer_original=False)
+        placements, align_summary = align_unmeasured_theory_positions(
+            ledger.db, records, matched_theory_to_seq, measured_cur,
+            board_size_um=board_size_um, tolerance_um=tolerance_um,
+        )
+        align_summary = dict(align_summary, mode=PLACEMENT_MODE_WARPED)
+        return placements, align_summary, PLACEMENT_MODE_WARPED, False, None
+
+    if allow_snap_when_computed or not _ledger_has_computed_or_sealed(ledger):
+        placements, align_summary, seq_to_theory_xy = _compute_strict_placements(
+            records, matched_theory_to_seq, measured_anchor,
+        )
+        return placements, align_summary, PLACEMENT_MODE_STRICT, True, seq_to_theory_xy
+
+    # Mid-run resume of an already-partially-computed Runner ledger:
+    # check whether already-computed packages sit on strict Excel coordinates or pre-V169 warped coords.
+    measured_cur = _extract_measured_positions(ledger.db, prefer_original=False)
+    cur_by_seq = {int(item[0]): (float(item[2]), float(item[3])) for item in measured_cur}
+    by_idx = {int(r['idx']): (float(r['package_x_um']), float(r['package_y_um'])) for r in records}
+    max_cur_diff = 0.0
+    compared = 0
+    for tidx, seq in matched_theory_to_seq.items():
+        if seq in cur_by_seq and tidx in by_idx:
+            cx, cy = cur_by_seq[seq]
+            tx, ty = by_idx[tidx]
+            d = math.hypot(cx - tx, cy - ty)
+            compared += 1
+            if d > max_cur_diff:
+                max_cur_diff = d
+
+    if compared > 0 and max_cur_diff <= 1e-3:
+        placements, align_summary, _ = _compute_strict_placements(
+            records, matched_theory_to_seq, measured_anchor,
+        )
+        # Already strictly aligned in packages; do not mutate payload mid-run.
+        return placements, align_summary, PLACEMENT_MODE_STRICT, False, None
+
+    placements, align_summary = align_unmeasured_theory_positions(
+        ledger.db, records, matched_theory_to_seq, measured_cur,
+        board_size_um=board_size_um, tolerance_um=tolerance_um,
+    )
+    align_summary = dict(
+        align_summary,
+        mode=PLACEMENT_MODE_WARPED,
+        warning=(
+            '检测到该任务已有旧版实测坐标封存分段，继续运行将沿用旧版实测坐标系以防分段错位；'
+            '如需严格按理论坐标 Excel 摆放请新建任务'
+        ),
+    )
+    return placements, align_summary, PLACEMENT_MODE_WARPED, False, None
 
 
 def _board_size_from_meta(meta):
@@ -1084,6 +1327,14 @@ def _load_records_from_ledger(db):
         'package_x_um,package_y_um,center_x_um,center_y_um,width_um,height_um,'
         'is_pkg_ref,die_count from theory_packages order by idx'
     ):
+        pxy = _parse_xy_pair((row[7], row[8]))
+        if pxy is None:
+            continue
+        w_val = float(row[11] or 0.0) if (row[11] is not None and math.isfinite(float(row[11]))) else 0.0
+        h_val = float(row[12] or 0.0) if (row[12] is not None and math.isfinite(float(row[12]))) else 0.0
+        cxy = _parse_xy_pair((row[9], row[10]))
+        if cxy is None:
+            cxy = (pxy[0] + 0.5 * w_val, pxy[1] + 0.5 * h_val)
         out.append(dict(
             idx=int(row[0]),
             package_id=str(row[1]),
@@ -1092,41 +1343,19 @@ def _load_records_from_ledger(db):
             col=int(row[4] or 0),
             quad_row=int(row[5] or 0),
             quad_col=int(row[6] or 0),
-            package_x_um=float(row[7]),
-            package_y_um=float(row[8]),
-            center_x_um=float(row[9]),
-            center_y_um=float(row[10]),
-            width_um=float(row[11] or 0.0),
-            height_um=float(row[12] or 0.0),
+            package_x_um=pxy[0],
+            package_y_um=pxy[1],
+            center_x_um=cxy[0],
+            center_y_um=cxy[1],
+            width_um=w_val,
+            height_um=h_val,
             is_pkg_ref=int(row[13] or 0),
             die_count=int(row[14] or 0),
         ))
     return out
 
 
-def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
-    """Persist theoretical package sites and measured-site matching into SQLite ledger.
-
-    Returns the compact metadata dict saved under ``meta['theory_coords']`` along with
-    the list of unmeasured site records (each enriched with aligned ``place_x_um``,
-    ``place_y_um``, ``align_source``).
-    """
-    db = ledger.db
-    ensure_theory_table(db)
-    measured = _extract_measured_positions(db)
-    if board_size_um is None:
-        meta_part = {
-            k: json.loads(v)
-            for k, v in db.execute("select key, value from meta where key in ('nominal_geometry','server_info')")
-        }
-        board_size_um = _board_size_from_meta(meta_part)
-    records = loaded['records']
-    matched = match_theory_to_measured(records, measured, board_size_um=board_size_um)
-    t2s = matched['matched_theory_to_seq']
-    placements, align_summary = align_unmeasured_theory_positions(
-        db, records, t2s, measured, board_size_um=board_size_um, tolerance_um=matched['tolerance_um'],
-    )
-
+def _build_theory_rows(records, matched_t2s, placements):
     rows = []
     for r in records:
         r_idx = int(r['idx'])
@@ -1147,11 +1376,56 @@ def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
             float(r['height_um']),
             int(r['is_pkg_ref']),
             int(r['die_count']),
-            t2s.get(r_idx),
+            matched_t2s.get(r_idx),
             float(px_align),
             float(py_align),
             str(asrc),
         ))
+    return rows
+
+
+def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None, snap_measured=True):
+    """Persist theoretical package sites and measured-site matching into SQLite ledger.
+
+    When ``snap_measured=True`` (the V169 default for normal imports/runs), BOTH matched
+    measured packages (``packages.payload['position_um']``, preserving original coordinates in
+    ``measured_position_um`` and leaving local ``dies`` offsets untouched) AND unmeasured
+    theoretical sites (``G_ORIGINAL``) are placed strictly at their exact ``PKG_Coords`` Excel
+    coordinates ``(package_x_um, package_y_um)``.
+
+    When ``snap_measured=False`` (Supplement Mode or legacy warped fallback), measured
+    ``packages.payload['position_um']`` is never modified and unmeasured sites are aligned
+    into the measured panel frame via ``align_unmeasured_theory_positions``.
+
+    Returns the compact metadata dict saved under ``meta['theory_coords']`` along with
+    the list of unmeasured site records (each enriched with ``place_x_um``,
+    ``place_y_um``, ``align_source``).
+    """
+    db = ledger.db
+    ensure_theory_table(db)
+    measured_anchor = _extract_measured_positions(db, prefer_original=True)
+    if board_size_um is None:
+        meta_part = {
+            k: json.loads(v)
+            for k, v in db.execute("select key, value from meta where key in ('nominal_geometry','server_info')")
+        }
+        board_size_um = _board_size_from_meta(meta_part)
+    records = loaded['records']
+    matched = match_theory_to_measured(records, measured_anchor, board_size_um=board_size_um)
+    t2s = matched['matched_theory_to_seq']
+    if snap_measured:
+        placements, align_summary, seq_to_theory_xy = _compute_strict_placements(records, t2s, measured_anchor)
+        placement_mode = PLACEMENT_MODE_STRICT
+    else:
+        measured_cur = _extract_measured_positions(db, prefer_original=False)
+        placements, align_summary = align_unmeasured_theory_positions(
+            db, records, t2s, measured_cur, board_size_um=board_size_um, tolerance_um=matched['tolerance_um'],
+        )
+        align_summary = dict(align_summary, mode=PLACEMENT_MODE_WARPED)
+        seq_to_theory_xy = None
+        placement_mode = PLACEMENT_MODE_WARPED
+
+    rows = _build_theory_rows(records, t2s, placements)
     summary = dict(
         path=loaded['path'],
         sha256=loaded['sha256'],
@@ -1165,9 +1439,12 @@ def store_theory_coords_in_ledger(ledger, loaded, *, board_size_um=None):
         median_size_um=loaded.get('median_size_um', [0.0, 0.0]),
         tolerance_um=matched['tolerance_um'],
         align_version=ALIGN_VERSION,
+        placement_mode=placement_mode,
         align_summary=align_summary,
     )
     with db:
+        if snap_measured and seq_to_theory_xy is not None:
+            _apply_measured_snap_updates_in_tx(db, seq_to_theory_xy)
         db.execute('delete from theory_packages')
         db.executemany(
             'insert into theory_packages('
@@ -1210,24 +1487,26 @@ def read_unmeasured_theory_sites(db):
     ]
 
 
-def clear_theory_coords_in_ledger(ledger):
+def clear_theory_coords_in_ledger(ledger, *, restore_measured=True):
     """Remove persisted theoretical coordinates from SQLite ledger when explicitly cleared."""
     db = ledger.db
     has_table = db.execute(
         "select 1 from sqlite_master where type='table' and name='theory_packages'"
     ).fetchone()
     with db:
+        if restore_measured:
+            _restore_measured_positions_in_tx(db)
         if has_table:
             db.execute('delete from theory_packages')
         db.execute("delete from meta where key='theory_coords'")
 
 
-def _build_realign_plan(ledger, stored, *, board_size_um=None):
-    """Read-only upgrade of a pre-V168 stored theory_packages table into aligned coordinates."""
+def _build_realign_plan(ledger, stored, *, board_size_um=None, is_supplement=False, allow_snap_when_computed=False):
+    """Read-only upgrade of a stored theory_packages table into V169 strict or safe warped mode."""
     records = _load_records_from_ledger(ledger.db)
     if not records:
         return dict(action='keep', summary=stored, sites=[], loaded=None, board_size_um=board_size_um)
-    measured = _extract_measured_positions(ledger.db)
+    measured_anchor = _extract_measured_positions(ledger.db, prefer_original=True)
     eff_board_sz = board_size_um
     if eff_board_sz is None:
         meta_part = {
@@ -1235,10 +1514,14 @@ def _build_realign_plan(ledger, stored, *, board_size_um=None):
             for k, v in ledger.db.execute("select key, value from meta where key in ('nominal_geometry','server_info')")
         }
         eff_board_sz = _board_size_from_meta(meta_part)
-    matched = match_theory_to_measured(records, measured, board_size_um=eff_board_sz)
+    matched = match_theory_to_measured(records, measured_anchor, board_size_um=eff_board_sz)
     t2s = matched['matched_theory_to_seq']
-    placements, align_summary = align_unmeasured_theory_positions(
-        ledger.db, records, t2s, measured, board_size_um=eff_board_sz, tolerance_um=matched['tolerance_um'],
+    placements, align_summary, placement_mode, snap_measured, seq_to_theory_xy = _decide_run_placement(
+        ledger, records, t2s, measured_anchor,
+        is_supplement=is_supplement,
+        allow_snap_when_computed=allow_snap_when_computed,
+        board_size_um=eff_board_sz,
+        tolerance_um=matched['tolerance_um'],
     )
     summary = dict(
         stored,
@@ -1248,6 +1531,7 @@ def _build_realign_plan(ledger, stored, *, board_size_um=None):
         unmatched_measured=len(matched['unmatched_measured_seqs']),
         tolerance_um=matched['tolerance_um'],
         align_version=ALIGN_VERSION,
+        placement_mode=placement_mode,
         align_summary=align_summary,
     )
     sites = []
@@ -1262,13 +1546,39 @@ def _build_realign_plan(ledger, stored, *, board_size_um=None):
         board_size_um=eff_board_sz,
         matched_t2s=t2s,
         placements=placements,
+        snap_measured=snap_measured,
+        placement_mode=placement_mode,
+        seq_to_theory_xy=seq_to_theory_xy,
     )
 
 
-def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=None, board_size_um=None):
+def _stored_needs_realign(ledger, stored, *, is_supplement=False, allow_snap_when_computed=False):
+    try:
+        stored_ver = int(stored.get('align_version') or 0)
+    except (TypeError, ValueError):
+        return True
+    if stored_ver != ALIGN_VERSION:
+        return True
+    desired_strict = (not is_supplement) and (allow_snap_when_computed or not _ledger_has_computed_or_sealed(ledger))
+    stored_mode = stored.get('placement_mode')
+    if desired_strict and stored_mode != PLACEMENT_MODE_STRICT:
+        return True
+    return False
+
+
+def prepare_run_theory_coords(
+    ledger,
+    theory_coords_arg,
+    *,
+    stop=None,
+    progress=None,
+    board_size_um=None,
+    is_supplement=False,
+    allow_snap_when_computed=False,
+):
     """Read-only validation and matching of theoretical coordinates prior to ledger mutation.
 
-    Returns a plan dict ``{action, summary, sites, loaded, board_size_um}`` that can be
+    Returns a plan dict ``{action, summary, sites, loaded, board_size_um, ...}`` that can be
     committed via ``commit_run_theory_coords(ledger, plan)`` once frozen config checks pass.
     """
     stored = ledger.get('theory_coords')
@@ -1280,15 +1590,29 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
             raise FileNotFoundError(f'理论坐标 Excel 不存在：{path}')
         if sha256(path, stop) != stored.get('sha256'):
             raise ValueError(f'理论坐标 Excel 已修改（{path.name}），请重新创建任务')
-        if int(stored.get('align_version') or 0) != ALIGN_VERSION:
-            return _build_realign_plan(ledger, stored, board_size_um=board_size_um)
-        return dict(
-            action='keep',
-            summary=stored,
-            sites=read_unmeasured_theory_sites(ledger.db),
-            loaded=None,
-            board_size_um=board_size_um,
+        has_rows = bool(
+            ledger.db.execute(
+                "select 1 from sqlite_master where type='table' and name='theory_packages'"
+            ).fetchone()
+            and ledger.db.execute('select 1 from theory_packages limit 1').fetchone()
         )
+        if has_rows:
+            if _stored_needs_realign(
+                ledger, stored, is_supplement=is_supplement, allow_snap_when_computed=allow_snap_when_computed,
+            ):
+                return _build_realign_plan(
+                    ledger, stored, board_size_um=board_size_um,
+                    is_supplement=is_supplement, allow_snap_when_computed=allow_snap_when_computed,
+                )
+            return dict(
+                action='keep',
+                summary=stored,
+                sites=read_unmeasured_theory_sites(ledger.db),
+                loaded=None,
+                board_size_um=board_size_um,
+            )
+        # Empty theory_packages table with valid path/sha256: fall through to reload from Excel.
+        theory_coords_arg = str(path)
 
     text = str(theory_coords_arg).strip()
     if not text:
@@ -1298,8 +1622,19 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
             ).fetchone()
             and ledger.db.execute('select 1 from theory_packages limit 1').fetchone()
         )
-        action = 'clear' if (stored is not None or has_table) else 'none'
-        return dict(action=action, summary=None, sites=[], loaded=None, board_size_um=board_size_um)
+        has_snapped = bool(
+            ledger.db.execute(
+                "select 1 from packages where instr(payload, 'measured_position_um') > 0 limit 1"
+            ).fetchone()
+        )
+        action = 'clear' if (stored is not None or has_table or has_snapped) else 'none'
+        restore_measured = (not is_supplement) and (
+            allow_snap_when_computed or not _ledger_has_computed_or_sealed(ledger)
+        )
+        return dict(
+            action=action, summary=None, sites=[], loaded=None,
+            board_size_um=board_size_um, restore_measured=restore_measured,
+        )
 
     path = Path(text).resolve()
     if not path.is_file():
@@ -1315,8 +1650,13 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
             and ledger.db.execute('select 1 from theory_packages limit 1').fetchone()
         )
         if has_rows:
-            if int(stored.get('align_version') or 0) != ALIGN_VERSION:
-                return _build_realign_plan(ledger, stored, board_size_um=board_size_um)
+            if _stored_needs_realign(
+                ledger, stored, is_supplement=is_supplement, allow_snap_when_computed=allow_snap_when_computed,
+            ):
+                return _build_realign_plan(
+                    ledger, stored, board_size_um=board_size_um,
+                    is_supplement=is_supplement, allow_snap_when_computed=allow_snap_when_computed,
+                )
             return dict(
                 action='keep',
                 summary=stored,
@@ -1326,7 +1666,7 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
             )
 
     loaded = load_theory_coords_excel(path, stop=stop, progress=progress)
-    measured = _extract_measured_positions(ledger.db)
+    measured_anchor = _extract_measured_positions(ledger.db, prefer_original=True)
     eff_board_sz = board_size_um
     if eff_board_sz is None:
         meta_part = {
@@ -1334,11 +1674,14 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
             for k, v in ledger.db.execute("select key, value from meta where key in ('nominal_geometry','server_info')")
         }
         eff_board_sz = _board_size_from_meta(meta_part)
-    matched = match_theory_to_measured(loaded['records'], measured, board_size_um=eff_board_sz)
+    matched = match_theory_to_measured(loaded['records'], measured_anchor, board_size_um=eff_board_sz)
     t2s = matched['matched_theory_to_seq']
-    placements, align_summary = align_unmeasured_theory_positions(
-        ledger.db, loaded['records'], t2s, measured,
-        board_size_um=eff_board_sz, tolerance_um=matched['tolerance_um'],
+    placements, align_summary, placement_mode, snap_measured, seq_to_theory_xy = _decide_run_placement(
+        ledger, loaded['records'], t2s, measured_anchor,
+        is_supplement=is_supplement,
+        allow_snap_when_computed=allow_snap_when_computed,
+        board_size_um=eff_board_sz,
+        tolerance_um=matched['tolerance_um'],
     )
     summary = dict(
         path=loaded['path'],
@@ -1353,23 +1696,58 @@ def prepare_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=
         median_size_um=loaded.get('median_size_um', [0.0, 0.0]),
         tolerance_um=matched['tolerance_um'],
         align_version=ALIGN_VERSION,
+        placement_mode=placement_mode,
         align_summary=align_summary,
     )
     sites = []
     for r in matched['unmeasured_records']:
         px_align, py_align, _ = placements.get(int(r['idx']), (float(r['package_x_um']), float(r['package_y_um']), 'raw'))
         sites.append((str(r['package_id']), (float(px_align), float(py_align))))
-    return dict(action='store', summary=summary, sites=sites, loaded=loaded, board_size_um=eff_board_sz)
+    return dict(
+        action='store',
+        summary=summary,
+        sites=sites,
+        loaded=loaded,
+        board_size_um=eff_board_sz,
+        matched_t2s=t2s,
+        placements=placements,
+        snap_measured=snap_measured,
+        placement_mode=placement_mode,
+        seq_to_theory_xy=seq_to_theory_xy,
+    )
 
 
 def commit_run_theory_coords(ledger, plan):
-    """Commit a previously prepared theoretical-coords plan into SQLite ledger."""
+    """Commit a previously prepared theoretical-coords plan into SQLite ledger atomically."""
     if not isinstance(plan, dict):
         return None, []
     action = plan.get('action')
     if action == 'store' and plan.get('loaded') is not None:
+        if plan.get('placements') is not None and plan.get('summary') is not None:
+            db = ledger.db
+            ensure_theory_table(db)
+            rows = _build_theory_rows(
+                plan['loaded']['records'], plan.get('matched_t2s') or {}, plan['placements'],
+            )
+            summary = plan['summary']
+            with db:
+                if plan.get('snap_measured') and plan.get('seq_to_theory_xy') is not None:
+                    _apply_measured_snap_updates_in_tx(db, plan['seq_to_theory_xy'])
+                db.execute('delete from theory_packages')
+                db.executemany(
+                    'insert into theory_packages('
+                    'idx,package_id,quadrant,row,col,quad_row,quad_col,'
+                    'package_x_um,package_y_um,center_x_um,center_y_um,width_um,height_um,'
+                    'is_pkg_ref,die_count,matched_seq,place_x_um,place_y_um,align_source) '
+                    'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    rows,
+                )
+                db.execute('insert or replace into meta values(?,?)', ('theory_coords', dumps(summary)))
+            return summary, list(plan.get('sites') or ())
         summary, unmeasured = store_theory_coords_in_ledger(
-            ledger, plan['loaded'], board_size_um=plan.get('board_size_um'),
+            ledger, plan['loaded'],
+            board_size_um=plan.get('board_size_um'),
+            snap_measured=bool(plan.get('snap_measured', True)),
         )
         sites = [
             (str(r['package_id']), (float(r.get('place_x_um', r['package_x_um'])), float(r.get('place_y_um', r['package_y_um']))))
@@ -1386,6 +1764,8 @@ def commit_run_theory_coords(ledger, plan):
         ]
         summary = plan.get('summary')
         with ledger.db:
+            if plan.get('snap_measured') and plan.get('seq_to_theory_xy') is not None:
+                _apply_measured_snap_updates_in_tx(ledger.db, plan['seq_to_theory_xy'])
             ledger.db.executemany(
                 'update theory_packages set matched_seq=?, place_x_um=?, place_y_um=?, align_source=? where idx=?',
                 updates,
@@ -1394,14 +1774,29 @@ def commit_run_theory_coords(ledger, plan):
                 ledger.db.execute('insert or replace into meta values(?,?)', ('theory_coords', dumps(summary)))
         return summary, list(plan.get('sites') or ())
     if action == 'clear':
-        clear_theory_coords_in_ledger(ledger)
+        clear_theory_coords_in_ledger(ledger, restore_measured=bool(plan.get('restore_measured', True)))
         return None, []
     return plan.get('summary'), list(plan.get('sites') or ())
 
 
-def resolve_run_theory_coords(ledger, theory_coords_arg, *, stop=None, progress=None, board_size_um=None):
+def resolve_run_theory_coords(
+    ledger,
+    theory_coords_arg,
+    *,
+    stop=None,
+    progress=None,
+    board_size_um=None,
+    is_supplement=False,
+    allow_snap_when_computed=False,
+):
     """Verify/sync theoretical coordinates for a run and return ``(meta_summary, unmeasured_sites)``."""
     plan = prepare_run_theory_coords(
-        ledger, theory_coords_arg, stop=stop, progress=progress, board_size_um=board_size_um,
+        ledger,
+        theory_coords_arg,
+        stop=stop,
+        progress=progress,
+        board_size_um=board_size_um,
+        is_supplement=is_supplement,
+        allow_snap_when_computed=allow_snap_when_computed,
     )
     return commit_run_theory_coords(ledger, plan)

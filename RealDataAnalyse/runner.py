@@ -949,6 +949,7 @@ class Runner:
         key = uuid.uuid5(uuid.UUID(self.run_id), f'{attempt}:{seq}').hex
         stop = abort
         rpc_payload = dict(payload)
+        rpc_payload.pop('measured_position_um', None)
         scheme2_comp = rpc_payload.pop('scheme2_compensation', None)
         if self._is_diewarp and self._rigid_base_enabled:
             if 'rigid_base' not in rpc_payload and scheme2_comp is not None and self._rigid_base_geom is not None:
@@ -2051,7 +2052,7 @@ class Runner:
         compact = bool(options.get('compact'))
         level = options.get('level', 6) if compact else 3
         final_stage = Path(stage).with_name('FinalPost.oas')
-        server_info = self.ledger.get('server_info') or {}
+        server_info = self.ledger.get('server_info') or self.ledger.get('nominal_geometry') or {}
         orig_builder = (
             (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, server_info, used_names=used))
             if (spec1_orig_map or unmeasured_sites) else None
@@ -2515,6 +2516,7 @@ class Runner:
                 from .theory_coords import commit_run_theory_coords, prepare_run_theory_coords
                 theory_plan = prepare_run_theory_coords(
                     ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+                    is_supplement=self._is_supplement,
                 )
                 self._theory_meta = theory_plan['summary']
                 self._unmeasured_original_sites = list(theory_plan['sites'])
@@ -2568,12 +2570,12 @@ class Runner:
                     self.backend_cells = self.create_cells or self._needs_package_cells
                 if previous and previous != config:
                     raise ValueError('继续任务须使用原入口、工程、输出路径、阈值和结果图纸设置')
-                # Only mutate theory_packages / meta['theory_coords'] AFTER config compatibility passes.
+                # Only mutate packages / theory_packages / meta['theory_coords'] AFTER config compatibility passes.
                 self._theory_meta, self._unmeasured_original_sites = commit_run_theory_coords(ledger, theory_plan)
                 if self._theory_meta is not None:
                     if self._is_supplement:
-                        self.note('补充运行模式沿用 Template 整板底图，不重复叠加无量测原始封装 Cell')
-                    elif self._unmeasured_original_sites:
+                        self.note('补充运行模式沿用 Template 整板底图，保持原封装坐标且不重复叠加无量测原始封装 Cell')
+                    else:
                         from .theory_coords import format_alignment_note
                         self.note(
                             f'已加载芯片理论位置坐标：理论封装 {self._theory_meta["count"]} 颗，'
@@ -2581,6 +2583,9 @@ class Runner:
                             f'待摆共享原始封装 Cell {len(self._unmeasured_original_sites)} 颗'
                             f'{format_alignment_note(self._theory_meta)}'
                         )
+                        align_warn = (self._theory_meta.get('align_summary') or {}).get('warning')
+                        if align_warn:
+                            self.note(align_warn, 'WARNING')
                 if not ledger.get('config'):
                     ledger.set('previous_output', file_stamp(self.output) if self.output.is_file() else None)
                     # Config is the initialization commit marker; cancellation
