@@ -12,9 +12,9 @@ if not getattr(sys, 'frozen', False):
 # handlers never pop up a blocking Win32 MessageBoxW dialog.
 _HEADLESS_ACTIVE = False
 
-_ENV_HEADLESS_KEYS = ('RDA_HEADLESS', 'REALDATA_HEADLESS')
+_ENV_HEADLESS_KEYS = ('RDA_HEADLESS', 'REALDATA_HEADLESS', 'PLP_WF_HEADLESS')
 _RAW_HEADLESS_FLAGS = frozenset({
-    '--headless', '--no-gui', '--cli',
+    '--headless', '--no-gui', '--no-window', '--cli',
     '--run', '--import-data', '--inspect', '--dump-config', '--version',
     '-h', '--help',
     '--action', '--config', '-c', '--status-file', '--log', '--log-format',
@@ -49,8 +49,7 @@ def _startup_requests_headless() -> bool:
                 p = Path(os.path.expandvars(env_cfg)).expanduser().resolve()
                 if p.is_file():
                     cfg = load_startup_config('real_data', config_path=p)
-                    if cfg.headless:
-                        return True
+                    return bool(cfg.headless)
         from RealDataAnalyse.transport import installation
         cfg = load_startup_config('real_data', base_dir=installation())
         return bool(cfg.headless)
@@ -129,10 +128,13 @@ def _run_legacy_json(args) -> int:
 def main(argv=None):
     global _HEADLESS_ACTIVE
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    from RealDataAnalyse.headless import build_parser, ensure_stdio_for_headless, is_headless_argv, run_cli
+    from RealDataAnalyse.headless import (
+        build_parser, ensure_stdio_for_headless, is_headless_argv, is_linux_no_display, run_cli,
+    )
 
-    # Route any explicit headless/CLI/help/version/dump-config/inspect or startup-JSON headless invocation strictly without Qt.
-    if is_headless_argv(raw_argv) or _startup_requests_headless():
+    # Route any explicit headless/CLI/help/version/dump-config/inspect, startup-JSON headless,
+    # or Linux server without DISPLAY/WAYLAND_DISPLAY strictly without Qt.
+    if is_headless_argv(raw_argv) or _startup_requests_headless() or is_linux_no_display():
         _HEADLESS_ACTIVE = True
         # Check legacy --run / --import-data first without losing backward compatibility.
         if any(tok.split('=', 1)[0] in ('--run', '--import-data') for tok in raw_argv):

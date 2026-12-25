@@ -81,9 +81,10 @@ def _windows_cim(query):
     command = ("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
                "$u=@((Get-CimInstance Win32_ComputerSystemProduct).UUID);" + query)
     try:
-        result = subprocess.run([str(program),'-NoProfile','-NonInteractive','-Command',command],
-                                capture_output=True, text=True, encoding='utf-8-sig', check=True,
-                                timeout=10, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0x08000000))
+        run_kwargs = dict(capture_output=True, text=True, encoding='utf-8-sig', check=True, timeout=10)
+        if sys.platform == 'win32':
+            run_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+        result = subprocess.run([str(program),'-NoProfile','-NonInteractive','-Command',command], **run_kwargs)
         value = json.loads(result.stdout)
     except subprocess.TimeoutExpired as exc:
         raise LicenseError('读取电脑授权信息超时。') from exc

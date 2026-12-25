@@ -20,7 +20,7 @@ def check_source():
     with tempfile.TemporaryDirectory(prefix='die-shift-source-qa-') as name:
         stage=Path(name)
         selected=subprocess.check_output(['git','ls-files','-z','--','die_shift_studio','RealDataAnalyse','LicenseManager','cases','tests','tools','Jobs','examples',
-                   'main.py','die_shift_model.py','DieShiftAnalyze_RUN.bat','RealDataAnalyze_RUN.bat','BUILD.bat','LicenseManager_BUILD.bat','requirements.txt','Die_Shift_Analyze.spec'],cwd=ROOT)
+                   'main.py','die_shift_model.py','DieShiftAnalyze_RUN.bat','RealDataAnalyze_RUN.bat','BUILD.bat','BUILD_LINUX.sh','LicenseManager_BUILD.bat','requirements.txt','Die_Shift_Analyze.spec'],cwd=ROOT)
         for value in selected.split(b'\0'):
             if not value:continue
             relative=Path(os.fsdecode(value));dst=stage/relative;dst.parent.mkdir(parents=True,exist_ok=True)
@@ -50,7 +50,7 @@ def check_source():
              platform=sys.platform,verified_runtime_sha256=runtime_hash,gui_suites=len(gui),runs=records)
     (ROOT/'docs/package_verification.json').write_text(json.dumps(out,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
 
-SOURCE_FILES={'main.py','DieShiftAnalyze_RUN.bat','RealDataAnalyze_RUN.bat','BUILD.bat','LicenseManager_BUILD.bat','Die_Shift_Analyze.spec','requirements.txt'}
+SOURCE_FILES={'main.py','DieShiftAnalyze_RUN.bat','RealDataAnalyze_RUN.bat','BUILD.bat','BUILD_LINUX.sh','LicenseManager_BUILD.bat','Die_Shift_Analyze.spec','requirements.txt'}
 SOURCE_GUIDE='Agent.md'
 
 def tagged_sources(ref):
@@ -89,7 +89,8 @@ def make_source(out):
     with zipfile.ZipFile(target,'w',zipfile.ZIP_STORED,allowZip64=False) as z:
         for rel,data in sorted(files.items()):
             info=zipfile.ZipInfo(target.stem+'/'+rel,date_time=(1980,1,1,0,0,0))
-            info.create_system=3;info.external_attr=(0o100644<<16)|0x20
+            mode=0o100755 if rel.endswith('.sh') else 0o100644
+            info.create_system=3;info.external_attr=(mode<<16)|0x20
             z.writestr(info,data)
     with zipfile.ZipFile(target) as z:
         assert z.testzip() is None and z.namelist()==[target.stem+'/'+p for p in sorted(files)]

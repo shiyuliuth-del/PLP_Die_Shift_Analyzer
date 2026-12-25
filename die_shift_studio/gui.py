@@ -18,7 +18,7 @@ from . import __version__
 import matplotlib
 from matplotlib import font_manager
 _available_fonts={f.name for f in font_manager.fontManager.ttflist}
-_plot_font=next((f for f in ('Microsoft YaHei','SimHei','Noto Sans CJK JP','WenQuanYi Zen Hei','DejaVu Sans') if f in _available_fonts),'sans-serif')
+_plot_font=next((f for f in ('Microsoft YaHei','SimHei','Noto Sans CJK SC','Noto Sans CJK JP','WenQuanYi Zen Hei','WenQuanYi Micro Hei','DejaVu Sans') if f in _available_fonts),'sans-serif')
 matplotlib.rcParams.update({'font.family':[_plot_font],
                             'axes.unicode_minus':False,'font.size':10})
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
@@ -1453,7 +1453,7 @@ class MainWindow(W.QMainWindow):
             from .drawing_input import open_dxf
             open_dxf(self,path)
         else:self.load_gds(path)
-    def load_gds(self,path,top=None,project=None,project_path=None,*,source_metadata=None,layer_role_hints=None,preserve_autosave=False,quiet_error=False,startup_layer_overrides=None):
+    def load_gds(self,path,top=None,project=None,project_path=None,*,source_metadata=None,layer_role_hints=None,preserve_autosave=False,quiet_error=False,startup_layer_overrides=None,close_on_error=False):
         from .resources import progress_slice,cancel_check
         self._cancel_project_workers()
         self.exit_region_mode();current_area=self.fields['minimum_area_um2'].value();current_edge=self.fields['minimum_edge_um'].value()
@@ -1583,6 +1583,11 @@ class MainWindow(W.QMainWindow):
             self._startup_warning=msg
             self.log_bus.emit(msg,'WARNING')
             self.statusBar().showMessage(msg)
+            if close_on_error:
+                self._startup_failed=True
+                if isinstance(getattr(self,'_startup_status',None),dict):
+                    self._startup_status['failed']=True
+                QtCore.QTimer.singleShot(0,self.close)
         self.start_worker(read_and_prepare,accepted,operation='打开工程或图纸',on_error=quiet_failed if quiet_error else None)
     def set_data(self,data,project=None,project_path=None,*,request_analysis=True,startup_layer_overrides=None,startup_explicit_comp=None,is_new_drawing=False,allow_pending=True):
         if project_path is None:self.autosave.reset()
@@ -4243,7 +4248,7 @@ class MainWindow(W.QMainWindow):
             self.edit_history.rekey(old_cache_key,cache_id)
             self.cleanup_retired_sessions();self.refresh_cache_status()
         if progress:progress(100,'工程保存完成')
-    def load_project(self,path,*,quiet_error=False,startup_layer_overrides=None):
+    def load_project(self,path,*,quiet_error=False,startup_layer_overrides=None,close_on_error=False):
         effective_overrides=startup_layer_overrides
         if effective_overrides is None and not self.remote_locked:
             pending=getattr(self,'_pending_startup_layer_overrides',None)
@@ -4259,7 +4264,7 @@ class MainWindow(W.QMainWindow):
                 project['overlays']={key:False for key in OVERLAY_DEFAULTS}
             if not quiet_error and startup_layer_overrides is None:
                 self._startup_warning=None
-            self.load_gds(gds,project.get('top_cell'),project,project_path=path,quiet_error=quiet_error,startup_layer_overrides=effective_overrides)
+            self.load_gds(gds,project.get('top_cell'),project,project_path=path,quiet_error=quiet_error,startup_layer_overrides=effective_overrides,close_on_error=close_on_error)
         except Exception as exc:
             self.refresh_jobs()
             if quiet_error:
@@ -4267,6 +4272,11 @@ class MainWindow(W.QMainWindow):
                 self._startup_warning=msg
                 self.log_bus.emit(msg,'WARNING')
                 self.statusBar().showMessage(msg)
+                if close_on_error:
+                    self._startup_failed=True
+                    if isinstance(getattr(self,'_startup_status',None),dict):
+                        self._startup_status['failed']=True
+                    QtCore.QTimer.singleShot(0,self.close)
             else:
                 self.operation_error('打开工程',exc,'目标工程未成功载入。')
     def closeEvent(self,event):
@@ -4350,7 +4360,7 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
         env_cfg=(os.environ.get('PLP_WF_STARTUP_CONFIG') or '').strip()
         if env_cfg and '\x00' not in env_cfg:
             try:
-                env_path=Path(env_cfg).expanduser().resolve()
+                env_path=Path(os.path.expandvars(env_cfg)).expanduser().resolve()
                 if env_path.is_file():
                     cfg=load_startup_config('die_shift',config_path=env_path)
             except (OSError,ValueError):
@@ -4359,6 +4369,7 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
         cfg=load_startup_config('die_shift',base_dir=base_dir)
     if project:
         window.apply_initial_tab(cfg.initial_tab)
+        close_on_err=bool(cfg.auto_close_on_error)
         from .jobs import resolve_project_path
         cli_resolved=None
         cli_is_drawing=False
@@ -4392,10 +4403,10 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
             window.statusBar().showMessage(cfg.warning)
         if cli_is_drawing:
             target_drawing=cli_resolved if cli_resolved is not None else project
-            QtCore.QTimer.singleShot(0,lambda p=target_drawing,ov=cli_ov: (not getattr(window,'_closing',False)) and window.load_gds(p,startup_layer_overrides=ov))
+            QtCore.QTimer.singleShot(0,lambda p=target_drawing,ov=cli_ov,ce=close_on_err: (not getattr(window,'_closing',False)) and window.load_gds(p,quiet_error=ce,startup_layer_overrides=ov,close_on_error=ce))
         else:
             target_proj=cli_resolved if (cli_resolved is not None and cli_resolved.is_file()) else project
-            QtCore.QTimer.singleShot(0,lambda p=target_proj,ov=cli_ov: (not getattr(window,'_closing',False)) and window.load_project(p,startup_layer_overrides=ov))
+            QtCore.QTimer.singleShot(0,lambda p=target_proj,ov=cli_ov,ce=close_on_err: (not getattr(window,'_closing',False)) and window.load_project(p,quiet_error=ce,startup_layer_overrides=ov,close_on_error=ce))
         return None
     if cfg.warning:
         window._startup_warning=cfg.warning
@@ -4404,12 +4415,18 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
     window.apply_initial_tab(cfg.initial_tab)
     if cfg.enabled and cfg.project is not None:
         ov=cfg if cfg.has_layer_overrides else None
+        close_on_err=bool(cfg.auto_close_on_error)
         if cfg.project.suffix.lower() in _DIE_SHIFT_DRAWING_SUFFIXES:
             window.log_bus.emit(f'已按启动配置 {cfg.config_path.name} 自动打开图纸：{cfg.project}')
-            QtCore.QTimer.singleShot(0,lambda p=cfg.project,o=ov: (not getattr(window,'_closing',False)) and window.load_gds(p,quiet_error=True,startup_layer_overrides=o))
+            QtCore.QTimer.singleShot(0,lambda p=cfg.project,o=ov,ce=close_on_err: (not getattr(window,'_closing',False)) and window.load_gds(p,quiet_error=True,startup_layer_overrides=o,close_on_error=ce))
         else:
             window.log_bus.emit(f'已按启动配置 {cfg.config_path.name} 自动打开工程：{cfg.project}')
-            QtCore.QTimer.singleShot(0,lambda p=cfg.project,o=ov: (not getattr(window,'_closing',False)) and window.load_project(p,quiet_error=True,startup_layer_overrides=o))
+            QtCore.QTimer.singleShot(0,lambda p=cfg.project,o=ov,ce=close_on_err: (not getattr(window,'_closing',False)) and window.load_project(p,quiet_error=True,startup_layer_overrides=o,close_on_error=ce))
+    elif not cfg.enabled and not cfg.explicit_disable and cfg.raw_project and cfg.auto_close_on_error:
+        window._startup_failed=True
+        if isinstance(getattr(window,'_startup_status',None),dict):
+            window._startup_status['failed']=True
+        QtCore.QTimer.singleShot(0,lambda: (not getattr(window,'_closing',False)) and window.close())
     elif not cfg.raw_project and cfg.has_layer_overrides:
         window._pending_startup_layer_overrides=cfg
         window.log_bus.emit(f'已加载启动配置 {cfg.config_path.name} 的图层定义，打开图纸或工程后将自动应用。')
@@ -4423,6 +4440,7 @@ def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None,hi
     startup_status={'failed':False}
     hide_window=_hidden_measured_requested(measured) if hidden is None else bool(hidden)
     window=MainWindow(measured=measured,ipc_endpoint=ipc_endpoint,authorization=authorization)
+    window._startup_status=startup_status
     window._hidden_measured=hide_window
     if not hide_window:window.show()
     if measured:
@@ -4446,6 +4464,48 @@ def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None,hi
             else:QtCore.QTimer.singleShot(100,activate)
         QtCore.QTimer.singleShot(150,activate)
     apply_startup_config(window,project=project,measured=measured,ipc_endpoint=ipc_endpoint)
-    code=app.exec() if hasattr(app,'exec') else app.exec_()
+    import signal as _signal
+    sig_requested=[False]
+    prev_signals={}
+    sig_timer=None
+    if threading.current_thread() is threading.main_thread():
+        def _handle_term(_signum,_frame):
+            sig_requested[0]=True
+        for _sname in ('SIGINT','SIGTERM'):
+            _sig=getattr(_signal,_sname,None)
+            if _sig is not None:
+                try:
+                    prev_signals[_sig]=_signal.getsignal(_sig)
+                    _signal.signal(_sig,_handle_term)
+                except (OSError,ValueError):
+                    pass
+        if prev_signals:
+            sig_timer=QtCore.QTimer()
+            sig_timer.setInterval(100)
+            def _poll_signal():
+                if sig_requested[0]:
+                    sig_timer.stop()
+                    try:
+                        if not getattr(window,'_closing',False):
+                            window.close()
+                    except RuntimeError:
+                        pass
+            sig_timer.timeout.connect(_poll_signal)
+            sig_timer.start()
+    try:
+        code=app.exec() if hasattr(app,'exec') else app.exec_()
+    finally:
+        if sig_timer is not None:
+            try:sig_timer.stop()
+            except RuntimeError:pass
+        for _sig,_prev in prev_signals.items():
+            try:_signal.signal(_sig,_prev)
+            except (OSError,ValueError):pass
+    try:
+        window_failed=bool(getattr(window,'_startup_failed',False))
+    except RuntimeError:
+        window_failed=False
     QtCore.QCoreApplication.sendPostedEvents(None,getattr(QtCore.QEvent,'Type',QtCore.QEvent).DeferredDelete)
-    return 1 if startup_status['failed'] else code
+    if sig_requested[0]:
+        return 130
+    return 1 if (startup_status['failed'] or window_failed) else code

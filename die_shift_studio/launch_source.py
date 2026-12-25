@@ -6,10 +6,10 @@ import sys
 
 def main():
     python=Path(sys.executable)
-    windowless=python.with_name('pythonw.exe')
+    windowless=python.with_name('pythonw.exe') if sys.platform=='win32' else python
     entry=Path(sys.argv[1]).resolve()
-    subprocess.Popen([str(windowless if windowless.is_file() else python),str(entry),*sys.argv[2:]],
-                     creationflags=subprocess.CREATE_NO_WINDOW)
+    kwargs={'creationflags':subprocess.CREATE_NO_WINDOW} if sys.platform=='win32' else {}
+    subprocess.Popen([str(windowless if windowless.is_file() else python),str(entry),*sys.argv[2:]],**kwargs)
 
 
 if __name__=='__main__':

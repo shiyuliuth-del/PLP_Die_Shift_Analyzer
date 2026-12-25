@@ -61,8 +61,13 @@ _INITIAL_TAB_KEYS = ('initial_tab', 'default_tab', 'tab')
 _BACKEND_DIRS_KEYS = ('backend_dirs', 'backend_directories')
 _AUTO_CREATE_TASK_KEYS = ('auto_create_task',)
 _AUTO_COMPUTE_PANEL_KEYS = ('auto_compute_panel',)
+_AUTO_START_KEYS = ('auto_start', 'auto_run')
 _AUTO_CLOSE_ON_FINISH_KEYS = ('auto_close_on_finish',)
-_HEADLESS_KEYS = ('headless', 'no_gui')
+_AUTO_CLOSE_ON_ERROR_KEYS = ('auto_close_on_error',)
+_HEADLESS_KEYS = ('headless', 'no_gui', 'no_window')
+_STATUS_FILE_KEYS = ('status_file',)
+_RESULT_FILE_KEYS = ('result_file',)
+_CANCEL_FILE_KEYS = ('cancel_file',)
 _WORKERS_KEYS = ('workers', 'max_workers')
 _MEMORY_MB_KEYS = ('memory_mb', 'max_memory_mb')
 _ROLES_KEYS = ('roles',)
@@ -150,8 +155,13 @@ class StartupConfig:
     backend_dirs: dict[str, str] = field(default_factory=dict)
     auto_create_task: bool = False
     auto_compute_panel: bool = False
+    auto_start: bool = False
     auto_close_on_finish: bool = False
+    auto_close_on_error: bool = False
     headless: bool = False
+    status_file: Path | None = None
+    result_file: Path | None = None
+    cancel_file: Path | None = None
     workers: int | None = None
     memory_mb: int | None = None
     explicit_disable: bool = False
@@ -258,13 +268,15 @@ def _parse_env_memory_mb(env_name='PLP_WF_MEMORY_LIMIT_GB'):
 
 
 def load_env_automation_defaults():
-    """Read optional DieShiftWorkbench V17 automation & resource budget env fallbacks."""
+    """Read optional DieShiftWorkbench V17/V30 automation & resource budget env fallbacks."""
     auto_create = _parse_env_bool('PLP_WF_AUTO_CREATE_TASK', False)
     auto_compute = _parse_env_bool('PLP_WF_AUTO_COMPUTE_PANEL', False)
+    auto_close_on_error = _parse_env_bool('PLP_WF_AUTO_CLOSE_ON_ERROR', False)
     return dict(
         auto_create_task=auto_create,
         auto_compute_panel=auto_compute,
         auto_close_on_finish=auto_compute,
+        auto_close_on_error=auto_close_on_error,
         workers=_parse_env_workers(),
         memory_mb=_parse_env_memory_mb(),
     )
@@ -572,6 +584,36 @@ def _pick_field_value(section, top, keys):
     if not matches:
         return False, None
     return True, matches[0][1]
+
+
+def _parse_optional_file_path(section, top, keys, base_dir, *, field_name, filename, warnings):
+    found, raw_val = _pick_field_value(section, top, keys)
+    if not found or raw_val is None:
+        return None
+    if isinstance(raw_val, str) and not raw_val.strip():
+        return None
+    if not isinstance(raw_val, str):
+        warnings.append(f'启动配置 {filename} 中 {field_name} 字段须为字符串路径，已忽略。')
+        return None
+    cleaned = raw_val.strip()
+    if '\x00' in cleaned:
+        warnings.append(f'启动配置 {filename} 中 {field_name} 包含非法字符，已忽略。')
+        return None
+    if len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ':' and (
+        len(cleaned) == 2 or cleaned[2] not in ('/', '\\')
+    ):
+        warnings.append(f'启动配置 {filename} 中 {field_name} 不支持盘符相对路径，已忽略。')
+        return None
+    try:
+        hint = stored_path(os.path.expandvars(cleaned)).expanduser()
+        if bool(hint.drive) and not bool(hint.root):
+            warnings.append(f'启动配置 {filename} 中 {field_name} 不支持盘符相对路径，已忽略。')
+            return None
+        candidate = hint if hint.is_absolute() else (base_dir / hint)
+        return candidate.resolve()
+    except (OSError, ValueError):
+        warnings.append(f'启动配置 {filename} 中 {field_name} 路径无效，已忽略。')
+        return None
 
 
 def _parse_roles(section, top, *, filename, warnings):
@@ -940,13 +982,26 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                 warning=f'启动配置 {path.name} 中 {alias} 节须为 JSON 对象，已按默认状态启动。',
             )
 
-    # Parse optional UI, backend directory, and DieShiftWorkbench layer-definition
-    # hints even when auto_open is false or no project is specified.
+    # Parse optional UI, backend directory, headless/workflow control, and DieShiftWorkbench
+    # layer-definition hints even when auto_open is false or no project is specified.
     initial_tab = _parse_initial_tab(section, top, filename=path.name, warnings=warnings)
     backend_dirs = _parse_backend_dirs(section, top, path.parent, filename=path.name, warnings=warnings)
-    headless = (
-        _resolve_bool_field(section, top, _HEADLESS_KEYS, False, field='headless', filename=path.name, warnings=warnings)
-        if app == 'real_data' else False
+    headless = _resolve_bool_field(section, top, _HEADLESS_KEYS, False, field='headless', filename=path.name, warnings=warnings)
+    status_file = _parse_optional_file_path(section, top, _STATUS_FILE_KEYS, path.parent, field_name='status_file', filename=path.name, warnings=warnings)
+    result_file = _parse_optional_file_path(section, top, _RESULT_FILE_KEYS, path.parent, field_name='result_file', filename=path.name, warnings=warnings)
+    cancel_file = _parse_optional_file_path(section, top, _CANCEL_FILE_KEYS, path.parent, field_name='cancel_file', filename=path.name, warnings=warnings)
+    env_auto_close_err = _parse_env_bool('PLP_WF_AUTO_CLOSE_ON_ERROR', False)
+    auto_close_on_error = _resolve_optional_bool_with_env(
+        section, top, _AUTO_CLOSE_ON_ERROR_KEYS,
+        field='auto_close_on_error', filename=path.name, warnings=warnings,
+        env_fallback=env_auto_close_err, default=False,
+    )
+    wf_common = dict(
+        headless=headless,
+        status_file=status_file,
+        result_file=result_file,
+        cancel_file=cancel_file,
+        auto_close_on_error=auto_close_on_error,
     )
     # Extract target project raw string early so relative layer_definition_file paths
     # can resolve against the target project folder as well as the startup JSON directory,
@@ -1033,7 +1088,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
-            headless=headless,
+            **wf_common,
             explicit_disable=True,
             **layer_fields,
             warning='；'.join(warnings),
@@ -1051,7 +1106,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             enabled=False,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
-            headless=headless,
+            **wf_common,
             **layer_fields,
             warning='；'.join(warnings),
         )
@@ -1063,7 +1118,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
-            headless=headless,
+            **wf_common,
             **layer_fields,
             warning='；'.join(warnings),
         )
@@ -1078,7 +1133,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
-            headless=headless,
+            **wf_common,
             **layer_fields,
             warning='；'.join(warnings),
         )
@@ -1093,7 +1148,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     raw_project=raw_project,
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
-                    headless=headless,
+                    **wf_common,
                     **layer_fields,
                     warning='；'.join(warnings),
                 )
@@ -1109,7 +1164,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                         raw_project=raw_project,
                         initial_tab=initial_tab,
                         backend_dirs=backend_dirs,
-                        headless=headless,
+                        **wf_common,
                         **layer_fields,
                         warning='；'.join(warnings),
                     )
@@ -1123,7 +1178,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     raw_project=raw_project,
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
-                    headless=headless,
+                    **wf_common,
                     warning='；'.join(warnings),
                 )
             if not _has_real_data_project(target):
@@ -1134,7 +1189,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     raw_project=raw_project,
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
-                    headless=headless,
+                    **wf_common,
                     warning='；'.join(warnings),
                 )
     except (OSError, UnicodeError, ValueError) as exc:
@@ -1145,7 +1200,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
-            headless=headless,
+            **wf_common,
             **layer_fields,
             warning='；'.join(warnings),
         )
@@ -1160,6 +1215,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
     elif be_val is not None and not (isinstance(be_val, str) and not be_val.strip()):
         warnings.append(f'启动配置 {path.name} 中 backend 字段须为字符串，已忽略。')
 
+    auto_start = _resolve_bool_field(section, top, _AUTO_START_KEYS, False, field='auto_start', filename=path.name, warnings=warnings)
     auto_create_task = False
     auto_compute_panel = False
     auto_close_on_finish = False
@@ -1170,12 +1226,12 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         auto_create_task = _resolve_optional_bool_with_env(
             section, top, _AUTO_CREATE_TASK_KEYS,
             field='auto_create_task', filename=path.name, warnings=warnings,
-            env_fallback=env_defaults['auto_create_task'], default=False,
+            env_fallback=(True if auto_start else env_defaults['auto_create_task']), default=False,
         )
         auto_compute_panel = _resolve_optional_bool_with_env(
             section, top, _AUTO_COMPUTE_PANEL_KEYS,
             field='auto_compute_panel', filename=path.name, warnings=warnings,
-            env_fallback=env_defaults['auto_compute_panel'], default=False,
+            env_fallback=(True if auto_start else env_defaults['auto_compute_panel']), default=False,
         )
         auto_close_on_finish = _resolve_optional_bool_with_env(
             section, top, _AUTO_CLOSE_ON_FINISH_KEYS,
@@ -1196,6 +1252,11 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             env_fallback=env_defaults['memory_mb'],
             allow_float=True,
         )
+    else:
+        auto_close_on_finish = _resolve_bool_field(
+            section, top, _AUTO_CLOSE_ON_FINISH_KEYS, auto_start,
+            field='auto_close_on_finish', filename=path.name, warnings=warnings,
+        )
 
     return StartupConfig(
         config_path=path,
@@ -1208,10 +1269,11 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         backend_dirs=backend_dirs,
         auto_create_task=auto_create_task,
         auto_compute_panel=auto_compute_panel,
+        auto_start=auto_start,
         auto_close_on_finish=auto_close_on_finish,
-        headless=headless,
         workers=workers,
         memory_mb=memory_mb,
+        **wf_common,
         **layer_fields,
         warning='；'.join(warnings),
     )

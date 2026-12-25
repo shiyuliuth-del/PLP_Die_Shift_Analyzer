@@ -124,27 +124,63 @@ def _backend_script_names(backend):
     return ('main.py',)
 
 
+def _is_elf_file(path):
+    """Return True if ``path`` starts with the 4-byte Linux ELF magic header."""
+    try:
+        with open(path, 'rb') as fp:
+            return fp.read(4) == b'\x7fELF'
+    except OSError:
+        return False
+
+
+def _is_pe_file(path):
+    """Return True if ``path`` starts with the 2-byte Windows PE/MZ header."""
+    try:
+        with open(path, 'rb') as fp:
+            return fp.read(2) == b'MZ'
+    except OSError:
+        return False
+
+
+def _ensure_executable(path):
+    """Ensure a non-script native binary has POSIX execute permission on Linux/Unix."""
+    if os.name == 'nt':
+        return
+    try:
+        p = Path(path)
+        if p.is_file() and not _is_pe_file(p) and not os.access(p, os.X_OK):
+            mode = p.stat().st_mode
+            os.chmod(p, mode | 0o111)
+    except OSError:
+        pass
+
+
 def _backend_candidates(backend, frozen):
     backend = normalize_backend(backend)
     stems = _BACKEND_EXE_STEMS[backend]
-    exes = tuple(item for stem in stems for item in (f'{stem}_V*.exe', f'{stem}.exe'))
+    if sys.platform == 'win32':
+        exes = tuple(item for stem in stems for item in (f'{stem}_V*.exe', f'{stem}.exe'))
+    else:
+        exes = tuple(item for stem in stems for item in (f'{stem}_V*.exe', f'{stem}.exe', f'{stem}_V*', stem))
     scripts = _backend_script_names(backend)
     return (*exes, *scripts) if frozen else (*scripts, *exes)
 
 
 def _find_backend_exe(folder, stems, *, prefer_version=None):
-    """Find ``<stem>_V<N>.exe`` (preferring matching version, highest N, then stem priority) or legacy ``<stem>.exe``."""
+    """Find ``<stem>_V<N>[.exe]`` (preferring native ELF on Linux, matching version, highest N, then stem priority)."""
     stem_list = (stems,) if isinstance(stems, str) else tuple(stems)
-    specs = [
-        (
-            len(stem_list) - idx,
-            re.compile(rf'^{re.escape(stem)}[_-]?v(\d+)\.exe$', re.IGNORECASE),
-            f'{stem}.exe'.casefold(),
-        )
-        for idx, stem in enumerate(stem_list)
-    ]
-    versioned = []
-    legacy = []
+    is_win = (sys.platform == 'win32')
+    specs = []
+    for idx, stem in enumerate(stem_list):
+        priority = len(stem_list) - idx
+        if is_win:
+            ver_re = re.compile(rf'^{re.escape(stem)}[_-]?v(\d+)\.exe$', re.IGNORECASE)
+            legacy_names = (f'{stem}.exe'.casefold(),)
+        else:
+            ver_re = re.compile(rf'^{re.escape(stem)}[_-]?v(\d+)(?:\.exe)?$', re.IGNORECASE)
+            legacy_names = (stem.casefold(), f'{stem}.exe'.casefold())
+        specs.append((priority, ver_re, legacy_names))
+    candidates = []
     try:
         entries = list(folder.iterdir())
     except OSError:
@@ -157,22 +193,28 @@ def _find_backend_exe(folder, stems, *, prefer_version=None):
             continue
         name = entry.name
         folded = name.casefold()
-        for priority, pattern, legacy_name in specs:
+        for priority, pattern, legacy_names in specs:
             match = pattern.match(name)
+            is_legacy = (not match) and (folded in legacy_names)
+            if not match and not is_legacy:
+                continue
+            if is_win:
+                native_rank = 1
+            else:
+                is_elf = _is_elf_file(entry)
+                if not folded.endswith('.exe') and not is_elf and not os.access(entry, os.X_OK):
+                    continue
+                native_rank = 1 if is_elf else 0
             if match:
                 ver = int(match.group(1))
                 exact = 1 if (prefer_version is not None and ver == prefer_version) else 0
-                versioned.append((exact, ver, priority, folded, entry))
-                break
-            if folded == legacy_name:
-                legacy.append((priority, folded, entry))
-                break
-    if versioned:
-        versioned.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
-        return versioned[0][4]
-    if legacy:
-        legacy.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return legacy[0][2]
+                candidates.append((native_rank, 1, exact, ver, priority, folded, entry))
+            else:
+                candidates.append((native_rank, 0, 0, -1, priority, folded, entry))
+            break
+    if candidates:
+        candidates.sort(key=lambda item: item[:6], reverse=True)
+        return candidates[0][6]
     return None
 
 
@@ -244,7 +286,7 @@ def _resolve_python_command(app_dir=None):
     rel_paths = (
         ('.venv/Scripts/python.exe', 'venv/Scripts/python.exe', 'python/python.exe', '.venv/Scripts/pythonw.exe')
         if os.name == 'nt' else
-        ('.venv/bin/python3', '.venv/bin/python', 'venv/bin/python3')
+        ('.venv/bin/python3', '.venv/bin/python', 'venv/bin/python3', 'venv/bin/python')
     )
     for base in roots:
         for rel in rel_paths:
@@ -252,7 +294,8 @@ def _resolve_python_command(app_dir=None):
             if exe.is_file():
                 return [str(exe)]
     fallback_stub = None
-    for name in ('python', 'python3'):
+    py_names = ('python', 'python3') if os.name == 'nt' else ('python3', 'python')
+    for name in py_names:
         found = shutil.which(name)
         if found:
             if os.name == 'nt' and 'windowsapps' in found.lower():
@@ -285,6 +328,11 @@ def _search_roots(folders, backend, frozen, *, block_main_dirs=()):
         return True
 
     if frozen:
+        if sys.platform != 'win32':
+            for folder in dirs:
+                exe = _find_backend_exe(folder, stems, prefer_version=prefer)
+                if exe is not None and _is_elf_file(exe):
+                    return exe
         for folder in dirs:
             exe = _find_backend_exe(folder, stems, prefer_version=prefer)
             if exe is not None:
@@ -459,37 +507,36 @@ def _show_backend_gui_override():
     return str(os.environ.get('RDA_SHOW_BACKEND_GUI', '')).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+_WORKBENCH_SESSION_ENV_VARS = (
+    'PLP_WF_HEADLESS', 'DSA_HEADLESS', 'DIE_SHIFT_HEADLESS', 'RDA_HEADLESS', 'REALDATA_HEADLESS',
+    'PLP_WF_STARTUP_CONFIG', 'REALDATA_CONFIG_PATH',
+    'PLP_WF_STATUS_FILE', 'PLP_WF_RESULT_FILE',
+    'PLP_WF_CANCEL_FILE', 'REALDATA_CANCEL_FILE', 'DSA_CANCEL_FILE',
+    'REALDATA_LOG_PATH', 'DSA_LOG_PATH',
+)
+
+
 def _clean_child_env(backend):
-    """Build an isolated child environment free of parent PyInstaller _MEIPASS leakage."""
+    """Build an isolated child environment free of parent PyInstaller _MEIPASS and Workbench session leakage."""
+    from die_shift_studio.worker_health import clean_pyinstaller_env
     backend = normalize_backend(backend)
     frozen = bool(getattr(sys, 'frozen', False))
-    env = dict(os.environ)
+    extra_pop = list(_WORKBENCH_SESSION_ENV_VARS)
     if backend != BACKEND_DIE_SHIFT or frozen:
-        env.pop('PYTHONPATH', None)
-    if frozen:
-        env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
-        for key in (
-            '_MEIPASS2', '_PYI_APPLICATION_HOME_DIR', '_PYI_PARENT_PROCESS_LEVEL',
-            '_PYI_ARCHIVE_FILE', '_PYI_SPLASH_IPC', 'PYTHONHOME',
-            'QT_PLUGIN_PATH', 'QT_QPA_PLATFORM_PLUGIN_PATH', 'QML2_IMPORT_PATH',
-            'TCL_LIBRARY', 'TK_LIBRARY',
-        ):
-            env.pop(key, None)
-        meipass = getattr(sys, '_MEIPASS', None)
-        if meipass and 'PATH' in env:
-            mei_norm = os.path.normcase(os.path.normpath(str(meipass)))
-            parts = [p for p in env['PATH'].split(os.pathsep)
-                     if os.path.normcase(os.path.normpath(p)) != mei_norm]
-            env['PATH'] = os.pathsep.join(parts)
-        if 'LD_LIBRARY_PATH_ORIG' in env:
-            env['LD_LIBRARY_PATH'] = env['LD_LIBRARY_PATH_ORIG']
-        else:
-            env.pop('LD_LIBRARY_PATH', None)
+        extra_pop.append('PYTHONPATH')
+    env = clean_pyinstaller_env(os.environ, extra_pop=tuple(extra_pop))
+    no_display = (
+        sys.platform != 'win32'
+        and not (env.get('DISPLAY') or '').strip()
+        and not (env.get('WAYLAND_DISPLAY') or '').strip()
+    )
     if _show_backend_gui_override():
         env.pop('RDA_HIDDEN_BACKEND', None)
+        if no_display and backend in (BACKEND_DIE_SHIFT, BACKEND_DIE_WARP):
+            env.setdefault('QT_QPA_PLATFORM', 'offscreen')
     else:
         env['RDA_HIDDEN_BACKEND'] = '1'
-        if backend == BACKEND_DIE_WARP and sys.platform != 'win32':
+        if sys.platform != 'win32' and backend in (BACKEND_DIE_SHIFT, BACKEND_DIE_WARP):
             env['QT_QPA_PLATFORM'] = 'offscreen'
     return env
 
@@ -1430,7 +1477,11 @@ class Transport:
         if not project.is_file():
             raise FileNotFoundError('重启需要已保存的工程文件')
         self.endpoint.parent.mkdir(parents=True, exist_ok=True)
-        command = [str(app)] if app.suffix.lower() == '.exe' else [*_resolve_python_command(app.parent), str(app)]
+        if app.suffix.lower() in ('.py', '.pyw'):
+            command = [*_resolve_python_command(app.parent), str(app)]
+        else:
+            _ensure_executable(app)
+            command = [str(app)]
         command += ['--measured-output', '--ipc-endpoint', str(self.endpoint), '--project', str(project)]
         logs = measured_workspace(project) / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
@@ -1440,8 +1491,9 @@ class Transport:
             env=env,
             stdin=subprocess.DEVNULL,
             stderr=subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
+        if os.name == 'nt':
+            popen_kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
         startupinfo = _windows_hidden_startupinfo(self.backend)
         if startupinfo is not None:
             popen_kwargs['startupinfo'] = startupinfo
@@ -1449,7 +1501,14 @@ class Transport:
         launch_wall_ts = time.time()
         with dll_directory_reset_context():
             with (logs / 'RealDataAnalyse-child.log').open('ab') as stream:
-                self.process = subprocess.Popen(command, stdout=stream, **popen_kwargs)
+                try:
+                    self.process = subprocess.Popen(command, stdout=stream, **popen_kwargs)
+                except OSError as exc:
+                    if sys.platform != 'win32' and app.suffix.lower() not in ('.py', '.pyw') and _is_pe_file(app):
+                        raise RuntimeError(
+                            f'无法在 Linux 上直接运行 Windows 可执行文件 {app.name}，请在同一目录提供对应的 Linux ELF 可执行文件（如 {app.stem}）'
+                        ) from exc
+                    raise
         _suppress_backend_foreground_win32(self.process, self.endpoint, self.backend, launch_wall_ts=launch_wall_ts)
         register_linked_backend(self, launched=True)
         if self.trace:

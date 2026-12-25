@@ -14,7 +14,7 @@ _packed_cache=EphemeralCache(budget=24*1024**2,max_entries=2048)
 _ws_bounds_lock=threading.Lock()
 _ws_bounds_cache=OrderedDict()
 _WS_BOUNDS_LIMIT=4096
-_EXECUTABLES=('klayout_app.exe','klayout.exe','klayout')
+_EXECUTABLES=('klayout_app.exe','klayout.exe','klayout') if sys.platform=='win32' else ('klayout','klayout_app.exe','klayout.exe')
 _INSTALL_VARIABLES=('DIE_SHIFT_KLAYOUT','KLAYOUT_EXE','KLAYOUT_BIN','KLAYOUT_INSTALL_DIR',
                     'KLAYOUT_ROOT','KLAYOUT_PATH','KLAYOUT_HOME')
 
@@ -45,6 +45,7 @@ def executable_candidates(manual=None):
         for candidate in paths:
             try:
                 if not candidate.is_file():continue
+                if sys.platform!='win32' and not os.access(candidate,os.X_OK):continue
                 resolved=str(candidate.resolve())
             except OSError:continue
             key=os.path.normcase(resolved)
@@ -79,6 +80,15 @@ def executable_candidates(manual=None):
             home = None
         if home:
             add(home/'KLayout')
+    else:
+        for folder in ('/usr/bin','/usr/local/bin','/opt/klayout','/opt/KLayout'):
+            add(folder)
+        try:
+            home = Path.home()
+        except RuntimeError:
+            home = None
+        if home:
+            add(home/'.local'/'bin')
     return out
 
 class DesktopBackend:
@@ -103,14 +113,15 @@ class DesktopBackend:
             # Python, the bundle or the user's TEMP directory in a Chinese path.
             shutil.copyfile(macro,self.directory/macro.name)
             shutil.copyfile(macro.with_name('native_ops.py'),self.directory/'native_ops.py')
-            env=os.environ.copy()
+            from .worker_health import clean_pyinstaller_env, dll_directory_reset_context
             # A frozen Qt/Python installation must not override KLayout's runtime.
-            for name in ('PYTHONHOME','PYTHONPATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM_PLUGIN_PATH'):env.pop(name,None)
-            if getattr(sys,'frozen',False) and 'LD_LIBRARY_PATH_ORIG' in env:env['LD_LIBRARY_PATH']=env['LD_LIBRARY_PATH_ORIG']
+            env=clean_pyinstaller_env(
+                os.environ,
+                extra_pop=('PYTHONHOME','PYTHONPATH','QT_PLUGIN_PATH','QT_QPA_PLATFORM_PLUGIN_PATH','QML2_IMPORT_PATH'),
+            )
             self.log_file=self.log_path.open('wb')
             kwargs=dict(stdin=subprocess.DEVNULL,stdout=self.log_file,stderr=subprocess.STDOUT,env=env,cwd=self.directory)
             if sys.platform=='win32':kwargs['creationflags']=subprocess.CREATE_NO_WINDOW
-            from .worker_health import dll_directory_reset_context
             with dll_directory_reset_context():
                 self.process=subprocess.Popen([executable,'-b','-r',macro.name,'-rd','dsa_connection='+config.name],**kwargs)
             deadline=time.monotonic()+30

@@ -11,7 +11,7 @@ def verify(require_klayout=False, *, build=False):
         try:module=importlib.import_module(name)
         except (ImportError,OSError) as exc:failures.append(f'{name}: {exc}')
         else:
-            if build and name == 'gdstk':
+            if build and sys.platform == 'win32' and name == 'gdstk':
                 version = getattr(module, '__version__', '')
                 match = re.match(r'^(\d+)\.(\d+)\.(\d+)', version)
                 if not match or tuple(map(int, match.groups())) < (1, 0, 2):

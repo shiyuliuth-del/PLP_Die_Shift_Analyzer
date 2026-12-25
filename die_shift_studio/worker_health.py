@@ -58,6 +58,59 @@ def unregister_process(proc):
             _ACTIVE_PROCS.discard(proc)
 
 
+def _is_under_dir(entry_path, parent_path):
+    try:
+        a = Path(entry_path).resolve()
+        b = Path(parent_path).resolve()
+        return a == b or a.is_relative_to(b)
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.normpath(str(entry_path))) == os.path.normcase(os.path.normpath(str(parent_path)))
+
+
+def clean_pyinstaller_env(env=None, *, extra_pop=()):
+    """Return a child-process environment scrubbed of PyInstaller _MEIPASS / LD_LIBRARY_PATH leakage."""
+    cleaned = dict(os.environ if env is None else env)
+    for key in extra_pop:
+        cleaned.pop(key, None)
+    if getattr(sys, 'frozen', False):
+        cleaned['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+        for key in (
+            '_MEIPASS2',
+            'PYTHONHOME',
+            'QT_PLUGIN_PATH',
+            'QT_QPA_PLATFORM_PLUGIN_PATH',
+            'QML2_IMPORT_PATH',
+            'TCL_LIBRARY',
+            'TK_LIBRARY',
+        ):
+            cleaned.pop(key, None)
+        for key in [k for k in cleaned if k.startswith('_PYI_')]:
+            cleaned.pop(key, None)
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass and 'PATH' in cleaned:
+            parts = [p for p in cleaned['PATH'].split(os.pathsep) if p and not _is_under_dir(p, meipass)]
+            cleaned['PATH'] = os.pathsep.join(parts)
+        if 'LD_LIBRARY_PATH_ORIG' in cleaned:
+            orig_ld = cleaned.pop('LD_LIBRARY_PATH_ORIG')
+            if orig_ld:
+                cleaned['LD_LIBRARY_PATH'] = orig_ld
+            else:
+                cleaned.pop('LD_LIBRARY_PATH', None)
+        elif 'LD_LIBRARY_PATH' in cleaned:
+            if meipass:
+                ld_parts = [
+                    p for p in cleaned['LD_LIBRARY_PATH'].split(os.pathsep)
+                    if p and not _is_under_dir(p, meipass)
+                ]
+                if ld_parts:
+                    cleaned['LD_LIBRARY_PATH'] = os.pathsep.join(ld_parts)
+                else:
+                    cleaned.pop('LD_LIBRARY_PATH', None)
+            else:
+                cleaned.pop('LD_LIBRARY_PATH', None)
+    return cleaned
+
+
 @contextmanager
 def dll_directory_reset_context():
     """Thread-safely clear Windows SetDllDirectoryW(_MEIPASS) while spawning an external EXE."""
