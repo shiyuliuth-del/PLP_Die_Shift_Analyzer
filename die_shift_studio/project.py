@@ -1,6 +1,17 @@
 """Project compatibility; geometry always comes from the referenced GDS."""
 from copy import deepcopy
+import math
 from .core import Parameters
+
+
+def _has_nonfinite_float(obj):
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_has_nonfinite_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_nonfinite_float(v) for v in obj)
+    return False
 
 # Optional schema-5 fields. Older GDS-backed jobs use the same view defaults
 # as a newly opened drawing, independent of the previously open project.
@@ -107,6 +118,11 @@ def normalize_project(project):
     p['dxf_options']=asdict(DxfSettings.from_dict(p.get('dxf_options')))
     from .output_compensation import normalize as normalize_compensation
     p['layer_compensation']=normalize_compensation(p.get('layer_compensation'))
+    if 'layer_definition' in p and p['layer_definition'] is not None:
+        if not isinstance(p['layer_definition'],dict):
+            raise ValueError('工程图层定义必须为对象')
+        if _has_nonfinite_float(p['layer_definition']):
+            raise ValueError('工程图层定义包含无效数值')
     from .drc_waivers import normalize as normalize_waivers
     p['ignored_drc']=normalize_waivers(p.get('ignored_drc'))
     if not isinstance(p.setdefault('dxf_directory',''),str):raise ValueError('DXF输出目录必须为文本')

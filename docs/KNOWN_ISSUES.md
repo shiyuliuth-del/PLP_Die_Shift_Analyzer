@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V166 DieShiftAnalyze 启动配置原生支持 DieShiftWorkbench「图层定义」卡片
+
+`Die_Shift_Analyze.startup.json` 传入的图层定义仅作用于当前图纸中实际存在的层号（图纸中不存在的多余层号会安全跳过，而 `layer_definition` 原始字典则完整原样保留供工程保存时回写）；空白启动（未指定 `project`）时附带的图层定义作为一次性待应用配置，在首次打开图纸或工程后即消费清空，避免影响后续手动切换的其他工程。当配置文件显式指定 `project`（即使 `auto_open: false` 或路径暂时不可达）时，图层定义严格绑定该工程而不作用于其他工程；若启动配置的 `roles`/`layer_order` 相对已有工程发生了拓扑变化，系统会自动清理原 `partition_snapshot` 与 `saved_results` 缓存并标记待自动保存。本轮全部 45 项回归测试（含新增 `tests/test_v166.py` 13 项解析、GUI 集成、持久化与 11 项审计回归测试，以及 V149/V153/V157/V159/V160/V165 关联套件）与 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机打包 EXE 与 `DieShiftWorkbench`「图层定义」卡片联调体验待 CI 及用户侧确认。
+
 ## V165 RealDataAnalyse 完全无窗口模式（Headless CLI）与 AI 对接文档
 
 在 Windows 打包版（`RealDataAnalyse_V*.exe`，PyInstaller `console=False`）下以无窗口模式运行时，须直接调用 `RealDataAnalyse_V*.exe --headless ...`（或源码 `python RealDataAnalyse/main.py --headless ...`），不可通过 `RealDataAnalyze_RUN.bat` 间接拉起（`.bat` 使用 `start ""` / `pythonw.exe` 异步启动桌面 GUI 且不等待退出码）；自动化系统通过管道捕获 `stdout` 时建议同步传入 `--log`、`--status-file` 与 `--result` 以获得最强跨平台可观测性。与 GUI 规则一致，使用 `[方案二]DieShiftMethod`（`LayerCompensation`）时 `-o/--output` 输出路径须位于所选项目文件夹内部。本轮全部测试（含拦截 `PyQt5`/`PyQt6`/`RealDataAnalyse.gui` 的真实子进程零 Qt 验证、`tests/test_v165.py` 7 组端到端与 17 项审计回归测试，以及 V157～V164 关联回归套件）与 `tools/check_contribution.py` 均在 Linux 环境验证通过，Windows 打包 EXE 实机 `AttachConsole(-1)` 交互台与 `DieShiftWorkbench` 托管无窗口联调待 CI 及用户侧确认。

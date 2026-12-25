@@ -5,6 +5,7 @@ JSON configuration file placed next to the executable (or repository root in
 source mode). When no configuration file exists, both applications start in
 their normal default state.
 """
+from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import math
@@ -64,6 +65,14 @@ _AUTO_CLOSE_ON_FINISH_KEYS = ('auto_close_on_finish',)
 _HEADLESS_KEYS = ('headless', 'no_gui')
 _WORKERS_KEYS = ('workers', 'max_workers')
 _MEMORY_MB_KEYS = ('memory_mb', 'max_memory_mb')
+_ROLES_KEYS = ('roles',)
+_LAYER_ORDER_KEYS = ('layer_order',)
+_VISIBILITY_KEYS = ('visibility',)
+_LAYER_EXPORTS_KEYS = ('layer_exports',)
+_LAYER_COMPENSATION_KEYS = ('layer_compensation',)
+_LAYER_DEFINITION_KEYS = ('layer_definition',)
+_DIE_SHIFT_DRAWING_SUFFIXES = ('.gds', '.gdsii', '.oas', '.oasis')
+_GDS_LAYER_KEY_RE = re.compile(r'^\d+/\d+$')
 
 MIN_WORKERS = 1
 MAX_WORKERS = 64
@@ -132,7 +141,27 @@ class StartupConfig:
     workers: int | None = None
     memory_mb: int | None = None
     explicit_disable: bool = False
+    roles: dict[str, str] | None = None
+    layer_order: list[str] | None = None
+    visibility: dict[str, bool] | None = None
+    layer_exports: dict[str, bool] | None = None
+    layer_compensation: dict[str, float] | None = None
+    layer_definition: dict | None = None
     warning: str = ''
+
+    @property
+    def has_layer_overrides(self) -> bool:
+        return any(
+            val is not None
+            for val in (
+                self.roles,
+                self.layer_order,
+                self.visibility,
+                self.layer_exports,
+                self.layer_compensation,
+                self.layer_definition,
+            )
+        )
 
 
 def _norm_key(key):
@@ -512,6 +541,261 @@ def _parse_backend_dirs(section, top, base_dir, *, filename, warnings):
     return merged
 
 
+def _pick_field_value(section, top, keys):
+    matches = _lookup_all(section, keys)
+    if not matches:
+        matches = _lookup_all(top, keys)
+    if not matches:
+        return False, None
+    return True, matches[0][1]
+
+
+def _parse_roles(section, top, *, filename, warnings):
+    found, raw_map = _pick_field_value(section, top, _ROLES_KEYS)
+    if not found or raw_map is None:
+        return None, set()
+    if not isinstance(raw_map, dict):
+        warnings.append(f'启动配置 {filename} 中 roles 字段须为 JSON 对象，已忽略。')
+        return None, set()
+    from .layer_roles import EXPORT_ONLY, ROLES, canonical_roles
+    out = {}
+    implied_exports = set()
+    for raw_k, raw_v in raw_map.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            warnings.append(f'启动配置 {filename} 中 roles 包含无效层号键 {raw_k!r}，已忽略。')
+            continue
+        key = raw_k.strip()
+        if not isinstance(raw_v, str) or not raw_v.strip():
+            warnings.append(f'启动配置 {filename} 中 roles[{key!r}] 须为非空用途字符串，已忽略。')
+            continue
+        role_raw = raw_v.strip()
+        canon = canonical_roles({key: role_raw})[key]
+        if canon not in ROLES:
+            warnings.append(f'启动配置 {filename} 中 roles[{key!r}]={role_raw!r} 不是有效的图层用途，已忽略。')
+            continue
+        out[key] = canon
+        if role_raw == EXPORT_ONLY:
+            implied_exports.add(key)
+        else:
+            implied_exports.discard(key)
+    if not out:
+        return None, set()
+    return out, implied_exports
+
+
+def _parse_layer_order(section, top, *, filename, warnings):
+    found, raw_list = _pick_field_value(section, top, _LAYER_ORDER_KEYS)
+    if not found or raw_list is None:
+        return None
+    if not isinstance(raw_list, list):
+        warnings.append(f'启动配置 {filename} 中 layer_order 字段须为层号字符串列表，已忽略。')
+        return None
+    out = []
+    seen = set()
+    for item in raw_list:
+        if not isinstance(item, str) or not item.strip():
+            warnings.append(f'启动配置 {filename} 中 layer_order 包含无效层号 {item!r}，已忽略。')
+            continue
+        key = item.strip()
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    if not out:
+        return None
+    return out
+
+
+def _parse_bool_layer_map(section, top, keys, *, field_name, filename, warnings):
+    found, raw_map = _pick_field_value(section, top, keys)
+    if not found or raw_map is None:
+        return None
+    if not isinstance(raw_map, dict):
+        warnings.append(f'启动配置 {filename} 中 {field_name} 字段须为 JSON 对象，已忽略。')
+        return None
+    out = {}
+    for raw_k, raw_v in raw_map.items():
+        if not isinstance(raw_k, str) or not raw_k.strip():
+            warnings.append(f'启动配置 {filename} 中 {field_name} 包含无效层号键 {raw_k!r}，已忽略。')
+            continue
+        key = raw_k.strip()
+        val, warn = _parse_bool(raw_v, None, field=f'{field_name}[{key!r}]', filename=filename)
+        if warn or val is None:
+            warnings.append(f'启动配置 {filename} 中 {field_name}[{key!r}]={raw_v!r} 不是有效布尔值，已忽略。')
+            continue
+        out[key] = bool(val)
+    if not out:
+        return None
+    return out
+
+
+def _parse_layer_compensation(section, top, *, filename, warnings):
+    found, raw_map = _pick_field_value(section, top, _LAYER_COMPENSATION_KEYS)
+    if not found or raw_map is None:
+        return None
+    if not isinstance(raw_map, dict):
+        warnings.append(f'启动配置 {filename} 中 layer_compensation 字段须为 JSON 对象，已忽略。')
+        return None
+    out = {}
+    for raw_k, raw_v in raw_map.items():
+        if not isinstance(raw_k, str) or not _GDS_LAYER_KEY_RE.fullmatch(raw_k.strip()):
+            warnings.append(f'启动配置 {filename} 中 layer_compensation 层号键 {raw_k!r} 无效（须为如 "10/0"），已忽略。')
+            continue
+        key = raw_k.strip()
+        val = None
+        if isinstance(raw_v, bool):
+            val = None
+        elif isinstance(raw_v, (int, float)):
+            val = float(raw_v)
+        elif isinstance(raw_v, str) and raw_v.strip():
+            try:
+                val = float(raw_v.strip())
+            except ValueError:
+                val = None
+        if val is None or not math.isfinite(val) or not -1000.0 <= val <= 1000.0:
+            warnings.append(f'启动配置 {filename} 中 layer_compensation[{key!r}]={raw_v!r} 无效（须为 −1000 至 +1000 μm），已忽略。')
+            continue
+        rounded = round(val, 3)
+        if rounded == 0.0:
+            rounded = 0.0
+        out[key] = rounded
+    if not out:
+        return None
+    return out
+
+
+def _has_nonfinite_float(obj):
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_has_nonfinite_float(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_nonfinite_float(v) for v in obj)
+    return False
+
+
+def _parse_layer_definition(section, top, *, filename, warnings):
+    found, raw_val = _pick_field_value(section, top, _LAYER_DEFINITION_KEYS)
+    if not found or raw_val is None:
+        return None
+    if not isinstance(raw_val, dict):
+        warnings.append(f'启动配置 {filename} 中 layer_definition 字段须为 JSON 对象，已忽略。')
+        return None
+    if _has_nonfinite_float(raw_val):
+        warnings.append(f'启动配置 {filename} 中 layer_definition 包含非有限数值（NaN/Infinity），已忽略。')
+        return None
+    return deepcopy(raw_val)
+
+
+def apply_startup_layer_overrides(project, cfg, *, available_layers=None, auto_roles=None, is_new_project=False):
+    """Apply optional DieShiftWorkbench layer-definition overrides onto a project dict.
+
+    Returns ``(updated_project, changed, explicit_compensation)`` where:
+    - Fields omitted (``None``) in ``cfg`` leave the original project values untouched.
+    - ``explicit_compensation`` retains explicit ``0.0`` overrides so GUI spinboxes
+      reflect ``0.0`` instead of falling back to role defaults.
+    """
+    if cfg is None or not cfg.has_layer_overrides:
+        return project, False, {}
+    out = deepcopy(project) if project else {'schema_version': 5}
+    layer_list = list(available_layers) if available_layers is not None else None
+    layer_set = set(layer_list) if layer_list is not None else None
+    orig_roles = dict(out.get('roles') or (auto_roles or {}))
+    changed = False
+    topology_changed = False
+
+    if cfg.roles is not None:
+        base_roles = dict(orig_roles)
+        stage_hints = dict(out.get('stage_hints') or {}) if 'stage_hints' in out else None
+        selectability = dict(out.get('selectability') or {}) if 'selectability' in out else None
+        for k, role in cfg.roles.items():
+            if layer_set is not None and k not in layer_set:
+                continue
+            if base_roles.get(k) != role:
+                changed = True
+                topology_changed = True
+                if stage_hints is not None:
+                    stage_hints.pop(k, None)
+                if selectability is not None:
+                    selectability[k] = (role == '固定RDL')
+            base_roles[k] = role
+        out['roles'] = base_roles
+        if stage_hints is not None:
+            out['stage_hints'] = stage_hints
+        if selectability is not None:
+            out['selectability'] = selectability
+
+    if cfg.layer_order is not None:
+        old_saved = list(out.get('layer_order') or ())
+        override_order = [k for k in cfg.layer_order if layer_set is None or k in layer_set]
+        if override_order:
+            if layer_list is not None:
+                old_effective = list(dict.fromkeys([k for k in old_saved if k in layer_set] + layer_list))
+                tail = [k for k in old_effective if k not in override_order]
+            else:
+                old_effective = list(dict.fromkeys(old_saved))
+                tail = [k for k in old_effective if k not in override_order]
+            new_order = list(dict.fromkeys([*override_order, *tail]))
+            if new_order != old_effective:
+                changed = True
+                topology_changed = True
+            out['layer_order'] = new_order
+
+    if topology_changed:
+        out.pop('partition_snapshot', None)
+        out.pop('saved_results', None)
+
+    if cfg.visibility is not None:
+        from .layer_roles import NON_PARTICIPATING
+        vis = dict(out.get('visibility') or {})
+        for k, flag in cfg.visibility.items():
+            if layer_set is not None and k not in layer_set:
+                continue
+            old_vis = vis.get(k, orig_roles.get(k, '不参与') not in NON_PARTICIPATING)
+            if old_vis is not bool(flag):
+                changed = True
+            vis[k] = bool(flag)
+        out['visibility'] = vis
+
+    if cfg.layer_exports is not None:
+        exp = dict(out.get('layer_exports') or {})
+        if not exp and not is_new_project and orig_roles:
+            from .layer_roles import default_export
+            exp = {k: default_export(r) for k, r in orig_roles.items()}
+        for k, flag in cfg.layer_exports.items():
+            if layer_set is not None and k not in layer_set:
+                continue
+            if exp.get(k) is not bool(flag):
+                changed = True
+            exp[k] = bool(flag)
+        out['layer_exports'] = exp
+
+    explicit_comp = {}
+    if cfg.layer_compensation is not None:
+        comp = dict(out.get('layer_compensation') or {})
+        for k, val in cfg.layer_compensation.items():
+            if layer_set is not None and k not in layer_set:
+                continue
+            rounded = round(float(val), 3)
+            if rounded == 0.0:
+                rounded = 0.0
+            old_val = round(float(comp.get(k, 0.0)), 3)
+            if old_val != rounded:
+                changed = True
+            explicit_comp[k] = rounded
+            if rounded:
+                comp[k] = rounded
+            else:
+                comp.pop(k, None)
+        out['layer_compensation'] = comp
+
+    if cfg.layer_definition is not None:
+        if out.get('layer_definition') != cfg.layer_definition:
+            changed = True
+        out['layer_definition'] = deepcopy(cfg.layer_definition)
+
+    return out, changed, explicit_comp
+
+
 def load_startup_config(app, base_dir=None, *, config_path=None):
     """Load executable-adjacent startup JSON config for ``app`` ('die_shift' | 'real_data').
 
@@ -575,14 +859,54 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                 warning=f'启动配置 {path.name} 中 {alias} 节须为 JSON 对象，已按默认状态启动。',
             )
 
-    # Parse optional UI & backend directory hints even when auto_open is false
-    # or no project is specified (e.g., blank Workbench launch).
+    # Parse optional UI, backend directory, and DieShiftWorkbench layer-definition
+    # hints even when auto_open is false or no project is specified.
     initial_tab = _parse_initial_tab(section, top, filename=path.name, warnings=warnings)
     backend_dirs = _parse_backend_dirs(section, top, path.parent, filename=path.name, warnings=warnings)
     headless = (
         _resolve_bool_field(section, top, _HEADLESS_KEYS, False, field='headless', filename=path.name, warnings=warnings)
         if app == 'real_data' else False
     )
+    layer_fields = {}
+    if app == 'die_shift':
+        parsed_roles, implied_exports = _parse_roles(section, top, filename=path.name, warnings=warnings)
+        parsed_order = _parse_layer_order(section, top, filename=path.name, warnings=warnings)
+        parsed_visibility = _parse_bool_layer_map(
+            section, top, _VISIBILITY_KEYS, field_name='visibility', filename=path.name, warnings=warnings,
+        )
+        parsed_exports = _parse_bool_layer_map(
+            section, top, _LAYER_EXPORTS_KEYS, field_name='layer_exports', filename=path.name, warnings=warnings,
+        )
+        if implied_exports:
+            merged_exports = dict(parsed_exports or {})
+            for k in implied_exports:
+                merged_exports.setdefault(k, True)
+            parsed_exports = merged_exports
+        parsed_comp = _parse_layer_compensation(section, top, filename=path.name, warnings=warnings)
+        parsed_def = _parse_layer_definition(section, top, filename=path.name, warnings=warnings)
+        layer_fields = dict(
+            roles=parsed_roles,
+            layer_order=parsed_order,
+            visibility=parsed_visibility,
+            layer_exports=parsed_exports,
+            layer_compensation=parsed_comp,
+            layer_definition=parsed_def,
+        )
+
+    # Extract target project raw string before checking auto_open so callers
+    # always know whether this config targets a specific project (prevents
+    # project-bound layer overrides from leaking onto unrelated openings when
+    # auto_open is false or the target path is invalid).
+    sec_proj_matches = _lookup_all(section, _PROJECT_KEYS)
+    top_proj_matches = _lookup_all(top, _PROJECT_KEYS)
+    proj_matches = sec_proj_matches if sec_proj_matches else top_proj_matches
+    proj_val = proj_matches[0][1] if proj_matches else None
+    if isinstance(proj_val, str):
+        raw_project = proj_val.strip()
+    elif proj_val is not None:
+        raw_project = str(proj_val)
+    else:
+        raw_project = ''
 
     # Determine enable flag: section overrides top-level; defaults to True when omitted.
     enabled = _resolve_bool_field(section, top, _ENABLE_KEYS, True, field='auto_open', filename=path.name, warnings=warnings)
@@ -590,30 +914,29 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         return StartupConfig(
             config_path=path,
             enabled=False,
+            raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
             headless=headless,
             explicit_disable=True,
+            **layer_fields,
             warning='；'.join(warnings),
         )
 
     # Determine target project: section overrides top-level (even empty string / null disables).
-    sec_proj_matches = _lookup_all(section, _PROJECT_KEYS)
-    top_proj_matches = _lookup_all(top, _PROJECT_KEYS)
-    proj_matches = sec_proj_matches if sec_proj_matches else top_proj_matches
     if len(proj_matches) > 1:
         warnings.append(
             f'启动配置 {path.name} 包含多个工程路径字段（{" / ".join(k for k, _ in proj_matches)}），已采用 {proj_matches[0][0]}。'
         )
-    proj_val = proj_matches[0][1] if proj_matches else None
 
-    if proj_val is None or (isinstance(proj_val, str) and not proj_val.strip()):
+    if proj_val is None or (isinstance(proj_val, str) and not raw_project):
         return StartupConfig(
             config_path=path,
             enabled=False,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
             headless=headless,
+            **layer_fields,
             warning='；'.join(warnings),
         )
     if not isinstance(proj_val, str):
@@ -621,13 +944,14 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         return StartupConfig(
             config_path=path,
             enabled=False,
+            raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
             headless=headless,
+            **layer_fields,
             warning='；'.join(warnings),
         )
 
-    raw_project = proj_val.strip()
     try:
         target = _resolve_target_path(raw_project, path.parent, app=app)
     except (OSError, ValueError) as exc:
@@ -639,6 +963,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
             headless=headless,
+            **layer_fields,
             warning='；'.join(warnings),
         )
 
@@ -653,21 +978,26 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
                     headless=headless,
+                    **layer_fields,
                     warning='；'.join(warnings),
                 )
-            target = resolve_project_path(target)
-            if not target.is_file():
-                warnings.append(f'启动配置 {path.name} 指定的工程文件不存在，已按默认状态启动：{target}')
-                return StartupConfig(
-                    config_path=path,
-                    enabled=False,
-                    raw_project=raw_project,
-                    initial_tab=initial_tab,
-                    backend_dirs=backend_dirs,
-                    headless=headless,
-                    warning='；'.join(warnings),
-                )
-            _validate_die_shift_project_file(target)
+            if target.is_file() and target.suffix.lower() in _DIE_SHIFT_DRAWING_SUFFIXES:
+                pass
+            else:
+                target = resolve_project_path(target)
+                if not target.is_file():
+                    warnings.append(f'启动配置 {path.name} 指定的工程文件不存在，已按默认状态启动：{target}')
+                    return StartupConfig(
+                        config_path=path,
+                        enabled=False,
+                        raw_project=raw_project,
+                        initial_tab=initial_tab,
+                        backend_dirs=backend_dirs,
+                        headless=headless,
+                        **layer_fields,
+                        warning='；'.join(warnings),
+                    )
+                _validate_die_shift_project_file(target)
         else:
             if not target.is_dir():
                 warnings.append(f'启动配置 {path.name} 指定的项目文件夹不存在，已按默认状态启动：{target}')
@@ -700,6 +1030,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
             headless=headless,
+            **layer_fields,
             warning='；'.join(warnings),
         )
 
@@ -765,5 +1096,6 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         headless=headless,
         workers=workers,
         memory_mb=memory_mb,
+        **layer_fields,
         warning='；'.join(warnings),
     )
