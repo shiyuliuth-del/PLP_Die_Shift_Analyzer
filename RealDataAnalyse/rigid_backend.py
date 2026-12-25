@@ -306,7 +306,7 @@ def engine_hashes():
 class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
-                 omit_error_packages=False,theory_coords=None,**kwargs):
+                 omit_error_packages=False,theory_coords=None,track_running_state=False,**kwargs):
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
         self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
         self.progress=progress; self.workers=min(8,workers or min(4,os.cpu_count() or 1))
@@ -314,8 +314,20 @@ class RigidRunner:
         if type(omit_error_packages) is not bool:raise ValueError('不输出失效封装须为布尔值')
         self.omit_error_packages=omit_error_packages
         self.theory_coords=theory_coords
+        self._track_running_state=track_running_state
         if self.output.suffix.lower()!='.oas':raise ValueError('制造图纸输出须为 .oas')
         if any(bypass_limits) or any(skip_drc_limits):raise ValueError('分层补偿逐封装完整校核，不支持原图直出或跳过校核阈值')
+
+    def _should_track_running(self):
+        flag = self._track_running_state
+        if isinstance(flag, threading.Event):
+            return flag.is_set()
+        if callable(flag):
+            try:
+                return bool(flag())
+            except Exception:
+                return False
+        return bool(flag)
 
     def run(self):
         settings,doc,base = load_config(self.project)
@@ -362,14 +374,20 @@ class RigidRunner:
                 completed_ok=False
                 running_buf=[]
                 last_running_flush=time.monotonic()
+                was_tracking_running=False
                 try:
                     while index<len(jobs) or pending:
                         if self.stop.is_set():marker.touch();raise InterruptedError('已停止；原输出未替换')
+                        tracking_now=self._should_track_running()
+                        if tracking_now and not was_tracking_running and pending:
+                            running_buf.extend(s for s, _ in pending.values())
+                        was_tracking_running=tracking_now
                         while index<len(jobs) and len(pending)<self.workers*2:
                             seq,package,raw=jobs[index];index+=1
                             payload=json.loads(raw);path=str(stage/f'{seq}.oas')
                             future=pool.submit(_solve_package,seq,package,payload,path);pending[future]=(seq,path)
-                            running_buf.append(seq)
+                            if tracking_now:
+                                running_buf.append(seq)
                         if running_buf and (len(running_buf)>=max(4,self.workers) or time.monotonic()-last_running_flush>=.25 or index>=len(jobs)):
                             with ledger.db:
                                 ledger.db.executemany("update packages set state='running' where seq=? and state='pending'",((s,) for s in running_buf))
@@ -387,6 +405,7 @@ class RigidRunner:
                             ledger.set('display_progress',[len(results),failed])
                             ledger.set('elapsed_seconds',cur_elapsed)
                             self.progress(dict(current=len(results),total=len(jobs),package_count=True,published=False,
+                                               stage='[3/6] 分层刚体补偿',
                                                failed_packages=failed,error_packages=failed,elapsed_seconds=cur_elapsed,
                                                text=f'分层补偿 {len(results)}/{len(jobs)} · FAIL {failed}'))
                     completed_ok=True
@@ -406,7 +425,9 @@ class RigidRunner:
                         stop_pool(pool)
                 if self.stop.is_set():raise InterruptedError('已停止；原输出未替换')
                 results.sort(key=lambda r:r['seq'])
-                self.progress('校验并合成大板 OAS 与补偿明细')
+                self.progress(dict(phase=True,stage_index=4,stage_total=6,stage_fraction=0.1,
+                                   completed=len(results),total=len(jobs),
+                                   text='[4/6] 生成整板分层 Cell 图纸 · 校验并合成大板 OAS 与补偿明细'))
                 lib=gdstk.Library(unit=1e-6,precision=max(1e-12,doc.grid_um*1e-6));panel=lib.new_cell('LAYER_COMPENSATED_PANEL')
                 emitted_count = 0
                 for record in results:
@@ -499,6 +520,9 @@ class RigidRunner:
                     except OSError:pass
                 with ledger.db:
                     ledger.db.execute("update packages set state=case when state='computed' then 'committed' else 'committed_with_issues' end")
+                self.progress(dict(phase=True,stage_index=5,stage_total=6,stage_fraction=0.5,
+                                   completed=len(results),total=len(jobs),
+                                   text='[5/6] 原子替换与报告发布 · 正在输出 ERROR、良率报表与芯片失效检查 Map'))
                 error_excel = None
                 error_rows = 0
                 try:

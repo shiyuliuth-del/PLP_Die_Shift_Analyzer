@@ -53,6 +53,7 @@ from .projects import (
     split_template_spec,
     template_files,
 )
+from .progress_model import overall_progress_units, parse_stage_tag
 from .result_geometry import settings as geometry_settings
 from .runner import Runner, nominal_limits
 from .storage import atomic_replace, configure_logging, read_task_metadata, sha256
@@ -753,18 +754,18 @@ class _CancelFileWatcher:
 
 
 def _compute_percent(stage_index: int, stage_total: int, stage_fraction: float = 0.0,
-                     completed: int = 0, total: int = 0) -> int:
-    if stage_total > 0 and stage_index > 0:
-        idx = max(1, min(stage_total, int(stage_index)))
-        frac = max(0.0, min(1.0, float(stage_fraction)))
-        if idx == 3 and total > 0:
-            # Batch computation is the main workload; map smoothly within its stage window.
-            frac = max(frac, min(1.0, completed / float(total)))
-        pct = ((idx - 1) + frac) / float(stage_total) * 100.0
-        return max(0, min(100, int(round(pct))))
-    if total > 0:
-        return max(0, min(100, int(round(completed / float(total) * 100.0))))
-    return 0
+                     completed: int = 0, total: int = 0, *, sealed: int | None = None,
+                     published: bool = False) -> int:
+    units = overall_progress_units(
+        stage_index=stage_index,
+        stage_total=stage_total,
+        stage_fraction=stage_fraction,
+        completed=completed,
+        total=total,
+        sealed=sealed,
+        published=published,
+    )
+    return max(0, min(100, int(round(units / 100.0))))
 
 
 def _peek_early_sinks(args: argparse.Namespace) -> dict:
@@ -1591,7 +1592,9 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         stage_total=6 if backend == BACKEND_LAYER else 8,
         stage_fraction=0.0,
         completed=0,
+        sealed=0,
         total=0,
+        max_units=0,
         failed=0,
         errors=0,
         spec1=0,
@@ -1602,6 +1605,20 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         warnings=[],
         database='',
     )
+
+    def _monotonic_pct(*, published: bool = False) -> int:
+        units = overall_progress_units(
+            stage_index=live['stage_index'],
+            stage_total=live['stage_total'],
+            stage_fraction=live['stage_fraction'],
+            completed=live['completed'],
+            total=live['total'],
+            sealed=live['sealed'] if live['stage_total'] == 8 else None,
+            published=published,
+        )
+        if units > live['max_units']:
+            live['max_units'] = units
+        return max(0, min(100, int(round(live['max_units'] / 100.0))))
 
     def _current_metrics() -> dict:
         return dict(
@@ -1627,7 +1644,9 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                 runlog.write(str(update.get('text') or ''), level='INFO')
                 return
             if update.get('package_count'):
-                live['completed'] = int(update.get('current', live['completed']) or 0)
+                live['completed'] = max(live['completed'], int(update.get('current', live['completed']) or 0))
+                if update.get('sealed') is not None:
+                    live['sealed'] = max(live['sealed'], int(update['sealed']))
                 live['total'] = int(update.get('total', live['total']) or 0)
                 live['failed'] = int(update.get('failed_packages', live['failed']) or 0)
                 err_v = update.get('error_packages')
@@ -1641,10 +1660,12 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                     live['min_s'] = float(update['min_spacing_um'])
                 if update.get('stage'):
                     live['stage'] = str(update['stage'])
-                pct = _compute_percent(
-                    live['stage_index'], live['stage_total'], live['stage_fraction'],
-                    live['completed'], live['total'],
-                )
+                    s_idx, s_tot = parse_stage_tag(live['stage'])
+                    if s_idx > 0:
+                        live['stage_index'] = s_idx
+                    if s_tot > 0:
+                        live['stage_total'] = s_tot
+                pct = _monotonic_pct(published=bool(update.get('published')))
                 ws_part = (
                     f' · W/S:{live["min_w"]:.2f}/{live["min_s"]:.2f}'
                     if live['min_w'] is not None and live['min_s'] is not None else ''
@@ -1678,22 +1699,30 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                 return
             if update.get('phase'):
                 txt = str(update.get('text') or '')
-                if update.get('stage_index'):
+                has_stage = bool(update.get('stage_index'))
+                if has_stage:
                     live['stage_index'] = int(update['stage_index'])
                 if update.get('stage_total'):
                     live['stage_total'] = int(update['stage_total'])
                 if update.get('stage_fraction') is not None:
                     live['stage_fraction'] = float(update['stage_fraction'])
+                if 'completed' in update and update['completed'] is not None:
+                    live['completed'] = max(live['completed'], int(update['completed']))
+                    if update.get('total') is not None and int(update['total']) > 0:
+                        live['total'] = int(update['total'])
+                if 'sealed' in update and update['sealed'] is not None:
+                    live['sealed'] = max(live['sealed'], int(update['sealed']))
                 if txt.startswith('['):
                     live['stage'] = txt.split(' · ')[0]
                 if update.get('min_width_um') is not None:
                     live['min_w'] = float(update['min_width_um'])
                 if update.get('min_spacing_um') is not None:
                     live['min_s'] = float(update['min_spacing_um'])
-                pct = _compute_percent(
-                    live['stage_index'], live['stage_total'], live['stage_fraction'],
-                    live['completed'], live['total'],
-                )
+                # Unstaged advisory phase (e.g. GlobalRunQueue waiting) must not jump progress via idx==0 fallback.
+                if live['stage_index'] > 0 and has_stage:
+                    pct = _monotonic_pct()
+                else:
+                    pct = max(0, min(100, int(round(live['max_units'] / 100.0))))
                 runlog.stage(txt, stage_index=live['stage_index'], stage_total=live['stage_total'])
                 reporter.update(
                     state='running',
@@ -1897,6 +1926,16 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     # Run / Resume full panel computation
     meta = read_task_metadata(target_db)
     frozen = meta.get('config') or {}
+    # Seed initial resume counts for resumable backends (LayerRunner always recomputes from 0).
+    live['total'] = int(meta.get('count', 0) or 0)
+    if backend != BACKEND_LAYER:
+        prior_sealed = sum(seg.get('receipt', {}).get('cells', 0) for seg in (meta.get('sealed_segments') or []))
+        prior_disp = meta.get('display_progress') or [0, 0]
+        live['sealed'] = max(live['sealed'], int(prior_sealed))
+        live['completed'] = max(live['completed'], int(prior_disp[0]) if len(prior_disp) >= 1 else 0, live['sealed'])
+        if live['total'] > 0 and live['completed'] > 0:
+            live['stage_index'] = 1
+            _monotonic_pct()
     # Verify measurement sources have not changed on disk (same guard as GUI do_run)
     for src in [*meta.get('sources', []), *meta.get('coordinate_sources', [])]:
         if sha256(src['path'], stop) != src['sha256']:
@@ -1925,6 +1964,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         result_options=dict(plan['result_options']),
         backend=backend,
         app_dir=plan['app_dir'],
+        track_running_state=False,
     )
     if transport_override is not None:
         runner_kwargs['transport'] = transport_override

@@ -174,7 +174,7 @@ class LayerRunner:
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
                  templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
-                 theory_coords=None, **unused):
+                 theory_coords=None, track_running_state=False, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
@@ -238,6 +238,9 @@ class LayerRunner:
             if len(self.templates) == 1:
                 self.template = self.templates[0]
         self.ledger = None
+        self.total = 0
+        self.completed_count = 0
+        self._track_running_state = track_running_state
         self._elapsed_base = 0.0
         self._run_started = None
         self.min_width_um = None
@@ -331,6 +334,17 @@ class LayerRunner:
         except Exception:
             pass
 
+    def _should_track_running(self):
+        flag = self._track_running_state
+        if isinstance(flag, threading.Event):
+            return flag.is_set()
+        if callable(flag):
+            try:
+                return bool(flag())
+            except Exception:
+                return False
+        return bool(flag)
+
     def set_stage(self, index, title, detail=None, *, stage_fraction=0.0):
         self._stage = (index, self.TOTAL_STAGES, title)
         label = f'[{index}/{self.TOTAL_STAGES}] {title}'
@@ -340,6 +354,7 @@ class LayerRunner:
         self.progress(dict(
             phase=True, stage_index=index, stage_total=self.TOTAL_STAGES,
             stage_fraction=float(stage_fraction), text=text,
+            completed=self.completed_count, total=self.total,
             min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
         ))
 
@@ -349,6 +364,7 @@ class LayerRunner:
             self.ledger.event(tagged)
         payload = dict(
             phase=True, stage_index=self._stage[0], stage_total=self.TOTAL_STAGES, text=tagged,
+            completed=self.completed_count, total=self.total,
             min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
         )
         if stage_fraction is not None:
@@ -558,6 +574,8 @@ class LayerRunner:
                     self.note('分层服务未声明阈值支持。命中阈值的封装使用内置分层算法，其余封装由原服务计算')
                 self._measure_source_ws(info)
                 window = max(1, min(16, begin['queue_limit']))
+                self.total = total
+                self.completed_count = 0
                 completed = raw_failed = eff_failed = eff_errors = spec1_count = 0
                 rectangles = edge_rectangles = nominal_count = skipped_count = 0
                 missing_gate_ws = False
@@ -623,6 +641,7 @@ class LayerRunner:
                         try:
                             from die_shift_studio.worker_health import is_memory_low, wait_memory
                             last_mem_check = time.monotonic()
+                            was_tracking_running = False
                             while pending or not exhausted:
                                 if self.stop.is_set():
                                     raise InterruptedError('已停止整板计算，旧图纸未替换')
@@ -635,13 +654,18 @@ class LayerRunner:
                                             self.phase('系统可用内存偏低，等待在途封装释放内存后再继续派发')
                                             wait(pending, timeout=.5, return_when=FIRST_COMPLETED)
                                             continue
+                                tracking_now = self._should_track_running()
+                                if tracking_now and not was_tracking_running and pending:
+                                    running_seqs.extend(pending.values())
+                                was_tracking_running = tracking_now
                                 while not exhausted and len(pending) < window:
                                     row = cursor.fetchone()
                                     if row is None:
                                         exhausted = True
                                         break
                                     seq, raw = row
-                                    running_seqs.append(seq)
+                                    if tracking_now:
+                                        running_seqs.append(seq)
                                     pending[pool.submit(calculate, raw)] = seq
                                 if running_seqs and (len(running_seqs) >= flush_batch or time.monotonic() - last_flush >= .25):
                                     flush_rows()
@@ -650,6 +674,7 @@ class LayerRunner:
                                     seq = pending.pop(future)
                                     task, result = future.result()
                                     completed += 1
+                                    self.completed_count = completed
                                     self._update_ws(result.get('min_width_um'), result.get('min_spacing_um'))
                                     has_rec_ws = receipt_has_required_ws(self.ws_gate, result)
                                     nominal_count += int(result.get('use_nominal', False))
@@ -903,6 +928,7 @@ class LayerRunner:
                         self.note('任务启动时的旧目标图纸已不存在，直接发布新结果', 'INFO')
                     report = publish_panel(stage, self.output, report_source, self.stop)
                     finished = True
+                    self.phase('最终 OAS 已落盘 · 正在输出 ERROR 与补偿报告', stage_fraction=0.35)
                     with ledger.db:
                         ledger.db.execute("update packages set state=case when state='computed_with_issues' then 'committed_with_issues' else 'committed' end")
                     error_excel = None
@@ -928,6 +954,7 @@ class LayerRunner:
                         )
                     except Exception as exc:
                         self.note(f'自动导出方案二补偿 Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                    self.phase('正在输出良率报表与芯片失效检查 Map', stage_fraction=0.75)
                     panel_reports = None
                     try:
                         from .panel_reports import export_panel_reports
@@ -937,6 +964,7 @@ class LayerRunner:
                         )
                     except Exception as exc:
                         self.note(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                    self.phase('正在提交任务账本与汇总统计', stage_fraction=0.95)
                     for key_name, value in dict(
                         state='completed', failed_packages=eff_failed, issue_packages=eff_errors,
                         effective_error_packages=eff_errors, effective_failed_packages=eff_failed,

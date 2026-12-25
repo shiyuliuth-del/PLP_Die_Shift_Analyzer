@@ -255,7 +255,8 @@ class Runner:
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
                  create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
-                 templates=None, omit_error_packages=False, ws_gate=None, theory_coords=None):
+                 templates=None, omit_error_packages=False, ws_gate=None, theory_coords=None,
+                 track_running_state=False):
         backend = normalize_backend(backend)
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
@@ -340,9 +341,11 @@ class Runner:
         self.ledger = None
         self.total = 0
         self.completed_count = 0
+        self.sealed_count = 0
         self.failed_count = 0
         self.error_count = 0
         self.spec1_count = 0
+        self._track_running_state = track_running_state
         self.min_width_um = None
         self.min_spacing_um = None
         self._verified_digests = {}
@@ -585,6 +588,17 @@ class Runner:
                 self.ledger.set('min_ws', [mw, ms])
                 self.report_packages(self.completed_count, self.failed_count, self.error_count, spec1_packages=self.spec1_count)
 
+    def _should_track_running(self):
+        flag = self._track_running_state
+        if isinstance(flag, threading.Event):
+            return flag.is_set()
+        if callable(flag):
+            try:
+                return bool(flag())
+            except Exception:
+                return False
+        return bool(flag)
+
     def set_stage(self, index, title, detail=None, *, stage_fraction=0.0):
         self._stage = (index, self.TOTAL_STAGES, title)
         label = f'[{index}/{self.TOTAL_STAGES}] {title}'
@@ -594,6 +608,7 @@ class Runner:
         self.progress(dict(
             phase=True, stage_index=index, stage_total=self.TOTAL_STAGES,
             stage_fraction=float(stage_fraction), text=text,
+            completed=self.completed_count, sealed=self.sealed_count, total=self.total,
             min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
         ))
 
@@ -646,6 +661,7 @@ class Runner:
             self.ledger.event(tagged)
         payload = dict(
             phase=True, stage_index=self._stage[0], stage_total=self._stage[1], text=tagged,
+            completed=self.completed_count, sealed=self.sealed_count, total=self.total,
             min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
         )
         if stage_fraction is not None:
@@ -663,7 +679,7 @@ class Runner:
                 self.spec1_count = int(spec1_packages)
         self.progress(dict(text=f'已完成 {self.completed_count} / {self.total}',
                            stage=self._stage_prefix(),
-                           current=self.completed_count, total=self.total,
+                           current=self.completed_count, sealed=self.sealed_count, total=self.total,
                            package_count=True, published=published,
                            failed_packages=self.failed_count, error_packages=self.error_count,
                            spec1_packages=self.spec1_count, show_spec1=self._ws_spec1,
@@ -1119,6 +1135,11 @@ class Runner:
             prior_failed = sum(seg['counts'].get('effective_failed_packages', seg['counts']['failed_packages']) for seg in segments[:-1])
             sealed_eff_failed = prior_failed + counts.get('effective_failed_packages', counts['failed_packages'])
         ledger.seal_segment(segments, new_sealed, sealed_eff_failed, seqs=seal.get('seqs'))
+        self.sealed_count = max(self.sealed_count, new_sealed)
+        self.report_packages(
+            max(self.completed_count, new_sealed), self.failed_count, self.error_count,
+            spec1_packages=self.spec1_count,
+        )
         recovery = ledger.get('recovery_limits')
         if recovery and recovery.get('recycle_backend'):
             ledger.set('recovery_limits', dict(recovery, recycle_backend=False))
@@ -1383,6 +1404,7 @@ class Runner:
             last_mem_check = last_feedback
             receipt_had_ws = False
             receipt_missing_gate_ws = False
+            was_tracking_running = False
             while pending or not exhausted:
                 if (self._pending_seals or getattr(self, '_polisher', None)) and time.monotonic() - last_polish >= .5:
                     last_polish = time.monotonic()
@@ -1433,9 +1455,19 @@ class Runner:
                     dispatched += 1
                     if dispatched >= limit:
                         exhausted = True
-                if ready:
+                tracking_now = self._should_track_running()
+                if tracking_now and not was_tracking_running and pending:
+                    # Rising edge (user just opened LiveMap mid-run): backfill currently in-flight packages once.
                     with ledger.db:
-                        ledger.db.executemany("update packages set state='running' where seq=?", ((seq,) for seq, _ in ready))
+                        ledger.db.executemany(
+                            "update packages set state='running' where seq=? and state='pending'",
+                            ((seq,) for seq in pending.values()),
+                        )
+                was_tracking_running = tracking_now
+                if ready:
+                    if tracking_now:
+                        with ledger.db:
+                            ledger.db.executemany("update packages set state='running' where seq=?", ((seq,) for seq, _ in ready))
                     for seq, text in ready:
                         pending[pool.submit(self._one, seq, json.loads(text), batch, attempt, abort, poller, submit_slots)] = seq
                 if not pending:
@@ -1716,6 +1748,11 @@ class Runner:
                 ws_gate_lim = args[13] if len(args) > 13 else (0.0, 0.0)
                 ws_ret_pkg = bool(args[14]) if len(args) > 14 else False
                 seg_label = f'正在整理第 {finished + 1}/{total_segs} 段（{mode_note}）'
+                sub_steps = [0]
+                def _sub_progress(detail, _lbl=seg_label, _fin=finished, _tot=total_segs, _cnt=sub_steps):
+                    _cnt[0] += 1
+                    sub_frac = min(0.92, _cnt[0] * 0.18)
+                    self.phase(f'{_lbl} · {detail}', stage_fraction=(_fin + sub_frac) / _tot)
                 ws_res = rewrite(
                     *args[:8], self.stop,
                     via_layers=args[8] if len(args) > 8 else (),
@@ -1724,9 +1761,7 @@ class Runner:
                     ws_rdl_layers=ws_layers, ws_ceiling=ws_ceiling,
                     ws_gate_limits=ws_gate_lim, ws_return_per_package=ws_ret_pkg,
                     ring_workers=ring_workers, ring_pool=ring_pool,
-                    on_progress=lambda detail, _lbl=seg_label, _fin=finished, _tot=total_segs: self.phase(
-                        f'{_lbl} · {detail}', stage_fraction=_fin / _tot,
-                    ),
+                    on_progress=_sub_progress,
                 )
                 verified(index, args[1], ws_res)
                 finished += 1
@@ -2017,6 +2052,7 @@ class Runner:
             (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, server_info, used_names=used))
             if (spec1_orig_map or unmeasured_sites) else None
         )
+        self.phase('正在后处理最终 OAS（模板合并 / 原始图形 / 展平）', stage_fraction=0.82)
         stats = merge_templates_into_oas(
             stage,
             post_templates,
@@ -2030,8 +2066,9 @@ class Runner:
             flatten_packages=need_flatten,
             level=level,
             compact=compact,
-            on_progress=self.phase,
+            on_progress=lambda detail: self.phase(detail, stage_fraction=0.92),
         )
+        self.phase('最终 OAS 后处理完成', stage_fraction=1.0)
         digest = file_stamp(final_stage)
         self._remember_digest(final_stage, digest)
         receipt = dict(receipt, path=str(final_stage), bytes=final_stage.stat().st_size, create_cells=self.create_cells)
@@ -2181,7 +2218,7 @@ class Runner:
                 raise ValueError('整合后的最终 OAS 文件缺失或为空')
             digest = file_stamp(stage)
             self._remember_digest(stage, digest)
-            self.phase('最终 OAS 已保存 · 准备发布', stage_fraction=1.0)
+            self.phase('最终 OAS 已保存 · 准备发布', stage_fraction=0.75 if self._will_postprocess_stage() else 1.0)
             for field in ('cells', 'nominal_packages', 'failed_packages', 'error_packages',
                           'error_rectangles', 'error2_rectangles', 'discarded_subgrid_fragments'):
                 receipt[field] = sum(segment['receipt'].get(field, 0) for segment in segments)
@@ -2190,7 +2227,8 @@ class Runner:
                 receipt['template_sha256'] = self.template_sha256
             receipt.pop('unique_geometry_cells', None)
         else:
-            self.phase('单段无需合并 · 已保存就绪', stage_fraction=1.0)
+            will_post_single = self._will_postprocess_stage() or self.omit_error_packages or self._ws_spec1
+            self.phase('单段无需合并 · 已保存就绪', stage_fraction=0.75 if will_post_single else 1.0)
         self._drain_ws_threads()
         self._ensure_ws_fallback_complete()
         stage, digest, receipt = self._postprocess_final_stage(stage, digest, receipt)
@@ -2325,6 +2363,7 @@ class Runner:
                     )
         with ledger.db:
             ledger.db.execute("update packages set state=case when state in ('computed_with_issues','saved_with_issues','committed_with_issues') then 'committed_with_issues' else 'committed' end")
+        self.phase('最终 OAS 已落盘 · 正在输出 ERROR 筛选表', stage_fraction=0.45)
         error_excel = None
         error_rows = 0
         try:
@@ -2335,6 +2374,7 @@ class Runner:
             ledger.set('publish', record)
         except Exception as exc:
             self.note(f'自动导出 ERROR Excel 失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
+        self.phase('正在输出良率报表与芯片失效检查 Map', stage_fraction=0.75)
         panel_reports = None
         try:
             from .panel_reports import export_panel_reports
@@ -2346,6 +2386,7 @@ class Runner:
             ledger.set('publish', record)
         except Exception as exc:
             self.note(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
+        self.phase('正在清理临时缓存并提交任务状态', stage_fraction=0.95)
         ledger.set('recovery_limits', None)
         ledger.set('elapsed_seconds', self._current_elapsed())
         ledger.set('state', 'completed')
@@ -2420,6 +2461,9 @@ class Runner:
                 if not self.total:
                     raise ValueError('数据库没有完整导入的封装')
                 self.completed_count = 0
+                self.sealed_count = sum(
+                    seg.get('receipt', {}).get('cells', 0) for seg in (ledger.get('sealed_segments') or [])
+                )
                 self.failed_count = 0
                 self.error_count = 0
                 self.spec1_count = 0
@@ -2429,6 +2473,7 @@ class Runner:
                 self._elapsed_base = float(ledger.get('elapsed_seconds', 0.0) or 0.0)
                 self._run_started = time.monotonic()
                 init_completed, init_failed = ledger.get('display_progress', [0, 0])
+                init_completed = max(init_completed, self.sealed_count)
                 init_errors = ledger.get('effective_error_packages')
                 if init_errors is None:
                     init_errors = ledger.get('issue_packages', 0)

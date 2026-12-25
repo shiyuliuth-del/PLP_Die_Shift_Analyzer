@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V167 RealDataAnalyse 整体工程内容加权进度条与可选界面严格按需惰性运算
+
+基于最新 `origin/main`（V166 `da7cc43`，核验 `BEHIND=0`）完成全部 2 项用户需求：新增共享零 Qt 模块 `RealDataAnalyse/progress_model.py` 并全链路接入 `gui.py`、`headless.py`、`runner.py`、`layer_runner.py`、`rigid_backend.py` 与 `tools/package_release.py`，按全部工程内容实际占比（大板批量计算+封存占 92%～93%）连续驱动图形进度条（1 位小数平滑百分比）与无窗口 CLI 进度，彻底根治多段首段封存即跳 80% 并冻结的问题；重构「实时Map显示」与主窗口任务表为严格按需惰性计算（未打开实时 Map 时三大后端跳过派发期 `state='running'` SQLite 同步写，中途打开上升沿即时回填，最小化即停轮询并关库，关闭及按 `Esc` 彻底释放内存缓存；任务表空闲态零文件句柄签名防 Windows 锁，运行期 `PRAGMA data_version` 变更驱动+节流）。调用独立只读代码审计子代理（`Fast V167 Code Auditor`）审查全量变更并闭环修复全部 8 项问题（含 `GlobalRunQueue` 无阶段号提示防误跳 99%、方案二重算清零防锁死 94%/99%、`headless.py` 续算 `stage_index=1` 权重防污染、Windows 空闲零句柄防锁、上升沿回填在途封装、`QDialog.reject()` `Esc` 释放内存与重开兼容及 `ProgressBar.begin()` 复位），新增 `tests/test_v167.py`，全部关联回归套件与 `tools/check_contribution.py` 均验证通过。
+
 ## V166 DieShiftAnalyze 启动配置原生支持 DieShiftWorkbench「图层定义」卡片
 
 基于最新 `origin/main`（V165 `3561bbc`，于独立工作目录开发避免干扰并列 RealDataAnalyse 窗口）完成全部 3 项用户需求：在 `die_shift_studio/startup_config.py`、`die_shift_studio/project.py` 与 `die_shift_studio/gui.py` 为 `Die_Shift_Analyze.startup.json`（及 `startup_config.json` / `PLP_WF_STARTUP_CONFIG`）新增 `roles`、`layer_order`、`visibility`、`layer_exports`、`layer_compensation` 与 `layer_definition` 原生解析、自动覆写层叠配置表及工程保存留存支持，并保持缺省时 100% 向后兼容。调用独立只读代码审计子代理（`V166 Code Auditor`）进行全量对抗审查并闭环修复全部 11 项问题（1 P0：`--measured-output`/`--ipc-endpoint` 保留 CLI `--project` 加载；6 P1：`auto_open=false` 提前提取 `raw_project` 防跨工程泄漏、CLI 目录/图纸路径解析、角色/层序变更清旧 `partition_snapshot`/`saved_results` 与 `reconcile` 对齐防护、未对齐 GDS 变更防覆写原工程、`refresh_jobs()` 前置武装 2 s 自动保存、新图 RDL 恢复默认 `+1.5 μm` 与显式 `0.0` 生效；4 P2：空映射/列表规范化、拒绝非有限浮点 `layer_definition`、`load_gds(quiet_error=True)` 静默告警防弹窗及 `orig_roles`/重复键/`allow_pending`/CLI 告警细节），新增 `tests/test_v166.py`（13 项单元、GUI 集成与审计回归测试），45 项关联与回归测试（V149/V153/V157/V159/V160/V165/V166）及 `tools/check_contribution.py` 全部通过。
