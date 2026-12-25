@@ -306,7 +306,8 @@ def engine_hashes():
 class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
-                 omit_error_packages=False,theory_coords=None,track_running_state=False,**kwargs):
+                 omit_error_packages=False,theory_coords=None,track_running_state=False,layer_definition=None,**kwargs):
+        from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
         self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
         self.progress=progress; self.workers=min(8,workers or min(4,os.cpu_count() or 1))
@@ -315,6 +316,17 @@ class RigidRunner:
         self.omit_error_packages=omit_error_packages
         self.theory_coords=theory_coords
         self._track_running_state=track_running_state
+        self.layer_definition=layer_definition
+        from die_shift_studio.jobs import REALDATA_DIRECTORY
+        proj_parent = Path(self.project).parent
+        out_root = self.output.parent.parent if self.output.parent.name.lower() == 'output' else proj_parent
+        if out_root.name == REALDATA_DIRECTORY:
+            out_root = out_root.parent
+        self._project_root = out_root if out_root.is_dir() else proj_parent
+        self._layer_definition,self._layer_def_source=resolve_layer_definition(
+            self.project,explicit_layer_def=layer_definition,project_root=self._project_root,
+        )
+        self._required_via_route_layers=extract_required_via_route_layers(self._layer_definition)
         if self.output.suffix.lower()!='.oas':raise ValueError('制造图纸输出须为 .oas')
         if any(bypass_limits) or any(skip_drc_limits):raise ValueError('分层补偿逐封装完整校核，不支持原图直出或跳过校核阈值')
 
@@ -464,25 +476,64 @@ class RigidRunner:
                         snapshot['template_sha256']=sha256(path,self.stop)
                 staged=stage/'panel.oas';lib.write_oas(staged,validation='crc32')
                 unmeasured_added_count = 0
-                if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites:
+                injected_common_layers = []
+                need_layer_def_check = bool(self._required_via_route_layers)
+                if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites or need_layer_def_check:
                     from .backend_template import merge_templates_into_oas
+                    from .layer_def_common import inject_missing_via_route_into_g_common
                     from .ws_policy import build_original_cell_in_library
                     replace_cells = [r['cell'] for r in results] if is_supplement else []
                     post_tpls = resolved_templates if (len(resolved_templates) > 1 or is_supplement) else []
-                    p_info = project_info(self.project) if unmeasured_sites else None
+                    p_info = project_info(self.project) if (unmeasured_sites or need_layer_def_check) else None
                     orig_builder = (
-                        (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, p_info, used_names=used))
+                        (lambda out_lib, used: build_original_cell_in_library(
+                            out_lib, self.project, p_info, used_names=used,
+                            layer_definition=self._layer_definition, project_root=self._project_root,
+                        ))
                         if unmeasured_sites else None
                     )
+                    extra_common_injector = None
+                    if need_layer_def_check:
+                        surviving_positions = {
+                            r['cell']: (float(r['position_um'][0]), float(r['position_um'][1]))
+                            for r in results if r.get('feasible')
+                        }
+                        extra_common_injector = lambda out_lib, out_top: inject_missing_via_route_into_g_common(
+                            out_lib, out_top, self.project, p_info,
+                            self._required_via_route_layers,
+                            surviving_package_positions=surviving_positions,
+                            layer_definition=self._layer_definition,
+                            project_root=self._project_root,
+                        )
                     merged_staged = stage / 'panel_merged.oas'
                     merge_stats = merge_templates_into_oas(
                         staged, post_tpls, merged_staged, self.stop,
                         replace_package_cells=replace_cells,
                         add_unmeasured_original_cells=unmeasured_sites,
                         original_cell_builder=orig_builder,
+                        extra_common_injector=extra_common_injector,
                         level=0, compact=False,
                     )
-                    staged = merged_staged
+                    if merge_stats.get('empty_source_common_layers'):
+                        empty_names = '、'.join(merge_stats['empty_source_common_layers'])
+                        self.progress(
+                            f'图层定义中的以下过孔/线路层在源图纸内无有效图形，仅保留图层名元数据：{empty_names}'
+                        )
+                    if merge_stats.get('rewrote_oas', True):
+                        staged = merged_staged
+                    else:
+                        verified=gdstk.read_oas(staged)
+                        if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
+                            raise ValueError('输出 OAS 顶层验证失败')
+                        if len([r for r in verified.top_level()[0].references if r.cell_name.startswith('Package_')])!=emitted_count:
+                            raise ValueError('输出 OAS 封装数量验证失败')
+                    injected_common_layers = list(merge_stats.get('injected_common_layers') or [])
+                    if injected_common_layers:
+                        common_cname = merge_stats.get('injected_common_cell') or 'G_COMMON'
+                        self.progress(
+                            f'已按图层定义将未参与重构的 {len(injected_common_layers)} 个过孔/线路层'
+                            f'（{"、".join(injected_common_layers)}）写入共享 Cell {common_cname}'
+                        )
                     unmeasured_added_count = int(merge_stats.get('added_unmeasured_original', 0) or 0)
                     if unmeasured_added_count:
                         self.progress(
@@ -513,6 +564,7 @@ class RigidRunner:
                               output_sha256=sha256(staged,self.stop),packages=len(results),passed_packages=len(results)-failed,
                               failed_packages=failed,skip_packages=ledger.get('skipped_packages',0),
                               unmeasured_original_packages=unmeasured_added_count,
+                              injected_common_layers=injected_common_layers,
                               angle_convention=settings.get('input_angle_direction','ccw'),tolerance_um=.01,
                               search_step_um=.05,search_step_deg=.05,fail_policy='omit_package_copper_and_mark_FAIL',
                               checks='nominal-owner actual via enclosure and RDL package clearance; not full manufacturing DRC')
@@ -559,6 +611,7 @@ class RigidRunner:
                 ledger.set('failed_packages',failed);ledger.set('state','completed')
                 ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
                                           unmeasured_original_packages=unmeasured_added_count,
+                                          injected_common_layers=injected_common_layers,
                                           error_excel='',
                                           error_excel_rows=0,
                                           yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
@@ -570,6 +623,7 @@ class RigidRunner:
                 return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
                             failed_packages=failed,passed_packages=len(results)-failed,
                             unmeasured_original_packages=unmeasured_added_count,
+                            injected_common_layers=injected_common_layers,
                             error_excel='',
                             yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                             txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [])

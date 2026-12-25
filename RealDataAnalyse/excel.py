@@ -383,7 +383,7 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                 if isinstance(bnds, (list, tuple)) and len(bnds) == 4:
                     board_sz = (float(bnds[2]) - float(bnds[0]), float(bnds[3]) - float(bnds[1]))
                 theory_summary, _ = store_theory_coords_in_ledger(
-                    ledger, loaded_theory, board_size_um=board_sz, snap_measured=True,
+                    ledger, loaded_theory, board_size_um=board_sz, snap_measured=False,
                 )
                 if loaded_theory.get('die_count') and loaded_theory['die_count'] != die_count:
                     warn(

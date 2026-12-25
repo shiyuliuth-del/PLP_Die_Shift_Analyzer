@@ -640,60 +640,17 @@ class PanelMapModel:
                 med = loaded.get('median_size_um') or [0.0, 0.0]
                 if med[0] > 0 and med[1] > 0:
                     fallback_w, fallback_h = float(med[0]), float(med[1])
-                supp_meta = db_meta.get('supplement')
-                is_supp = isinstance(supp_meta, dict) and supp_meta.get('mode') == 'supplement'
-                match_rows = measured_rows
-                if conn is not None and measured_rows and not is_supp:
-                    anchor_rows = []
-                    try:
-                        try:
-                            cur = conn.execute(
-                                "select seq, package, "
-                                "coalesce(json_extract(payload,'$.measured_position_um[0]'), json_extract(payload,'$.position_um[0]')), "
-                                "coalesce(json_extract(payload,'$.measured_position_um[1]'), json_extract(payload,'$.position_um[1]')) "
-                                "from packages order by seq"
-                            )
-                            for seq, pkg, ax, ay in cur:
-                                if ax is not None and ay is not None:
-                                    fx, fy = float(ax), float(ay)
-                                    if math.isfinite(fx) and math.isfinite(fy):
-                                        anchor_rows.append((int(seq), str(pkg), fx, fy))
-                        except sqlite3.OperationalError:
-                            for seq, pkg, raw_payload in conn.execute('select seq, package, payload from packages order by seq'):
-                                try:
-                                    pl = json.loads(raw_payload) if raw_payload else None
-                                    if not isinstance(pl, dict):
-                                        continue
-                                    pos = pl.get('measured_position_um')
-                                    if not (isinstance(pos, (list, tuple)) and len(pos) == 2):
-                                        pos = pl.get('position_um')
-                                    if isinstance(pos, (list, tuple)) and len(pos) == 2:
-                                        fx, fy = float(pos[0]), float(pos[1])
-                                        if math.isfinite(fx) and math.isfinite(fy):
-                                            anchor_rows.append((int(seq), str(pkg), fx, fy))
-                                except (TypeError, ValueError):
-                                    continue
-                    except (OSError, ValueError, sqlite3.Error):
-                        anchor_rows = []
-                    if anchor_rows:
-                        match_rows = anchor_rows
-                matched = match_theory_to_measured(records, match_rows, board_size_um=(fallback_w, fallback_h))
+                matched = match_theory_to_measured(records, measured_rows, board_size_um=(fallback_w, fallback_h))
                 t2s = matched['matched_theory_to_seq']
-                placements = None
-                if is_supp and measured_rows:
-                    placements, _ = align_unmeasured_theory_positions(
-                        conn, records, t2s, measured_rows,
-                        board_size_um=(fallback_w, fallback_h), tolerance_um=matched['tolerance_um'],
-                    )
-                meas_by_seq = {m[0]: m for m in match_rows}
+                placements, _ = align_unmeasured_theory_positions(
+                    conn, records, t2s, measured_rows,
+                    board_size_um=(fallback_w, fallback_h), tolerance_um=matched['tolerance_um'],
+                )
+                meas_by_seq = {m[0]: m for m in measured_rows}
                 matched_seqs = set()
                 for rec in records:
                     r_idx = int(rec['idx'])
-                    if placements is not None:
-                        px, py, _ = placements.get(r_idx, (float(rec['package_x_um']), float(rec['package_y_um']), 'raw'))
-                    else:
-                        px = float(rec['package_x_um'])
-                        py = float(rec['package_y_um'])
+                    px, py, _ = placements.get(r_idx, (float(rec['package_x_um']), float(rec['package_y_um']), 'raw'))
                     bw = float(rec['width_um']) if rec.get('width_um', 0) > 0 else fallback_w
                     bh = float(rec['height_um']) if rec.get('height_um', 0) > 0 else fallback_h
                     slots_x0.append(px)
@@ -720,7 +677,7 @@ class PanelMapModel:
                         ))
                 self.has_theory = True
                 self.theory_count = len(records)
-                for seq_i, pkg_name, px, py in match_rows:
+                for seq_i, pkg_name, px, py in measured_rows:
                     if seq_i in matched_seqs:
                         continue
                     slots_x0.append(px)
@@ -908,67 +865,182 @@ class PanelMapModel:
         return detail
 
 
-def _rasterize_dense_overview(pr, sx0, sy0, sx1, sy1, st_vis):
-    """Fast vectorized RGBA overview rasterizer for dense zoomed-out views (>6k boxes, <4.5px each)."""
-    pw = max(1, int(math.ceil(pr.width())))
-    ph = max(1, int(math.ceil(pr.height())))
+def _fill_rect_spans(buf, x0s, y0s, x1s, y1s, rgba):
+    """Fill half-open integer boxes ``[y0:y1, x0:x1)`` in ``buf`` with ``rgba``.
+
+    Splits large/outlier boxes (>8 px on either axis) onto direct NumPy slices so a
+    single huge box never turns dense 50k small-box scatter into a slow nested loop.
+    """
+    count = x0s.size
+    if count == 0:
+        return
+    col = np.array(rgba, dtype=np.uint8)
+    bw = x1s - x0s
+    bh = y1s - y0s
+    if count <= 512:
+        for x0, y0, x1, y1 in zip(x0s.tolist(), y0s.tolist(), x1s.tolist(), y1s.tolist()):
+            buf[y0:y1, x0:x1] = col
+        return
+    small = (bw <= 8) & (bh <= 8)
+    if not np.all(small):
+        large = ~small
+        for x0, y0, x1, y1 in zip(x0s[large].tolist(), y0s[large].tolist(), x1s[large].tolist(), y1s[large].tolist()):
+            buf[y0:y1, x0:x1] = col
+        x0s, y0s, bw, bh = x0s[small], y0s[small], bw[small], bh[small]
+        if x0s.size == 0:
+            return
+    max_w = int(bw.max())
+    max_h = int(bh.max())
+    for dy in range(max_h):
+        my = bh > dy
+        if not np.any(my):
+            break
+        ry = y0s[my] + dy
+        rx0 = x0s[my]
+        rbw = bw[my]
+        for dx in range(max_w):
+            mx = rbw > dx
+            if not np.any(mx):
+                break
+            buf[ry[mx], rx0[mx] + dx] = col
+
+
+def _stroke_rect_spans(buf, x0s, y0s, x1s, y1s, rgba):
+    """Stroke 1-px perimeter of half-open integer boxes ``[y0:y1, x0:x1)`` without filling interiors."""
+    count = x0s.size
+    if count == 0:
+        return
+    col = np.array(rgba, dtype=np.uint8)
+    bw = x1s - x0s
+    bh = y1s - y0s
+    if count <= 512:
+        for x0, y0, x1, y1 in zip(x0s.tolist(), y0s.tolist(), x1s.tolist(), y1s.tolist()):
+            buf[y0, x0:x1] = col
+            buf[y1 - 1, x0:x1] = col
+            buf[y0:y1, x0] = col
+            buf[y0:y1, x1 - 1] = col
+        return
+    small = (bw <= 16) & (bh <= 16)
+    if not np.all(small):
+        large = ~small
+        for x0, y0, x1, y1 in zip(x0s[large].tolist(), y0s[large].tolist(), x1s[large].tolist(), y1s[large].tolist()):
+            buf[y0, x0:x1] = col
+            buf[y1 - 1, x0:x1] = col
+            buf[y0:y1, x0] = col
+            buf[y0:y1, x1 - 1] = col
+        x0s, y0s, x1s, y1s, bw, bh = x0s[small], y0s[small], x1s[small], y1s[small], bw[small], bh[small]
+        if x0s.size == 0:
+            return
+    max_w = int(bw.max())
+    max_h = int(bh.max())
+    y_bot = y1s - 1
+    x_right = x1s - 1
+    for dx in range(max_w):
+        mx = bw > dx
+        if not np.any(mx):
+            break
+        xs = x0s[mx] + dx
+        buf[y0s[mx], xs] = col
+        buf[y_bot[mx], xs] = col
+    for dy in range(1, max_h - 1):
+        my = bh > dy + 1
+        if not np.any(my):
+            break
+        ys = y0s[my] + dy
+        buf[ys, x0s[my]] = col
+        buf[ys, x_right[my]] = col
+
+
+def _rasterize_dense_overview(pr, sx0, sy0, sx1, sy1, st_vis, dpr=1.0):
+    """Color-faithful vectorized RGBA rasterizer for zoomed-out views (<6 physical px per box).
+
+    Uses half-open physical pixel spans so adjacent packages never overwrite each other's
+    interiors, transparent background so axes/grid stay visible beneath packages, vivid
+    status colors without dark-blue border obliteration at small zooms, and strict severity
+    Z-order: UNMEASURED < PENDING < PASS < RUNNING < ERROR < FAIL.
+    """
+    dpr_f = max(1.0, float(dpr or 1.0))
+    pw = max(1, int(math.ceil(pr.width() * dpr_f)))
+    ph = max(1, int(math.ceil(pr.height() * dpr_f)))
     left = float(pr.left())
     top = float(pr.top())
-    buf = np.full((ph, pw, 4), 255, dtype=np.uint8)
+    buf = np.zeros((ph, pw, 4), dtype=np.uint8)
 
-    ix0 = np.clip(np.floor(sx0 - left).astype(np.int32), 0, pw - 1)
-    iy0 = np.clip(np.floor(sy0 - top).astype(np.int32), 0, ph - 1)
-    ix1 = np.clip(np.ceil(sx1 - left).astype(np.int32), 0, pw - 1)
-    iy1 = np.clip(np.ceil(sy1 - top).astype(np.int32), 0, ph - 1)
-    ix1 = np.maximum(ix0, ix1)
-    iy1 = np.maximum(iy0, iy1)
+    fx0 = (sx0 - left) * dpr_f
+    fy0 = (sy0 - top) * dpr_f
+    fx1 = (sx1 - left) * dpr_f
+    fy1 = (sy1 - top) * dpr_f
 
-    # Border and fill RGB triples in Z-order: unmeasured -> pending -> running -> PASS -> ERROR -> FAIL
-    # so FAIL/ERROR/running sites remain clearly visible on top of dense 52k grids.
+    ix0 = np.floor(fx0 + 1e-6).astype(np.int32)
+    iy0 = np.floor(fy0 + 1e-6).astype(np.int32)
+    ix1 = np.floor(fx1 + 1e-6).astype(np.int32)
+    iy1 = np.floor(fy1 + 1e-6).astype(np.int32)
+
+    # Sub-pixel boxes (<1 px wide or tall) map cleanly to their exact center pixel.
+    sub_w = ix1 <= ix0
+    if np.any(sub_w):
+        cx = np.floor(0.5 * (fx0[sub_w] + fx1[sub_w])).astype(np.int32)
+        ix0[sub_w] = cx
+        ix1[sub_w] = cx + 1
+    sub_h = iy1 <= iy0
+    if np.any(sub_h):
+        cy = np.floor(0.5 * (fy0[sub_h] + fy1[sub_h])).astype(np.int32)
+        iy0[sub_h] = cy
+        iy1[sub_h] = cy + 1
+
+    ix0 = np.clip(ix0, 0, pw)
+    ix1 = np.clip(ix1, 0, pw)
+    iy0 = np.clip(iy0, 0, ph)
+    iy1 = np.clip(iy1, 0, ph)
+
+    # Strict ascending severity Z-order:
+    # (status_code, pure_fill_rgba, harmonized_edge_rgba_for_3to5px, unmeasured_hollow_outline)
+    # Harmonized edge hues keep package grid structure legible at 3-5 px WITHOUT shifting green/amber/red
+    # into dark blue (which used to cover 64%-89% of box pixels at small zoom!).
     palette = (
-        (STATUS_UNMEASURED, (138, 155, 176, 255), None),
-        (STATUS_PENDING, (29, 78, 216, 255), (147, 197, 253, 255)),
-        (STATUS_RUNNING, (29, 78, 216, 255), (2, 132, 199, 255)),
-        (STATUS_PASS, (29, 78, 216, 255), (34, 197, 94, 255)),
-        (STATUS_ERROR, (29, 78, 216, 255), (245, 158, 11, 255)),
-        (STATUS_FAIL, (29, 78, 216, 255), (239, 68, 68, 255)),
+        (STATUS_UNMEASURED, (203, 213, 225, 255), (148, 163, 184, 255), True),
+        (STATUS_PENDING, (147, 197, 253, 255), (59, 130, 246, 255), False),
+        (STATUS_PASS, (34, 197, 94, 255), (22, 163, 74, 255), False),
+        (STATUS_RUNNING, (2, 132, 199, 255), (3, 105, 161, 255), False),
+        (STATUS_ERROR, (245, 158, 11, 255), (217, 119, 6, 255), False),
+        (STATUS_FAIL, (239, 68, 68, 255), (220, 38, 38, 255), False),
     )
-    for code, border_rgba, fill_rgba in palette:
-        sub = np.flatnonzero(st_vis == code)
+    valid_all = (ix0 < ix1) & (iy0 < iy1)
+    for code, fill_rgba, edge_rgba, hollow_when_medium in palette:
+        sub = np.flatnonzero(valid_all & (st_vis == code))
         if sub.size == 0:
             continue
         x0s = ix0[sub]
         y0s = iy0[sub]
         x1s = ix1[sub]
         y1s = iy1[sub]
-        bcol = np.array(border_rgba, dtype=np.uint8)
-        if fill_rgba is not None:
-            fcol = np.array(fill_rgba, dtype=np.uint8)
-            # Fill interiors for boxes >= 2 px wide/tall, and paint crisp center pixels for 1-2 px boxes.
-            mx = (x0s + x1s) >> 1
-            my = (y0s + y1s) >> 1
-            buf[my, mx] = fcol
-            wide = (x1s - x0s >= 2) & (y1s - y0s >= 2)
-            if np.any(wide):
-                for dx in (1, 2):
-                    m = (x1s - x0s >= dx + 1)
-                    if not np.any(m):
-                        break
-                    buf[my[m], x0s[m] + dx] = fcol
-        # Top/bottom/left/right border pixels
-        buf[y0s, x0s] = bcol
-        buf[y0s, x1s] = bcol
-        buf[y1s, x0s] = bcol
-        buf[y1s, x1s] = bcol
-        if fill_rgba is None:
-            # Unmeasured outline-only: stroke horizontal/vertical border edges without filling interior.
-            buf[y0s, (x0s + x1s) >> 1] = bcol
-            buf[y1s, (x0s + x1s) >> 1] = bcol
-            buf[(y0s + y1s) >> 1, x0s] = bcol
-            buf[(y0s + y1s) >> 1, x1s] = bcol
+        bw = x1s - x0s
+        bh = y1s - y0s
+        has_interior = (bw >= 3) & (bh >= 3)
+        tiny = ~has_interior
+
+        if np.any(tiny):
+            # 1-2 px boxes: 100% pure vivid fill color, zero border obliteration.
+            _fill_rect_spans(buf, x0s[tiny], y0s[tiny], x1s[tiny], y1s[tiny], fill_rgba)
+
+        if np.any(has_interior):
+            mx0 = x0s[has_interior]
+            my0 = y0s[has_interior]
+            mx1 = x1s[has_interior]
+            my1 = y1s[has_interior]
+            if hollow_when_medium:
+                # Unmeasured boxes >= 3 px: crisp hollow perimeter only (no interior fill).
+                _stroke_rect_spans(buf, mx0, my0, mx1, my1, edge_rgba)
+            else:
+                # Measured boxes 3-5 px: harmonized grid edge + vivid status fill interior.
+                _fill_rect_spans(buf, mx0, my0, mx1, my1, edge_rgba)
+                _fill_rect_spans(buf, mx0 + 1, my0 + 1, mx1 - 1, my1 - 1, fill_rgba)
+
     fmt = getattr(QtGui.QImage, 'Format', QtGui.QImage).Format_RGBA8888
-    img = QtGui.QImage(buf.data, pw, ph, pw * 4, fmt)
-    return img.copy()
+    img = QtGui.QImage(buf.data, pw, ph, pw * 4, fmt).copy()
+    if dpr_f != 1.0:
+        img.setDevicePixelRatio(dpr_f)
+    return img
 
 
 class LiveMapCanvas(W.QWidget):
@@ -1139,10 +1211,16 @@ class LiveMapCanvas(W.QWidget):
             lines.append('输出：摆放共享原始封装 Cell（G_ORIGINAL）')
         return lines
 
+    def _current_dpr(self):
+        return max(1.0, float(self.devicePixelRatioF()) if hasattr(self, 'devicePixelRatioF') else 1.0)
+
     def _render_base_pixmap(self):
         w = max(1, self.width())
         h = max(1, self.height())
-        pm = QtGui.QPixmap(w, h)
+        dpr = self._current_dpr()
+        pm = QtGui.QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        if dpr != 1.0:
+            pm.setDevicePixelRatio(dpr)
         pm.fill(QtGui.QColor(COLOR_CANVAS_BG))
         painter = QtGui.QPainter(pm)
         pr = self.plot_rect()
@@ -1169,31 +1247,43 @@ class LiveMapCanvas(W.QWidget):
                 sy1 = pcy - (m.y0[vis] - self._center_y) * sc
                 st_vis = m.status[vis]
 
-                # Dense full-panel overview (>6000 visible boxes and tiny <4.5px boxes):
-                # use fast vectorized RGBA rasterization (~8ms for 52k boxes), while zoomed-in
-                # views use full high-detail vector QPainter patterns.
+                # Adaptive 3-tier zoom rendering so colors stay 100% vivid at ANY zoom and panel size:
+                # - Tier 1 (<6 physical px median min-dim): pixel-exact RGBA rasterizer
+                #   without dark-blue border obliteration, in strict severity Z-order (handles
+                #   mixed/outlier box sizes seamlessly via hybrid slice + scatter).
+                # - Tier 2 (6..12 physical px): crisp thin-border vector QPainter (0.75px cosmetic pen)
+                #   with soft underpaint for hatch states so fills stay vivid.
+                # - Tier 3 (>=12 physical px): full high-detail vector QPainter.
                 raw_w = sx1 - sx0
                 raw_h = sy1 - sy0
-                dense_overview = (
-                    vis.size > 6000
-                    and float(np.median(raw_w)) < 4.5
-                    and float(np.median(raw_h)) < 4.5
-                )
-                if dense_overview:
-                    overview_img = _rasterize_dense_overview(pr, sx0, sy0, sx1, sy1, st_vis)
+                phys_med_min = min(float(np.median(raw_w)), float(np.median(raw_h))) * dpr
+                if phys_med_min < 6.0:
+                    overview_img = _rasterize_dense_overview(pr, sx0, sy0, sx1, sy1, st_vis, dpr=dpr)
                     painter.drawImage(QtCore.QPointF(pr.left(), pr.top()), overview_img)
                 else:
                     sw = np.maximum(1.5, raw_w)
                     sh = np.maximum(1.5, raw_h)
-                    draw_order = (
-                        (STATUS_UNMEASURED, COLOR_BORDER_UNMEASURED, 1.0, False),
-                        (STATUS_PENDING, COLOR_BORDER_MEASURED, 1.15, False),
-                        (STATUS_RUNNING, COLOR_BORDER_MEASURED, 1.35, True),
-                        (STATUS_PASS, COLOR_BORDER_MEASURED, 1.1, False),
-                        (STATUS_ERROR, COLOR_BORDER_MEASURED, 1.25, False),
-                        (STATUS_FAIL, COLOR_BORDER_MEASURED, 1.35, False),
-                    )
-                    for code, border_hex, pen_w, soft_bg in draw_order:
+                    thin_mode = phys_med_min < 12.0
+                    # Consistent ascending severity Z-order: UNMEASURED < PENDING < PASS < RUNNING < ERROR < FAIL
+                    if thin_mode:
+                        draw_order = (
+                            (STATUS_UNMEASURED, COLOR_BORDER_UNMEASURED, 0.75, None),
+                            (STATUS_PENDING, COLOR_BORDER_MEASURED, 0.75, '#dbeafe'),
+                            (STATUS_PASS, COLOR_BORDER_MEASURED, 0.75, None),
+                            (STATUS_RUNNING, COLOR_BORDER_MEASURED, 0.85, '#e0f2fe'),
+                            (STATUS_ERROR, COLOR_BORDER_MEASURED, 0.85, None),
+                            (STATUS_FAIL, COLOR_BORDER_MEASURED, 0.9, None),
+                        )
+                    else:
+                        draw_order = (
+                            (STATUS_UNMEASURED, COLOR_BORDER_UNMEASURED, 1.0, None),
+                            (STATUS_PENDING, COLOR_BORDER_MEASURED, 1.15, '#dbeafe'),
+                            (STATUS_PASS, COLOR_BORDER_MEASURED, 1.1, None),
+                            (STATUS_RUNNING, COLOR_BORDER_MEASURED, 1.35, '#e0f2fe'),
+                            (STATUS_ERROR, COLOR_BORDER_MEASURED, 1.25, None),
+                            (STATUS_FAIL, COLOR_BORDER_MEASURED, 1.35, None),
+                        )
+                    for code, border_hex, pen_w, soft_bg_hex in draw_order:
                         sub = np.flatnonzero(st_vis == code)
                         if sub.size == 0:
                             continue
@@ -1202,9 +1292,9 @@ class LiveMapCanvas(W.QWidget):
                         ws = sw[sub].tolist()
                         hs = sh[sub].tolist()
                         rects = [QtCore.QRectF(x, y, rw, rh) for x, y, rw, rh in zip(xs, ys, ws, hs)]
-                        if soft_bg:
+                        if soft_bg_hex:
                             painter.setPen(getattr(QtCore.Qt, 'PenStyle', QtCore.Qt).NoPen)
-                            painter.setBrush(QtGui.QBrush(QtGui.QColor('#e0f2fe')))
+                            painter.setBrush(QtGui.QBrush(QtGui.QColor(soft_bg_hex)))
                             painter.drawRects(rects)
                         pen = QtGui.QPen(QtGui.QColor(border_hex), pen_w)
                         pen.setCosmetic(True)
@@ -1419,6 +1509,7 @@ class LiveMapCanvas(W.QWidget):
         key = (
             self.width(),
             self.height(),
+            round(self._current_dpr(), 2),
             round(self._scale, 10),
             round(self._center_x, 4),
             round(self._center_y, 4),

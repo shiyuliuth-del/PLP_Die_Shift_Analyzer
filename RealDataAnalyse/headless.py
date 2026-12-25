@@ -44,6 +44,11 @@ from die_shift_studio.user_errors import describe
 from die_shift_studio.worker_health import cleanup_registered_resources
 
 from .excel import DEFAULT_PROFILE, import_files
+from .layer_def_common import (
+    extract_required_via_route_layers,
+    load_layer_definition_file,
+    resolve_layer_definition,
+)
 from .measurements import nominal_geometry
 from .projects import (
     format_templates_text,
@@ -593,6 +598,7 @@ def example_headless_config() -> dict:
         'ws_gate': None,
         'templates': None,
         'theory_coords': None,
+        'layer_definition_file': None,
         'output': '',
         'database': '',
         'log_file': '',
@@ -632,6 +638,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--no-template', action='store_true', help='禁用自动发现的模板图纸')
     p.add_argument('--theory-coords', default=None, help='芯片理论位置坐标 Excel（MapSplitStudio PKG_Coords）路径')
     p.add_argument('--no-theory-coords', action='store_true', help='禁用自动发现的理论坐标 Excel')
+    p.add_argument('--layer-definition', default=None,
+                   help='显式指定图层定义 .layerdef.json 路径（所有过孔/线路层将自动确保写入结果 OAS 的 G_COMMON）')
     p.add_argument('--resume', dest='resume', action='store_true', default=None,
                    help='若项目存在未完成任务数据库，优先继续续算而非重新导入')
     p.add_argument('--no-resume', dest='resume', action='store_false',
@@ -857,6 +865,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     cfg_raw: dict = {}
     cfg_base = Path.cwd()
     cfg_path: Path | None = None
+    cfg_from_implicit_startup = False
 
     explicit_cfg = args.config or os.environ.get(ENV_CONFIG_PATH, '').strip()
     if explicit_cfg:
@@ -877,6 +886,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
                 try:
                     cfg_raw, cfg_base = _load_headless_json(sc.config_path)
                     cfg_path = sc.config_path
+                    cfg_from_implicit_startup = True
                 except HeadlessConfigError:
                     if not args.project:
                         raise
@@ -1310,6 +1320,77 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     else:
         theory_coords = str(proj_cfg.get('theory_coords') or '')
 
+    # Layer definition (CLI --layer-definition > JSON layer_definition / layer_definition_file > auto-discovery)
+    # Guard against cross-project leakage from an implicit EXE-adjacent RealDataAnalyse.startup.json
+    # when CLI --project targets a different project folder.
+    cfg_layer_def_applies = True
+    if cfg_from_implicit_startup and from_cli_project:
+        cfg_proj_raw = ''
+        for key in ('project', 'project_folder', 'project_path', 'folder', 'path'):
+            val = cfg_raw.get(key)
+            if isinstance(val, str) and val.strip():
+                cfg_proj_raw = val.strip()
+                break
+        if cfg_proj_raw:
+            cfg_proj_folder = resolve_startup_folder(cfg_proj_raw, base_dir=cfg_base, allow_cwd=False)
+            if cfg_proj_folder is None or cfg_proj_folder.resolve() != folder.resolve():
+                cfg_layer_def_applies = False
+
+    def _has_nonfinite(obj):
+        if isinstance(obj, float):
+            return not math.isfinite(obj)
+        if isinstance(obj, dict):
+            return any(_has_nonfinite(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_has_nonfinite(v) for v in obj)
+        return False
+
+    explicit_layer_def = None
+    explicit_layer_def_path = ''
+    if args.layer_definition is not None:
+        raw_cli_ld = str(args.layer_definition).strip()
+        if not raw_cli_ld:
+            raise HeadlessConfigError('--layer-definition 路径不能为空')
+        if '\x00' in raw_cli_ld:
+            raise HeadlessConfigError('--layer-definition 路径包含非法空字符')
+        ld_p = Path(os.path.expandvars(raw_cli_ld)).expanduser().resolve()
+        try:
+            explicit_layer_def = load_layer_definition_file(ld_p)
+            explicit_layer_def_path = str(ld_p)
+        except (OSError, ValueError) as exc:
+            raise HeadlessConfigError(f'指定的图层定义文件无效：{exc}') from exc
+    elif cfg_layer_def_applies and 'layer_definition' in cfg_raw and cfg_raw['layer_definition'] is not None:
+        raw_ld = cfg_raw['layer_definition']
+        if not isinstance(raw_ld, dict):
+            raise HeadlessConfigError('配置项 layer_definition 须为 JSON 对象或 null')
+        if _has_nonfinite(raw_ld):
+            raise HeadlessConfigError('配置项 layer_definition 包含非有限数值（NaN/Infinity）')
+        layers_list = raw_ld.get('layers')
+        if not (isinstance(layers_list, list) and any(isinstance(r, dict) for r in layers_list)):
+            raise HeadlessConfigError('配置项 layer_definition 缺少有效的 layers 列表')
+        explicit_layer_def = copy.deepcopy(raw_ld)
+    elif cfg_layer_def_applies:
+        for ld_key in ('layer_definition_file', 'layerdef_path', 'layer_def_file', 'layer_definition_path'):
+            if ld_key not in cfg_raw or cfg_raw[ld_key] is None:
+                continue
+            raw_ldp = cfg_raw[ld_key]
+            if not isinstance(raw_ldp, str):
+                raise HeadlessConfigError(f'配置项 {ld_key} 须为字符串或 null')
+            if not raw_ldp.strip():
+                continue
+            if '\x00' in raw_ldp:
+                raise HeadlessConfigError(f'配置项 {ld_key} 路径包含非法空字符')
+            cand = Path(os.path.expandvars(raw_ldp.strip())).expanduser()
+            if not cand.is_absolute():
+                cand_proj = (folder / cand).resolve()
+                cand = cand_proj if cand_proj.is_file() else (cfg_base / cand).resolve()
+            try:
+                explicit_layer_def = load_layer_definition_file(cand)
+                explicit_layer_def_path = str(cand.resolve())
+            except (OSError, ValueError) as exc:
+                raise HeadlessConfigError(f'配置项 {ld_key} 指定的图层定义文件无效：{exc}') from exc
+            break
+
     # Measurement / Supplement Excel files
     file_entries = copy.deepcopy(proj_cfg.get('files') or [])
     eff_measurement = proj_cfg.get('measurement')
@@ -1455,6 +1536,8 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         templates=templates_list,
         template_text=format_templates_text(templates_list),
         theory_coords=theory_coords,
+        layer_definition=explicit_layer_def,
+        layer_definition_path=explicit_layer_def_path,
         workers=workers,
         memory_mb=memory_mb,
         retries=retries,
@@ -1513,6 +1596,13 @@ def _inspect_project(plan: dict) -> dict:
         except Exception as exc:
             task_info['error'] = str(exc)
 
+    resolved_ld, resolved_ld_src = resolve_layer_definition(
+        plan['project'],
+        explicit_layer_def=plan.get('layer_definition'),
+        project_root=Path(plan['folder']),
+    )
+    req_vr = extract_required_via_route_layers(resolved_ld)
+
     return dict(
         state='completed',
         action='inspect',
@@ -1533,6 +1623,8 @@ def _inspect_project(plan: dict) -> dict:
         selected_files=list(plan['selected_files']),
         templates=list(plan['templates']),
         theory_coords=plan['theory_coords'],
+        layer_definition_source=resolved_ld_src,
+        required_via_route_layers=[r['layer_key'] for r in req_vr],
         output=plan['output'],
         existing_task=task_info,
     )
@@ -1962,6 +2054,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         create_cells=plan['create_cells'],
         compress_output=plan['compress_output'],
         result_options=dict(plan['result_options']),
+        layer_definition=plan.get('layer_definition'),
         backend=backend,
         app_dir=plan['app_dir'],
         track_running_state=False,
@@ -2070,6 +2163,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         'failed_packages': fail_pkgs,
         'spec1_packages': spec1_pkgs,
         'unmeasured_original_packages': unm_pkgs,
+        'injected_common_layers': list(run_res.get('injected_common_layers') or []),
         'min_width_um': mw,
         'min_spacing_um': ms,
         'elapsed_sec': elapsed,

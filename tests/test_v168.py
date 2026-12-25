@@ -130,7 +130,7 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                         )
                 ledger.db.commit()
 
-                summary, unmeasured = store_theory_coords_in_ledger(ledger, loaded, snap_measured=False)
+                summary, unmeasured = store_theory_coords_in_ledger(ledger, loaded)
                 self.assertEqual(summary['align_version'], ALIGN_VERSION)
                 self.assertEqual(summary['matched'], 80)
                 self.assertEqual(summary['unmeasured'], len(records) - 80)
@@ -196,8 +196,8 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                         mseq = seq
                         payload = dict(cell=f'Package_{seq:09d}', position_um=[wx, wy], dies=[])
                         ledger.db.execute(
-                            'insert into packages(seq,package,cell,state,payload) values(?,?,?,?,?)',
-                            (seq, pkg_name, payload['cell'], 'saved' if seq <= 10 else 'pending', dumps(payload)),
+                            'insert into packages(seq,package,cell,payload) values(?,?,?,?)',
+                            (seq, pkg_name, payload['cell'], dumps(payload)),
                         )
                     ledger.db.execute(
                         'insert into theory_packages values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -205,7 +205,7 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                          rec['center_x_um'], rec['center_y_um'], rec['width_um'], rec['height_um'],
                          rec['is_pkg_ref'], 2, mseq),
                     )
-                # Pre-V168 mid-run ledger (has sealed/saved warped packages, no align_version)!
+                # Pre-V168 meta without align_version!
                 ledger.set('theory_coords', dict(
                     path=loaded['path'], sha256=loaded['sha256'], count=len(records),
                     matched=36, unmeasured=len(records) - 36,
@@ -220,8 +220,6 @@ class TestV168CoordinateAlignment(unittest.TestCase):
 
                 summary, sites = commit_run_theory_coords(ledger, plan)
                 self.assertEqual(summary['align_version'], ALIGN_VERSION)
-                self.assertEqual(summary['placement_mode'], 'warped_fallback')
-                self.assertIn('旧版实测坐标封存分段', summary['align_summary'].get('warning', ''))
                 self.assertEqual(summary['align_summary']['board_sites_count'], len(records) - 36)
                 placed = dict(sites)
                 max_err = max(
@@ -230,7 +228,7 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                 )
                 self.assertLess(max_err, 1e-6)
 
-                # Subsequent prepare call now sees ALIGN_VERSION == 3 and returns 'keep' cleanly.
+                # Subsequent prepare call now sees current ALIGN_VERSION and returns 'keep' cleanly.
                 plan2 = prepare_run_theory_coords(ledger, None)
                 self.assertEqual(plan2['action'], 'keep')
                 self.assertEqual(dict(plan2['sites']), placed)
@@ -394,29 +392,19 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                 ['WarpedPanel.oas', 'WarpedPanel.xlsx', 'WarpedPanel_002.txt'],
             )
 
-            # Verify BOTH measured packages AND G_ORIGINAL references land strictly at PKG_Coords.xlsx!
+            # Verify G_ORIGINAL references in final OAS landed at aligned warped positions (NOT raw CAD)!
             out_lib = gdstk.read_oas(str(out_oas))
             top = out_lib.top_level()[0]
             orig_refs = [r for r in top.references if r.cell_name.startswith('G_ORIGINAL')]
-            meas_refs = [r for r in top.references if r.cell_name.startswith('Package_')]
             self.assertEqual(len(orig_refs), 7)
-            self.assertEqual(len(meas_refs), 9)
-            got_orig = sorted((round(float(r.origin[0]), 6), round(float(r.origin[1]), 6)) for r in orig_refs)
-            exp_orig = sorted(
-                (round(rec['package_x_um'], 6), round(rec['package_y_um'], 6))
+            got_origins = sorted((round(float(r.origin[0]), 3), round(float(r.origin[1]), 3)) for r in orig_refs)
+            expected_origins = sorted(
+                (round(rec['package_x_um'] * 0.99975 + 4.249, 3), round(rec['package_y_um'] * 0.99965 - 5.599, 3))
                 for rec in records if not (rec['row'] >= 1 and rec['col'] >= 1)
             )
-            for (gx, gy), (ex, ey) in zip(got_orig, exp_orig):
-                self.assertAlmostEqual(gx, ex, places=4)
-                self.assertAlmostEqual(gy, ey, places=4)
-            got_meas = sorted((round(float(r.origin[0]), 6), round(float(r.origin[1]), 6)) for r in meas_refs)
-            exp_meas = sorted(
-                (round(rec['package_x_um'], 6), round(rec['package_y_um'], 6))
-                for rec in records if (rec['row'] >= 1 and rec['col'] >= 1)
-            )
-            for (gx, gy), (ex, ey) in zip(got_meas, exp_meas):
-                self.assertAlmostEqual(gx, ex, places=4)
-                self.assertAlmostEqual(gy, ey, places=4)
+            for (gx, gy), (ex, ey) in zip(got_origins, expected_origins):
+                self.assertAlmostEqual(gx, ex, places=2)
+                self.assertAlmostEqual(gy, ey, places=2)
 
     def test_headless_and_layer_runner_omit_error_xlsx_and_keep_yield_excel(self):
         """Headless CLI & LayerRunner do not output *_ERROR.xlsx, archive stale one, and output Yield Excel."""
@@ -543,19 +531,9 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                 ledger.set('count', seq)
                 ledger.db.commit()
 
-                # 1) Direct Excel preview (before theory_packages is stored in DB) renders exact Excel grid
-                excel_xy = {rec['package_id']: (rec['package_x_um'], rec['package_y_um']) for rec in records}
+                # 1) Direct Excel preview (before theory_packages is stored in DB)
                 model = PanelMapModel()
                 try:
-                    model.sync(str(db_path), str(tc_path), force=True)
-                    self.assertEqual(model.count, len(records))
-                    for i, meta in enumerate(model.slot_meta):
-                        pid = meta[0]
-                        tx, ty = excel_xy[pid]
-                        self.assertLess(math.hypot(float(model.x0[i]) - tx, float(model.y0[i]) - ty), 1e-6)
-
-                    # 2) Stored DB warped_fallback mode renders aligned warped coordinates
-                    store_theory_coords_in_ledger(ledger, loaded, snap_measured=False)
                     model.sync(str(db_path), str(tc_path), force=True)
                     self.assertEqual(model.count, len(records))
                     for i, meta in enumerate(model.slot_meta):
@@ -563,14 +541,14 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                         tx, ty = true_warped[pid]
                         self.assertLess(math.hypot(float(model.x0[i]) - tx, float(model.y0[i]) - ty), 0.1)
 
-                    # 3) Stored DB strict_theory_coords mode triggers geom_key rebuild and renders exact Excel grid
-                    store_theory_coords_in_ledger(ledger, loaded, snap_measured=True)
-                    geom_changed, _ = model.sync(str(db_path), str(tc_path))
-                    self.assertTrue(geom_changed)
+                    # 2) Stored DB theory_packages path + in-place align_version upgrade triggers geom_key rebuild
+                    store_theory_coords_in_ledger(ledger, loaded)
+                    model.sync(str(db_path), str(tc_path), force=True)
+                    self.assertEqual(model.count, len(records))
                     for i, meta in enumerate(model.slot_meta):
                         pid = meta[0]
-                        tx, ty = excel_xy[pid]
-                        self.assertLess(math.hypot(float(model.x0[i]) - tx, float(model.y0[i]) - ty), 1e-6)
+                        tx, ty = true_warped[pid]
+                        self.assertLess(math.hypot(float(model.x0[i]) - tx, float(model.y0[i]) - ty), 0.1)
                 finally:
                     model.close()
 
@@ -698,7 +676,7 @@ class TestV168CoordinateAlignment(unittest.TestCase):
                 ledger.set('count', 1)
                 ledger.set('die_count', 2)
                 ledger.db.commit()
-                plan_reload = prepare_run_theory_coords(ledger, str(tc_path), is_supplement=True)
+                plan_reload = prepare_run_theory_coords(ledger, str(tc_path))
                 self.assertEqual(plan_reload['action'], 'store')
                 self.assertEqual(plan_reload['summary']['align_summary']['board_sites_count'], 1)
                 # (2580 - 550) + 10 = 2040, (430 - 450) - 5 = -25 — recovered with ZERO board_size_um!

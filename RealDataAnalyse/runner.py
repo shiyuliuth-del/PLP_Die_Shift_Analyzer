@@ -24,6 +24,12 @@ from .storage import (
 )
 from .transport import BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, normalize_backend, stop_reason
 
+from .layer_def_common import (
+    extract_required_via_route_layers,
+    has_likely_missing_via_route_layers,
+    inject_missing_via_route_into_g_common,
+    resolve_layer_definition,
+)
 from .ws_policy import (
     build_original_cell_in_library,
     evaluate_package_ws,
@@ -256,7 +262,7 @@ class Runner:
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
                  create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
                  templates=None, omit_error_packages=False, ws_gate=None, theory_coords=None,
-                 track_running_state=False):
+                 track_running_state=False, layer_definition=None):
         backend = normalize_backend(backend)
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
@@ -338,6 +344,20 @@ class Runner:
         self.theory_coords = theory_coords
         self._theory_meta = None
         self._unmeasured_original_sites = []
+        self.layer_definition = layer_definition
+        from die_shift_studio.jobs import REALDATA_DIRECTORY
+        proj_parent = Path(self.project).parent
+        out_root = self.output.parent.parent if self.managed_output else proj_parent
+        if self.managed_output and out_root.name == REALDATA_DIRECTORY:
+            out_root = out_root.parent
+        self._project_root = out_root if out_root.is_dir() else proj_parent
+        self._layer_definition, self._layer_def_source = resolve_layer_definition(
+            self.project,
+            explicit_layer_def=layer_definition,
+            project_root=self._project_root,
+        )
+        self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
+        self._join_used_fast_level = False
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -1937,7 +1957,12 @@ class Runner:
             (self._needs_post_package_cells or (not self.result_options and self._needs_package_cells))
             and not self.create_cells
         )
-        return bool(self._post_merge_templates or need_flatten or (self._unmeasured_original_sites and not self._is_supplement))
+        return bool(
+            self._post_merge_templates
+            or need_flatten
+            or (self._unmeasured_original_sites and not self._is_supplement)
+            or has_likely_missing_via_route_layers(self.project, self._required_via_route_layers)
+        )
 
     def _advance_join(self, segments, *, final=False):
         """Stream verified ready segments into a background O(1)-RAM C++ CBLOCK assembler."""
@@ -1972,10 +1997,14 @@ class Runner:
                 path = Path(segments[0]['stage']).with_name('Joined.oas')
                 template = self.warp_template()[2] if self._is_diewarp and self.template else {}
                 join_opts = dict(self.result_options or {})
+                orig_level = join_opts.get('level', 6) if join_opts.get('compact') else 3
                 if self._will_postprocess_stage():
                     # Joined.oas is an intermediate input to FinalPost.oas; fast level=1 avoids double heavy zlib!
                     join_opts['compact'] = True
                     join_opts['level'] = 1
+                    self._join_used_fast_level = bool(orig_level > 1)
+                else:
+                    self._join_used_fast_level = False
                 join = self._join = CBlockJoin(path, join_opts, template)
             join.poll()
             for index, segment in enumerate(segments):
@@ -2004,7 +2033,7 @@ class Runner:
             self.note(f'后台流式合图中断（{self._error_brief(exc)}），将改用已校验分段重新合并；封存封装无损失', 'WARNING')
         return None
 
-    def _postprocess_final_stage(self, stage, digest, receipt):
+    def _postprocess_final_stage(self, stage, digest, receipt, *, force_rewrite=False):
         """Apply optional Spec-1 shared original cell fill, omit_error_packages stripping, and/or multi-template merge."""
         from .excel import ERROR_FILTER_WHERE, SPEC1_FILTER_WHERE
         if is_ws_gate_enabled(self.ws_gate):
@@ -2041,7 +2070,10 @@ class Runner:
             and not self.create_cells
         )
         unmeasured_sites = [] if self._is_supplement else list(self._unmeasured_original_sites)
-        if not spec1_orig_map and not omit_cells and not post_templates and not need_flatten and not unmeasured_sites:
+        need_layer_def_check = bool(self._required_via_route_layers)
+        if (not spec1_orig_map and not omit_cells and not post_templates
+                and not need_flatten and not unmeasured_sites and not need_layer_def_check
+                and not force_rewrite):
             return stage, digest, receipt
         for tpath in post_templates:
             expected = self.template_digests.get(tpath)
@@ -2054,10 +2086,36 @@ class Runner:
         final_stage = Path(stage).with_name('FinalPost.oas')
         server_info = self.ledger.get('server_info') or self.ledger.get('nominal_geometry') or {}
         orig_builder = (
-            (lambda out_lib, used: build_original_cell_in_library(out_lib, self.project, server_info, used_names=used))
+            (lambda out_lib, used: build_original_cell_in_library(
+                out_lib, self.project, server_info, used_names=used,
+                layer_definition=self._layer_definition, project_root=self._project_root,
+            ))
             if (spec1_orig_map or unmeasured_sites) else None
         )
-        self.phase('正在后处理最终 OAS（模板合并 / 原始图形 / 展平）', stage_fraction=0.82)
+        extra_common_injector = None
+        if need_layer_def_check:
+            excluded_cells = set(omit_cells) | set(spec1_orig_map)
+            surviving_positions = {}
+            for cname, raw_payload in self.ledger.db.execute('select cell, payload from packages order by seq'):
+                if cname in excluded_cells:
+                    continue
+                try:
+                    pos = json.loads(raw_payload).get('position_um')
+                except (TypeError, ValueError):
+                    pos = None
+                if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                    surviving_positions[cname] = (float(pos[0]), float(pos[1]))
+            extra_common_injector = lambda out_lib, out_top: inject_missing_via_route_into_g_common(
+                out_lib,
+                out_top,
+                self.project,
+                server_info,
+                self._required_via_route_layers,
+                surviving_package_positions=surviving_positions,
+                layer_definition=self._layer_definition,
+                project_root=self._project_root,
+            )
+        self.phase('正在后处理最终 OAS（G_COMMON 补层 / 模板合并 / 原始图形 / 展平）', stage_fraction=0.82)
         stats = merge_templates_into_oas(
             stage,
             post_templates,
@@ -2068,15 +2126,33 @@ class Runner:
             replace_with_original_cells=spec1_orig_map,
             add_unmeasured_original_cells=unmeasured_sites,
             original_cell_builder=orig_builder,
+            extra_common_injector=extra_common_injector,
             flatten_packages=need_flatten,
             level=level,
             compact=compact,
+            force_rewrite=bool(force_rewrite),
             on_progress=lambda detail: self.phase(detail, stage_fraction=0.92),
         )
+        if stats.get('empty_source_common_layers'):
+            empty_names = '、'.join(stats['empty_source_common_layers'])
+            self.note(f'图层定义中的以下过孔/线路层在源图纸内无有效图形，仅保留图层名元数据：{empty_names}', 'WARNING')
+        if not stats.get('rewrote_oas', True):
+            self.phase('最终 OAS 图层核验通过（无需重写）', stage_fraction=1.0)
+            return stage, digest, receipt
         self.phase('最终 OAS 后处理完成', stage_fraction=1.0)
         digest = file_stamp(final_stage)
         self._remember_digest(final_stage, digest)
         receipt = dict(receipt, path=str(final_stage), bytes=final_stage.stat().st_size, create_cells=self.create_cells)
+        if stats.get('injected_common_layers'):
+            injected_list = list(stats['injected_common_layers'])
+            common_cname = stats.get('injected_common_cell') or 'G_COMMON'
+            receipt['injected_common_layers'] = injected_list
+            receipt['injected_common_cell'] = common_cname
+            src_tag = f'（来源：{self._layer_def_source}）' if self._layer_def_source else ''
+            self.note(
+                f'已按图层定义{src_tag}将未参与重构的 {len(injected_list)} 个过孔/线路层'
+                f'（{"、".join(injected_list)}）写入共享 Cell {common_cname}（共 {stats.get("injected_common_polygons", 0)} 图元）'
+            )
         if stats.get('replaced_with_original'):
             receipt['spec1_packages'] = stats['replaced_with_original']
             receipt['original_cell_name'] = stats.get('original_cell_name', '')
@@ -2140,6 +2216,7 @@ class Runner:
         stage = Path(segments[0]['stage'])
         digest = segments[0]['sha256']
         self.set_stage(6, '合并最终 OAS 图纸', f'共 {len(segments)} 段')
+        joined_fast_level = False
         if len(segments) > 1 or template_text:
             from die_shift_studio.resources import resource_profile
             from .sealed_oas import _CBlockUnsupported, compose, compose_cblock, compose_streamed
@@ -2188,7 +2265,9 @@ class Runner:
             early = self._advance_join(segments, final=True)
             if early is not None:
                 stage = early
+                joined_fast_level = bool(self._join_used_fast_level)
             else:
+                joined_fast_level = bool(will_post and join_level < level)
                 self._close_join()
                 merged_ok = False
                 if len(segments) >= 2:
@@ -2236,7 +2315,9 @@ class Runner:
             self.phase('单段无需合并 · 已保存就绪', stage_fraction=0.75 if will_post_single else 1.0)
         self._drain_ws_threads()
         self._ensure_ws_fallback_complete()
-        stage, digest, receipt = self._postprocess_final_stage(stage, digest, receipt)
+        stage, digest, receipt = self._postprocess_final_stage(
+            stage, digest, receipt, force_rewrite=joined_fast_level,
+        )
         self.validate_failure_receipt(receipt)
         ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
         self.publish()
@@ -2447,6 +2528,7 @@ class Runner:
                 'issue_packages': eff_errors, 'failed_packages': eff_failed,
                 'spec1_packages': ledger.get('spec1_packages', 0),
                 'unmeasured_original_packages': int((pub.get('receipt') or {}).get('unmeasured_original_packages', 0) or 0),
+                'injected_common_layers': list((pub.get('receipt') or {}).get('injected_common_layers') or []),
                 'error_rectangles': ledger.get('error_rectangles', 0),
                 'error2_rectangles': ledger.get('error2_rectangles', 0)}
 
@@ -2467,6 +2549,12 @@ class Runner:
             ledger = self.ledger
             try:
                 self.set_stage(1, '核对配置与输入', '载入任务账本与冻结设置')
+                if self._required_via_route_layers:
+                    src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                    self.note(
+                        f'已载入图层定义{src_tag}：共 {len(self._required_via_route_layers)} 个过孔/线路层'
+                        f'（未参与重构层将在输出时自动写入 G_COMMON）'
+                    )
                 self.total = ledger.get('count', 0)
                 if not self.total:
                     raise ValueError('数据库没有完整导入的封装')
