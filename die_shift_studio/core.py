@@ -68,10 +68,10 @@ class Parameters:
     routing_edge_keepout_um: float = 40.0
     min_die_gap_um: float = 20.0
     min_package_clearance_um: float = 20.0
-    single_bound_x_um: float = 25.0
-    single_bound_y_um: float = 25.0
-    multi_bound_x_um: float = 35.0
-    multi_bound_y_um: float = 35.0
+    single_bound_x_um: float = 15.0
+    single_bound_y_um: float = 15.0
+    multi_bound_x_um: float = 15.0
+    multi_bound_y_um: float = 15.0
     bound_angle_deg: float = 1.0
     per_die_enabled: bool = False
     die_bounds: list = field(default_factory=list)  # rows: [Bx μm, By μm, Bθ degrees], DIE order
