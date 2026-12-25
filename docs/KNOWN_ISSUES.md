@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V170 DieShiftAnalyze 工作流联动自动切换左侧「工艺」菜单与默认偏移/旋转参数更新
+
+`DieShiftAnalyze` 左侧控制面板的自动切页仅作用于正常桌面启动（包含 `Die_Shift_Analyze.startup.json`、`startup_config.json`、`PLP_WF_STARTUP_CONFIG`、`PLP_WF_INITIAL_TAB` 与普通 CLI `--project`），在 `--measured-output`、`--ipc-endpoint` 或 `remote_locked` 实测后台模式下刻意保持默认「偏移」页而不受工作台环境变量影响。`Parameters` 默认单/多芯片偏移幅度调整为 `15.0 μm`（旋转保持 `1.0°`）后，仅对新建空白会话、直接导入的新 GDS/DXF 及「重置工程」生效，历史上所有已保存的 `.dshift.json` 工程均已显式持久化完整 `parameters` 字段，重新打开时原样保留不受影响。本轮全部 65 项单元与 GUI 回归测试（含新增 `tests/test_v170.py`、修复后的 `tests/test_v8.py` 以及 V149/V153/V157/V159/V160/V161/V165/V166 关联套件）、3 项独立审计闭环修复与 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机与 `DieShiftWorkbench` 联动自动切页观感待 CI 及用户侧确认。
+
 ## V169 RealDataAnalyse 默认严格按理论坐标 Excel（`PKG_Coords`）摆放全部封装
 
 自 V169 起，启用 `MapSplitStudio` `PKG_Coords.xlsx` 时默认将所有有量测封装与无量测 `G_ORIGINAL` 封装严格摆放于 Excel 的理想 CAD 坐标（`0.000000 μm` 拼缝误差，同时完整保留每颗实测封装内部的局部 DIE 偏移与旋转重构）。若需对预 V169 已运行一半（已存在旧版实测坐标封存分段）的 `Runner` 任务继续执行，软件会为防止分段间出现 60+ μm 错位而安全沿用旧实测坐标系并输出明确警告；如需将此类旧任务切换至 V169 严格 Excel 坐标，请重新创建任务后运行（方案二因整板重算会自动无缝升级）。补充运行模式仍保持上一轮 `Template/` 底图对应封装原点，不会擅自改写原坐标。本轮全部 88 项单元与集成回归测试（含 `tests/test_v169.py` 9 项专项与全部 6 项独立审计回归、真实 `CPGD181PQ0A12` 52,224 封装与局部 OAS 零误差拼缝验证及 `tools/check_contribution.py`）均在 Linux `QT_QPA_PLATFORM=offscreen` 环境验证通过，Windows 实机大板输出与 KLayout 放大检视待 CI 及用户侧确认。

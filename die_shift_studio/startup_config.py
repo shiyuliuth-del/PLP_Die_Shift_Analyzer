@@ -92,6 +92,19 @@ _INITIAL_TAB_ALIASES = {
     'conversation': 'conversation',
     'ipc': 'conversation',
     '对话与命令': 'conversation',
+    'shift': 'shift',
+    'offset': 'shift',
+    'die_shift': 'shift',
+    '偏移': 'shift',
+    'process': 'process',
+    'proc': 'process',
+    '工艺': 'process',
+    'settings': 'settings',
+    'setting': 'settings',
+    '设置': 'settings',
+    'output': 'output',
+    'export': 'output',
+    '输出': 'output',
 }
 _BACKEND_DIR_KEY_ALIASES = {
     'dieshiftanalyze': 'DieShiftAnalyze',
@@ -476,6 +489,16 @@ def _resolve_optional_int_limit(section, top, keys, *, lo, hi, field, filename, 
     return None
 
 
+def normalize_initial_tab(value):
+    """Normalize an initial_tab string (from startup JSON or env) to its canonical name."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    return _INITIAL_TAB_ALIASES.get(stripped.lower()) or _INITIAL_TAB_ALIASES.get(_norm_key(stripped)) or stripped.lower()
+
+
 def _parse_initial_tab(section, top, *, filename, warnings):
     matches = _lookup_all(section, _INITIAL_TAB_KEYS) or _lookup_all(top, _INITIAL_TAB_KEYS)
     if not matches:
@@ -486,8 +509,7 @@ def _parse_initial_tab(section, top, *, filename, warnings):
     if not isinstance(val, str):
         warnings.append(f'启动配置 {filename} 中 initial_tab 字段须为字符串，已忽略。')
         return None
-    stripped = val.strip()
-    return _INITIAL_TAB_ALIASES.get(stripped.lower()) or _INITIAL_TAB_ALIASES.get(_norm_key(stripped)) or stripped.lower()
+    return normalize_initial_tab(val)
 
 
 def _parse_backend_dirs(section, top, base_dir, *, filename, warnings):

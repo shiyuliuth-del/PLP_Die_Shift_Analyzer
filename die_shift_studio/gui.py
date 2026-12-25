@@ -189,7 +189,7 @@ class NoWheelValues(QtCore.QObject):
 
 
 class MainWindow(W.QMainWindow):
-    def __init__(self,jobs_dir=None,*,measured=False,authorization=None):
+    def __init__(self,jobs_dir=None,*,measured=False,ipc_endpoint=None,authorization=None):
         super().__init__();self.setWindowTitle(f'Die Shift Analyze {__version__}')
         from .app_icon import window_icon
         self.setWindowIcon(window_icon())
@@ -204,6 +204,7 @@ class MainWindow(W.QMainWindow):
         self.remote_locked=False;self.data=None;self.result=None;self.case=None;self.worker=None;self.project_path=None
         from .runtime_log import LogBus,RuntimeCapture
         self.requested_measured=bool(measured)
+        self.requested_ipc_endpoint=ipc_endpoint
         self.log_bus=LogBus(self.jobs_dir.parent/'logs'/'runtime.log',enabled=not measured)
         self.runtime_capture=RuntimeCapture(self.log_bus);self._tasks={};self._closing=False
         self.per_die_values=[];self.per_die_pivots=[];self.reference_nsigma=6.;self._per_die_initialized=False
@@ -275,7 +276,33 @@ class MainWindow(W.QMainWindow):
         self.job_watcher=QtCore.QFileSystemWatcher([str(self.jobs_dir)],self);self.job_watcher.directoryChanged.connect(self.refresh_jobs)
         self.cache_status_timer=QtCore.QTimer(self);self.cache_status_timer.setInterval(500);self.cache_status_timer.timeout.connect(self.refresh_cache_status);self.cache_status_timer.start()
         QtCore.QTimer.singleShot(0,self.native_tools.probe)
+        self.apply_initial_tab()
         self.statusBar().showMessage('打开图纸 → 指定图层 → 设置偏移/工艺 → 方案评估 → 预演与结果分析')
+    def apply_initial_tab(self,initial_tab=None):
+        """Switch left controls tab per startup_config initial_tab or PLP_WF_INITIAL_TAB."""
+        if (self.remote_locked or getattr(self,'requested_measured',False)
+                or getattr(self,'requested_ipc_endpoint',None)):
+            return False
+        from .startup_config import normalize_initial_tab
+        tab_indices={
+            'shift':getattr(self,'shift_index',0),
+            'process':self.process_index,
+            'settings':getattr(self,'settings_index',2),
+            'output':getattr(self,'output_index',3),
+        }
+        norm=normalize_initial_tab(initial_tab)
+        if norm in tab_indices:
+            idx=tab_indices[norm]
+            if 0<=idx<self.controls.count():
+                self.controls.setCurrentIndex(idx)
+                return True
+        env_norm=normalize_initial_tab(os.environ.get('PLP_WF_INITIAL_TAB',''))
+        if env_norm in tab_indices:
+            idx=tab_indices[env_norm]
+            if 0<=idx<self.controls.count():
+                self.controls.setCurrentIndex(idx)
+                return True
+        return False
     def _page(self,title):
         scroll=W.QScrollArea();scroll.setWidgetResizable(True);page=W.QWidget();lay=W.QVBoxLayout(page)
         lay.setContentsMargins(10,10,10,10);lay.setSpacing(10);scroll.setWidget(page);self.controls.addTab(scroll,title);return lay
@@ -332,6 +359,7 @@ class MainWindow(W.QMainWindow):
         left=W.QWidget();left.setMinimumWidth(160);lay=W.QVBoxLayout(left);lay.setContentsMargins(0,0,0,0)
         self.controls=W.QTabWidget();lay.addWidget(self.controls,1)
         page=self._page('偏移')
+        self.shift_index=self.controls.count()-1
         self.gds_label=W.QLineEdit();self.gds_label.setReadOnly(True);self.gds_label.setPlaceholderText('尚未打开图纸');self.gds_label.setFixedHeight(25);page.addWidget(self.gds_label)
         row=W.QHBoxLayout();row.addWidget(W.QLabel('顶层Cell'));self.top=W.QComboBox();self.top.currentTextChanged.connect(self.top_changed);row.addWidget(self.top,1);page.addLayout(row)
         self.open_gds_button=W.QPushButton('打开图纸');self.open_gds_button.setStyleSheet('QPushButton {background:#e5f2ee;color:#245e52;border:1px solid #a5c9bd;border-radius:4px;padding:5px;} QPushButton:hover {background:#d3e9e1;}');self.open_gds_button.clicked.connect(self.open_gds);page.addWidget(self.open_gds_button)
@@ -366,7 +394,9 @@ class MainWindow(W.QMainWindow):
         self.fixed_assignment='all'
         page.addStretch()
         self.build_settings(self._page('设置'))
+        self.settings_index=self.controls.count()-1
         output=self._page('输出')
+        self.output_index=self.controls.count()-1
         from .layout_export import build_controls
         def section(title):
             box=W.QGroupBox(title);layout=W.QVBoxLayout(box);layout.setSpacing(4);output.addWidget(box);return layout
@@ -4308,7 +4338,9 @@ def _hidden_measured_requested(measured=False):
 
 def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,base_dir=None):
     """Apply CLI --project or executable-adjacent startup JSON auto-open config."""
-    if measured or ipc_endpoint:
+    if (measured or ipc_endpoint or getattr(window,'remote_locked',False)
+            or getattr(window,'requested_measured',False)
+            or getattr(window,'requested_ipc_endpoint',None)):
         if project:
             QtCore.QTimer.singleShot(0,lambda p=project: (not getattr(window,'_closing',False)) and window.load_project(p))
         return None
@@ -4326,6 +4358,7 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
     if cfg is None:
         cfg=load_startup_config('die_shift',base_dir=base_dir)
     if project:
+        window.apply_initial_tab(cfg.initial_tab)
         from .jobs import resolve_project_path
         cli_resolved=None
         cli_is_drawing=False
@@ -4368,6 +4401,7 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
         window._startup_warning=cfg.warning
         window.log_bus.emit(cfg.warning,'WARNING')
         window.statusBar().showMessage(cfg.warning)
+    window.apply_initial_tab(cfg.initial_tab)
     if cfg.enabled and cfg.project is not None:
         ov=cfg if cfg.has_layer_overrides else None
         if cfg.project.suffix.lower() in _DIE_SHIFT_DRAWING_SUFFIXES:
@@ -4388,7 +4422,7 @@ def launch(project=None,measured=False,ipc_endpoint=None,*,authorization=None,hi
     app.setApplicationName('Die Shift Analyze')
     startup_status={'failed':False}
     hide_window=_hidden_measured_requested(measured) if hidden is None else bool(hidden)
-    window=MainWindow(measured=measured,authorization=authorization);window.requested_ipc_endpoint=ipc_endpoint
+    window=MainWindow(measured=measured,ipc_endpoint=ipc_endpoint,authorization=authorization)
     window._hidden_measured=hide_window
     if not hide_window:window.show()
     if measured:

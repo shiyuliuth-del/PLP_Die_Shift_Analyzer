@@ -26,7 +26,7 @@ class V8Tests(unittest.TestCase):
                 self.assertTrue(all(np.all(np.abs(q['states']-mu)<=bounds) for q in other))
         self.assertEqual(max(e['states'][0,1] for e in catalog),35)
     def test_mean_is_offset_and_multidie_uses_35_not_single_25(self):
-        p=Parameters(mean_x_um=5,mean_y_um=-2)
+        p=Parameters(mean_x_um=5,mean_y_um=-2,single_bound_x_um=25,single_bound_y_um=25,multi_bound_x_um=35,multi_bound_y_um=35)
         catalog=ExtremeCatalog({'dies':[None]*3},p);mu,bounds=mean_and_bounds(p,3)
         np.testing.assert_allclose(catalog.local_states.min(axis=0),mu-bounds)
         np.testing.assert_allclose(catalog.local_states.max(axis=0),mu+bounds)
