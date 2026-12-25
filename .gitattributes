@@ -1,5 +1,7 @@
 # Batch files keep their CRLF bytes so cmd.exe parses labels and blocks.
 *.bat -text
+# Linux shell scripts keep pure LF bytes so bash executes them cleanly.
+*.sh text eol=lf
 # Automatic GitHub source archives contain the runnable source, build recipes and Agent.md.
 # The Git checkout also contains developer history, supporting documentation and test input.
 .github export-ignore

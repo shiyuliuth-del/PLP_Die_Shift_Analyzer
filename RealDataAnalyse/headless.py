@@ -82,11 +82,13 @@ from .ws_policy import (
 )
 
 APP_NAME = 'RealDataAnalyse'
-ENV_HEADLESS = ('RDA_HEADLESS', 'REALDATA_HEADLESS')
+ENV_HEADLESS = ('RDA_HEADLESS', 'REALDATA_HEADLESS', 'PLP_WF_HEADLESS')
 ENV_LOG_PATH = 'REALDATA_LOG_PATH'
 ENV_STATUS_FILE = 'PLP_WF_STATUS_FILE'
+ENV_RESULT_FILE = 'PLP_WF_RESULT_FILE'
 ENV_CONFIG_PATH = 'REALDATA_CONFIG_PATH'
 ENV_CANCEL_FILE = 'REALDATA_CANCEL_FILE'
+ENV_CANCEL_FILES = ('REALDATA_CANCEL_FILE', 'PLP_WF_CANCEL_FILE')
 
 EXIT_OK = 0
 EXIT_RUNTIME_ERROR = 1
@@ -105,7 +107,7 @@ _SECTION_ALIASES = (
     'realdata',
 )
 _HEADLESS_CLI_FLAGS = frozenset({
-    '--headless', '--no-gui', '--cli',
+    '--headless', '--no-gui', '--no-window', '--cli',
     '--run', '--import-data', '--inspect', '--dump-config', '--version',
     '-h', '--help',
     '--action', '--config', '-c', '--status-file', '--log', '--log-format',
@@ -130,6 +132,19 @@ def is_env_headless() -> bool:
         if raw is not None and str(raw).strip().lower() in ('1', 'true', 'yes', 'on'):
             return True
     return False
+
+
+def is_linux_no_display() -> bool:
+    """Return True on Linux servers when neither DISPLAY/WAYLAND_DISPLAY nor QT_QPA_PLATFORM is set."""
+    if not sys.platform.startswith('linux'):
+        return False
+    if (os.environ.get('DISPLAY') or '').strip():
+        return False
+    if (os.environ.get('WAYLAND_DISPLAY') or '').strip():
+        return False
+    if (os.environ.get('QT_QPA_PLATFORM') or '').strip():
+        return False
+    return True
 
 
 def is_headless_argv(argv=None) -> bool:
@@ -617,7 +632,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog=APP_NAME,
         description='RealDataAnalyse 命令行与无窗口批处理运行入口（完全无 Qt 窗口，支持三大后端与实时日志/状态反馈）。',
     )
-    p.add_argument('--headless', '--no-gui', '--cli', dest='headless', action='store_true',
+    p.add_argument('--headless', '--no-gui', '--no-window', '--cli', dest='headless', action='store_true',
                    help='以完全无窗口模式启动运行（不初始化 Qt，不弹出任何窗口/提示框）')
     p.add_argument('--action', choices=VALID_ACTIONS, default=None,
                    help='无窗口动作：auto（默认，新导入或配合 --resume 续算）、import-and-run、import、run、inspect')
@@ -808,9 +823,11 @@ def _peek_early_sinks(args: argparse.Namespace) -> dict:
             if isinstance(cv, str) and cv.strip() and '\x00' not in cv:
                 return _resolve_path_rel(cv, cfg_base)
             if env_key:
-                ev = os.environ.get(env_key, '').strip()
-                if ev and '\x00' not in ev:
-                    return Path(os.path.expandvars(ev)).expanduser().resolve()
+                keys = env_key if isinstance(env_key, (tuple, list)) else (env_key,)
+                for ek in keys:
+                    ev = os.environ.get(ek, '').strip()
+                    if ev and '\x00' not in ev:
+                        return Path(os.path.expandvars(ev)).expanduser().resolve()
         except (OSError, ValueError):
             pass
         return None
@@ -822,7 +839,7 @@ def _peek_early_sinks(args: argparse.Namespace) -> dict:
     return dict(
         log_file=_safe_path(args.log, 'log_file', ENV_LOG_PATH),
         status_file=_safe_path(args.status_file, 'status_file', ENV_STATUS_FILE),
-        result_file=_safe_path(args.result, 'result_file'),
+        result_file=_safe_path(args.result, 'result_file', ENV_RESULT_FILE),
         log_format=fmt,
         quiet=quiet,
     )
@@ -914,17 +931,22 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         if isinstance(raw_action, str) and raw_action.strip():
             action = raw_action.strip().lower()
         else:
-            # Honor DieShiftWorkbench V17 auto_create_task / auto_compute_panel flags in JSON or env.
+            # Honor DieShiftWorkbench V17/V30 auto_start / auto_create_task / auto_compute_panel flags in JSON or env.
+            has_auto_start = 'auto_start' in cfg_raw or 'auto_run' in cfg_raw
+            auto_start_val = (
+                _parse_bool_strict(cfg_raw.get('auto_start', cfg_raw.get('auto_run')), 'auto_start', default=False)
+                if has_auto_start else False
+            )
             has_auto_create = 'auto_create_task' in cfg_raw or 'PLP_WF_AUTO_CREATE_TASK' in os.environ
             has_auto_compute = 'auto_compute_panel' in cfg_raw or 'PLP_WF_AUTO_COMPUTE_PANEL' in os.environ
-            if has_auto_create or has_auto_compute:
+            if has_auto_create or has_auto_compute or auto_start_val:
                 ac = (
                     _parse_bool_strict(cfg_raw['auto_create_task'], 'auto_create_task', default=env_auto['auto_create_task'])
-                    if 'auto_create_task' in cfg_raw else bool(env_auto['auto_create_task'])
+                    if 'auto_create_task' in cfg_raw else (True if auto_start_val else bool(env_auto['auto_create_task']))
                 )
                 acp = (
                     _parse_bool_strict(cfg_raw['auto_compute_panel'], 'auto_compute_panel', default=env_auto['auto_compute_panel'])
-                    if 'auto_compute_panel' in cfg_raw else bool(env_auto['auto_compute_panel'])
+                    if 'auto_compute_panel' in cfg_raw else (True if auto_start_val else bool(env_auto['auto_compute_panel']))
                 )
                 if ac and not acp:
                     action = 'import'
@@ -952,17 +974,19 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         if isinstance(cv, str) and cv.strip():
             return _resolve_path_rel(cv, cfg_base)
         if env_key:
-            ev = os.environ.get(env_key, '').strip()
-            if ev:
-                if '\x00' in ev:
-                    raise HeadlessConfigError(f'环境变量 {env_key} 路径包含非法空字符')
-                return Path(os.path.expandvars(ev)).expanduser().resolve()
+            keys = env_key if isinstance(env_key, (tuple, list)) else (env_key,)
+            for ek in keys:
+                ev = os.environ.get(ek, '').strip()
+                if ev:
+                    if '\x00' in ev:
+                        raise HeadlessConfigError(f'环境变量 {ek} 路径包含非法空字符')
+                    return Path(os.path.expandvars(ev)).expanduser().resolve()
         return None
 
     log_file = _opt_path(args.log, 'log_file', ENV_LOG_PATH)
     status_file = _opt_path(args.status_file, 'status_file', ENV_STATUS_FILE)
-    result_file = _opt_path(args.result, 'result_file')
-    cancel_file = _opt_path(args.cancel_file, 'cancel_file', ENV_CANCEL_FILE)
+    result_file = _opt_path(args.result, 'result_file', ENV_RESULT_FILE)
+    cancel_file = _opt_path(args.cancel_file, 'cancel_file', ENV_CANCEL_FILES)
 
     # Resolve project folder
     raw_project = args.project
@@ -974,9 +998,17 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
                 raw_project = v.strip()
                 break
     if not raw_project:
-        env_job = os.environ.get('PLP_WF_JOB_DIR', '').strip()
-        if env_job:
-            raw_project = env_job
+        for env_key in ('PLP_WF_JOB_DIR', 'PLP_WF_INPUT_DIR'):
+            env_job = os.environ.get(env_key, '').strip()
+            if env_job:
+                raw_project = env_job
+                break
+    if not raw_project:
+        env_name = os.environ.get('PLP_WF_JOB_NAME', '').strip()
+        if env_name and '\x00' not in env_name:
+            cand = installation() / 'Jobs' / env_name
+            if cand.is_dir():
+                raw_project = str(cand)
     if not raw_project:
         raise HeadlessConfigError('未指定项目文件夹：请传入 --project <项目目录> 或在 --config JSON 中配置 project')
     if '\x00' in str(raw_project):
@@ -988,6 +1020,8 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
             folder = resolve_startup_folder(raw_project, base_dir=installation(), allow_cwd=False)
     else:
         folder = resolve_startup_folder(raw_project, base_dir=cfg_base, allow_cwd=False)
+        if (folder is None or not folder.is_dir()) and cfg_path is None:
+            folder = resolve_startup_folder(raw_project, base_dir=installation(), allow_cwd=False)
     if folder is None or not folder.is_dir():
         raise HeadlessConfigError(f'项目文件夹不存在或无效：{raw_project}')
 
@@ -1507,10 +1541,23 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
             out_p = (Path.cwd() / out_p).resolve() if args.output else (cfg_base / out_p).resolve()
         output_oas = str(out_p.resolve())
     else:
-        try:
-            output_oas = str(inside(workspace, Path('Output') / f'{folder.name}.oas'))
-        except ValueError as exc:
-            raise HeadlessConfigError(f'无法生成默认输出路径：{exc}') from exc
+        env_out_dir = (os.environ.get('PLP_WF_OUTPUT_DIR') or '').strip()
+        use_env_out = None
+        if env_out_dir and '\x00' not in env_out_dir:
+            try:
+                cand_out = Path(os.path.expandvars(env_out_dir)).expanduser().resolve()
+                # For LayerCompensation, output must stay inside the project folder.
+                if backend != BACKEND_LAYER or cand_out.is_relative_to(folder):
+                    use_env_out = cand_out / f'{folder.name}.oas'
+            except (OSError, ValueError):
+                use_env_out = None
+        if use_env_out is not None:
+            output_oas = str(use_env_out)
+        else:
+            try:
+                output_oas = str(inside(workspace, Path('Output') / f'{folder.name}.oas'))
+            except ValueError as exc:
+                raise HeadlessConfigError(f'无法生成默认输出路径：{exc}') from exc
 
     return dict(
         action=action,

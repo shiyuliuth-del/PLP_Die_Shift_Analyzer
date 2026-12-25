@@ -269,9 +269,18 @@ class Runner:
         if self.output.suffix.lower() != '.oas' or self.output.is_symlink():
             raise ValueError('输出必须为普通 .oas 文件')
         self.output = self.output.resolve()
-        self.managed_output = self.output.parent.name.lower() == 'output'
-        self.cache = self.output.parent.parent / 'Cache' if self.managed_output else self.output.parent / 'Cache'
         self.project = str(Path(project).resolve())
+        proj_parent = Path(self.project).parent
+        from die_shift_studio.jobs import measured_workspace
+        ws_dir = measured_workspace(self.project).resolve()
+        managed_roots = {proj_parent, ws_dir}
+        if self.database.parent.name.lower() == 'tasks':
+            managed_roots.add(self.database.parent.parent)
+        self.managed_output = (
+            self.output.parent.name.lower() == 'output'
+            and self.output.parent.parent in managed_roots
+        )
+        self.cache = self.output.parent.parent / 'Cache' if self.managed_output else self.output.parent / 'Cache'
         self.templates = []
         self.template = None
         self.template_sha256 = expected_template_sha256 if isinstance(expected_template_sha256, str) else None
@@ -2427,10 +2436,23 @@ class Runner:
         if self.managed_output:
             # Legacy partials and ancillary files are retained in Cache, never
             # deleted. Repeat safely after a crash between rename and receipt.
+            protected_wf = set()
+            for env_key in ('PLP_WF_STATUS_FILE', 'PLP_WF_RESULT_FILE', 'PLP_WF_CANCEL_FILE', 'REALDATA_CANCEL_FILE'):
+                raw_p = (os.environ.get(env_key) or '').strip()
+                if raw_p and '\x00' not in raw_p:
+                    try:
+                        protected_wf.add(Path(os.path.expandvars(raw_p)).expanduser().resolve())
+                    except (OSError, ValueError):
+                        pass
             archive = self.cache / 'History' / ledger.get('run_id') / 'OtherOutputFiles'
             for extra in list(self.output.parent.iterdir()):
                 if extra == self.output:
                     continue
+                try:
+                    if extra.resolve() in protected_wf:
+                        continue
+                except OSError:
+                    pass
                 if self.stop.is_set():
                     break
                 archive.mkdir(parents=True, exist_ok=True)

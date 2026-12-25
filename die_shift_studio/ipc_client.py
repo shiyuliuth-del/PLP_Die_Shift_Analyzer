@@ -22,11 +22,29 @@ def start(app,project,endpoint,timeout=120):
         existing=call(endpoint,'ping',timeout=2)
         if existing.get('status')=='completed':return dict(status='completed',result={'already_running':True,'endpoint':str(endpoint)})
     except (OSError,ValueError,EOFError,TimeoutError):pass
+    if app.suffix.lower() not in ('.py','.pyw') and os.name!='nt':
+        try:
+            if not os.access(app,os.X_OK):
+                os.chmod(app,app.stat().st_mode|0o111)
+        except OSError:pass
     command=([sys.executable,str(app)] if app.suffix.lower() in ('.py','.pyw') else [str(app)])
     command+=['--measured-output','--ipc-endpoint',str(endpoint)]
     if project is not None:command+=['--project',str(project)]
-    process=subprocess.Popen(command,cwd=app.parent,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                             creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+    from .worker_health import clean_pyinstaller_env, dll_directory_reset_context
+    _wf_strip=(
+        'PLP_WF_HEADLESS','DSA_HEADLESS','DIE_SHIFT_HEADLESS','RDA_HEADLESS','REALDATA_HEADLESS',
+        'PLP_WF_STARTUP_CONFIG','REALDATA_CONFIG_PATH',
+        'PLP_WF_STATUS_FILE','PLP_WF_RESULT_FILE',
+        'PLP_WF_CANCEL_FILE','REALDATA_CANCEL_FILE','DSA_CANCEL_FILE',
+        'REALDATA_LOG_PATH','DSA_LOG_PATH',
+    )
+    env=clean_pyinstaller_env(os.environ,extra_pop=_wf_strip)
+    if sys.platform!='win32' and not (env.get('DISPLAY') or '').strip() and not (env.get('WAYLAND_DISPLAY') or '').strip():
+        env.setdefault('QT_QPA_PLATFORM','offscreen')
+    popen_kwargs=dict(cwd=app.parent,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    if os.name=='nt':popen_kwargs['creationflags']=subprocess.CREATE_NO_WINDOW
+    with dll_directory_reset_context():
+        process=subprocess.Popen(command,**popen_kwargs)
     until=time.monotonic()+timeout
     while time.monotonic()<until:
         if process.poll() is not None:raise RuntimeError(f'Application exited with {process.returncode}; see logs/runtime.log or startup-error.log')
