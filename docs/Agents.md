@@ -1,5 +1,9 @@
 # 轮次协作记录
 
+## V174 修复从 DieShiftWorkbench 开启「错误自动关闭」联动启动 RealDataAnalyse 无错仍自动退出
+
+针对用户反馈从 `[0]DieShiftWorkbench` 开启「错误自动关闭」联动启动后无错误也自动关闭的问题，结合工作台 `adapters.py`/`runner.py` 实际启动载荷与检测逻辑逐项复现并定位 5 处触发链路：交互式无测量表跳过误走 `_fail_auto()` 关窗、导入完成（`auto_compute_panel=false`）误写 `status.json` `state='success'` 触发工作台误关、工程已载入但可选后端联动失败或交互式预导入待调整误关、空白启动非致命配置警告误关、以及历史其他 PID 残留终态 `status.json` 被工作台误判；在 `die_shift_studio/startup_config.py` 新增 `fatal_error` 标志，在 `RealDataAnalyse/gui.py` 修复 `_clear_stale_workbench_status_file()`、`_run_post_open_automation(project_loaded=...)`、`open_folder` `connection_only_error`、`do_run()` 终态回报与 `apply_startup_config()` 判定；新增 `tests/test_v174.py` 覆盖全部 6 类交互式保活与无人值守真实错误自动关闭场景，89 项专项与关联回归测试及 `tools/check_contribution.py` 全部通过。
+
 ## V173 RealDataAnalyse 工作台 V30+ 协同协议加固、全后端外部输出目录贯通与 Linux ELF/GUI 完善
 
 同步拉取远端最新 `origin/main`（V172 `df63c81`）并比对先前独立审计成果，在 100% 保留 V172 全部 `DieShiftAnalyze` 无窗口引擎、`BUILD_LINUX.sh` 与 Windows 兼容性的基础上，于新分支聚焦 **RealDataAnalyse** 与共享跨平台模块补齐全部 V30+ 协同与 Linux 边界修复：将 `RealDataAnalyse/headless.py` 进度行统一为 `[PROGRESS] N% | 描述`（同步更新两份无窗口对接指南与 `tests/test_v165.py`）、贯通全三大后端外部 `PLP_WF_OUTPUT_DIR` + `PLP_WF_JOB_NAME`（含 `Runner.cache` 隔离、`LayerRunner` 外部 `.oas` 支持、`out_root` 守卫与 `--save-project` 清单回退）、补齐 `worker_health.cleanup_temp_artifacts()` 作用域 `.tmp`/`.part` 清理与 `headless.py`/`gui.py` 信号/取消闭环、为 `RealDataAnalyse/gui.py` 增加工作台协同钩子与 Linux CJK 字体回退、在 `transport.py` 中通过 `_is_real_windows_pe()` 跳过真实 Windows PE 实现 `main.py` 回退并优先无后缀 ELF、在 `startup_config.py` 中实现畸形 JSON 早退保留环境变量协同字段与 `log_file`/`PLP_WF_AUTO_CLOSE_ON_FINISH` 支持，并补齐 `RealDataAnalyse.spec` 动态模块隐藏导入与 `LicenseManager/LicenseManager.spec` Linux 支持。新增 `tests/test_v173.py`（8 项专项测试），全部 183 项回归测试（`test_v173` 8 项 + `test_v172` 12 项 + RealDataAnalyse 124 项 + DieShiftAnalyze 39 项）、`bash -n BUILD_LINUX.sh` 与 `tools/check_contribution.py` 全部通过。
