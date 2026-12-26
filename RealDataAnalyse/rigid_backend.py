@@ -356,6 +356,29 @@ class RigidRunner:
         cache=Path(self.project).parent/'RealDataAnalyse'/'Cache'/'LayerCompensation'
         cache.mkdir(parents=True,exist_ok=True)
         with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),GlobalRunQueue(stop=self.stop,progress=self.progress),closing(Ledger(self.database)) as ledger:
+            if self._layer_definition is None:
+                saved_ledger_ld = ledger.get('layer_definition')
+                if isinstance(saved_ledger_ld, dict):
+                    from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
+                    self._layer_definition, self._layer_def_source = resolve_layer_definition(
+                        self.project,
+                        ledger_layer_def=saved_ledger_ld,
+                        project_root=self._project_root,
+                    )
+                    if self._layer_def_source == '任务账本恢复' and ledger.get('layer_def_source'):
+                        self._layer_def_source = str(ledger.get('layer_def_source'))
+                    self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
+            if self._layer_definition is not None:
+                ledger.set('layer_definition', self._layer_definition)
+                if self._layer_def_source and self._layer_def_source != '任务账本恢复':
+                    ledger.set('layer_def_source', self._layer_def_source)
+            if self._required_via_route_layers:
+                from .layer_def_common import summarize_layer_definition
+                ld_sum = summarize_layer_definition(self._layer_definition)
+                src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                non_rec = ld_sum['non_recon_layers']
+                non_rec_tag = f'；未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将写入 G_COMMON' if non_rec else ''
+                self.progress(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}')
             if ledger.get('die_count')!=len(doc.dies(base.die_layer)):raise ValueError('任务芯片数量与补偿图纸不一致')
             from .measurements import nominal_geometry
             if ledger.get('nominal_geometry')!=nominal_geometry(project_info(self.project)):

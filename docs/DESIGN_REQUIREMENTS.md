@@ -1,5 +1,10 @@
 # 当前设计合同
 
+## V176 RealDataAnalyse 图层定义全通道接入与非重构过孔/线路层保真合同
+
+1. **全通道发现、严格作用域隔离与持久化**：`RealDataAnalyse` 须按 `显式传入（CLI --layer-definition/--layer-def 或 startup.json/config 的 layer_definition/layer_definition_file/layerdef_file/layer_def）> 工作台环境变量（PLP_WF_LAYER_DEF_FILE/PLP_WF_LAYER_DEFINITION_FILE/PLP_WF_LAYER_DEFINITION 或受 PLP_WF_JOB_DIR fail-closed 隔离的 PLP_WF_INPUT_DIR/layer_def/*.layerdef.json）> RealDataAnalyse.project.json 的 layer_definition_file > 项目 6 处目录 *.layerdef.json > 工程 JSON 内嵌 > SQLite 任务账本` 的优先级解析 `plp_layer_definition.v1`（同步支持 `spatial_stack.spatial_layers` 及 `/`/`:`/`,`/裸层号格式，保持 `layer_def_common.py` 零 Qt、零 `scipy`）。工作台或启动配置传入的图层定义须原子同步至 `RealDataAnalyse/LayerDef/workbench.layerdef.json`（处理粗粒度 `mtime` 冲突并同步清单）与 SQLite 账本以保障重启/续算不丢层；GUI「信息读取」页须可视化展示并允许手动切换、清空与刷新重载。
+2. **默认展平、多模板、多顶层与裁切源图几何不丢层**：检测测量封装是否已含必需过孔/线路层时，须从 `out_top` 执行 BFS 并在模板/`G_ORIGINAL` 边界停止，严禁任意命名的模板子 Cell 毒化缺失判定；默认展平（`create_cells=False`）+ 压缩 + 图纸优化管线须采用全局均值平移 + `O(N)` 空间哈希一对一双射匹配与真实非矩形封装边框质心对齐 `G_COMMON`（并完整覆盖混合展平 + `G_NOMINAL` 旁路封装）；多顶层源图须自动选取非空有效顶层，主源图因上游裁切缺少非重构过孔/线路层时须自动回退至 `layer_definition['source_drawing']` 补齐 `G_COMMON` 与 `G_ORIGINAL`（保留层名元数据与边框原点对齐）。
+
 ## V175 DieShiftAnalyze 与工作台「错误自动关闭」零误杀合同
 
 1. **禁止健康启动创建或修改工作台监控的崩溃日志**：`die_shift_studio/frozen_support.py:prepare_runtime()` 在 Windows 启动挂载 `faulthandler` 时严禁直接创建、截断或写入 `logs/native-fault.log`（该路径属于 `DieShiftWorkbench` 的 `startup_error_logs` 监控目标，新建哪怕 0 字节都会在开启「错误自动关闭」时导致工作台自动杀掉健康窗口）；运行期须写入按 PID 隔离的隐藏文件 `logs/.native-fault-active-<pid>.tmp`，正常退出经 `atexit` 清理空文件，仅在真实发生原生崩溃（文件非空）时归档至 `logs/native-fault.log`；历史死进程遗留的非空崩溃文件在工作台环境下（`DIE_SHIFT_WORKBENCH` / `PLP_WF_AUTO_CLOSE_ON_ERROR`）须转存至 `logs/native-fault-prev-<pid>.log` 严防误杀新窗口。

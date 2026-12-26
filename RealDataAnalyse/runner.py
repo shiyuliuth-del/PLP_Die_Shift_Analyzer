@@ -29,6 +29,7 @@ from .layer_def_common import (
     has_likely_missing_via_route_layers,
     inject_missing_via_route_into_g_common,
     resolve_layer_definition,
+    summarize_layer_definition,
 )
 from .ws_policy import (
     build_original_cell_in_library,
@@ -2571,12 +2572,34 @@ class Runner:
             ledger = self.ledger
             try:
                 self.set_stage(1, '核对配置与输入', '载入任务账本与冻结设置')
+                if self._layer_definition is None:
+                    saved_ledger_ld = ledger.get('layer_definition')
+                    if isinstance(saved_ledger_ld, dict):
+                        self._layer_definition, self._layer_def_source = resolve_layer_definition(
+                            self.project,
+                            ledger_layer_def=saved_ledger_ld,
+                            project_root=self._project_root,
+                        )
+                        if self._layer_def_source == '任务账本恢复' and ledger.get('layer_def_source'):
+                            self._layer_def_source = str(ledger.get('layer_def_source'))
+                        self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
+                if self._layer_definition is not None:
+                    ledger.set('layer_definition', self._layer_definition)
+                    if self._layer_def_source and self._layer_def_source != '任务账本恢复':
+                        ledger.set('layer_def_source', self._layer_def_source)
                 if self._required_via_route_layers:
+                    ld_sum = summarize_layer_definition(self._layer_definition)
                     src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
-                    self.note(
-                        f'已载入图层定义{src_tag}：共 {len(self._required_via_route_layers)} 个过孔/线路层'
-                        f'（未参与重构层将在输出时自动写入 G_COMMON）'
+                    non_rec = ld_sum['non_recon_layers']
+                    non_rec_tag = (
+                        f'；其中未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将自动写入 G_COMMON'
+                        if non_rec else '（全部过孔/线路层均已核验）'
                     )
+                    self.note(
+                        f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}'
+                    )
+                else:
+                    self.note('未检测到图层定义（.layerdef.json / 启动配置 / 工程内嵌），将仅输出计算后端自身导出的图层')
                 self.total = ledger.get('count', 0)
                 if not self.total:
                     raise ValueError('数据库没有完整导入的封装')

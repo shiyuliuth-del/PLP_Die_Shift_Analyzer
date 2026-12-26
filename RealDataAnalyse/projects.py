@@ -256,7 +256,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
             if json.loads(project.read_bytes()) != data:
                 raise ValueError('工程在重定位期间被修改，请重新打开项目')
             atomic_save(project, repaired)
-    for key in ('template', 'database', 'output', 'theory_coords'):
+    for key in ('template', 'database', 'output', 'theory_coords', 'layer_definition_file'):
         if saved.get(key):
             if key == 'template':
                 saved[key] = format_templates_text(relocated_setting(root, part) for part in split_template_spec(saved[key]))
@@ -355,6 +355,20 @@ def load_folder(folder, backend='DieShiftAnalyze'):
             theory_coords = ''
     if not theory_coords and not explicitly_cleared_theory and discovered_theory:
         theory_coords = str(discovered_theory[0])
+    from .layer_def_common import _project_candidate_layerdef_dirs, discover_layer_definition_files
+    discovered_layerdefs = discover_layer_definition_files(
+        _project_candidate_layerdef_dirs(project_root=root, proj_file=project)
+    )
+    layer_def_path = ''
+    if saved.get('layer_definition_file'):
+        try:
+            ld_p = layer_definition_file(root, saved['layer_definition_file'])
+            if ld_p is not None:
+                layer_def_path = str(ld_p)
+        except ValueError:
+            layer_def_path = ''
+    if not layer_def_path and discovered_layerdefs:
+        layer_def_path = str(discovered_layerdefs[0])
     saved_templates = []
     raw_saved_tpl = saved.get('templates') if 'templates' in saved else saved.get('template')
     if raw_saved_tpl:
@@ -405,6 +419,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         profile = copy.deepcopy(default_profile if measurement else profile)
     return dict(folder=str(root), workspace=str(workspace), project=str(project), files=normalized,
                 template=template, templates=[str(p) for p in templates], theory_coords=theory_coords,
+                layer_definition_file=layer_def_path,
                 database=str(database), output=str(output),
                 profile=profile, controls=controls, shared_mapping=bool(saved.get('shared_mapping', True)),
                 measurement=measurement, supplement=supplement, excluded_excel=sorted(map(str,excluded)))
@@ -520,6 +535,10 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
     discovered_theory = discover_theory_coords_files(theory_dirs)
     theory_coords = str(discovered_theory[0]) if discovered_theory else ''
 
+    from .layer_def_common import _project_candidate_layerdef_dirs, discover_layer_definition_files
+    discovered_layerdefs = discover_layer_definition_files(_project_candidate_layerdef_dirs(project_root=root))
+    layer_def_path = str(discovered_layerdefs[0]) if discovered_layerdefs else ''
+
     templates = discover_templates(root)
     default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
     return dict(
@@ -527,11 +546,12 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
         default_profile=copy.deepcopy(default_profile),
         template=format_templates_text(templates), templates=[str(p) for p in templates],
         theory_coords=theory_coords,
+        layer_definition_file=layer_def_path,
     )
 
 
 def save_folder(folder, project, files, database, output, profile, controls, shared_mapping=True, template=None,
-                measurement=None, excluded_excel=(), theory_coords=None):
+                measurement=None, excluded_excel=(), theory_coords=None, layer_definition_file_path=None):
     root = Path(folder).resolve()
     workspace = provision_project(root)
     def relative(path):
@@ -561,11 +581,28 @@ def save_folder(folder, project, files, database, output, profile, controls, sha
             tc_dirs.append(root)
             if discover_theory_coords_files(tc_dirs):
                 payload['theory_coords'] = ''
+    if layer_definition_file_path is not None:
+        ld_text = str(layer_definition_file_path).strip()
+        if ld_text:
+            ld_path = layer_definition_file(root, ld_text)
+            payload['layer_definition_file'] = relative(ld_path)
     if measurement:
         payload['measurement'] = {key: value for key, value in measurement.items() if key != 'root'}
     selected = {inside(root,item['path']) for item in files}
     payload['excluded_excel'] = sorted(relative(path) for path in excluded_excel if inside(root, path) not in selected)
     atomic_save(inside(workspace, SETTINGS), payload)
+
+
+def layer_definition_file(root, value):
+    if not value:
+        return None
+    path = inside(root, value)
+    if path.suffix.lower() != '.json' or not path.is_file():
+        raise ValueError(f'图层定义须为已有 .layerdef.json / .json 文件：{value}')
+    if any(path.is_relative_to(inside(root, directory)) for directory in (
+            'Output', f'{REALDATA_DIRECTORY}/Output')):
+        raise ValueError('图层定义文件须存放在 Output 目录之外')
+    return path
 
 
 def theory_coords_file(root, value):
@@ -600,6 +637,7 @@ def copy_inputs(folder, paths, stop, subfolder, suffixes):
     """Copy external inputs without altering originals or replacing existing data."""
     root = Path(folder).resolve()
     destination = inside(provision_project(root), subfolder)
+    destination.mkdir(parents=True, exist_ok=True)
     result = []
     for raw in paths:
         if stop.is_set():
@@ -613,7 +651,11 @@ def copy_inputs(folder, paths, stop, subfolder, suffixes):
         digest = sha256(source, stop)
         target = inside(destination, source.name)
         if target.exists() and sha256(target, stop) != digest:
-            target = inside(destination, source.stem + '-' + digest[:16] + source.suffix)
+            if source.name.casefold().endswith('.layerdef.json'):
+                base_stem = source.name[:-len('.layerdef.json')]
+                target = inside(destination, f'{base_stem}-{digest[:16]}.layerdef.json')
+            else:
+                target = inside(destination, source.stem + '-' + digest[:16] + source.suffix)
         if not target.exists():
             fd, name = tempfile.mkstemp(prefix='.excel-', dir=destination)
             try:
