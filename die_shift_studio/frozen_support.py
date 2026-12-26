@@ -1,9 +1,137 @@
 """Writable installation directories and startup diagnostics."""
 from pathlib import Path
-import json,os,sys,traceback
+import atexit,json,os,re,sys,traceback
 from .jobs import installation_root
 
 _fault_stream=None
+_fault_path=None
+_fault_atexit_registered=False
+_SESSION_FAULT_RE=re.compile(r'^\.native-fault-active-(\d+)\.tmp$')
+
+
+def _is_truthy_env(name):
+    return str(os.environ.get(name,'')).strip().lower() in ('1','true','yes','on')
+
+
+def _pid_is_alive(pid):
+    if pid<=0:return False
+    if pid==os.getpid():return True
+    try:
+        import psutil
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        pass
+    if sys.platform!='win32':
+        try:
+            os.kill(pid,0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    try:
+        import ctypes
+        kernel32=ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION=0x1000
+        handle=kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,False,int(pid))
+        if not handle:
+            # ERROR_ACCESS_DENIED (5) means the process exists; ERROR_INVALID_PARAMETER (87) means dead.
+            return ctypes.get_last_error()==5
+        try:
+            exit_code=ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle,ctypes.byref(exit_code)):
+                return exit_code.value==259
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return True
+
+
+def _append_fault_dump(src_path,dst_path):
+    data=src_path.read_bytes()
+    if not data:
+        return
+    dst_path.parent.mkdir(parents=True,exist_ok=True)
+    with dst_path.open('ab') as dst:
+        dst.write(data)
+
+
+def _reap_stale_fault_files(logs_dir):
+    """Clean up 0-byte session fault files and preserve non-empty crash dumps from dead PIDs.
+
+    Never creates or modifies ``logs/native-fault.log`` during a Workbench session so
+    DieShiftWorkbench's ``startup_error_logs`` watcher never misattributes an empty file
+    or historical crash to a freshly launched healthy DieShiftAnalyze window.
+    """
+    workbench_mode=_is_truthy_env('DIE_SHIFT_WORKBENCH') or _is_truthy_env('PLP_WF_AUTO_CLOSE_ON_ERROR')
+    try:
+        entries=list(logs_dir.iterdir())
+    except OSError:
+        return
+    for item in entries:
+        m=_SESSION_FAULT_RE.match(item.name)
+        if not m:
+            continue
+        try:
+            if not item.is_file() or item.is_symlink():
+                continue
+            pid=int(m.group(1))
+            if _pid_is_alive(pid):
+                continue
+            size=item.stat().st_size
+            if size<=0:
+                item.unlink(missing_ok=True)
+                continue
+            if workbench_mode:
+                dest=logs_dir/f'native-fault-prev-{pid}.log'
+                if dest.exists():
+                    idx=1
+                    while (logs_dir/f'native-fault-prev-{pid}-{idx}.log').exists():
+                        idx+=1
+                    dest=logs_dir/f'native-fault-prev-{pid}-{idx}.log'
+                os.replace(item,dest)
+            else:
+                _append_fault_dump(item,logs_dir/'native-fault.log')
+                item.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def _close_fault_stream():
+    """Close session faulthandler stream on normal exit; delete if empty so native-fault.log stays untouched."""
+    global _fault_stream,_fault_path
+    stream=_fault_stream
+    path=_fault_path
+    _fault_stream=None
+    _fault_path=None
+    if stream is None:
+        return
+    try:
+        import faulthandler
+        faulthandler.disable()
+    except Exception:
+        pass
+    try:
+        stream.flush()
+    except Exception:
+        pass
+    try:
+        stream.close()
+    except Exception:
+        pass
+    if path is None:
+        return
+    try:
+        if path.is_file() and not path.is_symlink():
+            if path.stat().st_size>0:
+                _append_fault_dump(path,path.parent/'native-fault.log')
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 
 def hide_owned_console():
     """Hide only a private Python launcher console, never the caller's terminal."""
@@ -17,20 +145,66 @@ def hide_owned_console():
         if window:ctypes.windll.user32.ShowWindow(ctypes.c_void_p(window),0)
 
 
+def _clear_stale_env_status_file():
+    """Clear stale terminal PLP_WF_STATUS_FILE early in startup before Qt initializes."""
+    raw_sf=(os.environ.get('PLP_WF_STATUS_FILE') or '').strip()
+    if not raw_sf or '\x00' in raw_sf:
+        return
+    try:
+        p=Path(os.path.expandvars(raw_sf)).expanduser().resolve()
+        if not p.is_file():
+            return
+        raw=json.loads(p.read_text(encoding='utf-8-sig',errors='replace'))
+        if not isinstance(raw,dict) or raw.get('pid')==os.getpid():
+            return
+        st_state=str(raw.get('state') or '').strip().lower()
+        st_status=str(raw.get('status') or '').strip().lower()
+        terminal=(
+            'failed','error','aborted','fatal','crashed',
+            'ok','success','completed','completed_with_errors','done',
+            'cancelled','canceled',
+        )
+        if st_state in terminal or st_status in terminal or raw.get('success') in (True,False):
+            p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def prepare_runtime():
     # Both pythonw and the windowed EXE can start without console streams.
     for name in ('stdout','stderr'):
         if getattr(sys,name,None) is None:setattr(sys,name,open(os.devnull,'w',encoding='utf-8'))
+    _clear_stale_env_status_file()
     root=installation_root()
     for name in ('Jobs','logs'):
         (root/name).mkdir(parents=True,exist_ok=True)
-    global _fault_stream
+    global _fault_stream,_fault_path,_fault_atexit_registered
     if sys.platform=='win32' and _fault_stream is None:
         # A windowed binary has no stderr. Keep native faults diagnosable even
-        # if the vendor DLL exits before Python can write startup-error.log.
+        # if the vendor DLL exits before Python can write startup-error.log,
+        # using a hidden per-PID session file so a healthy run never creates an
+        # empty logs/native-fault.log that external crash-log watchers treat as fatal.
+        logs_dir=root/'logs'
+        _reap_stale_fault_files(logs_dir)
         import faulthandler
-        _fault_stream=(root/'logs'/'native-fault.log').open('a',encoding='utf8')
-        faulthandler.enable(_fault_stream,all_threads=True)
+        session_path=logs_dir/f'.native-fault-active-{os.getpid()}.tmp'
+        stream=session_path.open('a',encoding='utf8')
+        try:
+            faulthandler.enable(stream,all_threads=True)
+        except Exception:
+            try:stream.close()
+            except Exception:pass
+            try:
+                if session_path.is_file() and session_path.stat().st_size==0:
+                    session_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        _fault_stream=stream
+        _fault_path=session_path
+        if not _fault_atexit_registered:
+            atexit.register(_close_fault_stream)
+            _fault_atexit_registered=True
 
 def _reconstruction_spawn_smoke():
     """One synthetic layout, identical source and spawned DRC results."""

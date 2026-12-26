@@ -1529,7 +1529,7 @@ class MainWindow(W.QMainWindow):
                 if self.remote_locked or getattr(self,'requested_measured',False):
                     self.error('工程须明确指定top_cell；当前有多个顶层：'+', '.join(data['top_names'][:20]));return
                 name,ok=W.QInputDialog.getItem(self,'选择顶层Cell','待评估顶层：',data['top_names'],0,False)
-                if ok:QtCore.QTimer.singleShot(10,lambda:self.load_gds(path,name,project,project_path,source_metadata=source_metadata,layer_role_hints=layer_role_hints,preserve_autosave=preserve_autosave,quiet_error=quiet_error,startup_layer_overrides=effective_overrides))
+                if ok:QtCore.QTimer.singleShot(10,lambda:self.load_gds(path,name,project,project_path,source_metadata=source_metadata,layer_role_hints=layer_role_hints,preserve_autosave=preserve_autosave,quiet_error=quiet_error,startup_layer_overrides=effective_overrides,close_on_error=close_on_error))
                 return
             report=getattr(data,'reconcile_report',None)
             gds_changed_unreconciled=getattr(data,'_gds_changed_unreconciled',False)
@@ -1587,6 +1587,7 @@ class MainWindow(W.QMainWindow):
                 self._startup_failed=True
                 if isinstance(getattr(self,'_startup_status',None),dict):
                     self._startup_status['failed']=True
+                _write_workbench_fatal_status(getattr(self,'_wf_status_file',None),msg,stage='load')
                 QtCore.QTimer.singleShot(0,self.close)
         self.start_worker(read_and_prepare,accepted,operation='打开工程或图纸',on_error=quiet_failed if quiet_error else None)
     def set_data(self,data,project=None,project_path=None,*,request_analysis=True,startup_layer_overrides=None,startup_explicit_comp=None,is_new_drawing=False,allow_pending=True):
@@ -4276,6 +4277,7 @@ class MainWindow(W.QMainWindow):
                     self._startup_failed=True
                     if isinstance(getattr(self,'_startup_status',None),dict):
                         self._startup_status['failed']=True
+                    _write_workbench_fatal_status(getattr(self,'_wf_status_file',None),msg,stage='load')
                     QtCore.QTimer.singleShot(0,self.close)
             else:
                 self.operation_error('打开工程',exc,'目标工程未成功载入。')
@@ -4346,6 +4348,67 @@ def _hidden_measured_requested(measured=False):
     return str(os.environ.get('RDA_HIDDEN_BACKEND','')).strip().lower() in ('1','true','yes','on')
 
 
+def _is_workbench_env():
+    return str(os.environ.get('DIE_SHIFT_WORKBENCH','')).strip().lower() in ('1','true','yes','on')
+
+
+def _clear_stale_workbench_status_file(path):
+    """Remove stale terminal status.json left by another PID so Workbench never false-closes a fresh GUI."""
+    if not path:
+        return
+    try:
+        p=Path(path)
+        if not p.is_file():
+            return
+        raw=json.loads(p.read_text(encoding='utf-8-sig',errors='replace'))
+        if not isinstance(raw,dict):
+            return
+        if raw.get('pid')==os.getpid():
+            return
+        st_state=str(raw.get('state') or '').strip().lower()
+        st_status=str(raw.get('status') or '').strip().lower()
+        terminal=(
+            'failed','error','aborted','fatal','crashed',
+            'ok','success','completed','completed_with_errors','done',
+            'cancelled','canceled',
+        )
+        if st_state in terminal or st_status in terminal or raw.get('success') in (True,False):
+            p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _write_workbench_fatal_status(path,message,*,stage='startup'):
+    if not path:
+        return
+    try:
+        import time as _time, uuid as _uuid
+        target=Path(path).resolve()
+        target.parent.mkdir(parents=True,exist_ok=True)
+        payload={
+            'schema_version':1,
+            'app':'DieShiftAnalyze',
+            'version':__version__,
+            'mode':'gui',
+            'state':'failed',
+            'stage':stage,
+            'message':str(message or '启动失败'),
+            'errors':[str(message or '启动失败')],
+            'pid':os.getpid(),
+            'updated_at':_time.strftime('%Y-%m-%d %H:%M:%S'),
+        }
+        from .worker_health import resilient_replace
+        tmp=target.parent/f'.{target.name}.{_uuid.uuid4().hex[:8]}.tmp'
+        try:
+            tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
+            resilient_replace(tmp,target)
+        finally:
+            try:tmp.unlink(missing_ok=True)
+            except OSError:pass
+    except Exception:
+        pass
+
+
 def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,base_dir=None):
     """Apply CLI --project or executable-adjacent startup JSON auto-open config."""
     if (measured or ipc_endpoint or getattr(window,'remote_locked',False)
@@ -4354,8 +4417,16 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
         if project:
             QtCore.QTimer.singleShot(0,lambda p=project: (not getattr(window,'_closing',False)) and window.load_project(p))
         return None
-    from .startup_config import _DIE_SHIFT_DRAWING_SUFFIXES, _resolve_target_path, installation_root, load_startup_config
+    from .startup_config import (
+        StartupConfig,
+        _DIE_SHIFT_DRAWING_SUFFIXES,
+        _resolve_target_path,
+        installation_root,
+        load_env_automation_defaults,
+        load_startup_config,
+    )
     cfg=None
+    from_env_cfg=False
     if base_dir is None:
         env_cfg=(os.environ.get('PLP_WF_STARTUP_CONFIG') or '').strip()
         if env_cfg and '\x00' not in env_cfg:
@@ -4363,13 +4434,35 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
                 env_path=Path(os.path.expandvars(env_cfg)).expanduser().resolve()
                 if env_path.is_file():
                     cfg=load_startup_config('die_shift',config_path=env_path)
+                    from_env_cfg=True
             except (OSError,ValueError):
                 cfg=None
     if cfg is None:
-        cfg=load_startup_config('die_shift',base_dir=base_dir)
+        if base_dir is None and _is_workbench_env() and not from_env_cfg:
+            # Workbench exports PLP_WF_STARTUP_CONFIG whenever it generates a startup JSON;
+            # on a blank/CLI-only Workbench launch, ignore any stale leftover EXE-adjacent file.
+            cfg=StartupConfig()
+        else:
+            cfg=load_startup_config('die_shift',base_dir=base_dir)
+    wf_status_file=cfg.status_file
+    if wf_status_file is None:
+        raw_sf=(os.environ.get('PLP_WF_STATUS_FILE') or '').strip()
+        if raw_sf and '\x00' not in raw_sf:
+            try:
+                wf_status_file=Path(os.path.expandvars(raw_sf)).expanduser().resolve()
+            except (OSError,ValueError):
+                wf_status_file=None
+    window._wf_status_file=wf_status_file
+    _clear_stale_workbench_status_file(wf_status_file)
+    env_defaults=load_env_automation_defaults()
+    eff_close_on_err=(
+        bool(cfg.auto_close_on_error)
+        if cfg.config_path is not None
+        else bool(env_defaults['auto_close_on_error'])
+    )
     if project:
         window.apply_initial_tab(cfg.initial_tab)
-        close_on_err=bool(cfg.auto_close_on_error)
+        close_on_err=eff_close_on_err
         from .jobs import resolve_project_path
         cli_resolved=None
         cli_is_drawing=False
@@ -4415,17 +4508,18 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
     window.apply_initial_tab(cfg.initial_tab)
     if cfg.enabled and cfg.project is not None:
         ov=cfg if cfg.has_layer_overrides else None
-        close_on_err=bool(cfg.auto_close_on_error)
+        close_on_err=eff_close_on_err
         if cfg.project.suffix.lower() in _DIE_SHIFT_DRAWING_SUFFIXES:
             window.log_bus.emit(f'已按启动配置 {cfg.config_path.name} 自动打开图纸：{cfg.project}')
             QtCore.QTimer.singleShot(0,lambda p=cfg.project,o=ov,ce=close_on_err: (not getattr(window,'_closing',False)) and window.load_gds(p,quiet_error=True,startup_layer_overrides=o,close_on_error=ce))
         else:
             window.log_bus.emit(f'已按启动配置 {cfg.config_path.name} 自动打开工程：{cfg.project}')
             QtCore.QTimer.singleShot(0,lambda p=cfg.project,o=ov,ce=close_on_err: (not getattr(window,'_closing',False)) and window.load_project(p,quiet_error=True,startup_layer_overrides=o,close_on_error=ce))
-    elif not cfg.enabled and not cfg.explicit_disable and cfg.raw_project and cfg.auto_close_on_error:
+    elif cfg.fatal_error and not cfg.enabled and not cfg.explicit_disable and eff_close_on_err:
         window._startup_failed=True
         if isinstance(getattr(window,'_startup_status',None),dict):
             window._startup_status['failed']=True
+        _write_workbench_fatal_status(wf_status_file,cfg.warning or '启动配置无效或目标工程不可用',stage='config')
         QtCore.QTimer.singleShot(0,lambda: (not getattr(window,'_closing',False)) and window.close())
     elif not cfg.raw_project and cfg.has_layer_overrides:
         window._pending_startup_layer_overrides=cfg

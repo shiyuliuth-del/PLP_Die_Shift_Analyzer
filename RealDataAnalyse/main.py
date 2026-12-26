@@ -64,6 +64,8 @@ def _startup_requests_headless() -> bool:
                 if p.is_file():
                     cfg = load_startup_config('real_data', config_path=p)
                     return bool(cfg.headless)
+        if str(os.environ.get('DIE_SHIFT_WORKBENCH', '')).strip().lower() in ('1', 'true', 'yes', 'on'):
+            return False
         from RealDataAnalyse.transport import installation
         cfg = load_startup_config('real_data', base_dir=installation())
         return bool(cfg.headless)

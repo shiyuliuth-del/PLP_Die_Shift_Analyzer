@@ -103,7 +103,8 @@ def main():
             run=subprocess.run([str(exe),'--smoke-test',str(out)],env=env,cwd=cwd,timeout=300)
             if run.returncode:
                 evidence=[]
-                for f in (out,install/'startup-error.log',install/'logs/native-fault.log',install/'logs/runtime.log'):
+                fault_tmps=sorted((install/'logs').glob('.native-fault-active-*.tmp')) if (install/'logs').is_dir() else []
+                for f in (out,install/'startup-error.log',install/'logs/native-fault.log',*fault_tmps,install/'logs/runtime.log'):
                     if f.is_file():evidence.append(f.name+'\n'+f.read_text(encoding='utf8',errors='replace')[-14000:])
                 raise RuntimeError(f'Frozen smoke {i} exited 0x{run.returncode & 0xffffffff:08x}\n'+'\n'.join(evidence))
             record=json.loads(out.read_text(encoding='utf8'));records.append(record)
