@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V176 RealDataAnalyse 彻底修复未参与重构过孔/线路层空白缺失与 DieShiftWorkbench 图层定义全通道接入
+
+`RealDataAnalyse` 现已全面打通与 `[0]DieShiftWorkbench`「图层定义」卡片的全部投递渠道（`RealDataAnalyse.startup.json` 内联/路径、`PLP_WF_LAYER_DEF_FILE`、`PLP_WF_INPUT_DIR/layer_def/*.layerdef.json`、`RealDataAnalyse/LayerDef/*.layerdef.json`、CLI `--layer-definition`/`--layer-def`、GUI 手动选择与工程 JSON 内嵌）并彻底修复默认展平+压缩+优化、模板子 Cell、多顶层源图及 Stage-2 裁切源图下漏注 `G_COMMON`/`G_ORIGINAL` 的几何缺陷；后续仅需在 `[0]DieShiftWorkbench` 流程引擎侧将「图层定义」输出连线投递至上述任一渠道（推荐同步落盘至 `RealDataAnalyse/LayerDef/` 或写入 `RealDataAnalyse.startup.json`），即可全自动补齐全部未参与重构的过孔与线路层。若运行日志提示「未检测到图层定义（`layer_definition`）」，说明上游既未传入 `.layerdef.json` 且工程 JSON 内亦未携带该字段，此时可在 GUI「信息读取 → 图层定义」栏直接选择对应 `.layerdef.json` 后运行。本轮 154 项全量专项与关联回归测试（含 `tests/test_v176.py` 9 项真实二进制 OAS 管线与 12 项独立审计闭环回归测试）及 `tools/check_contribution.py` 均验证通过；Windows 实机大板输出与 `[0]DieShiftWorkbench` 连线联调观感待 CI 及用户侧确认。
+
 ## V175 修复从 DieShiftWorkbench 开启「错误自动关闭」联动启动 DieShiftAnalyze 无错仍自动退出
 
 本版本彻底消除了 `DieShiftAnalyze`（及工作台空白/CLI 启动场景下 `RealDataAnalyse`）在 `[0]DieShiftWorkbench` 开启「错误自动关闭」联动启动后无错自动退出的全部根因：Windows 健康运行全程不再创建或触碰 `logs/native-fault.log`（仅真实发生原生崩溃时在非空文件归档，工作台下历史死进程崩溃转存 `logs/native-fault-prev-<pid>.log`），启动早期自动清理历史其他 PID 残留终态 `status.json`，并在工作台未下发 `PLP_WF_STARTUP_CONFIG` 时隔离陈旧同目录 `*.startup.json`。当真正发生致命启动错误（损坏启动配置、损坏或不存在的目标工程/图纸，含工作台 CLI `--project` 回退）时，`auto_close_on_error=true` / `PLP_WF_AUTO_CLOSE_ON_ERROR=1` 仍可靠原子写出 `state="failed"` 的 `status.json` 并安全关闭窗口。全部 65 项专项与关联回归测试（`test_v175`/`test_v30`/`test_v170`/`test_v166`/`test_v172`/`test_v150`/`test_v173`/`test_v174`/`test_v157`/`test_v159`）、6 项独立代码审计闭环修复及 `tools/check_contribution.py` 均验证通过；Windows 10 打包 EXE 与 `DieShiftWorkbench` 实机联动观感待 CI 及用户侧确认。

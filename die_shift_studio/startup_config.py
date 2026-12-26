@@ -77,7 +77,14 @@ _VISIBILITY_KEYS = ('visibility',)
 _LAYER_EXPORTS_KEYS = ('layer_exports',)
 _LAYER_COMPENSATION_KEYS = ('layer_compensation',)
 _LAYER_DEFINITION_KEYS = ('layer_definition',)
-_LAYER_DEFINITION_FILE_KEYS = ('layer_definition_file', 'layerdef_path', 'layer_def_file', 'layer_definition_path')
+_LAYER_DEFINITION_FILE_KEYS = (
+    'layer_definition_file',
+    'layerdef_path',
+    'layer_def_file',
+    'layer_definition_path',
+    'layerdef_file',
+)
+_LAYER_DEF_HYBRID_KEYS = ('layer_def',)
 _DIE_SHIFT_DRAWING_SUFFIXES = ('.gds', '.gdsii', '.oas', '.oasis')
 _GDS_LAYER_KEY_RE = re.compile(r'^\d+/\d+$')
 
@@ -757,10 +764,34 @@ def _has_nonfinite_float(obj):
     return False
 
 
+def _has_valid_layer_def_rows(candidate):
+    if not isinstance(candidate, dict):
+        return False
+    layers = candidate.get('layers')
+    if isinstance(layers, list) and any(isinstance(r, dict) for r in layers):
+        return True
+    spatial = candidate.get('spatial_stack')
+    if isinstance(spatial, dict):
+        sp_layers = spatial.get('spatial_layers')
+        if isinstance(sp_layers, list) and any(isinstance(r, dict) for r in sp_layers):
+            return True
+    return False
+
+
 def _parse_layer_definition(section, top, *, filename, warnings):
     found, raw_val = _pick_field_value(section, top, _LAYER_DEFINITION_KEYS)
     if not found or raw_val is None:
-        return None
+        h_found, h_val = _pick_field_value(section, top, _LAYER_DEF_HYBRID_KEYS)
+        if h_found and h_val is not None:
+            if isinstance(h_val, dict):
+                found, raw_val = True, h_val
+            elif isinstance(h_val, str):
+                return None
+            else:
+                warnings.append(f'启动配置 {filename} 中 layer_def 字段须为 JSON 对象或文件路径字符串，已忽略。')
+                return None
+        else:
+            return None
     if not isinstance(raw_val, dict):
         warnings.append(f'启动配置 {filename} 中 layer_definition 字段须为 JSON 对象，已忽略。')
         return None
@@ -773,7 +804,11 @@ def _parse_layer_definition(section, top, *, filename, warnings):
 def _parse_layer_definition_file(section, top, base_dir, *, filename, warnings, project_base=None):
     found, raw_val = _pick_field_value(section, top, _LAYER_DEFINITION_FILE_KEYS)
     if not found or raw_val is None:
-        return None
+        h_found, h_val = _pick_field_value(section, top, _LAYER_DEF_HYBRID_KEYS)
+        if h_found and isinstance(h_val, str):
+            found, raw_val = True, h_val
+        else:
+            return None
     if not isinstance(raw_val, str):
         warnings.append(f'启动配置 {filename} 中 layer_definition_file 字段须为字符串，已忽略。')
         return None
@@ -817,13 +852,11 @@ def _load_layer_definition_from_file(def_path, *, filename, warnings, require_la
         warnings.append(f'启动配置 {filename} 指定的图层定义文件格式无效或含非有限数值，已忽略：{def_path.name}')
         return None
     candidate = loaded_ld
-    if not isinstance(loaded_ld.get('layers'), list) and isinstance(loaded_ld.get('layer_definition'), dict):
+    if not _has_valid_layer_def_rows(candidate) and isinstance(loaded_ld.get('layer_definition'), dict):
         candidate = loaded_ld['layer_definition']
-    if require_layers_list:
-        layers = candidate.get('layers')
-        if not (isinstance(layers, list) and any(isinstance(r, dict) for r in layers)):
-            warnings.append(f'启动配置 {filename} 指定的图层定义文件缺少有效的 layers 列表，已忽略：{def_path.name}')
-            return None
+    if require_layers_list and not _has_valid_layer_def_rows(candidate):
+        warnings.append(f'启动配置 {filename} 指定的图层定义文件缺少有效的 layers 列表，已忽略：{def_path.name}')
+        return None
     return deepcopy(candidate)
 
 
@@ -1112,10 +1145,13 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         parsed_def_path = _parse_layer_definition_file(
             section, top, path.parent, filename=path.name, warnings=warnings, project_base=project_base_hint,
         )
+        effective_def_path = None
         if parsed_def is None and parsed_def_path is not None:
             parsed_def = _load_layer_definition_from_file(
                 parsed_def_path, filename=path.name, warnings=warnings, require_layers_list=False,
             )
+            if parsed_def is not None:
+                effective_def_path = parsed_def_path
         layer_fields = dict(
             roles=parsed_roles,
             layer_order=parsed_order,
@@ -1123,27 +1159,27 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             layer_exports=parsed_exports,
             layer_compensation=parsed_comp,
             layer_definition=parsed_def,
-            layer_definition_path=parsed_def_path,
+            layer_definition_path=effective_def_path,
         )
     else:
         parsed_def = _parse_layer_definition(section, top, filename=path.name, warnings=warnings)
         # Shared startup_config.json may carry an arbitrary die_shift-only layer_definition stub
-        # without a plp_layer_definition.v1 'layers' list; ignore it cleanly for real_data.
-        if parsed_def is not None and not (
-            isinstance(parsed_def.get('layers'), list)
-            and any(isinstance(r, dict) for r in parsed_def['layers'])
-        ):
+        # without a plp_layer_definition.v1 'layers' / 'spatial_stack.spatial_layers' list; ignore cleanly.
+        if parsed_def is not None and not _has_valid_layer_def_rows(parsed_def):
             parsed_def = None
         parsed_def_path = _parse_layer_definition_file(
             section, top, path.parent, filename=path.name, warnings=warnings, project_base=project_base_hint,
         )
+        effective_def_path = None
         if parsed_def is None and parsed_def_path is not None:
             parsed_def = _load_layer_definition_from_file(
                 parsed_def_path, filename=path.name, warnings=warnings, require_layers_list=True,
             )
+            if parsed_def is not None:
+                effective_def_path = parsed_def_path
         layer_fields = dict(
             layer_definition=parsed_def,
-            layer_definition_path=parsed_def_path,
+            layer_definition_path=effective_def_path,
         )
 
     # Determine enable flag: section overrides top-level; defaults to True when omitted.

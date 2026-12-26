@@ -46,9 +46,13 @@ from die_shift_studio.worker_health import cleanup_registered_resources, cleanup
 
 from .excel import DEFAULT_PROFILE, import_files
 from .layer_def_common import (
+    _is_valid_layer_definition_dict,
+    discover_workbench_layer_definition,
     extract_required_via_route_layers,
     load_layer_definition_file,
+    persist_project_layer_definition,
     resolve_layer_definition,
+    summarize_layer_definition,
 )
 from .measurements import nominal_geometry
 from .projects import (
@@ -655,7 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--no-template', action='store_true', help='禁用自动发现的模板图纸')
     p.add_argument('--theory-coords', default=None, help='芯片理论位置坐标 Excel（MapSplitStudio PKG_Coords）路径')
     p.add_argument('--no-theory-coords', action='store_true', help='禁用自动发现的理论坐标 Excel')
-    p.add_argument('--layer-definition', default=None,
+    p.add_argument('--layer-definition', '--layer-def', dest='layer_definition', default=None,
                    help='显式指定图层定义 .layerdef.json 路径（所有过孔/线路层将自动确保写入结果 OAS 的 G_COMMON）')
     p.add_argument('--resume', dest='resume', action='store_true', default=None,
                    help='若项目存在未完成任务数据库，优先继续续算而非重新导入')
@@ -1401,6 +1405,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
 
     explicit_layer_def = None
     explicit_layer_def_path = ''
+    layer_def_is_external = False
     if args.layer_definition is not None:
         raw_cli_ld = str(args.layer_definition).strip()
         if not raw_cli_ld:
@@ -1411,20 +1416,28 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         try:
             explicit_layer_def = load_layer_definition_file(ld_p)
             explicit_layer_def_path = str(ld_p)
+            layer_def_is_external = True
         except (OSError, ValueError) as exc:
             raise HeadlessConfigError(f'指定的图层定义文件无效：{exc}') from exc
-    elif cfg_layer_def_applies and 'layer_definition' in cfg_raw and cfg_raw['layer_definition'] is not None:
-        raw_ld = cfg_raw['layer_definition']
+    elif cfg_layer_def_applies and (
+        ('layer_definition' in cfg_raw and cfg_raw['layer_definition'] is not None)
+        or ('layer_def' in cfg_raw and isinstance(cfg_raw['layer_def'], dict))
+    ):
+        raw_ld = (
+            cfg_raw['layer_definition']
+            if ('layer_definition' in cfg_raw and cfg_raw['layer_definition'] is not None)
+            else cfg_raw['layer_def']
+        )
         if not isinstance(raw_ld, dict):
             raise HeadlessConfigError('配置项 layer_definition 须为 JSON 对象或 null')
         if _has_nonfinite(raw_ld):
             raise HeadlessConfigError('配置项 layer_definition 包含非有限数值（NaN/Infinity）')
-        layers_list = raw_ld.get('layers')
-        if not (isinstance(layers_list, list) and any(isinstance(r, dict) for r in layers_list)):
+        if not _is_valid_layer_definition_dict(raw_ld):
             raise HeadlessConfigError('配置项 layer_definition 缺少有效的 layers 列表')
         explicit_layer_def = copy.deepcopy(raw_ld)
+        layer_def_is_external = True
     elif cfg_layer_def_applies:
-        for ld_key in ('layer_definition_file', 'layerdef_path', 'layer_def_file', 'layer_definition_path'):
+        for ld_key in ('layer_definition_file', 'layerdef_path', 'layer_def_file', 'layer_definition_path', 'layerdef_file', 'layer_def'):
             if ld_key not in cfg_raw or cfg_raw[ld_key] is None:
                 continue
             raw_ldp = cfg_raw[ld_key]
@@ -1441,9 +1454,16 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
             try:
                 explicit_layer_def = load_layer_definition_file(cand)
                 explicit_layer_def_path = str(cand.resolve())
+                layer_def_is_external = True
             except (OSError, ValueError) as exc:
                 raise HeadlessConfigError(f'配置项 {ld_key} 指定的图层定义文件无效：{exc}') from exc
             break
+    if explicit_layer_def is None:
+        wb_ld, _wb_src, wb_path = discover_workbench_layer_definition(project_root=folder)
+        if wb_ld is not None:
+            explicit_layer_def = wb_ld
+            explicit_layer_def_path = str(wb_path) if wb_path is not None else ''
+            layer_def_is_external = True
 
     # Measurement / Supplement Excel files
     file_entries = copy.deepcopy(proj_cfg.get('files') or [])
@@ -1609,6 +1629,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         theory_coords=theory_coords,
         layer_definition=explicit_layer_def,
         layer_definition_path=explicit_layer_def_path,
+        layer_definition_is_external=layer_def_is_external,
         workers=workers,
         memory_mb=memory_mb,
         retries=retries,
@@ -1649,9 +1670,12 @@ def _inspect_project(plan: dict) -> dict:
     resumable_cand = _find_latest_resumable_db(Path(plan['workspace']), plan['saved_database'])
     db_candidate = Path(plan['explicit_database'] or (str(resumable_cand) if resumable_cand else plan['saved_database']))
     task_info = dict(exists=False, path=str(db_candidate), state='', count=0, completed=0, failed=0, resumable=False)
+    ledger_ld_fallback = None
     if db_candidate.is_file():
         try:
             meta = read_task_metadata(db_candidate)
+            if isinstance(meta.get('layer_definition'), dict):
+                ledger_ld_fallback = meta['layer_definition']
             disp = meta.get('display_progress') or [0, 0]
             st = str(meta.get('state') or '')
             task_info = dict(
@@ -1671,8 +1695,10 @@ def _inspect_project(plan: dict) -> dict:
         plan['project'],
         explicit_layer_def=plan.get('layer_definition'),
         project_root=Path(plan['folder']),
+        ledger_layer_def=ledger_ld_fallback,
     )
-    req_vr = extract_required_via_route_layers(resolved_ld)
+    ld_sum = summarize_layer_definition(resolved_ld)
+    req_vr = ld_sum['rows']
 
     return dict(
         state='completed',
@@ -1696,6 +1722,7 @@ def _inspect_project(plan: dict) -> dict:
         theory_coords=plan['theory_coords'],
         layer_definition_source=resolved_ld_src,
         required_via_route_layers=[r['layer_key'] for r in req_vr],
+        non_reconstructed_via_route_layers=list(ld_sum['non_recon_layers']),
         output=plan['output'],
         existing_task=task_info,
     )
@@ -1991,6 +2018,16 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     if stop.is_set():
         raise InterruptedError('检测到外部取消请求，任务已安全中止')
 
+    # Persist ONLY externally supplied (CLI/config/Workbench) layer_definition before import/run
+    # so both 2-stage (`--action import` then `--action run`) and resumed runs retain it cleanly.
+    synced_ext_ld_path = None
+    if plan.get('layer_definition_is_external') and plan.get('layer_definition') is not None:
+        synced_ext_ld_path = persist_project_layer_definition(
+            folder,
+            plan['layer_definition'],
+            existing_path=plan.get('layer_definition_path') or None,
+        )
+
     import_result = None
     if do_import_step:
         selected = list(plan['selected_files'])
@@ -2038,6 +2075,24 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         for w in import_result.get('warnings', ()):
             live['warnings'].append(str(w))
             runlog.write(f'导入警告 · {w}', level='WARNING')
+        # Record active layer_definition into the newly created ledger so standalone `--action run` retains it.
+        try:
+            imp_ld, imp_ld_src = resolve_layer_definition(
+                project,
+                explicit_layer_def=plan.get('layer_definition'),
+                project_root=folder,
+            )
+            if imp_ld is not None and target_db.is_file():
+                from .storage import Ledger
+                imp_ledger = Ledger(target_db)
+                try:
+                    imp_ledger.set('layer_definition', imp_ld)
+                    if imp_ld_src:
+                        imp_ledger.set('layer_def_source', imp_ld_src)
+                finally:
+                    imp_ledger.close()
+        except Exception:
+            pass
         if plan['save_project']:
             try:
                 manifest_output = output
@@ -2045,6 +2100,10 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                     inside(folder, manifest_output)
                 except ValueError:
                     manifest_output = str(inside(workspace, Path('Output') / f'{folder.name}.oas'))
+                saved_ld_path = (
+                    str(synced_ext_ld_path) if synced_ext_ld_path is not None
+                    else (plan['proj_cfg'].get('layer_definition_file') or None)
+                )
                 save_folder(
                     folder, project, plan['file_entries'], str(target_db), manifest_output,
                     plan['profile'], plan['proj_cfg'].get('controls') or {},
@@ -2053,6 +2112,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                     measurement=plan['measurement'],
                     excluded_excel=plan['proj_cfg'].get('excluded_excel') or (),
                     theory_coords=plan['theory_coords'],
+                    layer_definition_file_path=saved_ld_path,
                 )
             except (OSError, ValueError) as exc:
                 runlog.write(f'保存项目配置失败（不影响本次运行）：{exc}', level='WARNING')
@@ -2195,6 +2255,16 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
             if 'theory_coords' in frozen:
                 runner_kwargs['theory_coords'] = frozen['theory_coords']
 
+    resolved_run_ld, resolved_run_ld_src = resolve_layer_definition(
+        project,
+        explicit_layer_def=plan.get('layer_definition'),
+        project_root=folder,
+        ledger_layer_def=meta.get('layer_definition') if isinstance(meta.get('layer_definition'), dict) else None,
+    )
+    if resolved_run_ld_src == '任务账本恢复' and meta.get('layer_def_source'):
+        resolved_run_ld_src = str(meta['layer_def_source'])
+    run_ld_sum = summarize_layer_definition(resolved_run_ld)
+
     run_res = Runner(**runner_kwargs).run()
     elapsed = round(max(0.0, time.monotonic() - started_mono), 2)
 
@@ -2241,6 +2311,9 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         'failed_packages': fail_pkgs,
         'spec1_packages': spec1_pkgs,
         'unmeasured_original_packages': unm_pkgs,
+        'layer_definition_source': resolved_run_ld_src,
+        'required_via_route_layers': [r['layer_key'] for r in run_ld_sum['rows']],
+        'non_reconstructed_via_route_layers': list(run_ld_sum['non_recon_layers']),
         'injected_common_layers': list(run_res.get('injected_common_layers') or []),
         'min_width_um': mw,
         'min_spacing_um': ms,

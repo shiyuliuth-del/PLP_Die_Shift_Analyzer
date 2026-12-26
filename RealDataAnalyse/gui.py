@@ -41,6 +41,7 @@ from .projects import (
     discover_templates,
     format_templates_text,
     inside,
+    layer_definition_file,
     load_folder,
     reload_folder_files,
     save_folder,
@@ -348,6 +349,7 @@ class Window(W.QMainWindow):
         self._startup_resource_baseline = {}
         self._startup_layer_definition = None
         self._startup_layer_def_folder = None
+        self._startup_layer_def_path = None
         self._applying_startup_resources = False
         self._wf_status_file = None
         self._wf_result_file = None
@@ -526,7 +528,24 @@ class Window(W.QMainWindow):
             '有量测数据的封装严格保持原始实测大板位置不变；无量测数据但理论坐标表有记录的封装，\n'
             '会自动对齐位移至实测大板坐标系并在对应位置摆放共享原始封装 Cell（G_ORIGINAL）。'
         )
+        self.layer_def_edit = self.path_row(
+            theory_form, '图层定义', '', '*.layerdef.json *.json', 'layer_definition',
+            on_pick=self.select_layer_definition,
+        )
+        self.layer_def_edit.setClearButtonEnabled(True)
+        self.layer_def_edit.setPlaceholderText('自动读取工作台/项目 .layerdef.json 或工程内嵌图层定义')
+        self.layer_def_edit.setToolTip(
+            '可选：指定 DieShiftWorkbench「图层定义」导出的 .layerdef.json（plp_layer_definition.v1）。\n'
+            '工作台连线接入或放入项目 RealDataAnalyse/LayerDef/ 时会自动识别；\n'
+            '凡定义为「过孔」或「线路」的层（含不参与重构层）都会自动写入结果 OAS 的 G_COMMON 与 G_ORIGINAL。'
+        )
+        self.layer_def_edit.textChanged.connect(self._on_layer_def_text_changed)
+        self.layer_def_status = W.QLabel()
+        self.layer_def_status.setWordWrap(True)
+        self.layer_def_status.setStyleSheet('QLabel { color: #1e4620; background: #edf7ed; padding: 3px 8px; border-radius: 3px; }')
+        self.layer_def_status.hide()
         excel_files.addLayout(theory_form)
+        excel_files.addWidget(self.layer_def_status)
         self.supplement = None
         self.supplement_label = W.QLabel()
         self.supplement_label.setWordWrap(True)
@@ -1157,7 +1176,7 @@ class Window(W.QMainWindow):
             return True
         return False
 
-    def set_startup_layer_definition(self, layer_def, folder=None):
+    def set_startup_layer_definition(self, layer_def, folder=None, *, source_path=None):
         """Attach a session-local layer_definition passed via DieShiftWorkbench startup JSON."""
         self._startup_layer_definition = copy.deepcopy(layer_def) if isinstance(layer_def, dict) else None
         if folder is not None:
@@ -1167,6 +1186,116 @@ class Window(W.QMainWindow):
                 self._startup_layer_def_folder = None
         else:
             self._startup_layer_def_folder = None
+        if source_path is not None:
+            try:
+                self._startup_layer_def_path = Path(source_path).expanduser().resolve()
+            except OSError:
+                self._startup_layer_def_path = None
+        else:
+            self._startup_layer_def_path = None
+
+    def _active_explicit_layer_definition(self):
+        if self._startup_layer_definition is not None:
+            return self._startup_layer_definition
+        txt = self.layer_def_edit.text().strip() if hasattr(self, 'layer_def_edit') else ''
+        if txt and '\x00' not in txt:
+            try:
+                p = Path(txt).expanduser()
+                if not p.is_absolute() and self.project_root is not None:
+                    p = self.project_root / p
+                if p.is_file():
+                    return str(p.resolve())
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def _on_layer_def_text_changed(self, text):
+        if getattr(self, '_updating_layer_def_ui', False):
+            return
+        # Any direct user edit or clear supersedes the session startup layer_definition.
+        self._startup_layer_definition = None
+        self._startup_layer_def_path = None
+        if not text.strip() and self.project_root is not None and self.worker is None:
+            if self.folder.text() == str(self.project_root) and self.project.text().strip():
+                try:
+                    self.persist(check_folder=False)
+                except (OSError, ValueError):
+                    pass
+        self._refresh_layer_def_display(log_summary=False)
+
+    def _refresh_layer_def_display(self, *, project_path=None, log_summary=False):
+        if not hasattr(self, 'layer_def_status'):
+            return
+        proj_txt = project_path if project_path is not None else self.project.text().strip()
+        try:
+            from .layer_def_common import resolve_layer_definition, summarize_layer_definition
+            explicit_ld = self._active_explicit_layer_definition()
+            ld_obj, ld_src = resolve_layer_definition(
+                proj_txt or None,
+                explicit_layer_def=explicit_ld,
+                project_root=self.project_root,
+            )
+            ld_sum = summarize_layer_definition(ld_obj)
+        except Exception:
+            ld_obj, ld_src, ld_sum = None, '', {'total_via_route': 0, 'non_recon_layers': [], 'rows': []}
+        if ld_sum['total_via_route'] > 0:
+            non_rec = ld_sum['non_recon_layers']
+            src_tag = f'（来源：{ld_src}）' if ld_src else ''
+            if non_rec:
+                summary = (
+                    f'图层定义已就绪{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层，'
+                    f'其中 {len(non_rec)} 个不参与重构层（{"、".join(non_rec)}）将自动写入 G_COMMON'
+                )
+            else:
+                summary = f'图层定义已就绪{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层（全部已核验）'
+            lines = [
+                f'{r["layer_key"]}  {r["name"] or "-"}  [{r["function"]} / {r["reconstruct"]}]'
+                + (f'  补偿 {r["compensation_um"]:+.3f} μm' if r.get('compensation_um') else '')
+                for r in ld_sum['rows']
+            ]
+            self.layer_def_status.setStyleSheet('QLabel { color: #1e4620; background: #edf7ed; padding: 3px 8px; border-radius: 3px; }')
+            self.layer_def_status.setText(summary)
+            self.layer_def_status.setToolTip('\n'.join(lines))
+            self.layer_def_status.show()
+            if log_summary:
+                self.log(summary)
+        else:
+            if proj_txt:
+                self.layer_def_status.setStyleSheet('QLabel { color: #6c5200; background: #fff8e1; padding: 3px 8px; border-radius: 3px; }')
+                self.layer_def_status.setText('未检测到图层定义（.layerdef.json / 工作台连线 / 工程内嵌），仅输出后端自身导出图层')
+                self.layer_def_status.setToolTip('可通过 DieShiftWorkbench「图层定义 → RealDataAnalyze」连线传入，或点击上方「浏览…」选择 .layerdef.json')
+                self.layer_def_status.show()
+                if log_summary:
+                    self.log('未检测到图层定义（.layerdef.json / 启动配置 / 工程内嵌），将仅输出计算后端自身导出的图层')
+            else:
+                self.layer_def_status.hide()
+
+    def select_layer_definition(self, path):
+        if self.project_root is None:
+            self.log('请先选择项目文件夹')
+            return
+        root = self.project_root
+        def copy_and_check(stop, progress):
+            from .layer_def_common import load_layer_definition_file, summarize_layer_definition
+            loaded = load_layer_definition_file(path)
+            ld_sum = summarize_layer_definition(loaded)
+            targets = copy_inputs(root, [path], stop, 'LayerDef', ('.json',))
+            ld_path = layer_definition_file(root, targets[0])
+            return dict(path=str(ld_path), summary=ld_sum)
+        def done(info):
+            self._startup_layer_definition = None
+            self._startup_layer_def_path = Path(info['path']).resolve()
+            self._updating_layer_def_ui = True
+            try:
+                self.layer_def_edit.setText(info['path'])
+            finally:
+                self._updating_layer_def_ui = False
+            try:
+                self.persist()
+            except (OSError, ValueError) as exc:
+                self.log(exc)
+            self._refresh_layer_def_display(log_summary=True)
+        self.execute(copy_and_check, done, operation='导入图层定义文件')
 
     def set_startup_backend_dirs(self, mapping):
         """Store session-level backend directory hints from startup config without overwriting QSettings."""
@@ -1742,6 +1871,7 @@ class Window(W.QMainWindow):
             if self._startup_layer_def_folder is not None and self._startup_layer_def_folder != cur_folder_resolved:
                 self._startup_layer_definition = None
                 self._startup_layer_def_folder = None
+                self._startup_layer_def_path = None
             elif self._startup_layer_definition is not None and self._startup_layer_def_folder is None:
                 self._startup_layer_def_folder = cur_folder_resolved
             self.measurement = config.get('measurement')
@@ -1812,19 +1942,36 @@ class Window(W.QMainWindow):
                 names = '、'.join(Path(p).name for p in self.supplement['auto_disabled'])
                 self.log(f'补充运行模式已自动取消勾选多余表格：{names}')
             try:
-                from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
-                ld_obj, ld_src = resolve_layer_definition(
-                    config['project'],
-                    explicit_layer_def=self._startup_layer_definition,
-                    project_root=self.project_root,
+                from .layer_def_common import (
+                    discover_workbench_layer_definition,
+                    persist_project_layer_definition,
                 )
-                vr_layers = extract_required_via_route_layers(ld_obj)
-                if vr_layers:
-                    src_tag = f'（来源：{ld_src}）' if ld_src else ''
-                    self.log(
-                        f'已识别图层定义{src_tag}：共 {len(vr_layers)} 个过孔/线路层'
-                        f'（未参与重构层将在输出 OAS 时自动写入 G_COMMON）'
+                synced_ld_path = None
+                if self._startup_layer_definition is not None:
+                    synced_ld_path = persist_project_layer_definition(
+                        self.project_root,
+                        self._startup_layer_definition,
+                        existing_path=self._startup_layer_def_path,
                     )
+                else:
+                    wb_ld, _wb_src, wb_path = discover_workbench_layer_definition(project_root=self.project_root)
+                    if wb_ld is not None:
+                        self.set_startup_layer_definition(wb_ld, self.project_root, source_path=wb_path)
+                        synced_ld_path = persist_project_layer_definition(
+                            self.project_root, wb_ld, existing_path=wb_path,
+                        )
+                if synced_ld_path is not None:
+                    display_ld_path = str(synced_ld_path)
+                elif self._startup_layer_definition is not None:
+                    display_ld_path = str(self._startup_layer_def_path) if self._startup_layer_def_path is not None else ''
+                else:
+                    display_ld_path = config.get('layer_definition_file', '')
+                self._updating_layer_def_ui = True
+                try:
+                    self.layer_def_edit.setText(display_ld_path)
+                finally:
+                    self._updating_layer_def_ui = False
+                self._refresh_layer_def_display(project_path=config['project'], log_summary=True)
             except Exception:
                 pass
             resuming = config.get('resume_options') is not None
@@ -1989,10 +2136,18 @@ class Window(W.QMainWindow):
         persisted_controls = self.controls()
         for key, orig_val in self._startup_resource_baseline.items():
             persisted_controls[key] = orig_val
+        ld_field = self.layer_def_edit.text().strip() if hasattr(self, 'layer_def_edit') else ''
+        ld_save_path = None
+        if ld_field:
+            try:
+                ld_save_path = str(layer_definition_file(self.project_root, ld_field))
+            except ValueError:
+                ld_save_path = None
         save_folder(self.project_root, self.project.text(), files, self.database.text(), self.output.text(), profile,
                     persisted_controls, shared_mapping=self.mapping_mode, template=self.template.text().strip(),
                     measurement=self.measurement, excluded_excel=self.excluded_excel,
-                    theory_coords=self.theory_coords.text().strip())
+                    theory_coords=self.theory_coords.text().strip(),
+                    layer_definition_file_path=ld_save_path)
         return files, profile
 
     def select_theory_coords(self, path):
@@ -2093,6 +2248,14 @@ class Window(W.QMainWindow):
             self.set_files(refreshed['files'])
             self.template.setText(refreshed.get('template', ''))
             self.theory_coords.setText(refreshed.get('theory_coords', ''))
+            # Reloading from disk supersedes stale in-memory startup layer_definition.
+            self._startup_layer_definition = None
+            self._startup_layer_def_path = None
+            self._updating_layer_def_ui = True
+            try:
+                self.layer_def_edit.setText(refreshed.get('layer_definition_file', ''))
+            finally:
+                self._updating_layer_def_ui = False
             self.update_supplement_banner()
             try:
                 self.persist()
@@ -2101,7 +2264,9 @@ class Window(W.QMainWindow):
             mode_tag = '（补充运行模式）' if self.supplement else ''
             tpl_tag = f'，模板 {len(refreshed.get("templates") or ())} 个' if refreshed.get('templates') else ''
             tc_tag = f'，理论坐标 {Path(refreshed["theory_coords"]).name}' if refreshed.get('theory_coords') else ''
-            self.log(f'已重新读取项目文件{mode_tag}：Excel {len(refreshed["files"])} 个{tpl_tag}{tc_tag}')
+            ld_tag = f'，图层定义 {Path(refreshed["layer_definition_file"]).name}' if refreshed.get('layer_definition_file') else ''
+            self.log(f'已重新读取项目文件{mode_tag}：Excel {len(refreshed["files"])} 个{tpl_tag}{tc_tag}{ld_tag}')
+            self._refresh_layer_def_display(log_summary=False)
             self._refresh_live_map_if_open(force=True, refit=True)
             if self.supplement and self.supplement.get('auto_disabled'):
                 names = '、'.join(Path(p).name for p in self.supplement['auto_disabled'])
@@ -2283,7 +2448,7 @@ class Window(W.QMainWindow):
                       omit_error_packages=self.omit_error_packages.isChecked(),
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),
-                      layer_definition=self._startup_layer_definition,
+                      layer_definition=self._active_explicit_layer_definition(),
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
         if self.current_backend() == 'LayerCompensation':
             kwargs.update(
@@ -3002,9 +3167,10 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
                 )
             return None
         if cli_layer_def is not None:
-            window.set_startup_layer_definition(cli_layer_def, target)
+            cli_ld_src = layer_definition if isinstance(layer_definition, (str, Path)) else None
+            window.set_startup_layer_definition(cli_layer_def, target, source_path=cli_ld_src)
         elif _startup_layer_def_matches(target):
-            window.set_startup_layer_definition(cfg.layer_definition, target)
+            window.set_startup_layer_definition(cfg.layer_definition, target, source_path=cfg.layer_definition_path)
         cli_auto = None
         if cfg.enabled:
             if (cfg.auto_create_task or cfg.auto_compute_panel or eff_auto_close_err
@@ -3042,17 +3208,18 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
     if cfg.backend_dirs:
         window.set_startup_backend_dirs(cfg.backend_dirs)
     if cli_layer_def is not None:
-        window.set_startup_layer_definition(cli_layer_def, cfg.project)
+        cli_ld_src = layer_definition if isinstance(layer_definition, (str, Path)) else None
+        window.set_startup_layer_definition(cli_layer_def, cfg.project, source_path=cli_ld_src)
     elif cfg.layer_definition:
         if cfg.project is not None:
-            window.set_startup_layer_definition(cfg.layer_definition, cfg.project)
+            window.set_startup_layer_definition(cfg.layer_definition, cfg.project, source_path=cfg.layer_definition_path)
         elif cfg.raw_project:
             cfg_base = cfg.config_path.parent if cfg.config_path is not None else root
             raw_target = resolve_startup_folder(cfg.raw_project, base_dir=cfg_base, allow_cwd=False)
             if raw_target is not None:
-                window.set_startup_layer_definition(cfg.layer_definition, raw_target)
+                window.set_startup_layer_definition(cfg.layer_definition, raw_target, source_path=cfg.layer_definition_path)
         else:
-            window.set_startup_layer_definition(cfg.layer_definition, None)
+            window.set_startup_layer_definition(cfg.layer_definition, None, source_path=cfg.layer_definition_path)
     window.apply_initial_tab(cfg.initial_tab)
     if cfg.enabled and cfg.project is not None:
         if cfg.backend:

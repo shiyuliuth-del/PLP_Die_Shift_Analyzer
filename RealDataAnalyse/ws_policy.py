@@ -294,6 +294,7 @@ def _size_layer_polygons(polygons_xy, amount_um, dbu_um):
 
 def _resolve_project_source_and_options(project_path, server_info=None, *, layer_definition=None, project_root=None):
     """Extract source GDS/OAS path, top cell, export layers, compensation, and board origin."""
+    from pathlib import PureWindowsPath
     from die_shift_studio.jobs import stored_path
     from die_shift_studio.output_compensation import normalize as normalize_compensation
     from .layer_def_common import (
@@ -308,31 +309,56 @@ def _resolve_project_source_and_options(project_path, server_info=None, *, layer
         proj = {}
     info = server_info if isinstance(server_info, dict) else {}
 
-    source_path = None
-    for cand in (info.get('source'), info.get('source_path')):
-        if isinstance(cand, str) and cand.strip():
-            p = Path(cand).expanduser()
-            if p.is_file():
-                source_path = p.resolve()
-                break
-    if source_path is None:
-        for raw_gds in (proj.get('gds_path'), proj.get('source')):
-            if isinstance(raw_gds, str) and raw_gds.strip():
-                p = stored_path(raw_gds.strip()).expanduser()
-                if not p.is_absolute():
-                    p = proj_file.parent / p
-                if p.is_file():
-                    source_path = p.resolve()
-                    break
-    if source_path is None or not source_path.is_file():
-        raise FileNotFoundError(f'无法定位用于填充原始图形的源图纸：{proj_file}')
-
-    top_name = proj.get('top_cell') or proj.get('top_name') or proj.get('top') or info.get('top_cell') or None
-
     resolved_ldef, _ = resolve_layer_definition(
         proj_file, explicit_layer_def=layer_definition, project_root=project_root,
     )
     required_vr = extract_required_via_route_layers(resolved_ldef) if resolved_ldef else []
+
+    def _probe_drawing(raw_val):
+        if not isinstance(raw_val, str) or not raw_val.strip() or '\x00' in raw_val:
+            return None
+        text = raw_val.strip()
+        p = stored_path(text).expanduser()
+        cands = [p] if p.is_absolute() else [proj_file.parent / p]
+        if project_root is not None and not p.is_absolute():
+            cands.append(Path(project_root) / p)
+        # Relocated / cross-OS fallback (e.g. Windows absolute path in project JSON opened on Linux).
+        base_name = PureWindowsPath(text).name if ('\\' in text or ':' in text) else p.name
+        if base_name:
+            cands.append(proj_file.parent / base_name)
+            if project_root is not None:
+                cands.append(Path(project_root) / base_name)
+        for cand in cands:
+            try:
+                if cand.is_file() and cand.suffix.lower() in ('.gds', '.gdsii', '.oas', '.oasis'):
+                    return cand.resolve()
+            except OSError:
+                continue
+        return None
+
+    source_path = None
+    for cand in (info.get('source'), info.get('source_path')):
+        source_path = _probe_drawing(cand)
+        if source_path is not None:
+            break
+    if source_path is None:
+        cfg_block = proj.get('config') if isinstance(proj.get('config'), dict) else {}
+        for raw_gds in (
+            proj.get('gds_path'), proj.get('source'), proj.get('gds'),
+            proj.get('source_gds'), cfg_block.get('source'),
+        ):
+            source_path = _probe_drawing(raw_gds)
+            if source_path is not None:
+                break
+    if source_path is None and isinstance(resolved_ldef, dict):
+        for raw_ld_src in (resolved_ldef.get('source_drawing'), resolved_ldef.get('source_file'), resolved_ldef.get('drawing_path')):
+            source_path = _probe_drawing(raw_ld_src)
+            if source_path is not None:
+                break
+    if source_path is None or not source_path.is_file():
+        raise FileNotFoundError(f'无法定位用于填充原始图形的源图纸：{proj_file}')
+
+    top_name = proj.get('top_cell') or proj.get('top_name') or proj.get('top') or info.get('top_cell') or None
 
     export_layers = None
     if isinstance(proj.get('layer_exports'), dict) and proj['layer_exports']:
@@ -377,7 +403,7 @@ def _resolve_project_source_and_options(project_path, server_info=None, *, layer
     roles = proj.get('roles')
     if isinstance(roles, dict):
         for k, role in roles.items():
-            if role == '封装边框':
+            if role in ('封装边框', '封装边界'):
                 parts = str(k).split('/')
                 if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                     border_layers.add((int(parts[0]), int(parts[1])))
@@ -411,6 +437,8 @@ def _resolve_project_source_and_options(project_path, server_info=None, *, layer
         board_origin=board_origin,
         border_layers=border_layers,
         layer_def_names=layer_def_names,
+        resolved_layer_def=resolved_ldef,
+        required_via_route=required_vr,
     )
 
 
@@ -427,25 +455,38 @@ def build_original_cell_in_library(out_lib, project_path, server_info=None, *,
     import gdstk
     import numpy as np
 
+    from .layer_def_common import (
+        _extract_border_bounds_and_centroid,
+        _infer_border_layers_from_lib_names,
+        _resolve_secondary_layerdef_drawing,
+        _select_source_top_cell,
+    )
+
     spec = _resolve_project_source_and_options(
         project_path, server_info, layer_definition=layer_definition, project_root=project_root,
     )
     src_path = spec['source_path']
     reader = gdstk.read_gds if src_path.suffix.lower() in ('.gds', '.gdsii') else gdstk.read_oas
     src_lib = reader(str(src_path), unit=out_lib.unit)
-    tops = src_lib.top_level()
-    if not tops:
+    border_layers = set(spec['border_layers']) or _infer_border_layers_from_lib_names(src_lib)
+    preferred = set(border_layers)
+    if spec['export_layers']:
+        for lk in spec['export_layers']:
+            parts = str(lk).split('/')
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                preferred.add((int(parts[0]), int(parts[1])))
+    top = _select_source_top_cell(src_lib, spec['top_name'], preferred_layers=preferred)
+    if top is None:
         raise ValueError(f'源图纸没有顶层单元：{src_path.name}')
-    top = next((c for c in tops if spec['top_name'] and c.name == spec['top_name']), tops[0])
 
     raw_polys = top.get_polygons(apply_repetitions=True, include_paths=True, depth=None)
     raw_labels = top.get_labels(apply_repetitions=True, depth=None)
 
     origin = spec['board_origin']
-    if origin is None and spec['border_layers']:
+    if origin is None and border_layers:
         xs, ys = [], []
         for poly in raw_polys:
-            if (poly.layer, poly.datatype) in spec['border_layers'] and len(poly.points):
+            if (poly.layer, poly.datatype) in border_layers and len(poly.points):
                 xs.append(float(np.min(poly.points[:, 0])))
                 ys.append(float(np.min(poly.points[:, 1])))
         if xs and ys:
@@ -481,6 +522,48 @@ def build_original_cell_in_library(out_lib, project_path, server_info=None, *,
         # Translate to local package origin (0, 0) BEFORE KLayout sizing to avoid 32-bit DBU overflow.
         by_layer.setdefault((poly.layer, poly.datatype), []).append(pts - origin_vec)
 
+    # Secondary fallback: if primary Stage-2 drawing is layer-filtered and omits required
+    # via/route layers from layer_definition, recover them from layer_definition['source_drawing'].
+    req_pairs = {(int(r['layer']), int(r['datatype'])) for r in (spec.get('required_via_route') or ())}
+    still_missing = req_pairs - set(by_layer)
+    secondary_labels = []
+    secondary_layer_names = {}
+    if still_missing:
+        sec_path = _resolve_secondary_layerdef_drawing(
+            spec.get('resolved_layer_def'), src_path, project_root=project_root,
+        )
+        if sec_path is not None:
+            try:
+                sec_reader = gdstk.read_gds if sec_path.suffix.lower() in ('.gds', '.gdsii') else gdstk.read_oas
+                sec_lib = sec_reader(str(sec_path), unit=out_lib.unit)
+                sec_borders = set(border_layers) or _infer_border_layers_from_lib_names(sec_lib)
+                sec_top = _select_source_top_cell(sec_lib, None, preferred_layers=sec_borders | still_missing)
+                if sec_top is not None:
+                    sec_polys = sec_top.get_polygons(apply_repetitions=True, include_paths=True, depth=None)
+                    sec_labels = sec_top.get_labels(apply_repetitions=True, depth=None)
+                    sec_bounds, _ = _extract_border_bounds_and_centroid(sec_polys, sec_borders)
+                    sec_origin = (sec_bounds[0], sec_bounds[1]) if sec_bounds is not None else origin
+                    sec_ox, sec_oy = float(sec_origin[0]), float(sec_origin[1])
+                    sec_vec = np.array([sec_ox, sec_oy], dtype=np.float64)
+                    for poly in sec_polys:
+                        pair = (int(poly.layer), int(poly.datatype))
+                        if pair not in still_missing:
+                            continue
+                        pts = np.asarray(poly.points, dtype=np.float64)
+                        if len(pts) < 3:
+                            continue
+                        by_layer.setdefault(pair, []).append(pts - sec_vec)
+                    for label in sec_labels:
+                        pair = (int(label.layer), int(label.texttype))
+                        if pair not in still_missing:
+                            continue
+                        clone = label.copy()
+                        clone.origin = (float(clone.origin[0]) - sec_ox, float(clone.origin[1]) - sec_oy)
+                        secondary_labels.append(clone)
+                    secondary_layer_names = dict(sec_lib.layer_names or {})
+            except Exception:
+                pass
+
     for (layer, datatype), poly_list in sorted(by_layer.items()):
         key = f'{layer}/{datatype}'
         amount = float(compensation.get(key, 0.0) or 0.0)
@@ -496,13 +579,22 @@ def build_original_cell_in_library(out_lib, project_path, server_info=None, *,
         clone = label.copy()
         clone.origin = (float(clone.origin[0]) - ox, float(clone.origin[1]) - oy)
         cell.add(clone)
+    for clone in secondary_labels:
+        cell.add(clone)
+
+    def _has_gname(entry):
+        if isinstance(entry, (tuple, list)):
+            return bool(entry) and bool(entry[0])
+        return bool(entry)
 
     merged_names = dict(out_lib.layer_names)
-    if src_lib.layer_names:
-        for lk, names in src_lib.layer_names.items():
-            merged_names.setdefault(lk, names)
+    for source_names in (src_lib.layer_names or {}, secondary_layer_names):
+        for lk, names in source_names.items():
+            if not _has_gname(merged_names.get(lk)) and _has_gname(names):
+                merged_names[lk] = names
     for lk, lname in (spec.get('layer_def_names') or {}).items():
-        merged_names.setdefault(lk, (lname, ''))
+        if not _has_gname(merged_names.get(lk)):
+            merged_names[lk] = (lname, '')
     if merged_names != out_lib.layer_names:
         out_lib.layer_names = merged_names
 

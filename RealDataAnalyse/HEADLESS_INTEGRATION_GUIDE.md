@@ -89,7 +89,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 | `--no-template` | 开关 | 禁用项目内自动发现的模板图纸 |
 | `--theory-coords <xlsx>` | `.xlsx` 路径 | 指定 `MapSplitStudio` 输出的 `PKG_Coords` 理论坐标 Excel（无量测位自动摆放共享 `G_ORIGINAL` Cell） |
 | `--no-theory-coords` | 开关 | 禁用自动发现的理论坐标 Excel |
-| `--layer-definition <json>` | `.layerdef.json` 路径 | 显式传入图层定义（`plp_layer_definition.v1`），保证其中所有`过孔`/`线路`层（含 `reconstruct="不参与"` 层）均写入结果 OAS 的 `G_COMMON` 与 `G_ORIGINAL` |
+| `--layer-definition <json>` / `--layer-def <json>` | `.layerdef.json` 路径 | 显式传入图层定义（`plp_layer_definition.v1`），保证其中所有`过孔`/`线路`层（含 `reconstruct="不参与"` 层）均写入结果 OAS 的 `G_COMMON` 与 `G_ORIGINAL` |
 | `--skip-failed-measurements` / `--no-skip-failed-measurements` | 开关 | 对应界面「忽略测量失败」 |
 | `--omit-error-packages` / `--no-omit-error-packages` | 开关 | 对应界面「不输出失效封装」（存在 ERROR/FAIL 留空） |
 | `--create-cells` / `--no-create-cells` | 开关 | 对应界面「结果自动建Cell」 |
@@ -138,7 +138,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 > - 仅当需要**显式禁用**模板或理论坐标自动发现时，才写 `"templates": []`（或 `"no_template": true`）或 `"theory_coords": ""`（或 `"no_theory_coords": true`）。
 > - JSON 内相对路径统一相对 **JSON 文件所在目录** 解析（若模板/理论坐标/Excel 位于项目文件夹内，亦会自动优先匹配项目目录）。
 > - 支持直接复用 `DieShiftWorkbench` 生成的 `RealDataAnalyse.startup.json`（支持 `real_data` / `realdataanalyse` / `real_data_analyse` 等配置节以及 `max_workers`、`max_memory_mb`、`backend_directories`、`no_gui`、`auto_create_task`、`auto_compute_panel`、`layer_definition`、`layer_definition_file` 字段）；亦支持在 JSON 中配置 `files`、`dies`/`die_count`、`endpoint`、`backend_dir`、`log_format`、`quiet`、`no_template`、`no_theory_coords`。
-> - **图层定义接入（`DieShiftWorkbench`「图层定义 → RealDataAnalyse」连线契约）**：支持按优先级解析 `layer_definition`：① `RealDataAnalyse.startup.json` 或 `--config` 内联 `layer_definition` 对象 / `layer_definition_file`（别名 `layerdef_path`）路径，或命令行 `--layer-definition <path>`；② 项目目录下自动发现的 `*.layerdef.json`（依次查找 `RealDataAnalyse/LayerDef/`、`RealDataAnalyse/`、项目根目录）；③ 工程 JSON（`.dshift.json` / `.dmethod.json` / `.re_gds.json` / `.dwarp.json`）内嵌的 `layer_definition`。批量输出最终 OAS 时，图层定义中所有功能为「过孔」或「线路」的层（即使 `reconstruct == "不参与"`）都会自动写入 `G_COMMON`（无量测与超规格 1 位则同步写入 `G_ORIGINAL`），确保结果 OAS 必然包含全部过孔与线路层。
+> - **图层定义接入（`DieShiftWorkbench`「图层定义 → RealDataAnalyse」连线契约，V176 增强）**：支持按优先级解析 `layer_definition`（`plp_layer_definition.v1`，同时兼容 `layers` 与 `spatial_stack.spatial_layers`、`/`/`:`/`,` 层键格式及多顶层/备用 `source_drawing` 回退）：① 命令行 `--layer-definition` / `--layer-def` 或 `RealDataAnalyse.startup.json` / `--config` 内联 `layer_definition`（别名 `layer_def` 对象）与 `layer_definition_file`（别名 `layerdef_path` / `layer_def_file` / `layer_definition_path` / `layerdef_file` / `layer_def` 路径）；② 工作台环境变量 `PLP_WF_LAYER_DEF_FILE` / `PLP_WF_LAYER_DEFINITION_FILE` / `PLP_WF_LAYER_DEFINITION` 及项目作用域内的 `PLP_WF_INPUT_DIR/layer_def/*.layerdef.json`（严格按 `PLP_WF_JOB_DIR` 隔离防跨工程泄漏）；③ `RealDataAnalyse.project.json` 已存 `layer_definition_file`；④ 项目目录自动发现 `*.layerdef.json`（依次查找 `RealDataAnalyse/LayerDef/`、`RealDataAnalyse/layer_def/`、`LayerDef/`、`layer_def/`、`RealDataAnalyse/`、项目根）；⑤ 工程 JSON（`.dshift.json` / `.dmethod.json` / `.re_gds.json` / `.lcomp.json` / `.dwarp.json`）内嵌的 `layer_definition`；⑥ 续算任务 SQLite 账本持久化快照。启动/工作台传入的图层定义会自动同步至 `RealDataAnalyse/LayerDef/workbench.layerdef.json` 与任务账本，并在 GUI「信息读取」页「图层定义」行实时展示。批量输出最终 OAS 时，图层定义中所有功能为「过孔」或「线路」的层（即使 `reconstruct == "不参与"`）都会自动写入 `G_COMMON`（无量测与超规格 1 位则同步写入 `G_ORIGINAL`），确保结果 OAS 必然包含全部过孔与线路层。
 
 ```json
 {
@@ -205,6 +205,8 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 | `REALDATA_CANCEL_FILE` | 外部取消文件路径（未传 `--cancel-file` 时读取） |
 | `PLP_WF_WORKERS` | 正整数并发上限（`1～64`） |
 | `PLP_WF_MEMORY_LIMIT_GB` | 正浮点内存上限（GB，自动换算为 MB） |
+| `PLP_WF_INPUT_DIR` | 工作台暂存输入目录（含 `layer_def/*.layerdef.json`，严格按当前工作台工程作用域隔离读取） |
+| `PLP_WF_LAYER_DEF_FILE` / `PLP_WF_LAYER_DEFINITION_FILE` / `PLP_WF_LAYER_DEFINITION` | 工作台传入的图层定义 `.layerdef.json` 路径或内联 JSON 字符串 |
 | `PLP_WF_BACKEND_DIR_DIESHIFT` | `[方案一]DieShiftAnalyze` 目录兜底 |
 | `PLP_WF_BACKEND_DIR_METHOD` | `[方案二]DieShiftMethod` 目录兜底 |
 | `PLP_WF_BACKEND_DIR_DIEWARP` | `[方案三]DieWarpStudio` 目录兜底 |
