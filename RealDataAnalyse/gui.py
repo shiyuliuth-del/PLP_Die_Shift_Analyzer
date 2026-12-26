@@ -1474,13 +1474,14 @@ class Window(W.QMainWindow):
                 return
             if raw.get('pid') == os.getpid():
                 return
-            st_state = str(raw.get('state') or raw.get('status') or '').strip().lower()
+            st_state = str(raw.get('state') or '').strip().lower()
+            st_status = str(raw.get('status') or '').strip().lower()
             terminal = (
                 'failed', 'error', 'aborted', 'fatal', 'crashed',
                 'ok', 'success', 'completed', 'completed_with_errors', 'done',
                 'cancelled', 'canceled',
             )
-            if st_state in terminal or raw.get('success') in (True, False):
+            if st_state in terminal or st_status in terminal or raw.get('success') in (True, False):
                 p.unlink(missing_ok=True)
         except Exception:
             pass
@@ -2903,11 +2904,13 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
     """Apply CLI --project / --layer-definition or executable-adjacent startup JSON auto-open config."""
     root = base_dir if base_dir is not None else installation()
     from die_shift_studio.startup_config import (
+        StartupConfig,
         load_env_automation_defaults,
         load_startup_config,
         resolve_startup_folder,
     )
     cfg = None
+    from_env_cfg = False
     if base_dir is None:
         env_cfg = (os.environ.get('PLP_WF_STARTUP_CONFIG') or '').strip()
         if env_cfg and '\x00' not in env_cfg:
@@ -2915,10 +2918,20 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
                 env_cfg_path = Path(os.path.expandvars(env_cfg)).expanduser().resolve()
                 if env_cfg_path.is_file():
                     cfg = load_startup_config('real_data', config_path=env_cfg_path)
+                    from_env_cfg = True
             except (OSError, ValueError):
                 cfg = None
     if cfg is None:
-        cfg = load_startup_config('real_data', base_dir=root)
+        if (
+            base_dir is None
+            and str(os.environ.get('DIE_SHIFT_WORKBENCH', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+            and not from_env_cfg
+        ):
+            # Workbench exports PLP_WF_STARTUP_CONFIG whenever it generates a startup JSON;
+            # on a blank/CLI-only Workbench launch, ignore any stale leftover EXE-adjacent file.
+            cfg = StartupConfig()
+        else:
+            cfg = load_startup_config('real_data', base_dir=root)
 
     env_defaults = load_env_automation_defaults()
     def _env_opt_path(*keys):
@@ -3083,9 +3096,12 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
             )
             and (window.open_folder(p, link=lnk, automation=auto) if auto is not None else window.open_folder(p, link=lnk)),
         )
-    elif not cfg.enabled and not cfg.explicit_disable and cfg.raw_project and eff_auto_close_err:
+    elif cfg.fatal_error and not cfg.enabled and not cfg.explicit_disable and cfg.raw_project and eff_auto_close_err:
+        msg = cfg.warning or f'启动配置指定的项目无法使用：{cfg.raw_project}'
         window._automation_failed = True
         window._wf_exit_code = 1
+        window._wf_emit_status('failed', stage='config', message=msg, errors=[msg], force=True)
+        window._wf_write_result(dict(state='error', message=msg, exit_code=1))
         QtCore.QTimer.singleShot(
             0,
             lambda: (not getattr(window, '_closed', False)) and window.close(),

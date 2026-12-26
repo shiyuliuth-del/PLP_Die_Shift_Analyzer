@@ -96,6 +96,8 @@ def startup_requests_headless(base_dir=None) -> bool:
                 if p.is_file():
                     cfg = load_startup_config('die_shift', config_path=p)
                     return bool(cfg.headless)
+            if str(os.environ.get('DIE_SHIFT_WORKBENCH', '')).strip().lower() in ('1', 'true', 'yes', 'on'):
+                return False
         cfg = load_startup_config('die_shift', base_dir=base_dir)
         return bool(cfg.headless)
     except Exception:

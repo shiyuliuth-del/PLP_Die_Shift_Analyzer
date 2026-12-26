@@ -1,5 +1,10 @@
 # 当前设计合同
 
+## V175 DieShiftAnalyze 与工作台「错误自动关闭」零误杀合同
+
+1. **禁止健康启动创建或修改工作台监控的崩溃日志**：`die_shift_studio/frozen_support.py:prepare_runtime()` 在 Windows 启动挂载 `faulthandler` 时严禁直接创建、截断或写入 `logs/native-fault.log`（该路径属于 `DieShiftWorkbench` 的 `startup_error_logs` 监控目标，新建哪怕 0 字节都会在开启「错误自动关闭」时导致工作台自动杀掉健康窗口）；运行期须写入按 PID 隔离的隐藏文件 `logs/.native-fault-active-<pid>.tmp`，正常退出经 `atexit` 清理空文件，仅在真实发生原生崩溃（文件非空）时归档至 `logs/native-fault.log`；历史死进程遗留的非空崩溃文件在工作台环境下（`DIE_SHIFT_WORKBENCH` / `PLP_WF_AUTO_CLOSE_ON_ERROR`）须转存至 `logs/native-fault-prev-<pid>.log` 严防误杀新窗口。
+2. **启动期清理陈旧 `status.json`、`fatal_error` 门控与旧同目录启动配置隔离**：启动最早阶段（`prepare_runtime()`）与 GUI 初始化须清理 `PLP_WF_STATUS_FILE` 中由历史其他 PID 遗留的终态 `status.json`（须同时独立检查 `state` 与 `status` 字段）；`DieShiftAnalyze` GUI 仅在 `cfg.fatal_error=True` 或工程/图纸本身真实致命载入失败时才原子写出 `state='failed'` 的 `status.json` 并按 `auto_close_on_error` 退出（含工作台 CLI `--project` 回退损坏工程时沿用 `PLP_WF_AUTO_CLOSE_ON_ERROR=1`）；当 `DIE_SHIFT_WORKBENCH=1` 且未传入 `PLP_WF_STARTUP_CONFIG` 时，双软件 GUI 与无窗口入口须忽略 EXE 同目录历史残留的 `*.startup.json`，避免陈旧配置误触发无窗口或自动关窗。
+
 ## V174 RealDataAnalyse 工作台「错误自动关闭」无错防误关合同
 
 1. **交互式启动与无人值守错误边界分离**：当 `RealDataAnalyse` 以交互式 GUI 模式启动（`auto_compute_panel=false`）且工作台开启「错误自动关闭」（`auto_close_on_error=true`）时，仅在发生真实致命启动错误（`StartupConfig.fatal_error=True`，如启动 JSON 无法解析或指定工程目录不存在/无效，或 `open_folder` 工程本身载入失败 `project_loaded=False`）时才允许写出 `status.json` `state='failed'` 并自动关闭窗口；尚未放置测量 Excel/CSV、项目已载入仅可选后端联动失败、交互式预导入待人工调整或 `not auto_create` 跳过均须仅界面提示并保持窗口打开。

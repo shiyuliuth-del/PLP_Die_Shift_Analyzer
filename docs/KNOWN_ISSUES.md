@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V175 修复从 DieShiftWorkbench 开启「错误自动关闭」联动启动 DieShiftAnalyze 无错仍自动退出
+
+本版本彻底消除了 `DieShiftAnalyze`（及工作台空白/CLI 启动场景下 `RealDataAnalyse`）在 `[0]DieShiftWorkbench` 开启「错误自动关闭」联动启动后无错自动退出的全部根因：Windows 健康运行全程不再创建或触碰 `logs/native-fault.log`（仅真实发生原生崩溃时在非空文件归档，工作台下历史死进程崩溃转存 `logs/native-fault-prev-<pid>.log`），启动早期自动清理历史其他 PID 残留终态 `status.json`，并在工作台未下发 `PLP_WF_STARTUP_CONFIG` 时隔离陈旧同目录 `*.startup.json`。当真正发生致命启动错误（损坏启动配置、损坏或不存在的目标工程/图纸，含工作台 CLI `--project` 回退）时，`auto_close_on_error=true` / `PLP_WF_AUTO_CLOSE_ON_ERROR=1` 仍可靠原子写出 `state="failed"` 的 `status.json` 并安全关闭窗口。全部 65 项专项与关联回归测试（`test_v175`/`test_v30`/`test_v170`/`test_v166`/`test_v172`/`test_v150`/`test_v173`/`test_v174`/`test_v157`/`test_v159`）、6 项独立代码审计闭环修复及 `tools/check_contribution.py` 均验证通过；Windows 10 打包 EXE 与 `DieShiftWorkbench` 实机联动观感待 CI 及用户侧确认。
+
 ## V174 修复从 DieShiftWorkbench 开启「错误自动关闭」联动启动 RealDataAnalyse 无错仍自动退出
 
 本版本已彻底消除 `RealDataAnalyse` 从 `[0]DieShiftWorkbench` 交互式启动（`auto_compute_panel=false`）时在开启「错误自动关闭」或「运行完成自动关闭」下的全部无错误关路径（含无测量表跳过、仅创建任务完成误写 `success`、可选后端联动失败、非致命启动警告与历史残留 `status.json`）。当用户显式勾选「启动自动运行」（`auto_compute_panel=true`）或无窗口模式运行时，真实错误仍会正常遵循 `auto_close_on_error=true` 写盘退出。全部 89 项专项与关联回归测试（`test_v174`/`test_v173`/`test_v172`/`test_v171`/`test_v170`/`test_v166`/`test_v165`/`test_v159`/`test_v157`/`test_v149`）及 `tools/check_contribution.py` 均验证通过。
