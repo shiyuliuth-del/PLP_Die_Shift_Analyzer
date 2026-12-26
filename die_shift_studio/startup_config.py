@@ -174,6 +174,7 @@ class StartupConfig:
     layer_compensation: dict[str, float] | None = None
     layer_definition: dict | None = None
     layer_definition_path: Path | None = None
+    fatal_error: bool = False
     warning: str = ''
 
     @property
@@ -987,6 +988,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             return StartupConfig(
                 config_path=path,
                 **early_env_fields,
+                fatal_error=True,
                 warning=f'启动配置 {path.name} 体积超过 1 MB，已忽略并按默认状态启动。',
             )
         raw_text = path.read_text(encoding='utf-8-sig')
@@ -995,6 +997,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         return StartupConfig(
             config_path=path,
             **early_env_fields,
+            fatal_error=True,
             warning=f'启动配置 {path.name} 读取或解析失败，已按默认状态启动：{exc}',
         )
 
@@ -1002,6 +1005,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         return StartupConfig(
             config_path=path,
             **early_env_fields,
+            fatal_error=True,
             warning=f'启动配置 {path.name} 顶层须为 JSON 对象，已按默认状态启动。',
         )
 
@@ -1024,6 +1028,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             return StartupConfig(
                 config_path=path,
                 **early_env_fields,
+                fatal_error=True,
                 warning=f'启动配置 {path.name} 中 {alias} 节须为 JSON 对象，已按默认状态启动。',
             )
 
@@ -1182,6 +1187,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             backend_dirs=backend_dirs,
             **wf_common,
             **layer_fields,
+            fatal_error=True,
             warning='；'.join(warnings),
         )
 
@@ -1197,6 +1203,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             backend_dirs=backend_dirs,
             **wf_common,
             **layer_fields,
+            fatal_error=True,
             warning='；'.join(warnings),
         )
 
@@ -1212,6 +1219,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     backend_dirs=backend_dirs,
                     **wf_common,
                     **layer_fields,
+                    fatal_error=True,
                     warning='；'.join(warnings),
                 )
             if target.is_file() and target.suffix.lower() in _DIE_SHIFT_DRAWING_SUFFIXES:
@@ -1228,6 +1236,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                         backend_dirs=backend_dirs,
                         **wf_common,
                         **layer_fields,
+                        fatal_error=True,
                         warning='；'.join(warnings),
                     )
                 _validate_die_shift_project_file(target)
@@ -1241,6 +1250,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
                     **wf_common,
+                    fatal_error=True,
                     warning='；'.join(warnings),
                 )
             if not _has_real_data_project(target):
@@ -1252,6 +1262,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
                     initial_tab=initial_tab,
                     backend_dirs=backend_dirs,
                     **wf_common,
+                    fatal_error=True,
                     warning='；'.join(warnings),
                 )
     except (OSError, UnicodeError, ValueError) as exc:
@@ -1264,6 +1275,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             backend_dirs=backend_dirs,
             **wf_common,
             **layer_fields,
+            fatal_error=True,
             warning='；'.join(warnings),
         )
 

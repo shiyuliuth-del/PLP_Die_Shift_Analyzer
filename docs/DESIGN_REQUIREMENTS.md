@@ -1,5 +1,10 @@
 # 当前设计合同
 
+## V174 RealDataAnalyse 工作台「错误自动关闭」无错防误关合同
+
+1. **交互式启动与无人值守错误边界分离**：当 `RealDataAnalyse` 以交互式 GUI 模式启动（`auto_compute_panel=false`）且工作台开启「错误自动关闭」（`auto_close_on_error=true`）时，仅在发生真实致命启动错误（`StartupConfig.fatal_error=True`，如启动 JSON 无法解析或指定工程目录不存在/无效，或 `open_folder` 工程本身载入失败 `project_loaded=False`）时才允许写出 `status.json` `state='failed'` 并自动关闭窗口；尚未放置测量 Excel/CSV、项目已载入仅可选后端联动失败、交互式预导入待人工调整或 `not auto_create` 跳过均须仅界面提示并保持窗口打开。
+2. **禁止导入阶段误写整版完成态与自动清理历史残留 `status.json`**：`auto_create_task=true` 且 `auto_compute_panel=false` 导入完成后严禁向 `PLP_WF_STATUS_FILE` 写入终态 `success`/`completed`/`done`（防止工作台「运行完成自动关闭」误杀）；仅在 `do_run()` 整版计算真正完成时统一写出 `completed` 或 `completed_with_errors`（`progress=100`）；GUI 启动配置工作台钩子时须自动清理历史不同 PID 遗留的终态 `status.json`。
+
 ## V173 RealDataAnalyse 工作台 V30+ 协同协议加固、全后端外部输出目录贯通与 Linux ELF/GUI 完善
 
 1. **标准进度标记与作用域临时文件清理**：`RealDataAnalyse` 无窗口日志须以 `[PROGRESS] N% | 描述` 输出进度行（同时匹配 `DieShiftWorkbench` V30 `runner.py` 与 `adapters.py`），启动阶段开启 UTF-8 行缓冲；收到 `SIGTERM`/`SIGINT` 或 `cancel_file` 取消退出（`exit_code=130`）时，仅清理当前任务私有目录及自身目标文件对应的 `.tmp`/`.part` 残留，严禁清理外部共享目录中并发兄弟任务的临时文件；若启动前已存在 `cancel_file`，须在写入初始任务状态后立即以退出码 `130` 中止。

@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V174 修复从 DieShiftWorkbench 开启「错误自动关闭」联动启动 RealDataAnalyse 无错仍自动退出
+
+本版本已彻底消除 `RealDataAnalyse` 从 `[0]DieShiftWorkbench` 交互式启动（`auto_compute_panel=false`）时在开启「错误自动关闭」或「运行完成自动关闭」下的全部无错误关路径（含无测量表跳过、仅创建任务完成误写 `success`、可选后端联动失败、非致命启动警告与历史残留 `status.json`）。当用户显式勾选「启动自动运行」（`auto_compute_panel=true`）或无窗口模式运行时，真实错误仍会正常遵循 `auto_close_on_error=true` 写盘退出。全部 89 项专项与关联回归测试（`test_v174`/`test_v173`/`test_v172`/`test_v171`/`test_v170`/`test_v166`/`test_v165`/`test_v159`/`test_v157`/`test_v149`）及 `tools/check_contribution.py` 均验证通过。
+
 ## V173 RealDataAnalyse 工作台 V30+ 协同协议加固、全后端外部输出目录贯通与 Linux ELF/GUI 完善
 
 本版本在 V172 基础上补齐了 `RealDataAnalyse` 侧 `[PROGRESS] N% | 描述` 标准进度格式、全三大后端（含 `[方案二]DieShiftMethod`）外部 `PLP_WF_OUTPUT_DIR` + `PLP_WF_JOB_NAME` 贯通、GUI 协同钩子（`status_file`/`result_file`/`cancel_file`/`auto_close_on_error`）、作用域 `.tmp`/`.part` 临时文件清理、真实 Windows PE 跳过回退 `main.py`、Linux CJK 字体回退及 `LicenseManager.spec` Linux 适配。因当前测试主机未预装离线 `PyInstaller` 轮子，Linux 单文件 ELF 实际封装（`./BUILD_LINUX.sh` 产出 `dist/Die_Shift_Analyze_V173` 与 `dist/RealDataAnalyse_V173`）需在预装 `PyInstaller` 与依赖的离线 Linux 构建环境执行。全部 183 项自动化测试（含无 `DISPLAY` 零 Qt 子进程测试与 V149～V173 全系列回归）、`bash -n BUILD_LINUX.sh` 与 `tools/check_contribution.py` 均验证通过。

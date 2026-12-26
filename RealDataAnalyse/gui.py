@@ -1445,6 +1445,9 @@ class Window(W.QMainWindow):
         self._wf_result_file = Path(result_file).resolve() if result_file else None
         self._wf_status_file = Path(status_file).resolve() if status_file else None
         if self._wf_status_file is not None:
+            # Clear stale terminal status.json left behind by a previous process so DieShiftWorkbench
+            # never triggers false auto-close / auto-close-on-error on a freshly launched GUI.
+            self._clear_stale_workbench_status_file(self._wf_status_file)
             from .headless import HeadlessStatusReporter
             self._wf_reporter = HeadlessStatusReporter(self._wf_status_file, mode='gui')
         else:
@@ -1459,6 +1462,28 @@ class Window(W.QMainWindow):
             timer.timeout.connect(self._poll_workbench_cancel_file)
             timer.start()
             self._wf_cancel_timer = timer
+
+    @staticmethod
+    def _clear_stale_workbench_status_file(path):
+        try:
+            p = Path(path)
+            if not p.is_file():
+                return
+            raw = json.loads(p.read_text(encoding='utf-8-sig', errors='replace'))
+            if not isinstance(raw, dict):
+                return
+            if raw.get('pid') == os.getpid():
+                return
+            st_state = str(raw.get('state') or raw.get('status') or '').strip().lower()
+            terminal = (
+                'failed', 'error', 'aborted', 'fatal', 'crashed',
+                'ok', 'success', 'completed', 'completed_with_errors', 'done',
+                'cancelled', 'canceled',
+            )
+            if st_state in terminal or raw.get('success') in (True, False):
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _poll_workbench_cancel_file(self):
         cfile = self._wf_cancel_file
@@ -1535,24 +1560,14 @@ class Window(W.QMainWindow):
         else:
             self.close()
 
-    def _run_post_open_automation(self, ok, automation):
+    def _run_post_open_automation(self, ok, automation, *, project_loaded=None):
         """Chain optional Workbench V17/V30 startup automation: auto_create_task -> auto_compute_panel -> clean exit."""
         if not isinstance(automation, dict):
             return
         auto_create = bool(automation.get('auto_create_task'))
         auto_compute = bool(automation.get('auto_compute_panel'))
         auto_close_err = bool(automation.get('auto_close_on_error', self._wf_auto_close_on_error))
-        if not auto_create and not auto_compute:
-            if not ok and auto_close_err:
-                msg = '工程载入或后端联动失败，按 auto_close_on_error 自动关闭退出。'
-                self.logger.warning('%s', msg)
-                self.log(msg)
-                self._automation_failed = True
-                self._wf_exit_code = 1
-                self._wf_emit_status('failed', stage='open_folder', message=msg, errors=[msg], force=True)
-                self._wf_write_result(dict(state='error', message=msg, exit_code=1))
-                QtCore.QTimer.singleShot(0, lambda: (not getattr(self, '_closed', False)) and self.close())
-            return
+        loaded = bool(ok) if project_loaded is None else bool(project_loaded)
 
         def _fail_auto(msg, stage='automation'):
             self.logger.warning('%s', msg)
@@ -1566,15 +1581,37 @@ class Window(W.QMainWindow):
                 self.log('已启用错误自动关闭（auto_close_on_error），正在无弹窗安全退出…')
                 QtCore.QTimer.singleShot(0, lambda: (not getattr(self, '_closed', False)) and self.close())
 
+        def _note_interactive_skip(msg):
+            """Record a non-fatal interactive startup notice and keep the GUI open for the user."""
+            self.logger.info('%s', msg)
+            self.log(msg)
+            self.progress.status(msg)
+
+        if not auto_create and not auto_compute:
+            # In interactive GUI mode without unattended computation, only a hard project-load
+            # failure (project_loaded=False) is a fatal error; soft backend link issues keep GUI open.
+            if not ok and not loaded and auto_close_err:
+                _fail_auto('工程载入失败，按 auto_close_on_error 自动关闭退出。', stage='open_folder')
+            return
+
         if not ok:
-            _fail_auto('自动任务流程已取消：工程载入或后端联动未成功，窗口保持打开供排查。', stage='open_folder')
+            if (not loaded) or auto_compute:
+                _fail_auto('自动任务流程已取消：工程载入或后端联动未成功，窗口保持打开供排查。', stage='open_folder')
+            else:
+                _note_interactive_skip('项目已载入，但后端暂未联动成功；窗口保持打开供手动连接或调整配置。')
             return
         if not auto_create:
-            _fail_auto('自动计算整版已跳过：auto_compute_panel 需配合 auto_create_task=true 使用，窗口保持打开。', stage='config')
+            _note_interactive_skip('自动计算整版已跳过：auto_compute_panel 需配合 auto_create_task=true 使用，窗口保持打开。')
             return
         self.tabs.setCurrentWidget(self.task_tab)
         if not self._has_enabled_measurement_files():
-            _fail_auto('自动创建任务已跳过：工程目录中未发现可用的测量 Excel/CSV 文件，请手动添加后创建任务。', stage='import')
+            msg = '自动创建任务已跳过：工程目录中未发现可用的测量 Excel/CSV 文件，请手动添加后创建任务。'
+            if auto_compute:
+                _fail_auto(msg, stage='import')
+            else:
+                # Workbench unconditionally sets auto_create_task=True on first open even before
+                # measurement files are added; in interactive mode this is NOT an error.
+                _note_interactive_skip(msg)
             return
         auto_close = bool(automation.get('auto_close_on_finish'))
 
@@ -1594,7 +1631,7 @@ class Window(W.QMainWindow):
                 txt_maps=list(run_val.get('txt_maps') or []),
                 database=self.database.text().strip(),
             )
-            st_state = 'success' if run_val.get('state') == 'completed' else 'warning'
+            st_state = 'completed' if run_val.get('state') == 'completed' else 'completed_with_errors'
             self._wf_emit_status(st_state, progress=100, stage='done', message='自动整版计算完成', outputs=outputs, force=True)
             self._wf_write_result(dict(run_val, outputs=outputs, exit_code=0))
             if auto_close:
@@ -1609,10 +1646,14 @@ class Window(W.QMainWindow):
 
         def _after_import(imp_ok, _imp_val):
             if not imp_ok:
-                _fail_auto('自动创建任务失败，已停止后续自动计算，窗口保持打开供排查。', stage='import')
+                if auto_compute:
+                    _fail_auto('自动创建任务失败，已停止后续自动计算，窗口保持打开供排查。', stage='import')
+                else:
+                    _note_interactive_skip('自动创建任务未完成，窗口保持打开供核对测量表与参数设置。')
                 return
             if not auto_compute:
-                self._wf_emit_status('success', progress=100, stage='import_done', message='自动创建任务完成', force=True)
+                # Never emit terminal 'success' / progress=100 after import-only, otherwise
+                # DieShiftWorkbench mistakes task import for full panel completion and closes the GUI!
                 self.log('自动创建任务已完成，当前停留在「任务运行」页等待人工确认。')
                 return
             db_text = self.database.text().strip()
@@ -1624,11 +1665,15 @@ class Window(W.QMainWindow):
             if not started_run:
                 _fail_auto('无法自动启动整版计算，请检查任务状态与日志。', stage='run')
 
-        self._wf_emit_status('running', progress=1, stage='import', message='已按启动配置自动创建任务', force=True)
+        if auto_compute:
+            self._wf_emit_status('running', progress=1, stage='import', message='已按启动配置自动创建任务', force=True)
         self.log('已按启动配置自动切换到「任务运行」页并开始创建任务…')
         started_import = self.do_import(on_finished=_after_import)
         if not started_import:
-            _fail_auto('无法自动启动任务创建，请检查工程输入与日志。', stage='import')
+            if auto_compute:
+                _fail_auto('无法自动启动任务创建，请检查工程输入与日志。', stage='import')
+            else:
+                _note_interactive_skip('自动创建任务已跳过，请检查工程输入后手动创建任务。')
 
     def open_folder(self, folder, link=True, *, automation=None):
         if self.worker:
@@ -1645,6 +1690,7 @@ class Window(W.QMainWindow):
         backend = self.current_backend()
         self.folder.setText(str(folder))
         accepted = False
+        connection_only_error = False
         def load(stop, progress):
             config = load_folder(Path(folder).expanduser(), backend=backend)
             configure_logging(config['workspace'])
@@ -1799,6 +1845,8 @@ class Window(W.QMainWindow):
                 self.accept_info(config['info'])
                 self.button_status(self.start_button, True)
             elif config.get('connection_error'):
+                nonlocal connection_only_error
+                connection_only_error = True
                 self.button_status(self.connect_button, False)
                 self.button_status(self.start_button, False)
                 self.logger.error('工程已选择，但联动失败：%s', config['connection_error'])
@@ -1807,7 +1855,9 @@ class Window(W.QMainWindow):
             if not accepted:
                 self.folder_status(False)
         post_open = (
-            (lambda ok, _val, auto=dict(automation): self._run_post_open_automation(ok, auto))
+            (lambda ok, _val, auto=dict(automation): self._run_post_open_automation(
+                ok, auto, project_loaded=(bool(ok) or bool(connection_only_error)),
+            ))
             if isinstance(automation, dict) and (
                 automation.get('auto_create_task')
                 or automation.get('auto_compute_panel')
@@ -2323,6 +2373,16 @@ class Window(W.QMainWindow):
         def done(value):
             if not isinstance(value, dict) or value.get('state') not in ('completed', 'completed_with_errors') or self.pending_close:
                 return
+            outputs = dict(
+                output_oas=value.get('output', ''),
+                compensation_excel=value.get('compensation_excel', ''),
+                yield_excel=value.get('yield_excel', ''),
+                txt_maps=list(value.get('txt_maps') or []),
+                database=self.database.text().strip(),
+            )
+            st_state = 'completed' if value.get('state') == 'completed' else 'completed_with_errors'
+            self._wf_emit_status(st_state, progress=100, stage='done', message='整版计算完成', outputs=outputs, force=True)
+            self._wf_write_result(dict(value, outputs=outputs, exit_code=0))
             if suppress_completion_dialog:
                 out_str = value.get('output', '')
                 self.logger.info('Automated batch completed without modal dialog: %s (state=%s)', out_str, value.get('state'))
@@ -2959,7 +3019,7 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
         window.logger.warning('%s', cfg.warning)
         window.log(cfg.warning)
         window.progress.status(cfg.warning)
-        if not cfg.enabled and not cfg.explicit_disable and eff_auto_close_err:
+        if cfg.fatal_error and not cfg.enabled and not cfg.explicit_disable and eff_auto_close_err:
             window._automation_failed = True
             window._wf_exit_code = 1
             window._wf_emit_status('failed', stage='config', message=cfg.warning, errors=[cfg.warning], force=True)
