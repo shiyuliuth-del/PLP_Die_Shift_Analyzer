@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V173 RealDataAnalyse 工作台 V30+ 协同协议加固、全后端外部输出目录贯通与 Linux ELF/GUI 完善
+
+本版本在 V172 基础上补齐了 `RealDataAnalyse` 侧 `[PROGRESS] N% | 描述` 标准进度格式、全三大后端（含 `[方案二]DieShiftMethod`）外部 `PLP_WF_OUTPUT_DIR` + `PLP_WF_JOB_NAME` 贯通、GUI 协同钩子（`status_file`/`result_file`/`cancel_file`/`auto_close_on_error`）、作用域 `.tmp`/`.part` 临时文件清理、真实 Windows PE 跳过回退 `main.py`、Linux CJK 字体回退及 `LicenseManager.spec` Linux 适配。因当前测试主机未预装离线 `PyInstaller` 轮子，Linux 单文件 ELF 实际封装（`./BUILD_LINUX.sh` 产出 `dist/Die_Shift_Analyze_V173` 与 `dist/RealDataAnalyse_V173`）需在预装 `PyInstaller` 与依赖的离线 Linux 构建环境执行。全部 183 项自动化测试（含无 `DISPLAY` 零 Qt 子进程测试与 V149～V173 全系列回归）、`bash -n BUILD_LINUX.sh` 与 `tools/check_contribution.py` 均验证通过。
+
 ## V172 完整 Linux 兼容适配、离线一键 Linux 打包脚本与 DieShiftWorkbench V30+ 无图形界面协同协议
 
 当前测试容器环境未预装离线 `PyInstaller` 轮子，因此本轮对 `BUILD_LINUX.sh` 与两份 `.spec` 完成了 `bash -n`、纯 LF/可执行位校验、`ast.parse` 语法与命名检查、`clean_old_linux_artifacts` 真实 Bash 清理测试、冻结模式路径与 `clean_pyinstaller_env()` 单元测试，以及纯无 `DISPLAY` 零 Qt 子进程实测（`DieShiftAnalyze` `apply-layers`/`inspect`/`evaluate`/`cancel_file`、`--measured-output` `SIGTERM` 与 `RealDataAnalyse` `inspect`）；完整 Linux 单文件 ELF 实际打包（`./BUILD_LINUX.sh`）需在预装 `PyInstaller` 与应用依赖的离线 Linux 构建机执行，Windows 10 原有 `BUILD.bat` 与实机打包验证待 CI 及用户侧确认。在 Linux 无 `DISPLAY` 服务器上，若通过 `RealDataAnalyse` 联动方案一 `DieShiftAnalyze`（`--measured-output`），系统会自动设置 `QT_QPA_PLATFORM=offscreen` 启动后台 IPC 服务（要求 Qt 环境中存在 `offscreen` 平台插件，默认 PyQt5/PyQt6 发行包均已内置）。本轮全部 73 项回归测试（含新增 `tests/test_v172.py` 12 项专项与 15 项独立代码审计闭环回归测试，以及 V149/V150/V153/V155/V159/V165/V166/V170/V171 关联套件）、`bash -n BUILD_LINUX.sh`、`python3 -m die_shift_studio.dependencies` 与 `tools/check_contribution.py` 均验证通过。

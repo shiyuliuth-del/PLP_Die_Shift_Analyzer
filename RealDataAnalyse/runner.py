@@ -280,7 +280,7 @@ class Runner:
             self.output.parent.name.lower() == 'output'
             and self.output.parent.parent in managed_roots
         )
-        self.cache = self.output.parent.parent / 'Cache' if self.managed_output else self.output.parent / 'Cache'
+        self.cache = self.output.parent.parent / 'Cache' if self.managed_output else ws_dir / 'Cache'
         self.templates = []
         self.template = None
         self.template_sha256 = expected_template_sha256 if isinstance(expected_template_sha256, str) else None

@@ -142,6 +142,25 @@ def _is_pe_file(path):
         return False
 
 
+def _is_real_windows_pe(path):
+    """Return True only for genuine Windows PE binaries (MZ + valid PE\\0\\0 header)."""
+    try:
+        st = Path(path).stat()
+        if st.st_size < 64:
+            return False
+        with Path(path).open('rb') as fp:
+            hdr = fp.read(64)
+            if len(hdr) < 64 or hdr[:2] != b'MZ':
+                return False
+            pe_off = int.from_bytes(hdr[60:64], 'little')
+            if pe_off < 64 or pe_off + 4 > st.st_size:
+                return False
+            fp.seek(pe_off)
+            return fp.read(4) == b'PE\x00\x00'
+    except OSError:
+        return False
+
+
 def _ensure_executable(path):
     """Ensure a non-script native binary has POSIX execute permission on Linux/Unix."""
     if os.name == 'nt':
@@ -200,21 +219,25 @@ def _find_backend_exe(folder, stems, *, prefer_version=None):
                 continue
             if is_win:
                 native_rank = 1
+                extless_pref = 0
             else:
+                if _is_real_windows_pe(entry):
+                    break
                 is_elf = _is_elf_file(entry)
                 if not folded.endswith('.exe') and not is_elf and not os.access(entry, os.X_OK):
                     continue
                 native_rank = 1 if is_elf else 0
+                extless_pref = 0 if folded.endswith('.exe') else 1
             if match:
                 ver = int(match.group(1))
                 exact = 1 if (prefer_version is not None and ver == prefer_version) else 0
-                candidates.append((native_rank, 1, exact, ver, priority, folded, entry))
+                candidates.append((native_rank, 1, exact, ver, priority, extless_pref, folded, entry))
             else:
-                candidates.append((native_rank, 0, 0, -1, priority, folded, entry))
+                candidates.append((native_rank, 0, 0, -1, priority, extless_pref, folded, entry))
             break
     if candidates:
-        candidates.sort(key=lambda item: item[:6], reverse=True)
-        return candidates[0][6]
+        candidates.sort(key=lambda item: item[:7], reverse=True)
+        return candidates[0][7]
     return None
 
 

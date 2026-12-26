@@ -319,7 +319,11 @@ class RigidRunner:
         self.layer_definition=layer_definition
         from die_shift_studio.jobs import REALDATA_DIRECTORY
         proj_parent = Path(self.project).parent
-        out_root = self.output.parent.parent if self.output.parent.name.lower() == 'output' else proj_parent
+        out_root = (
+            self.output.parent.parent
+            if (self.output.parent.name.lower() == 'output' and self.output.is_relative_to(proj_parent))
+            else proj_parent
+        )
         if out_root.name == REALDATA_DIRECTORY:
             out_root = out_root.parent
         self._project_root = out_root if out_root.is_dir() else proj_parent
