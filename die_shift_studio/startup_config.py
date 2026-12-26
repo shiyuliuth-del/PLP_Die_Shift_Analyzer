@@ -68,6 +68,7 @@ _HEADLESS_KEYS = ('headless', 'no_gui', 'no_window')
 _STATUS_FILE_KEYS = ('status_file',)
 _RESULT_FILE_KEYS = ('result_file',)
 _CANCEL_FILE_KEYS = ('cancel_file',)
+_LOG_FILE_KEYS = ('log_file',)
 _WORKERS_KEYS = ('workers', 'max_workers')
 _MEMORY_MB_KEYS = ('memory_mb', 'max_memory_mb')
 _ROLES_KEYS = ('roles',)
@@ -162,6 +163,7 @@ class StartupConfig:
     status_file: Path | None = None
     result_file: Path | None = None
     cancel_file: Path | None = None
+    log_file: Path | None = None
     workers: int | None = None
     memory_mb: int | None = None
     explicit_disable: bool = False
@@ -271,12 +273,18 @@ def load_env_automation_defaults():
     """Read optional DieShiftWorkbench V17/V30 automation & resource budget env fallbacks."""
     auto_create = _parse_env_bool('PLP_WF_AUTO_CREATE_TASK', False)
     auto_compute = _parse_env_bool('PLP_WF_AUTO_COMPUTE_PANEL', False)
+    auto_close_finish = (
+        _parse_env_bool('PLP_WF_AUTO_CLOSE_ON_FINISH', auto_compute)
+        if 'PLP_WF_AUTO_CLOSE_ON_FINISH' in os.environ else auto_compute
+    )
     auto_close_on_error = _parse_env_bool('PLP_WF_AUTO_CLOSE_ON_ERROR', False)
+    headless = _parse_env_bool('PLP_WF_HEADLESS', False)
     return dict(
         auto_create_task=auto_create,
         auto_compute_panel=auto_compute,
-        auto_close_on_finish=auto_compute,
+        auto_close_on_finish=auto_close_finish,
         auto_close_on_error=auto_close_on_error,
+        headless=headless,
         workers=_parse_env_workers(),
         memory_mb=_parse_env_memory_mb(),
     )
@@ -298,7 +306,7 @@ def find_startup_config(app, base_dir=None):
         return None
     names = list(APP_CONFIG_NAMES[app])
     if getattr(sys, 'frozen', False):
-        exe_stem = Path(sys.executable).stem
+        exe_stem = Path(sys.executable).resolve().stem
         low = exe_stem.casefold()
         if exe_stem and any(low.startswith(prefix) for prefix in _EXE_PREFIXES[app]):
             exe_cfg = f'{exe_stem}.startup.json'
@@ -424,7 +432,8 @@ def _resolve_bool_field(section, top, keys, default, *, field, filename, warning
             names = ' / '.join(k for k, _ in parsed)
             warnings.append(f'启动配置 {filename} 中 {names} 开关值冲突，已按保守默认关闭自动打开。')
             return False if field == 'auto_open' else default
-        warnings.append(f'启动配置 {filename} 中存在多个同义开关字段（{" / ".join(k for k, _ in parsed)}）。')
+        if field != 'headless':
+            warnings.append(f'启动配置 {filename} 中存在多个同义开关字段（{" / ".join(k for k, _ in parsed)}）。')
     return parsed[0][1]
 
 
@@ -586,16 +595,24 @@ def _pick_field_value(section, top, keys):
     return True, matches[0][1]
 
 
-def _parse_optional_file_path(section, top, keys, base_dir, *, field_name, filename, warnings):
+def _parse_optional_file_path(section, top, keys, base_dir, *, field_name, filename, warnings, env_keys=()):
     found, raw_val = _pick_field_value(section, top, keys)
-    if not found or raw_val is None:
+    cleaned = None
+    if found and raw_val is not None:
+        if isinstance(raw_val, str) and not raw_val.strip():
+            return None
+        if not isinstance(raw_val, str):
+            warnings.append(f'启动配置 {filename} 中 {field_name} 字段须为字符串路径，已忽略。')
+            return None
+        cleaned = raw_val.strip()
+    else:
+        for env_key in env_keys:
+            ev = (os.environ.get(env_key) or '').strip()
+            if ev:
+                cleaned = ev
+                break
+    if not cleaned:
         return None
-    if isinstance(raw_val, str) and not raw_val.strip():
-        return None
-    if not isinstance(raw_val, str):
-        warnings.append(f'启动配置 {filename} 中 {field_name} 字段须为字符串路径，已忽略。')
-        return None
-    cleaned = raw_val.strip()
     if '\x00' in cleaned:
         warnings.append(f'启动配置 {filename} 中 {field_name} 包含非法字符，已忽略。')
         return None
@@ -940,11 +957,36 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         if path is None:
             return StartupConfig()
 
+    env_defaults = load_env_automation_defaults()
+    cancel_env_keys = ('REALDATA_CANCEL_FILE', 'PLP_WF_CANCEL_FILE') if app == 'real_data' else ('PLP_WF_CANCEL_FILE',)
+    log_env_keys = ('REALDATA_LOG_PATH',) if app == 'real_data' else ()
+    early_env_fields = dict(
+        auto_close_on_error=env_defaults['auto_close_on_error'],
+        headless=env_defaults['headless'],
+        status_file=_parse_optional_file_path(
+            {}, {}, (), Path.cwd(),
+            field_name='status_file', filename=path.name, warnings=[], env_keys=('PLP_WF_STATUS_FILE',),
+        ),
+        result_file=_parse_optional_file_path(
+            {}, {}, (), Path.cwd(),
+            field_name='result_file', filename=path.name, warnings=[], env_keys=('PLP_WF_RESULT_FILE',),
+        ),
+        cancel_file=_parse_optional_file_path(
+            {}, {}, (), Path.cwd(),
+            field_name='cancel_file', filename=path.name, warnings=[], env_keys=cancel_env_keys,
+        ),
+        log_file=_parse_optional_file_path(
+            {}, {}, (), Path.cwd(),
+            field_name='log_file', filename=path.name, warnings=[], env_keys=log_env_keys,
+        ),
+    )
+
     try:
         size = path.stat().st_size
         if size > MAX_CONFIG_BYTES:
             return StartupConfig(
                 config_path=path,
+                **early_env_fields,
                 warning=f'启动配置 {path.name} 体积超过 1 MB，已忽略并按默认状态启动。',
             )
         raw_text = path.read_text(encoding='utf-8-sig')
@@ -952,12 +994,14 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         return StartupConfig(
             config_path=path,
+            **early_env_fields,
             warning=f'启动配置 {path.name} 读取或解析失败，已按默认状态启动：{exc}',
         )
 
     if not isinstance(payload, dict):
         return StartupConfig(
             config_path=path,
+            **early_env_fields,
             warning=f'启动配置 {path.name} 顶层须为 JSON 对象，已按默认状态启动。',
         )
 
@@ -979,6 +1023,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         else:
             return StartupConfig(
                 config_path=path,
+                **early_env_fields,
                 warning=f'启动配置 {path.name} 中 {alias} 节须为 JSON 对象，已按默认状态启动。',
             )
 
@@ -986,21 +1031,38 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
     # layer-definition hints even when auto_open is false or no project is specified.
     initial_tab = _parse_initial_tab(section, top, filename=path.name, warnings=warnings)
     backend_dirs = _parse_backend_dirs(section, top, path.parent, filename=path.name, warnings=warnings)
-    headless = _resolve_bool_field(section, top, _HEADLESS_KEYS, False, field='headless', filename=path.name, warnings=warnings)
-    status_file = _parse_optional_file_path(section, top, _STATUS_FILE_KEYS, path.parent, field_name='status_file', filename=path.name, warnings=warnings)
-    result_file = _parse_optional_file_path(section, top, _RESULT_FILE_KEYS, path.parent, field_name='result_file', filename=path.name, warnings=warnings)
-    cancel_file = _parse_optional_file_path(section, top, _CANCEL_FILE_KEYS, path.parent, field_name='cancel_file', filename=path.name, warnings=warnings)
-    env_auto_close_err = _parse_env_bool('PLP_WF_AUTO_CLOSE_ON_ERROR', False)
+    headless = _resolve_optional_bool_with_env(
+        section, top, _HEADLESS_KEYS,
+        field='headless', filename=path.name, warnings=warnings,
+        env_fallback=env_defaults['headless'], default=False,
+    )
+    status_file = _parse_optional_file_path(
+        section, top, _STATUS_FILE_KEYS, path.parent,
+        field_name='status_file', filename=path.name, warnings=warnings, env_keys=('PLP_WF_STATUS_FILE',),
+    )
+    result_file = _parse_optional_file_path(
+        section, top, _RESULT_FILE_KEYS, path.parent,
+        field_name='result_file', filename=path.name, warnings=warnings, env_keys=('PLP_WF_RESULT_FILE',),
+    )
+    cancel_file = _parse_optional_file_path(
+        section, top, _CANCEL_FILE_KEYS, path.parent,
+        field_name='cancel_file', filename=path.name, warnings=warnings, env_keys=cancel_env_keys,
+    )
+    log_file = _parse_optional_file_path(
+        section, top, _LOG_FILE_KEYS, path.parent,
+        field_name='log_file', filename=path.name, warnings=warnings, env_keys=log_env_keys,
+    )
     auto_close_on_error = _resolve_optional_bool_with_env(
         section, top, _AUTO_CLOSE_ON_ERROR_KEYS,
         field='auto_close_on_error', filename=path.name, warnings=warnings,
-        env_fallback=env_auto_close_err, default=False,
+        env_fallback=env_defaults['auto_close_on_error'], default=False,
     )
     wf_common = dict(
         headless=headless,
         status_file=status_file,
         result_file=result_file,
         cancel_file=cancel_file,
+        log_file=log_file,
         auto_close_on_error=auto_close_on_error,
     )
     # Extract target project raw string early so relative layer_definition_file paths
@@ -1233,10 +1295,15 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             field='auto_compute_panel', filename=path.name, warnings=warnings,
             env_fallback=(True if auto_start else env_defaults['auto_compute_panel']), default=False,
         )
+        finish_env_fallback = (
+            env_defaults['auto_close_on_finish']
+            if 'PLP_WF_AUTO_CLOSE_ON_FINISH' in os.environ
+            else auto_compute_panel
+        )
         auto_close_on_finish = _resolve_optional_bool_with_env(
             section, top, _AUTO_CLOSE_ON_FINISH_KEYS,
             field='auto_close_on_finish', filename=path.name, warnings=warnings,
-            env_fallback=auto_compute_panel, default=auto_compute_panel,
+            env_fallback=finish_env_fallback, default=auto_compute_panel,
         )
         workers = _resolve_optional_int_limit(
             section, top, _WORKERS_KEYS,

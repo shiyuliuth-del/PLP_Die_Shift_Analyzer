@@ -1,5 +1,11 @@
 # 当前设计合同
 
+## V173 RealDataAnalyse 工作台 V30+ 协同协议加固、全后端外部输出目录贯通与 Linux ELF/GUI 完善
+
+1. **标准进度标记与作用域临时文件清理**：`RealDataAnalyse` 无窗口日志须以 `[PROGRESS] N% | 描述` 输出进度行（同时匹配 `DieShiftWorkbench` V30 `runner.py` 与 `adapters.py`），启动阶段开启 UTF-8 行缓冲；收到 `SIGTERM`/`SIGINT` 或 `cancel_file` 取消退出（`exit_code=130`）时，仅清理当前任务私有目录及自身目标文件对应的 `.tmp`/`.part` 残留，严禁清理外部共享目录中并发兄弟任务的临时文件；若启动前已存在 `cancel_file`，须在写入初始任务状态后立即以退出码 `130` 中止。
+2. **全三大后端外部 `PLP_WF_OUTPUT_DIR` 贯通与隔离**：`[方案一]DieShiftAnalyze`、`[方案二]DieShiftMethod`、`[方案三]DieWarpStudio` 均须支持工作台传入的 `PLP_WF_OUTPUT_DIR` 与 `PLP_WF_JOB_NAME`；外部输出时 `Runner.cache` 须留在项目 `measured_workspace/Cache`（严禁在共享输出目录生成 `Cache/`），`LayerRunner`/`RigidRunner` 仅在项目内回溯 `out_root`，`--save-project` 清单路径须保持在项目目录内。
+3. **RealDataAnalyse GUI 协同钩子、Linux ELF/PE 精准排序与 Spec 完备性**：`RealDataAnalyse` GUI 模式须完整支持 `status_file`/`result_file`/`cancel_file`/`auto_close_on_error`（含畸形启动 JSON 保留环境字段）、`PLP_WF_INITIAL_TAB`、`PLP_WF_JOB_DIR`/`PLP_WF_INPUT_DIR` 兜底与 Linux CJK 字体回退；Linux 下后端自动发现须跳过真实 64 字节以上 Windows PE（确保同目录源码 `main.py` 可正常回退）且在同版本无后缀 ELF 与 `.exe` 后缀 ELF 共存时优先选择无后缀 ELF；`RealDataAnalyse.spec` 与 `LicenseManager/LicenseManager.spec` 须完整覆盖 Linux 与 Windows 双平台打包且保持既有测试契约。
+
 ## V172 完整 Linux 兼容适配、离线一键 Linux 打包脚本与 DieShiftWorkbench V30+ 无图形界面协同协议
 
 1. **Linux 打包产物命名与离线脚本**：`Die_Shift_Analyze.spec` 与 `RealDataAnalyse/RealDataAnalyse.spec` 须同时支持 Windows 与 Linux 离线打包，Linux 输出与 Windows `.exe` 完全同前缀且带版本号的单文件 ELF（`Die_Shift_Analyze_Vxx`、`RealDataAnalyse_Vxx`），Linux 下须置 `icon=None`、`console=True` 并赋予可执行权限（Windows 须 100% 保留 `icon=str(icon)`、`console=False` 与 `.exe` 输出）。根目录 `BUILD_LINUX.sh` 须为纯 LF、具备可执行权限且严格离线（严禁执行 `pip install` 或联网下载），清理 `dist/` 旧版 Linux 产物时须通过非软链、文件名正则与 `\x7fELF` 魔数校验，绝不得误删同目录共存的 Windows `*.exe` 或任何非 ELF 文件。

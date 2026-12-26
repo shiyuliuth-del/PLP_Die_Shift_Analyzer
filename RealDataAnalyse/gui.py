@@ -1,10 +1,12 @@
 """Qt GUI; all IO/Excel/IPC work stays outside the GUI thread."""
-import json
 import copy
 from contextlib import closing
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
+import signal
+import sys
 import threading
 import time
 
@@ -347,6 +349,15 @@ class Window(W.QMainWindow):
         self._startup_layer_definition = None
         self._startup_layer_def_folder = None
         self._applying_startup_resources = False
+        self._wf_status_file = None
+        self._wf_result_file = None
+        self._wf_cancel_file = None
+        self._wf_auto_close_on_error = False
+        self._wf_reporter = None
+        self._wf_cancel_timer = None
+        self._wf_exit_code = 0
+        self._wf_cancelled = False
+        self._automation_failed = False
         self._live_map_active = threading.Event()
         self._task_ro_conn = None
         self._task_ro_ident = None
@@ -912,6 +923,14 @@ class Window(W.QMainWindow):
                     spec1_packages=message.get('spec1_packages'),
                     show_spec1=message.get('show_spec1'),
                 )
+                if self._wf_reporter is not None:
+                    pct = max(0, min(100, int(round(self.progress.value() / max(1, self.progress.maximum()) * 100))))
+                    self._wf_emit_status(
+                        'running',
+                        progress=pct,
+                        stage=str(message.get('stage') or self._last_stage or ''),
+                        message=self.progress.detail,
+                    )
                 return
             if message.get('phase') and self.progress.count_only:
                 index, total = message.get('stage_index', 0), message.get('stage_total', 8)
@@ -932,6 +951,14 @@ class Window(W.QMainWindow):
                 suffix = f' · {self.progress.package_label}' if self.progress.package_label else ''
                 self.progress.status(f'{message["text"]}{suffix}', max(self.progress.value(), mark), 10000)
                 self.log_view.appendPlainText(time.strftime('%H:%M:%S ') + message['text'])
+                if self._wf_reporter is not None:
+                    pct = max(0, min(100, int(round(self.progress.value() / max(1, self.progress.maximum()) * 100))))
+                    self._wf_emit_status(
+                        'running',
+                        progress=pct,
+                        stage=str(self._last_stage or message['text']),
+                        message=str(message['text']),
+                    )
                 return
             if not self.progress.count_only:
                 self.progress.status(message.get('text', ''), message.get('current'), message.get('total'))
@@ -1110,15 +1137,19 @@ class Window(W.QMainWindow):
 
     def apply_initial_tab(self, initial_tab=None):
         """Switch to the requested initial tab (or Task Run tab when launched from Workbench)."""
-        if isinstance(initial_tab, str) and initial_tab.strip():
-            norm = initial_tab.strip().lower()
-            if norm in ('task', 'tasks', 'task_run', 'run', '任务运行'):
+        effective = (
+            initial_tab.strip().lower()
+            if isinstance(initial_tab, str) and initial_tab.strip()
+            else (os.environ.get('PLP_WF_INITIAL_TAB') or '').strip().lower()
+        )
+        if effective:
+            if effective in ('task', 'tasks', 'task_run', 'run', '任务运行'):
                 self.tabs.setCurrentWidget(self.task_tab)
                 return True
-            if norm in ('info', 'read', '信息读取') and hasattr(self, 'info_tab'):
+            if effective in ('info', 'read', '信息读取') and hasattr(self, 'info_tab'):
                 self.tabs.setCurrentWidget(self.info_tab)
                 return True
-            if norm in ('conversation', 'ipc', '对话与命令') and self.tabs.count() > 2 and self.tabs.isTabEnabled(2):
+            if effective in ('conversation', 'ipc', '对话与命令') and self.tabs.count() > 2 and self.tabs.isTabEnabled(2):
                 self.tabs.setCurrentIndex(2)
                 return True
         if _should_open_task_tab():
@@ -1408,37 +1439,142 @@ class Window(W.QMainWindow):
             self.logger.info('%s', msg)
             self.log(msg)
 
+    def configure_workbench_hooks(self, *, status_file=None, result_file=None, cancel_file=None, auto_close_on_error=False):
+        """Configure optional DieShiftWorkbench V30+ status/result/cancel/auto-close hooks for GUI runs."""
+        self._wf_auto_close_on_error = bool(auto_close_on_error)
+        self._wf_result_file = Path(result_file).resolve() if result_file else None
+        self._wf_status_file = Path(status_file).resolve() if status_file else None
+        if self._wf_status_file is not None:
+            from .headless import HeadlessStatusReporter
+            self._wf_reporter = HeadlessStatusReporter(self._wf_status_file, mode='gui')
+        else:
+            self._wf_reporter = None
+        if self._wf_cancel_timer is not None:
+            self._wf_cancel_timer.stop()
+            self._wf_cancel_timer = None
+        self._wf_cancel_file = Path(cancel_file).resolve() if cancel_file else None
+        if self._wf_cancel_file is not None:
+            timer = QtCore.QTimer(self)
+            timer.setInterval(250)
+            timer.timeout.connect(self._poll_workbench_cancel_file)
+            timer.start()
+            self._wf_cancel_timer = timer
+
+    def _poll_workbench_cancel_file(self):
+        cfile = self._wf_cancel_file
+        if cfile is None or self._wf_cancelled or getattr(self, '_closed', False):
+            return
+        try:
+            exists = cfile.exists()
+        except OSError:
+            return
+        if not exists:
+            return
+        self._wf_cancelled = True
+        self._wf_exit_code = 130
+        if self._wf_cancel_timer is not None:
+            self._wf_cancel_timer.stop()
+        msg = f'检测到外部取消文件，正在安全停止并退出：{cfile}'
+        self.logger.warning('%s', msg)
+        self.log(msg)
+        self._wf_emit_status('cancelled', stage='cancelled', message=msg, force=True)
+        self._wf_write_result(dict(state='cancelled', message=msg, exit_code=130))
+        self.pending_close = True
+        if self.worker:
+            self.stop_work()
+        else:
+            QtCore.QTimer.singleShot(0, lambda: (not getattr(self, '_closed', False)) and self.close())
+
+    def _wf_emit_status(self, state, *, progress=None, stage='', message='', outputs=None, errors=None, force=False):
+        rep = getattr(self, '_wf_reporter', None)
+        if rep is None:
+            return
+        try:
+            rep.update(
+                state=state,
+                action='gui',
+                backend=self.current_backend(),
+                progress=progress,
+                stage=stage,
+                message=message,
+                project_folder=str(self.project_root) if self.project_root else self.folder.text().strip(),
+                project_file=self.project.text().strip(),
+                database=self.database.text().strip(),
+                result_path=str(self._wf_result_file) if self._wf_result_file else '',
+                outputs=outputs,
+                errors=errors,
+                force=force,
+            )
+        except Exception:
+            pass
+
+    def _wf_write_result(self, payload):
+        rpath = getattr(self, '_wf_result_file', None)
+        if rpath is None or not isinstance(payload, dict):
+            return
+        try:
+            from .headless import _atomic_write_json
+            _atomic_write_json(rpath, payload)
+        except Exception:
+            pass
+
+    def _handle_termination_signal(self, sig_name='SIGTERM'):
+        if getattr(self, '_closed', False) or getattr(self, '_closing_backends', False):
+            return
+        self._wf_cancelled = True
+        if self._wf_exit_code == 0:
+            self._wf_exit_code = 130
+        msg = f'收到系统终止信号 {sig_name}，正在安全停止任务并退出…'
+        self.logger.warning('%s', msg)
+        self.log(msg)
+        self._wf_emit_status('cancelled', stage='cancelled', message=msg, force=True)
+        self._wf_write_result(dict(state='cancelled', message=msg, exit_code=130))
+        self.pending_close = True
+        if self.worker:
+            self.stop_work()
+        else:
+            self.close()
+
     def _run_post_open_automation(self, ok, automation):
         """Chain optional Workbench V17/V30 startup automation: auto_create_task -> auto_compute_panel -> clean exit."""
         if not isinstance(automation, dict):
             return
         auto_create = bool(automation.get('auto_create_task'))
         auto_compute = bool(automation.get('auto_compute_panel'))
-        auto_close_err = bool(automation.get('auto_close_on_error'))
-        def _maybe_close_on_error(msg):
+        auto_close_err = bool(automation.get('auto_close_on_error', self._wf_auto_close_on_error))
+        if not auto_create and not auto_compute:
+            if not ok and auto_close_err:
+                msg = '工程载入或后端联动失败，按 auto_close_on_error 自动关闭退出。'
+                self.logger.warning('%s', msg)
+                self.log(msg)
+                self._automation_failed = True
+                self._wf_exit_code = 1
+                self._wf_emit_status('failed', stage='open_folder', message=msg, errors=[msg], force=True)
+                self._wf_write_result(dict(state='error', message=msg, exit_code=1))
+                QtCore.QTimer.singleShot(0, lambda: (not getattr(self, '_closed', False)) and self.close())
+            return
+
+        def _fail_auto(msg, stage='automation'):
             self.logger.warning('%s', msg)
             self.log(msg)
             self.progress.status(msg)
+            self._wf_emit_status('failed', stage=stage, message=msg, errors=[msg], force=True)
+            self._wf_write_result(dict(state='error', stage=stage, message=msg, exit_code=1))
             if auto_close_err:
                 self._automation_failed = True
-                QtCore.QTimer.singleShot(
-                    0,
-                    lambda: (not getattr(self, '_closed', False)) and self.close(),
-                )
+                self._wf_exit_code = 1
+                self.log('已启用错误自动关闭（auto_close_on_error），正在无弹窗安全退出…')
+                QtCore.QTimer.singleShot(0, lambda: (not getattr(self, '_closed', False)) and self.close())
+
         if not ok:
-            _maybe_close_on_error('自动任务流程已取消：工程载入或后端联动未成功。')
-            return
-        if not auto_create and not auto_compute:
+            _fail_auto('自动任务流程已取消：工程载入或后端联动未成功，窗口保持打开供排查。', stage='open_folder')
             return
         if not auto_create:
-            msg = '自动计算整版已跳过：auto_compute_panel 需配合 auto_create_task=true 使用，窗口保持打开。'
-            self.logger.warning('%s', msg)
-            self.log(msg)
-            self.progress.status(msg)
+            _fail_auto('自动计算整版已跳过：auto_compute_panel 需配合 auto_create_task=true 使用，窗口保持打开。', stage='config')
             return
         self.tabs.setCurrentWidget(self.task_tab)
         if not self._has_enabled_measurement_files():
-            _maybe_close_on_error('自动创建任务已跳过：工程目录中未发现可用的测量 Excel/CSV 文件。')
+            _fail_auto('自动创建任务已跳过：工程目录中未发现可用的测量 Excel/CSV 文件，请手动添加后创建任务。', stage='import')
             return
         auto_close = bool(automation.get('auto_close_on_finish'))
 
@@ -1449,8 +1585,18 @@ class Window(W.QMainWindow):
                 and run_val.get('state') in ('completed', 'completed_with_errors')
             )
             if not completed_ok:
-                _maybe_close_on_error('自动整版计算未正常完成。')
+                _fail_auto('自动整版计算未正常完成，窗口保持打开以展示错误信息便于排查。', stage='run')
                 return
+            outputs = dict(
+                output_oas=run_val.get('output', ''),
+                compensation_excel=run_val.get('compensation_excel', ''),
+                yield_excel=run_val.get('yield_excel', ''),
+                txt_maps=list(run_val.get('txt_maps') or []),
+                database=self.database.text().strip(),
+            )
+            st_state = 'success' if run_val.get('state') == 'completed' else 'warning'
+            self._wf_emit_status(st_state, progress=100, stage='done', message='自动整版计算完成', outputs=outputs, force=True)
+            self._wf_write_result(dict(run_val, outputs=outputs, exit_code=0))
             if auto_close:
                 self.logger.info('Automated panel run finished (%s); closing window cleanly.', run_val.get('output', ''))
                 self.log('自动整版计算已完成，结果已输出，正在无弹窗干净退出…')
@@ -1463,24 +1609,26 @@ class Window(W.QMainWindow):
 
         def _after_import(imp_ok, _imp_val):
             if not imp_ok:
-                _maybe_close_on_error('自动创建任务失败，已停止后续自动计算。')
+                _fail_auto('自动创建任务失败，已停止后续自动计算，窗口保持打开供排查。', stage='import')
                 return
             if not auto_compute:
+                self._wf_emit_status('success', progress=100, stage='import_done', message='自动创建任务完成', force=True)
                 self.log('自动创建任务已完成，当前停留在「任务运行」页等待人工确认。')
                 return
             db_text = self.database.text().strip()
             if not db_text or not Path(db_text).is_file():
-                _maybe_close_on_error('自动创建任务后未生成有效任务记录，已停止自动计算整版。')
+                _fail_auto('自动创建任务后未生成有效任务记录，已停止自动计算整版。', stage='import')
                 return
             self.log('自动创建任务完成，已按启动配置自动开始计算整版…')
             started_run = self.do_run(suppress_completion_dialog=True, on_finished=_after_run)
             if not started_run:
-                _maybe_close_on_error('无法自动启动整版计算，请检查任务状态与日志。')
+                _fail_auto('无法自动启动整版计算，请检查任务状态与日志。', stage='run')
 
+        self._wf_emit_status('running', progress=1, stage='import', message='已按启动配置自动创建任务', force=True)
         self.log('已按启动配置自动切换到「任务运行」页并开始创建任务…')
         started_import = self.do_import(on_finished=_after_import)
         if not started_import:
-            _maybe_close_on_error('无法自动启动任务创建，请检查工程输入与日志。')
+            _fail_auto('无法自动启动任务创建，请检查工程输入与日志。', stage='import')
 
     def open_folder(self, folder, link=True, *, automation=None):
         if self.worker:
@@ -2605,6 +2753,9 @@ class Window(W.QMainWindow):
             self._closing_backends = True
             try:
                 self.timer.stop()
+                if getattr(self, '_wf_cancel_timer', None) is not None:
+                    self._wf_cancel_timer.stop()
+                    self._wf_cancel_timer = None
                 self._close_task_ro_conn()
                 self._live_map_active.clear()
                 if getattr(self, 'live_map_window', None) is not None:
@@ -2650,8 +2801,20 @@ class Window(W.QMainWindow):
                     self.logger.warning('关闭联动后端进程时出现异常：%s', exc)
                 self.conversation.close()
                 try:
-                    from die_shift_studio.worker_health import cleanup_registered_resources
+                    from die_shift_studio.worker_health import cleanup_registered_resources, cleanup_temp_artifacts
                     cleanup_registered_resources()
+                    if getattr(self, '_wf_cancelled', False):
+                        out_txt = self.output.text().strip()
+                        private_dirs = [
+                            (self.project_root / REALDATA_DIRECTORY / 'Output') if self.project_root else None,
+                            (self.project_root / REALDATA_DIRECTORY / 'Cache') if self.project_root else None,
+                        ]
+                        scoped_targets = [
+                            Path(out_txt) if out_txt else None,
+                            self._wf_status_file,
+                            self._wf_result_file,
+                        ]
+                        cleanup_temp_artifacts(private_dirs, target_files=scoped_targets)
                 except Exception:
                     pass
                 self._closed = True
@@ -2697,6 +2860,31 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
     if cfg is None:
         cfg = load_startup_config('real_data', base_dir=root)
 
+    env_defaults = load_env_automation_defaults()
+    def _env_opt_path(*keys):
+        for ek in keys:
+            raw = (os.environ.get(ek) or '').strip()
+            if raw and '\x00' not in raw:
+                try:
+                    return Path(os.path.expandvars(raw)).expanduser().resolve()
+                except (OSError, ValueError):
+                    return None
+        return None
+    eff_status_file = cfg.status_file or _env_opt_path('PLP_WF_STATUS_FILE')
+    eff_result_file = cfg.result_file or _env_opt_path('PLP_WF_RESULT_FILE')
+    eff_cancel_file = cfg.cancel_file or _env_opt_path('REALDATA_CANCEL_FILE', 'PLP_WF_CANCEL_FILE')
+    eff_auto_close_err = (
+        bool(cfg.auto_close_on_error)
+        if cfg.config_path is not None
+        else bool(env_defaults['auto_close_on_error'])
+    )
+    window.configure_workbench_hooks(
+        status_file=eff_status_file,
+        result_file=eff_result_file,
+        cancel_file=eff_cancel_file,
+        auto_close_on_error=eff_auto_close_err,
+    )
+
     def _startup_layer_def_matches(target_folder):
         if not cfg.layer_definition:
             return False
@@ -2730,11 +2918,11 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
             window.logger.warning('%s', msg)
             window.log(msg)
             window.progress.status(msg)
-            close_err = bool(cfg.auto_close_on_error) or (
-                not cfg.explicit_disable and bool(load_env_automation_defaults().get('auto_close_on_error'))
-            )
-            if close_err:
+            if eff_auto_close_err:
                 window._automation_failed = True
+                window._wf_exit_code = 1
+                window._wf_emit_status('failed', stage='config', message=msg, errors=[msg], force=True)
+                window._wf_write_result(dict(state='error', message=msg, exit_code=1))
                 QtCore.QTimer.singleShot(
                     0,
                     lambda: (not getattr(window, '_closed', False)) and window.close(),
@@ -2746,22 +2934,21 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
             window.set_startup_layer_definition(cfg.layer_definition, target)
         cli_auto = None
         if cfg.enabled:
-            if (cfg.auto_create_task or cfg.auto_compute_panel or cfg.auto_close_on_error
+            if (cfg.auto_create_task or cfg.auto_compute_panel or eff_auto_close_err
                     or cfg.workers is not None or cfg.memory_mb is not None):
                 cli_auto = dict(
                     auto_create_task=bool(cfg.auto_create_task),
                     auto_compute_panel=bool(cfg.auto_compute_panel),
                     auto_close_on_finish=bool(cfg.auto_close_on_finish),
-                    auto_close_on_error=bool(cfg.auto_close_on_error),
+                    auto_close_on_error=eff_auto_close_err,
                     workers=cfg.workers,
                     memory_mb=cfg.memory_mb,
                 )
         elif not cfg.explicit_disable:
             env_auto = load_env_automation_defaults()
-            if (env_auto['auto_create_task'] or env_auto['auto_compute_panel']
-                    or env_auto.get('auto_close_on_error')
+            if (env_auto['auto_create_task'] or env_auto['auto_compute_panel'] or eff_auto_close_err
                     or env_auto['workers'] is not None or env_auto['memory_mb'] is not None):
-                cli_auto = env_auto
+                cli_auto = dict(env_auto, auto_close_on_error=eff_auto_close_err)
         QtCore.QTimer.singleShot(
             0,
             lambda p=str(target), auto=cli_auto: (not window.pending_close and not getattr(window, '_closed', False))
@@ -2772,6 +2959,13 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
         window.logger.warning('%s', cfg.warning)
         window.log(cfg.warning)
         window.progress.status(cfg.warning)
+        if not cfg.enabled and not cfg.explicit_disable and eff_auto_close_err:
+            window._automation_failed = True
+            window._wf_exit_code = 1
+            window._wf_emit_status('failed', stage='config', message=cfg.warning, errors=[cfg.warning], force=True)
+            window._wf_write_result(dict(state='error', message=cfg.warning, exit_code=1))
+            QtCore.QTimer.singleShot(0, lambda: (not getattr(window, '_closed', False)) and window.close())
+            return cfg
     if cfg.backend_dirs:
         window.set_startup_backend_dirs(cfg.backend_dirs)
     if cli_layer_def is not None:
@@ -2809,13 +3003,13 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
                 window.logger.warning('%s', warn)
                 window.log(warn)
         automation = None
-        if (cfg.auto_create_task or cfg.auto_compute_panel or cfg.auto_close_on_error
+        if (cfg.auto_create_task or cfg.auto_compute_panel or eff_auto_close_err
                 or cfg.workers is not None or cfg.memory_mb is not None):
             automation = dict(
                 auto_create_task=bool(cfg.auto_create_task),
                 auto_compute_panel=bool(cfg.auto_compute_panel),
                 auto_close_on_finish=bool(cfg.auto_close_on_finish),
-                auto_close_on_error=bool(cfg.auto_close_on_error),
+                auto_close_on_error=eff_auto_close_err,
                 workers=cfg.workers,
                 memory_mb=cfg.memory_mb,
             )
@@ -2829,68 +3023,126 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
             )
             and (window.open_folder(p, link=lnk, automation=auto) if auto is not None else window.open_folder(p, link=lnk)),
         )
-    elif not cfg.enabled and not cfg.explicit_disable and cfg.raw_project and cfg.auto_close_on_error:
+    elif not cfg.enabled and not cfg.explicit_disable and cfg.raw_project and eff_auto_close_err:
         window._automation_failed = True
+        window._wf_exit_code = 1
         QtCore.QTimer.singleShot(
             0,
             lambda: (not getattr(window, '_closed', False)) and window.close(),
         )
+    elif not cfg.explicit_disable and cfg.config_path is None:
+        env_raw_proj = (os.environ.get('PLP_WF_JOB_DIR') or os.environ.get('PLP_WF_INPUT_DIR') or '').strip()
+        if env_raw_proj:
+            env_target = resolve_startup_folder(env_raw_proj, base_dir=root, allow_cwd=True)
+            if env_target is not None:
+                from die_shift_studio.startup_config import _has_real_data_project
+                if _has_real_data_project(env_target):
+                    env_auto = None
+                    if (env_defaults['auto_create_task'] or env_defaults['auto_compute_panel'] or eff_auto_close_err
+                            or env_defaults['workers'] is not None or env_defaults['memory_mb'] is not None):
+                        env_auto = dict(env_defaults, auto_close_on_error=eff_auto_close_err)
+                    QtCore.QTimer.singleShot(
+                        0,
+                        lambda p=str(env_target), auto=env_auto: (
+                            not window.pending_close and not getattr(window, '_closed', False)
+                        )
+                        and (window.open_folder(p, automation=auto) if auto is not None else window.open_folder(p)),
+                    )
     return cfg
 
 
+def _apply_linux_cjk_font(app):
+    """Select an installed CJK sans-serif fallback font on Linux without failing if absent."""
+    if not sys.platform.startswith('linux'):
+        return
+    try:
+        try:
+            families = set(QtGui.QFontDatabase.families())
+        except TypeError:
+            families = set(QtGui.QFontDatabase().families())
+        for name in ('Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', 'WenQuanYi Zen Hei', 'DejaVu Sans'):
+            if name in families:
+                font = QtGui.QFont(app.font())
+                font.setFamily(name)
+                app.setFont(font)
+                return
+    except Exception:
+        pass
+
+
+def _install_posix_signal_bridge(window):
+    """Bridge POSIX SIGTERM/SIGINT safely into Qt's main loop via a polling QTimer."""
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    pending = []
+    prev = {}
+
+    def _handler(signum, _frame):
+        sig_name = signal.Signals(signum).name if hasattr(signal, 'Signals') else str(signum)
+        pending.append(sig_name)
+
+    for sname in ('SIGTERM', 'SIGINT'):
+        sig = getattr(signal, sname, None)
+        if sig is None:
+            continue
+        try:
+            prev[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handler)
+        except (OSError, ValueError):
+            pass
+
+    timer = QtCore.QTimer(window)
+    timer.setInterval(150)
+
+    def _check():
+        if pending and not getattr(window, '_closed', False):
+            sig_name = pending.pop(0)
+            window._handle_termination_signal(sig_name)
+
+    timer.timeout.connect(_check)
+    timer.start()
+
+    def _cleanup():
+        try:
+            timer.stop()
+        except Exception:
+            pass
+        for sig, old in prev.items():
+            try:
+                signal.signal(sig, old)
+            except (OSError, ValueError):
+                pass
+
+    return _cleanup
+
+
 def launch(project=None, *, layer_definition=None):
+    for _stream_name in ('stdout', 'stderr'):
+        _s = getattr(sys, _stream_name, None)
+        if _s is not None and hasattr(_s, 'reconfigure'):
+            try:
+                _s.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+            except Exception:
+                pass
     app = W.QApplication.instance() or W.QApplication([])
     app.setApplicationName('RealDataAnalyse')
+    _apply_linux_cjk_font(app)
     from die_shift_studio.app_icon import window_icon
     app.setWindowIcon(window_icon(green=True))
     window = Window()
-    window.show()
-    apply_startup_config(window, project=project, layer_definition=layer_definition)
-    import signal as _signal
-    sig_requested = [False]
-    prev_signals = {}
-    sig_timer = None
-    if threading.current_thread() is threading.main_thread():
-        def _handle_term(_signum, _frame):
-            sig_requested[0] = True
-        for _sname in ('SIGINT', 'SIGTERM'):
-            _sig = getattr(_signal, _sname, None)
-            if _sig is not None:
-                try:
-                    prev_signals[_sig] = _signal.getsignal(_sig)
-                    _signal.signal(_sig, _handle_term)
-                except (OSError, ValueError):
-                    pass
-        if prev_signals:
-            sig_timer = QtCore.QTimer()
-            sig_timer.setInterval(100)
-            def _poll_signal():
-                if sig_requested[0]:
-                    sig_timer.stop()
-                    try:
-                        if not getattr(window, '_closed', False):
-                            window.close()
-                    except RuntimeError:
-                        pass
-            sig_timer.timeout.connect(_poll_signal)
-            sig_timer.start()
+    cleanup_signals = _install_posix_signal_bridge(window)
     try:
+        window.show()
+        apply_startup_config(window, project=project, layer_definition=layer_definition)
         code = app.exec() if hasattr(app, 'exec') else app.exec_()
     finally:
-        if sig_timer is not None:
-            try:
-                sig_timer.stop()
-            except RuntimeError:
-                pass
-        for _sig, _prev in prev_signals.items():
-            try:
-                _signal.signal(_sig, _prev)
-            except (OSError, ValueError):
-                pass
-    if sig_requested[0]:
-        return 130
+        cleanup_signals()
     try:
+        wf_code = int(getattr(window, '_wf_exit_code', 0) or 0)
         auto_failed = bool(getattr(window, '_automation_failed', False))
     except RuntimeError:
+        wf_code = 0
         auto_failed = False
+    if wf_code:
+        return wf_code
     return 1 if auto_failed else code

@@ -24,6 +24,20 @@ _RAW_HEADLESS_FLAGS = frozenset({
 })
 
 
+def _configure_stdio_utf8() -> None:
+    """Ensure stdout/stderr are non-None, UTF-8, and line-buffered for real-time workbench log capture."""
+    for _stream in ('stdout', 'stderr'):
+        stream = getattr(sys, _stream, None)
+        if stream is None:
+            if getattr(sys, 'frozen', False):
+                setattr(sys, _stream, open(os.devnull, 'w', encoding='utf-8'))
+        elif hasattr(stream, 'reconfigure'):
+            try:
+                stream.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
+            except Exception:
+                pass
+
+
 def _quick_is_headless_hint(raw_argv) -> bool:
     """Zero-import fast check used by crash handlers before importing submodules."""
     for key in _ENV_HEADLESS_KEYS:
@@ -62,8 +76,8 @@ def _should_suppress_messagebox(raw_argv) -> bool:
     if _HEADLESS_ACTIVE or _quick_is_headless_hint(raw_argv):
         return True
     try:
-        from RealDataAnalyse.headless import is_headless_argv
-        if is_headless_argv(raw_argv):
+        from RealDataAnalyse.headless import is_headless_argv, is_linux_no_display
+        if is_headless_argv(raw_argv) or is_linux_no_display():
             return True
         if _startup_requests_headless():
             return True
@@ -128,6 +142,7 @@ def _run_legacy_json(args) -> int:
 def main(argv=None):
     global _HEADLESS_ACTIVE
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    _configure_stdio_utf8()
     from RealDataAnalyse.headless import (
         build_parser, ensure_stdio_for_headless, is_headless_argv, is_linux_no_display, run_cli,
     )
@@ -146,10 +161,7 @@ def main(argv=None):
         return run_cli(raw_argv)
 
     # GUI mode: ensure frozen stdio streams are safe before importing Qt.
-    if getattr(sys, 'frozen', False):
-        for _stream in ('stdout', 'stderr'):
-            if getattr(sys, _stream, None) is None:
-                setattr(sys, _stream, open(os.devnull, 'w', encoding='utf-8'))
+    _configure_stdio_utf8()
 
     from RealDataAnalyse.storage import configure_logging
     from RealDataAnalyse.transport import installation

@@ -36,12 +36,13 @@ from die_shift_studio.startup_config import (
     MAX_WORKERS,
     MIN_MEMORY_MB,
     MIN_WORKERS,
+    find_startup_config,
     load_env_automation_defaults,
     load_startup_config,
     resolve_startup_folder,
 )
 from die_shift_studio.user_errors import describe
-from die_shift_studio.worker_health import cleanup_registered_resources
+from die_shift_studio.worker_health import cleanup_registered_resources, cleanup_temp_artifacts
 
 from .excel import DEFAULT_PROFILE, import_files
 from .layer_def_common import (
@@ -206,10 +207,10 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 class HeadlessRunLog:
     """Thread-safe single-file truncating run log + stdout emitter (text or jsonl).
 
-    Text format aligns with MapSplitStudio / GerberSlim / DieShiftWorkbench parsers:
+    Text format aligns with MapSplitStudio / GerberSlim / DieShiftWorkbench V30+ parsers:
       YYYY-MM-DD HH:MM:SS [STATUS] STATUS 启动/运行中/完成/失败/已取消/退出 · ...
       YYYY-MM-DD HH:MM:SS [STAGE] [1/8] ...
-      YYYY-MM-DD HH:MM:SS [PROGRESS] PROGRESS 42% · ...
+      YYYY-MM-DD HH:MM:SS [PROGRESS] 42% | ...
       YYYY-MM-DD HH:MM:SS [OUTPUT] OUTPUT_OAS=/abs/path
     """
 
@@ -323,7 +324,7 @@ class HeadlessRunLog:
 
     def progress(self, pct: int, detail: str = '', *, metrics: dict | None = None) -> None:
         p = max(0, min(100, int(pct)))
-        msg = f'PROGRESS {p}%' + (f' · {detail}' if detail else '')
+        msg = f'{p}%' + (f' | {detail}' if detail else '')
         self.write(msg, level='PROGRESS', data=dict(progress=p, **(metrics or {})))
 
     def output(self, key: str, value) -> None:
@@ -346,7 +347,7 @@ class HeadlessRunLog:
 class HeadlessStatusReporter:
     """Atomic status.json reporter compatible with DieShiftWorkbench and external AI monitors."""
 
-    def __init__(self, status_path: Path | None = None, log_path: Path | None = None):
+    def __init__(self, status_path: Path | None = None, log_path: Path | None = None, *, mode: str = 'headless'):
         env_raw = os.environ.get(ENV_STATUS_FILE, '').strip()
         if status_path is not None:
             self.path: Path | None = Path(status_path).resolve()
@@ -355,6 +356,7 @@ class HeadlessStatusReporter:
         else:
             self.path = None
         self.log_path: Path | None = Path(log_path).resolve() if log_path else None
+        self.mode: str = str(mode or 'headless')
         self._lock = threading.Lock()
         self._last_write = 0.0
         self._last_key = None
@@ -419,7 +421,7 @@ class HeadlessStatusReporter:
                 'schema_version': 1,
                 'app': APP_NAME,
                 'version': __version__,
-                'mode': 'headless',
+                'mode': self.mode,
                 'action': action,
                 'backend': backend,
                 'backend_display': backend_display_name(backend),
@@ -804,6 +806,13 @@ def _peek_early_sinks(args: argparse.Namespace) -> dict:
             if ev:
                 candidates.append(ev)
                 break
+        if not candidates:
+            try:
+                adj = find_startup_config('real_data', base_dir=installation())
+                if adj is not None and adj.is_file():
+                    candidates.append(str(adj))
+            except Exception:
+                pass
     for raw_p in candidates:
         try:
             if '\x00' in raw_p:
@@ -883,6 +892,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     cfg_base = Path.cwd()
     cfg_path: Path | None = None
     cfg_from_implicit_startup = False
+    implicit_startup_disabled = False
 
     explicit_cfg = args.config or os.environ.get(ENV_CONFIG_PATH, '').strip()
     if explicit_cfg:
@@ -904,6 +914,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
                     cfg_raw, cfg_base = _load_headless_json(sc.config_path)
                     cfg_path = sc.config_path
                     cfg_from_implicit_startup = True
+                    implicit_startup_disabled = bool(sc.explicit_disable)
                 except HeadlessConfigError:
                     if not args.project:
                         raise
@@ -991,7 +1002,8 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     # Resolve project folder
     raw_project = args.project
     from_cli_project = bool(raw_project)
-    if not raw_project:
+    from_env_project = False
+    if not raw_project and not implicit_startup_disabled:
         for key in ('project', 'project_folder', 'project_path', 'folder', 'path'):
             v = cfg_raw.get(key)
             if isinstance(v, str) and v.strip():
@@ -1002,6 +1014,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
             env_job = os.environ.get(env_key, '').strip()
             if env_job:
                 raw_project = env_job
+                from_env_project = True
                 break
     if not raw_project:
         env_name = os.environ.get('PLP_WF_JOB_NAME', '').strip()
@@ -1009,12 +1022,13 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
             cand = installation() / 'Jobs' / env_name
             if cand.is_dir():
                 raw_project = str(cand)
+                from_env_project = True
     if not raw_project:
         raise HeadlessConfigError('未指定项目文件夹：请传入 --project <项目目录> 或在 --config JSON 中配置 project')
     if '\x00' in str(raw_project):
         raise HeadlessConfigError('项目路径包含非法空字符')
 
-    if from_cli_project:
+    if from_cli_project or from_env_project:
         folder = resolve_startup_folder(raw_project, base_dir=Path.cwd(), allow_cwd=True)
         if folder is None or not folder.is_dir():
             folder = resolve_startup_folder(raw_project, base_dir=installation(), allow_cwd=False)
@@ -1335,8 +1349,14 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         if not tc_p.is_file():
             raise HeadlessConfigError(f'指定的理论坐标 Excel 不存在：{tc_p}')
         theory_coords = str(tc_p)
-    elif 'theory_coords' in cfg_raw and cfg_raw['theory_coords'] is not None:
-        raw_tc = cfg_raw['theory_coords']
+    elif ('theory_coords' in cfg_raw and cfg_raw['theory_coords'] is not None) or (
+        'pkg_coords_excel' in cfg_raw and cfg_raw['pkg_coords_excel'] is not None
+    ):
+        raw_tc = (
+            cfg_raw['theory_coords']
+            if ('theory_coords' in cfg_raw and cfg_raw['theory_coords'] is not None)
+            else cfg_raw['pkg_coords_excel']
+        )
         if not isinstance(raw_tc, str):
             raise HeadlessConfigError(f'配置项 theory_coords 须为字符串或 null，当前为：{raw_tc!r}')
         if not raw_tc.strip():
@@ -1542,20 +1562,24 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         output_oas = str(out_p.resolve())
     else:
         env_out_dir = (os.environ.get('PLP_WF_OUTPUT_DIR') or '').strip()
-        use_env_out = None
-        if env_out_dir and '\x00' not in env_out_dir:
-            try:
-                cand_out = Path(os.path.expandvars(env_out_dir)).expanduser().resolve()
-                # For LayerCompensation, output must stay inside the project folder.
-                if backend != BACKEND_LAYER or cand_out.is_relative_to(folder):
-                    use_env_out = cand_out / f'{folder.name}.oas'
-            except (OSError, ValueError):
-                use_env_out = None
-        if use_env_out is not None:
-            output_oas = str(use_env_out)
+        default_stem = folder.name
+        if from_env_project or env_out_dir:
+            env_jname = (os.environ.get('PLP_WF_JOB_NAME') or '').strip()
+            if env_jname and not re.search(r'[\\/:*?"<>|\x00-\x1f]', env_jname) and env_jname not in ('.', '..'):
+                default_stem = env_jname
+        if env_out_dir:
+            if '\x00' in env_out_dir:
+                raise HeadlessConfigError('环境变量 PLP_WF_OUTPUT_DIR 路径包含非法空字符')
+            env_out_p = Path(os.path.expandvars(env_out_dir)).expanduser()
+            if not env_out_p.is_absolute():
+                env_out_p = (Path.cwd() / env_out_p).resolve()
+            else:
+                env_out_p = env_out_p.resolve()
+            output_oas = str((env_out_p / f'{default_stem}.oas').resolve())
+            explicit_output = True
         else:
             try:
-                output_oas = str(inside(workspace, Path('Output') / f'{folder.name}.oas'))
+                output_oas = str(inside(workspace, Path('Output') / f'{default_stem}.oas'))
             except ValueError as exc:
                 raise HeadlessConfigError(f'无法生成默认输出路径：{exc}') from exc
 
@@ -1964,6 +1988,8 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         metrics=_current_metrics(),
         force=True,
     )
+    if stop.is_set():
+        raise InterruptedError('检测到外部取消请求，任务已安全中止')
 
     import_result = None
     if do_import_step:
@@ -2014,8 +2040,13 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
             runlog.write(f'导入警告 · {w}', level='WARNING')
         if plan['save_project']:
             try:
+                manifest_output = output
+                try:
+                    inside(folder, manifest_output)
+                except ValueError:
+                    manifest_output = str(inside(workspace, Path('Output') / f'{folder.name}.oas'))
                 save_folder(
-                    folder, project, plan['file_entries'], str(target_db), output,
+                    folder, project, plan['file_entries'], str(target_db), manifest_output,
                     plan['profile'], plan['proj_cfg'].get('controls') or {},
                     shared_mapping=bool(plan['proj_cfg'].get('shared_mapping', True)),
                     template=plan['template_text'],
@@ -2510,6 +2541,20 @@ def run_cli(argv=None, *, transport_override=None, stdout_stream=None) -> int:
             cleanup_registered_resources()
         except Exception:
             pass
+        if exit_code == EXIT_CANCELLED:
+            try:
+                private_dirs = [
+                    Path(plan['workspace']) / 'Output',
+                    Path(plan['workspace']) / 'Cache',
+                ]
+                scoped_targets = [
+                    Path(plan['output']),
+                    reporter.path,
+                    result_file,
+                ]
+                cleanup_temp_artifacts(private_dirs, target_files=scoped_targets)
+            except Exception:
+                pass
         if result_file is not None and result_payload is not None:
             try:
                 _atomic_write_json(result_file, result_payload)

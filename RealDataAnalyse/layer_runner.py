@@ -211,8 +211,10 @@ class LayerRunner:
             raise ValueError('分层 Cell 输出路径不能为符号链接')
         self.output = raw_output.resolve()
         self.endpoint = str(Path(endpoint).resolve())
-        if self.output.suffix.lower() != '.oas' or not self.output.is_relative_to(Path(self.project).parent):
-            raise ValueError('分层 Cell 输出须为项目文件夹内的 .oas 文件')
+        if self.output.suffix.lower() != '.oas':
+            raise ValueError('分层 Cell 输出须为 .oas 文件')
+        if self.output in (Path(self.project), self.database):
+            raise ValueError('分层 Cell 输出不能覆盖工程或任务数据库文件')
         if self.output.exists() and not self.output.is_file():
             raise ValueError('目标输出路径已被同名文件夹占用')
         self.workers, self.memory_mb, self.retries, self.timeout = workers, memory_mb, retries, timeout
@@ -228,7 +230,11 @@ class LayerRunner:
         self.layer_definition = layer_definition
         from die_shift_studio.jobs import REALDATA_DIRECTORY
         proj_parent = Path(self.project).parent
-        out_root = self.output.parent.parent if self.output.parent.name.lower() == 'output' else proj_parent
+        out_root = (
+            self.output.parent.parent
+            if (self.output.parent.name.lower() == 'output' and self.output.is_relative_to(proj_parent))
+            else proj_parent
+        )
         if out_root.name == REALDATA_DIRECTORY:
             out_root = out_root.parent
         self._project_root = out_root if out_root.is_dir() else proj_parent

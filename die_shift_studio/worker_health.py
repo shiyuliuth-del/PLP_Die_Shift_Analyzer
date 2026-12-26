@@ -67,12 +67,12 @@ def _is_under_dir(entry_path, parent_path):
         return os.path.normcase(os.path.normpath(str(entry_path))) == os.path.normcase(os.path.normpath(str(parent_path)))
 
 
-def clean_pyinstaller_env(env=None, *, extra_pop=()):
+def clean_pyinstaller_env(env=None, *, extra_pop=(), force_clean=False):
     """Return a child-process environment scrubbed of PyInstaller _MEIPASS / LD_LIBRARY_PATH leakage."""
     cleaned = dict(os.environ if env is None else env)
     for key in extra_pop:
         cleaned.pop(key, None)
-    if getattr(sys, 'frozen', False):
+    if getattr(sys, 'frozen', False) or force_clean:
         cleaned['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
         for key in (
             '_MEIPASS2',
@@ -109,6 +109,109 @@ def clean_pyinstaller_env(env=None, *, extra_pop=()):
             else:
                 cleaned.pop('LD_LIBRARY_PATH', None)
     return cleaned
+
+
+def ensure_executable_bit(path):
+    """Best-effort add POSIX +x permission bits on non-Windows platforms."""
+    if sys.platform == 'win32':
+        return False
+    target = Path(path)
+    try:
+        if not target.is_file():
+            return False
+        mode = target.stat().st_mode
+        new_mode = mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        if new_mode != mode:
+            os.chmod(target, new_mode)
+        return True
+    except OSError:
+        return False
+
+
+def open_path_in_file_manager(path):
+    """Open a local file or directory in the OS file manager (Windows Explorer / Linux xdg-open)."""
+    target = Path(path).resolve()
+    if sys.platform == 'win32':
+        os.startfile(str(target))
+        return True
+    import subprocess
+    opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
+    if not shutil.which(opener):
+        return False
+    subprocess.Popen(
+        [opener, str(target)],
+        env=clean_pyinstaller_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return True
+
+
+def cleanup_temp_artifacts(directories, *, target_files=(), suffixes=('.tmp', '.part')):
+    """Best-effort removal of stale .tmp / .part files on signal termination or cancellation.
+
+    ``directories`` should only contain task-private directories (e.g. a job's own Output/Cache),
+    where all matching temp files are removed. For potentially shared directories (e.g. external
+    status/result/output directories), pass the specific file paths via ``target_files`` so only
+    temp siblings belonging to those files are cleaned without disturbing concurrent sibling jobs.
+    """
+    removed = 0
+    seen = set()
+    low_suffixes = tuple(str(s).lower() for s in suffixes)
+
+    def _try_unlink(item):
+        nonlocal removed
+        try:
+            key = str(item)
+            if key in seen:
+                return
+            seen.add(key)
+            if not item.is_file() or item.is_symlink():
+                return
+            item.unlink()
+            removed += 1
+        except OSError:
+            pass
+
+    for raw_dir in directories or ():
+        if not raw_dir:
+            continue
+        folder = Path(raw_dir)
+        try:
+            if not folder.is_dir():
+                continue
+            for item in list(folder.iterdir()):
+                if not item.is_file() or item.is_symlink():
+                    continue
+                low = item.name.lower()
+                if any(low.endswith(sfx) for sfx in low_suffixes):
+                    _try_unlink(item)
+        except OSError:
+            continue
+
+    for raw_target in target_files or ():
+        if not raw_target:
+            continue
+        target = Path(raw_target)
+        parent = target.parent
+        name = target.name
+        stem = target.stem
+        try:
+            if not parent.is_dir():
+                continue
+            for item in list(parent.iterdir()):
+                if not item.is_file() or item.is_symlink():
+                    continue
+                low = item.name.lower()
+                if not any(low.endswith(sfx) for sfx in low_suffixes):
+                    continue
+                if item.name.startswith(f'.{name}.') or item.name.startswith(f'{name}.') or item.name.startswith(f'{stem}.'):
+                    _try_unlink(item)
+        except OSError:
+            continue
+    return removed
 
 
 @contextmanager

@@ -217,31 +217,31 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 
 - **状态行**：`\[STATUS\] STATUS (启动|运行中|完成|失败|已取消|退出)(?:\s*·\s*(.*))?$`
 - **阶段行**：`\[STAGE\] (.+)$`
-- **进度行**：`\[PROGRESS\] PROGRESS (\d{1,3})%(?:\s*·\s*(.*))?$`
+- **进度行**：`\[PROGRESS\] (\d{1,3})%(?:\s*\|\s*(.*))?$`（兼容旧式 `PROGRESS N%` 解析）
 - **产物行**：`\[OUTPUT\] (OUTPUT_OAS|COMPENSATION_EXCEL|YIELD_EXCEL|TXT_MAP|TASK_DATABASE|RESULT_JSON)=(.+)$`
 
 示例输出：
 ```text
-2026-12-24 21:10:00 [STATUS] STATUS 启动 · 版本 V165 · 模式 HEADLESS · 动作 auto · 后端 [方案一]DieShiftAnalyze
-2026-12-24 21:10:00 [INFO] 运行日志：D:\Jobs\SH22\RealDataAnalyse\logs\RealDataAnalyse_headless.log
-2026-12-24 21:10:00 [STATUS] STATUS 运行中 · 项目 SH22 · 后端 [方案一]DieShiftAnalyze · 输出 D:\Jobs\SH22\RealDataAnalyse\Output\SH22.oas
-2026-12-24 21:10:01 [STAGE] [1/8] 核对配置与输入 · 载入任务账本与冻结设置
-2026-12-24 21:10:04 [STAGE] [3/8] 批量计算封装 · 批次 1 · 待算 400 · 已封存 0 · 8 路
-2026-12-24 21:10:08 [PROGRESS] PROGRESS 35% · [3/8] 批量计算封装 · 已完成 320/400 · ERROR 4 · FAIL 0 · W/S:11.52/12.10
-2026-12-24 21:10:15 [STAGE] [8/8] 本轮任务完成 · 共 400 封装 · 最终 OAS 已保存
-2026-12-24 21:10:15 [OUTPUT] OUTPUT_OAS=D:\Jobs\SH22\RealDataAnalyse\Output\SH22.oas
-2026-12-24 21:10:15 [OUTPUT] YIELD_EXCEL=D:\Jobs\SH22\RealDataAnalyse\Output\SH22-A.xlsx
-2026-12-24 21:10:15 [OUTPUT] TXT_MAP=D:\Jobs\SH22\RealDataAnalyse\Output\SH22001.txt
-2026-12-24 21:10:15 [OUTPUT] TASK_DATABASE=D:\Jobs\SH22\RealDataAnalyse\Tasks\measurements.sqlite
-2026-12-24 21:10:15 [PROGRESS] PROGRESS 100% · 封装 400 · PASS 396 · ERROR 4 · FAIL 0 · W/S:11.52/12.10 · 耗时 15.20s
-2026-12-24 21:10:15 [STATUS] STATUS 完成 · 封装 400 · PASS 396 · ERROR 4 · FAIL 0 · W/S:11.52/12.10 · 耗时 15.20s
-2026-12-24 21:10:15 [OUTPUT] RESULT_JSON=D:\Jobs\SH22\result.json
-2026-12-24 21:10:15 [STATUS] STATUS 退出 · exit_code=0
+2026-12-26 08:30:00 [STATUS] STATUS 启动 · 版本 V173 · 模式 HEADLESS · 动作 auto · 后端 [方案一]DieShiftAnalyze
+2026-12-26 08:30:00 [INFO] 运行日志：/work/Jobs/SH22/RealDataAnalyse/logs/RealDataAnalyse_headless.log
+2026-12-26 08:30:00 [STATUS] STATUS 运行中 · 项目 SH22 · 后端 [方案一]DieShiftAnalyze · 输出 /work/Jobs/SH22/RealDataAnalyse/Output/SH22.oas
+2026-12-26 08:30:01 [STAGE] [1/8] 核对配置与输入 · 载入任务账本与冻结设置
+2026-12-26 08:30:04 [STAGE] [3/8] 批量计算封装 · 批次 1 · 待算 400 · 已封存 0 · 8 路
+2026-12-26 08:30:08 [PROGRESS] 35% | [3/8] 批量计算封装 · 已完成 320/400 · ERROR 4 · FAIL 0 · W/S:11.52/12.10
+2026-12-26 08:30:15 [STAGE] [8/8] 本轮任务完成 · 共 400 封装 · 最终 OAS 已保存
+2026-12-26 08:30:15 [OUTPUT] OUTPUT_OAS=/work/Jobs/SH22/RealDataAnalyse/Output/SH22.oas
+2026-12-26 08:30:15 [OUTPUT] YIELD_EXCEL=/work/Jobs/SH22/RealDataAnalyse/Output/SH22-A.xlsx
+2026-12-26 08:30:15 [OUTPUT] TXT_MAP=/work/Jobs/SH22/RealDataAnalyse/Output/SH22001.txt
+2026-12-26 08:30:15 [OUTPUT] TASK_DATABASE=/work/Jobs/SH22/RealDataAnalyse/Tasks/measurements.sqlite
+2026-12-26 08:30:15 [PROGRESS] 100% | 封装 400 · PASS 396 · ERROR 4 · FAIL 0 · W/S:11.52/12.10 · 耗时 15.20s
+2026-12-26 08:30:15 [STATUS] STATUS 完成 · 封装 400 · PASS 396 · ERROR 4 · FAIL 0 · W/S:11.52/12.10 · 耗时 15.20s
+2026-12-26 08:30:15 [OUTPUT] RESULT_JSON=/work/Jobs/SH22/result.json
+2026-12-26 08:30:15 [STATUS] STATUS 退出 · exit_code=0
 ```
 
 启用 `--log-format jsonl`（或 `--json-events`）时，`stdout` 每行输出标准 JSON 对象（同时 `--log` 文件仍保留人类可读文本；终态 `PROGRESS 100%` 亦携带完整统计 `data`；`--inspect --log-format jsonl` 未传 `--result` 时会输出 `level="RESULT"` 事件携带体检 JSON）：
 ```json
-{"ts": "2026-12-24 21:10:08", "level": "PROGRESS", "message": "PROGRESS 35% · [3/8] 批量计算封装 · 已完成 320/400 · ERROR 4 · FAIL 0 · W/S:11.52/12.10", "data": {"progress": 35, "packages_completed": 320, "packages_total": 400, "pass_packages": 316, "error_packages": 4, "failed_packages": 0, "spec1_packages": 0, "min_width_um": 11.52, "min_spacing_um": 12.1, "elapsed_sec": 8.1}}
+{"ts": "2026-12-26 08:30:08", "level": "PROGRESS", "message": "35% | [3/8] 批量计算封装 · 已完成 320/400 · ERROR 4 · FAIL 0 · W/S:11.52/12.10", "data": {"progress": 35, "packages_completed": 320, "packages_total": 400, "pass_packages": 316, "error_packages": 4, "failed_packages": 0, "spec1_packages": 0, "min_width_um": 11.52, "min_spacing_um": 12.1, "elapsed_sec": 8.1}}
 ```
 
 ### 6.2 原子状态文件 (`status.json`)
