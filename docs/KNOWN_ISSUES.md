@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V179 RealDataAnalyse「实时Map显示」防顶出屏幕与无 Mark 信息安全跳过容错加固
+
+在无 Mark 文件的项目中（无论是否传入含 `G_MARK` 行的工作台图层定义），RealDataAnalyse 会自动跳过 `G_MARK` 输出并在运行日志给出「未检测到 Mark 信息，已跳过添加 G_MARK 环节」提示，不影响量测导入、非重构过孔/线路层 `G_COMMON` 补层、理论坐标原始图形填充及最终 OAS/报表/终态 Map 截图输出；若项目内存在损坏或被其他软件锁定的 Mark 侧车文件，加载与计算同样会降级跳过 Mark 并以非致命警告继续运行。在 Windows 多屏与外部全屏抢占场景下，`LiveMapWindow` 已同时部署独立顶层窗口、多屏工作区标题栏钳制、DWM 延迟复核以及窗口内常驻「最小化」「关闭」按钮与 `Ctrl+W`/空选中 `Esc` 快捷键。本轮新增 `tests/test_v179.py`（8 项专项及全部 8 项独立审计闭环回归测试），全套 20 套 RealDataAnalyse 回归测试（190 项）+ `test_v175`/`test_v170`（9 项）+ 审计修复后 58 项核心复测与 `tools/check_contribution.py` 均验证通过；Windows 实机外部全屏抢占与多屏观感待 CI 及用户侧确认。
+
 ## V178 RealDataAnalyse Mark 形状下拉/圆弧精度、独立 `G_MARK` 分级共享 Cell OAS 输出与工作台 `G_MARK` 图层名联动
 
 Mark 表格内若存在缺少形状、坐标或正 `DX`/`DY` 的不完整行（例如仅来自 `*_MarkPos.csv` 而无尺寸定义的全局对位 Mark），输出最终 OAS 时会自动跳过这些不完整行并在运行日志发出明确提醒，其余完整 Mark 行正常写入独立 `G_MARK` Cell；用户可在表格下拉框选定形状并补齐 `DX`/`DY` 后直接输出。对于手动新增且未附带多边形顶点的「多边形」Mark，软件默认生成精确贴合 `DX × DY` 包围盒的正八边形（若源 `TransInfo.txt`/`OrigTransInfo.txt` 包含真实多顶点轮廓则按真实轮廓输出并随 `DX`/`DY` 等比缩放）。当 `[0]DieShiftWorkbench` 图层定义中的 `G_MARK` 行尚未正式落盘或未指定层号时，RealDataAnalyse 会自动分配独立未占用新层并应用该行定义的层名（若未配置 `G_MARK` 行则默认层名 `G_MARK`）。本轮 20 套 RealDataAnalyse 专项与关联回归测试（164 项，含 `tests/test_v178.py` 8 项专项、KLayout 真图回读与全部 6 项独立代码审计闭环回归）及 `tools/check_contribution.py` 均验证通过；Windows 实机与 `[0]DieShiftWorkbench` 最新 `G_MARK` 图层定义连线联调观感待 CI 及用户侧确认。

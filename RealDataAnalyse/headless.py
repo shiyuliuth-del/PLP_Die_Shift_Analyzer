@@ -1184,13 +1184,21 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     compress_output = _pick_bool(args.compress_output, 'compress_output', 'compress_output', True)
     save_final_map = _pick_bool(args.save_final_map, 'save_final_map', 'save_final_map', True)
 
+    def _is_blank_opt(val) -> bool:
+        return val is None or (isinstance(val, str) and not val.strip())
+
     raw_mark_arc = args.mark_arc_points
-    if raw_mark_arc is None and 'mark_arc_points' in cfg_raw and cfg_raw['mark_arc_points'] is not None:
+    explicit_mark_arc_source = raw_mark_arc is not None
+    if raw_mark_arc is None and 'mark_arc_points' in cfg_raw and not _is_blank_opt(cfg_raw['mark_arc_points']):
         raw_mark_arc = cfg_raw['mark_arc_points']
-    if raw_mark_arc is None and 'mark_arc_points' in controls and controls['mark_arc_points'] is not None:
-        raw_mark_arc = controls['mark_arc_points']
-    mark_arc_points_explicit = raw_mark_arc is not None
-    if raw_mark_arc is not None:
+        explicit_mark_arc_source = True
+    saved_ctrl_mark_arc = (
+        controls['mark_arc_points']
+        if ('mark_arc_points' in controls and not _is_blank_opt(controls['mark_arc_points']))
+        else None
+    )
+    mark_arc_points_explicit = bool(explicit_mark_arc_source or saved_ctrl_mark_arc is not None)
+    if explicit_mark_arc_source:
         if isinstance(raw_mark_arc, (bool, float)):
             raise HeadlessConfigError(f'mark_arc_points 须为整数：{raw_mark_arc!r}')
         try:
@@ -1202,13 +1210,20 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
                 f'mark_arc_points 超出允许范围（{MIN_MARK_ARC_POINTS}～{MAX_MARK_ARC_POINTS}）：{arc_int}'
             )
         mark_arc_points = arc_int
+    elif saved_ctrl_mark_arc is not None:
+        # Saved project.json controls follow GUI's forgiving normalization so legacy/edited JSON never blocks runs.
+        from .mark_info import normalize_mark_arc_points
+        mark_arc_points = normalize_mark_arc_points(saved_ctrl_mark_arc, DEFAULT_MARK_ARC_POINTS)
     else:
         mark_arc_points = DEFAULT_MARK_ARC_POINTS
 
-    if 'marks' in cfg_raw and cfg_raw['marks'] is not None:
+    if 'marks' in cfg_raw and not _is_blank_opt(cfg_raw['marks']):
         if not isinstance(cfg_raw['marks'], list):
             raise HeadlessConfigError('配置项 marks 须为 JSON 数组')
         marks_list = normalize_mark_list(cfg_raw['marks'])
+        marks_explicit = True
+    elif 'marks' in cfg_raw and isinstance(cfg_raw['marks'], str) and not cfg_raw['marks'].strip():
+        marks_list = []
         marks_explicit = True
     else:
         marks_list = normalize_mark_list(proj_cfg.get('marks') or [])
@@ -2144,8 +2159,8 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                         imp_ledger.set('layer_definition', imp_ld)
                         if imp_ld_src:
                             imp_ledger.set('layer_def_source', imp_ld_src)
-                    if plan.get('marks'):
-                        imp_ledger.set('marks', list(plan['marks']))
+                    if plan.get('marks_explicit') or plan.get('marks'):
+                        imp_ledger.set('marks', list(plan.get('marks') or []))
                     imp_ledger.set('mark_arc_points', int(plan.get('mark_arc_points', DEFAULT_MARK_ARC_POINTS)))
                 finally:
                     imp_ledger.close()

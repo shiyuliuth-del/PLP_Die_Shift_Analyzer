@@ -2098,14 +2098,17 @@ class Runner:
         unmeasured_sites = [] if self._is_supplement else list(self._unmeasured_original_sites)
         need_layer_def_check = bool(self._required_via_route_layers)
         need_mark_inject = has_drawable_marks(self._marks)
-        if self._marks and not need_mark_inject:
-            from .mark_info import drawable_marks
-            _, skipped_m = drawable_marks(self._marks)
-            if skipped_m:
-                self.note(
-                    f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸未绘制到 G_MARK',
-                    'WARNING',
-                )
+        if not need_mark_inject:
+            if self._marks:
+                from .mark_info import drawable_marks
+                _, skipped_m = drawable_marks(self._marks)
+                if skipped_m:
+                    self.note(
+                        f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸已跳过添加 G_MARK 环节，继续输出大板 OAS',
+                        'WARNING',
+                    )
+            else:
+                self.note('未检测到 Mark 信息，已跳过添加 G_MARK 环节')
         if (not spec1_orig_map and not omit_cells and not post_templates
                 and not need_flatten and not unmeasured_sites and not need_layer_def_check
                 and not need_mark_inject and not force_rewrite):
@@ -2182,6 +2185,14 @@ class Runner:
         if stats.get('empty_source_common_layers'):
             empty_names = '、'.join(stats['empty_source_common_layers'])
             self.note(f'图层定义中的以下过孔/线路层在源图纸内无有效图形，仅保留图层名元数据：{empty_names}', 'WARNING')
+        m_stats = stats.get('mark_info') if isinstance(stats.get('mark_info'), dict) else {}
+        if m_stats.get('error'):
+            self.note(
+                f'写入 G_MARK 失败（已跳过添加 Mark 环节并继续输出大板 OAS）：{m_stats["error"]}',
+                'WARNING',
+            )
+        if m_stats.get('skipped_count'):
+            self.note(f'Mark 表格中有 {m_stats["skipped_count"]} 行缺少完整形状/坐标/有效尺寸，已跳过绘制', 'WARNING')
         if not stats.get('rewrote_oas', True):
             self.phase('最终 OAS 图层核验通过（无需重写）', stage_fraction=1.0)
             return stage, digest, receipt
@@ -2223,15 +2234,12 @@ class Runner:
         if stats.get('unmatched_flat_templates'):
             names = '、'.join(stats['unmatched_flat_templates'])
             self.note(f'模板 {names} 为展平顶层图纸，未找到可替换的独立封装 Cell（请确认首轮输出是否已勾选「不输出失效封装」或「结果自动建Cell」）', 'WARNING')
-        m_stats = stats.get('mark_info') if isinstance(stats.get('mark_info'), dict) else {}
         if m_stats.get('collision_reallocated'):
             self.note(
                 f'图层定义中 G_MARK 指定层 {m_stats.get("requested_key")} 已被其他图形占用，'
                 f'已自动改分配独立新层 {m_stats.get("layer_key")}（层名：{m_stats.get("layer_name")}）',
                 'WARNING',
             )
-        if m_stats.get('skipped_count'):
-            self.note(f'Mark 表格中有 {m_stats["skipped_count"]} 行缺少完整形状/坐标/有效尺寸，已跳过绘制', 'WARNING')
         if m_stats.get('modified'):
             receipt['mark_cell'] = m_stats.get('cell_name', 'G_MARK')
             receipt['mark_count'] = int(m_stats.get('mark_count', 0))

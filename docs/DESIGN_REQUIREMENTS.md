@@ -1,5 +1,10 @@
 # 当前设计合同
 
+## V179 RealDataAnalyse「实时Map显示」防顶出屏幕与无 Mark 安全跳过合同
+
+1. **「实时Map显示」窗口工作区钳制与常驻最小化/关闭入口**：`LiveMapWindow` 须作为独立顶层窗口（`parent=None, owner=self`，主窗关闭时同步关闭并销毁）运行，具备完整系统标题栏标志，并在首次打开（优先定位至 `owner.screen()`）、`showEvent`、`WindowActivate`/`ApplicationActivate`、`WindowStateChange`、`moveEvent`/`resizeEvent`、`QScreen` 分辨率/屏幕变更事件及再次点击「实时Map显示」时自动将窗口钳制在所在显示器 `availableGeometry()` 内，确保顶部标题栏与右上角最小化/关闭按钮永不被顶出屏幕或挤入异形多屏死区，同时兼容 Windows 10/11 最大化/Aero Snap 不可见边框、上下堆叠屏正常拖拽与最小化保持，且删除 `QScreen` 包装对象不得阻断关闭清理；窗口顶部工具栏右侧须常驻「最小化」「关闭」按钮（禁 `autoDefault`）并支持 `Ctrl+W` 与空选中 `Esc` 关闭。
+2. **无 Mark 文件或 Mark 异常永不阻断其他功能与计算**：Mark 解析（`safe_analyze_panel_marks`）、工程载入/重载、GUI 刷新、无窗口配置解析及三大后端/本地 `RigidRunner` 的最终 OAS 后处理对 Mark 均须严格遵循「有则按表输出 `G_MARK`，无或异常则安全跳过、记录清晰日志并继续完整计算与出图」原则；即使工作台图层定义存在 `G_MARK` 行且项目内无任何 Mark 文件，亦不得拒绝项目打开、任务创建或整版计算；`inject_g_mark_into_oas` 遇异常须回滚新建 Cell 防止孤儿 Cell 残留，`Runner` 在 `rewrote_oas=False` 路径亦须上报 `mark_info` 告警，`--action import` 须持久化显式空 `marks: []`。
+
 ## V178 RealDataAnalyse Mark 形状下拉/圆弧精度、独立 `G_MARK` OAS 输出与工作台 `G_MARK` 图层名联动合同
 
 1. **Mark 表格形状 3 选 1 下拉菜单与多边形 bbox 尺寸**：GUI「信息读取 → Mark信息」表格的「形状」列须采用防误滚轮下拉菜单，仅允许选择 `圆形`、`矩形`、`多边形` 三种（缺省未定形态时显示空白不填入非法文本，行删改时须按控件对象身份动态寻行严禁闭包行号错位）。`多边形` 的 `DX`/`DY` 须严格表示大板坐标系下的外接包围盒（bbox）宽和高；解析多顶点 `MoveMark` 时须保留有效非退化局部顶点并在用户编辑 `DX`/`DY` 后按 bbox 等比缩放，手动新增无顶点多边形须输出精确贴合 `DX × DY` bbox 的正八边形。「重新解析Mark」按钮右侧须移除文字状态标签，并在其右侧放置默认值为 `128`（范围 `8～4096`，同 KLayout 圆弧边数）的「Mark圆弧精度」数值输入框（完整持久化并同步提供无窗口 CLI `--mark-arc-points`）。

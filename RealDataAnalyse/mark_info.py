@@ -845,21 +845,21 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
     if discovered['trans_record'] is not None:
         try:
             trans_record = parse_trans_record_full(discovered['trans_record'])
-        except (OSError, ValueError, csv.Error) as exc:
+        except Exception as exc:
             warnings.append(f'读取 {discovered["trans_record"].name} 失败：{exc}')
 
     trans_info = None
     if discovered['trans_info'] is not None:
         try:
             trans_info = parse_trans_info_marks(discovered['trans_info'])
-        except (OSError, ValueError) as exc:
+        except Exception as exc:
             warnings.append(f'读取 {discovered["trans_info"].name} 失败：{exc}')
 
     orig_info = None
     if discovered['orig_trans_info'] is not None:
         try:
             orig_info = parse_orig_trans_info_marks(discovered['orig_trans_info'])
-        except (OSError, ValueError) as exc:
+        except Exception as exc:
             warnings.append(f'读取 {discovered["orig_trans_info"].name} 失败：{exc}')
 
     # Resolve raw-machine -> panel-board converter for OrigTransInfo / *_MarkPos.csv.
@@ -984,7 +984,7 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
     for mv_path in discovered['move_mark_files']:
         try:
             mv_rows = parse_move_mark_pos_csv(mv_path)
-        except (OSError, ValueError, csv.Error) as exc:
+        except Exception as exc:
             warnings.append(f'读取 {mv_path.name} 失败：{exc}')
             continue
         if not mv_rows:
@@ -1088,7 +1088,7 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
     for mp_path in discovered['mark_pos_files']:
         try:
             mp_rows = parse_mark_pos_csv(mp_path)
-        except (OSError, ValueError, csv.Error) as exc:
+        except Exception as exc:
             warnings.append(f'读取 {mp_path.name} 失败：{exc}')
             continue
         if not mp_rows:
@@ -1171,6 +1171,20 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
         directory=str(discovered['directory']),
         summary=summary,
     )
+
+
+def safe_analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = None) -> dict:
+    """Best-effort wrapper around :func:`analyze_panel_marks` that NEVER blocks project load or compute."""
+    try:
+        return analyze_panel_marks(search_dirs, project_root=project_root)
+    except Exception as exc:
+        return dict(
+            marks=[],
+            sources=[],
+            warnings=[f'解析 Mark 文件异常，已跳过 Mark 环节（不影响正常计算）：{exc}'],
+            directory='',
+            summary='',
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1406,7 +1420,15 @@ def inject_g_mark_into_oas(
 
     eff_arc = normalize_mark_arc_points(arc_points)
     valid, skipped = drawable_marks(marks)
-    if not valid:
+    prepared: list[tuple[dict, object, str, tuple]] = []
+    for idx, rec in enumerate(valid, start=1):
+        try:
+            pts, shape_tag, key = _build_mark_polygon_points(rec, eff_arc)
+            prepared.append((rec, pts, shape_tag, key))
+        except Exception as exc:
+            skipped.append(dict(index=idx, name=rec.get('name') or f'第{idx}行', missing=[f'几何构建失败({exc})']))
+
+    if not prepared:
         return dict(
             modified=False,
             mark_count=0,
@@ -1464,7 +1486,6 @@ def inject_g_mark_into_oas(
             seq += 1
         g_mark_name = f'G_MARK_{seq}'
     used_names.add(g_mark_name)
-    g_mark_cell = out_lib.new_cell(g_mark_name)
 
     def _alloc_sub_name(shape_tag: str, dx_um: float, dy_um: float) -> str:
         base = f'G_MARK_{shape_tag}_{_format_dim_token(dx_um)}x{_format_dim_token(dy_um)}'
@@ -1478,20 +1499,38 @@ def inject_g_mark_into_oas(
         used_names.add(final)
         return final
 
+    created_cells: list = []
+    g_mark_ref = None
     sub_cells_by_key: dict[tuple, object] = {}
     sub_cell_names: list[str] = []
-    for rec in valid:
-        pts, shape_tag, key = _build_mark_polygon_points(rec, eff_arc)
-        sub_cell = sub_cells_by_key.get(key)
-        if sub_cell is None:
-            sub_name = _alloc_sub_name(shape_tag, float(rec['dx_um']), float(rec['dy_um']))
-            sub_cell = out_lib.new_cell(sub_name)
-            sub_cell.add(gdstk.Polygon(pts, layer=mark_layer, datatype=mark_datatype))
-            sub_cells_by_key[key] = sub_cell
-            sub_cell_names.append(sub_name)
-        g_mark_cell.add(gdstk.Reference(sub_cell, origin=(float(rec['x_um']), float(rec['y_um']))))
+    try:
+        g_mark_cell = out_lib.new_cell(g_mark_name)
+        created_cells.append(g_mark_cell)
+        for rec, pts, shape_tag, key in prepared:
+            sub_cell = sub_cells_by_key.get(key)
+            if sub_cell is None:
+                sub_name = _alloc_sub_name(shape_tag, float(rec['dx_um']), float(rec['dy_um']))
+                sub_cell = out_lib.new_cell(sub_name)
+                created_cells.append(sub_cell)
+                sub_cell.add(gdstk.Polygon(pts, layer=mark_layer, datatype=mark_datatype))
+                sub_cells_by_key[key] = sub_cell
+                sub_cell_names.append(sub_name)
+            g_mark_cell.add(gdstk.Reference(sub_cell, origin=(float(rec['x_um']), float(rec['y_um']))))
 
-    out_top.add(gdstk.Reference(g_mark_cell, origin=(0.0, 0.0)))
+        g_mark_ref = gdstk.Reference(g_mark_cell, origin=(0.0, 0.0))
+        out_top.add(g_mark_ref)
+    except Exception:
+        if g_mark_ref is not None:
+            try:
+                out_top.remove(g_mark_ref)
+            except Exception:
+                pass
+        if created_cells:
+            try:
+                out_lib.remove(*created_cells)
+            except Exception:
+                pass
+        raise
 
     # Reassign lib.layer_names dict (gdstk returns a copy from the property, so in-place mutation is lost!).
     updated_names = dict(out_lib.layer_names or {})
@@ -1500,7 +1539,7 @@ def inject_g_mark_into_oas(
 
     return dict(
         modified=True,
-        mark_count=len(valid),
+        mark_count=len(prepared),
         sub_cell_count=len(sub_cells_by_key),
         sub_cell_names=sub_cell_names,
         cell_name=g_mark_name,

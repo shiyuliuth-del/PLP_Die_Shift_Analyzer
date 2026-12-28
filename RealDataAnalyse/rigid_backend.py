@@ -544,11 +544,16 @@ class RigidRunner:
                 mark_stats = {}
                 need_layer_def_check = bool(self._required_via_route_layers)
                 need_mark_inject = has_drawable_marks(self._marks)
-                if self._marks and not need_mark_inject:
-                    from .mark_info import drawable_marks
-                    _, skipped_m = drawable_marks(self._marks)
-                    if skipped_m:
-                        self.progress(f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸未绘制到 G_MARK')
+                if not need_mark_inject:
+                    if self._marks:
+                        from .mark_info import drawable_marks
+                        _, skipped_m = drawable_marks(self._marks)
+                        if skipped_m:
+                            self.progress(
+                                f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸已跳过添加 G_MARK 环节，继续输出大板 OAS'
+                            )
+                    else:
+                        self.progress('未检测到 Mark 信息，已跳过添加 G_MARK 环节')
                 if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites or need_layer_def_check or need_mark_inject:
                     from .backend_template import merge_templates_into_oas
                     from .layer_def_common import inject_missing_via_route_into_g_common
@@ -597,6 +602,10 @@ class RigidRunner:
                         level=0, compact=False,
                     )
                     mark_stats = merge_stats.get('mark_info') if isinstance(merge_stats.get('mark_info'), dict) else {}
+                    if mark_stats.get('error'):
+                        self.progress(
+                            f'写入 G_MARK 失败（已跳过添加 Mark 环节并继续输出大板 OAS）：{mark_stats["error"]}'
+                        )
                     if mark_stats.get('collision_reallocated'):
                         self.progress(
                             f'图层定义中 G_MARK 指定层 {mark_stats.get("requested_key")} 已被其他图形占用，'

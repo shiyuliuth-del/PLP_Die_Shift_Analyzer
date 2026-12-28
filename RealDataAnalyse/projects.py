@@ -420,7 +420,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     profile = copy.deepcopy(saved.get('profile', default_profile))
     if not measurement or not set(profile['columns']).intersection(HEADINGS):
         profile = copy.deepcopy(default_profile if measurement else profile)
-    from .mark_info import analyze_panel_marks, normalize_mark_list
+    from .mark_info import normalize_mark_list, safe_analyze_panel_marks
     mark_search_dirs = []
     if measurement and measurement.get('root'):
         mark_search_dirs.append(Path(measurement['root']))
@@ -428,7 +428,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     if legacy_excel.is_dir():
         mark_search_dirs.append(legacy_excel)
     mark_search_dirs.append(root)
-    auto_mark_info = analyze_panel_marks(mark_search_dirs, project_root=root)
+    auto_mark_info = safe_analyze_panel_marks(mark_search_dirs, project_root=root)
     marks_customized = bool(saved.get('marks_customized', False))
     if marks_customized and isinstance(saved.get('marks'), list):
         marks_rows = normalize_mark_list(saved.get('marks'))
@@ -566,7 +566,7 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
     layer_def_path = str(discovered_layerdefs[0]) if discovered_layerdefs else ''
 
     templates = discover_templates(root)
-    from .mark_info import analyze_panel_marks
+    from .mark_info import safe_analyze_panel_marks
     mark_search_dirs = []
     if measurement and measurement.get('root'):
         mark_search_dirs.append(Path(measurement['root']))
@@ -574,7 +574,7 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
     if legacy_excel.is_dir():
         mark_search_dirs.append(legacy_excel)
     mark_search_dirs.append(root)
-    mark_info = analyze_panel_marks(mark_search_dirs, project_root=root)
+    mark_info = safe_analyze_panel_marks(mark_search_dirs, project_root=root)
     default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
     return dict(
         files=files, measurement=measurement, supplement=supplement, die_count=die_count,
