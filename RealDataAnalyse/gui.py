@@ -40,11 +40,11 @@ from .mark_info import (
     MARK_TABLE_HEADERS,
     MAX_MARK_ARC_POINTS,
     MIN_MARK_ARC_POINTS,
-    analyze_panel_marks,
     format_mark_number,
     normalize_mark_arc_points,
     normalize_mark_list,
     normalize_mark_shape,
+    safe_analyze_panel_marks,
 )
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
 from .projects import (
@@ -2437,7 +2437,7 @@ class Window(W.QMainWindow):
             if leg.is_dir():
                 search_dirs.append(leg)
             search_dirs.append(root)
-            return analyze_panel_marks(search_dirs, project_root=root)
+            return safe_analyze_panel_marks(search_dirs, project_root=root)
 
         def done(info):
             self.set_marks(info.get('marks', ()), customized=False)
@@ -2450,7 +2450,7 @@ class Window(W.QMainWindow):
             if info.get('summary'):
                 self.log(info['summary'])
             else:
-                self.log('当前输入目录未发现 MarkPos / MoveMarkPos / TransInfo 坐标文件，Mark 表格已清空')
+                self.log('当前输入目录未发现 Mark 相关文件，Mark 表格已清空（计算时将自动跳过添加 Mark 环节，不影响正常计算）')
 
         self.execute(scan, done, operation='重新解析Mark信息')
 
@@ -2527,13 +2527,15 @@ class Window(W.QMainWindow):
             from .live_map import LiveMapWindow
             self.live_map_window = LiveMapWindow(
                 lambda: (self.database.text().strip(), self.theory_coords.text().strip()),
-                parent=self,
+                parent=None,
                 active_event=self._live_map_active,
+                owner=self,
             )
         win = self.live_map_window
-        win.show()
-        if win.isMinimized():
+        if win.isMinimized() or win.isFullScreen():
             win.showNormal()
+        win.show()
+        win.ensure_on_screen(shrink_if_needed=True)
         win.raise_()
         win.activateWindow()
         win.refresh_now(force=False)
@@ -3339,8 +3341,10 @@ class Window(W.QMainWindow):
                 if getattr(self, 'live_map_window', None) is not None:
                     try:
                         self.live_map_window.close()
+                        self.live_map_window.deleteLater()
                     except Exception:
                         pass
+                    self.live_map_window = None
                 if self.project_root is not None:
                     try:
                         self.persist(check_folder=False)

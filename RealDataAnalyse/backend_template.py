@@ -440,9 +440,14 @@ def merge_templates_into_oas(
     if mark_injector is not None:
         if on_progress:
             on_progress('正在写入独立 Mark 总单元 G_MARK 与共享子 Cell')
-        res_mark = mark_injector(out_lib, out_top)
-        if isinstance(res_mark, dict):
-            mark_info_stats = res_mark
+        try:
+            res_mark = mark_injector(out_lib, out_top)
+            if isinstance(res_mark, dict):
+                mark_info_stats = res_mark
+        except (InterruptedError, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            mark_info_stats = dict(modified=False, error=str(exc))
     if (not has_other_ops and not injected_common_info.get('modified')
             and not mark_info_stats.get('modified')):
         return dict(

@@ -11,6 +11,7 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+import weakref
 
 import numpy as np
 
@@ -1059,7 +1060,7 @@ class LiveMapCanvas(W.QWidget):
         self.model = model
         self.setMouseTracking(True)
         self.setFocusPolicy(getattr(QtCore.Qt, 'FocusPolicy', QtCore.Qt).StrongFocus)
-        self.setMinimumSize(520, 380)
+        self.setMinimumSize(320, 200)
 
         self._scale = 1.0  # pixels per µm
         self._center_x = 0.0
@@ -1652,8 +1653,11 @@ class LiveMapCanvas(W.QWidget):
         mods = event.modifiers()
         no_ctrl_alt = not bool(mods & (mod_enum.ControlModifier | mod_enum.AltModifier | mod_enum.MetaModifier))
         if event.key() == key_enum.Key_Escape:
-            self.select_slot(None)
-            event.accept()
+            if self._selected_idx is not None:
+                self.select_slot(None)
+                event.accept()
+                return
+            event.ignore()
             return
         if event.key() == key_enum.Key_F and no_ctrl_alt:
             self.fit_to_panel()
@@ -1662,50 +1666,205 @@ class LiveMapCanvas(W.QWidget):
         super().keyPressEvent(event)
 
 
+def titlebar_controls_visible_on_screens(
+    frame_rect: tuple[int, int, int, int],
+    avail_rects: list[tuple[int, int, int, int]],
+    *,
+    min_inset: int = 40,
+    top_sample_y: int = 8,
+) -> bool:
+    """Return True iff the window titlebar grab area & top-right Close button lie inside actual screen work areas.
+
+    Handles arbitrary multi-monitor layouts accurately:
+    - Stacked monitors (Mon2 above Mon1 with negative Y): dragging upward onto Mon2 keeps controls
+      inside Mon2's availableGeometry(), so normal upward dragging is never fought.
+    - L-shaped monitors: catches a Close button pushed into unreachable bounding-box dead space.
+    - Windows 10/11 Aero Snap (~7-8 px invisible left/right/bottom DWM border): inset control points
+      stay inside the monitor work area with ``fy >= ay``, so Aero Snap is never disturbed.
+    """
+    if not avail_rects:
+        return True
+    fx, fy, fw, fh = (int(v) for v in frame_rect)
+    if fw <= 0 or fh <= 0:
+        return True
+    inset = min(int(min_inset), max(8, fw // 4))
+    probe_y = fy + int(top_sample_y)
+    left_pt = (fx + inset, probe_y)
+    right_pt = (fx + fw - inset, probe_y)
+
+    def _point_reachable(px: int, py: int) -> bool:
+        for ax, ay, aw, ah in avail_rects:
+            if aw <= 0 or ah <= 0:
+                continue
+            if ax <= px < (ax + aw) and ay <= py < (ay + ah - 16) and fy >= ay:
+                return True
+        return False
+
+    return _point_reachable(*left_pt) and _point_reachable(*right_pt)
+
+
+def compute_clamped_window_geometry(
+    frame_rect: tuple[int, int, int, int],
+    geom_rect: tuple[int, int, int, int],
+    avail_rect: tuple[int, int, int, int],
+    *,
+    min_client_w: int = 460,
+    min_client_h: int = 340,
+    est_frame_margins: tuple[int, int, int, int] = (0, 0, 0, 0),
+    is_maximized: bool = False,
+    allow_shrink: bool = True,
+) -> dict:
+    """Compute a safe target (resize, move) keeping titlebar & close buttons inside ``avail_rect``.
+
+    Pure-Python helper operating on ``(x, y, w, h)`` integer tuples:
+    - Guarantees the window frame top ``fy >= avail_y`` and right edge ``fx + fw <= avail_x + avail_w``
+      so OS Minimize / Maximize / Close buttons can never be pushed off-screen.
+    - Leaves a healthy maximized or Windows 10/11 Aero-Snapped window untouched (accounting for
+      Windows' invisible ~7-8 px left/right/bottom resize border), and intervenes whenever the
+      top titlebar or visible right/left/bottom bounds fall outside ``avail_rect``.
+    """
+    fx, fy, fw, fh = (int(v) for v in frame_rect)
+    gx, gy, gw, gh = (int(v) for v in geom_rect)
+    ax, ay, aw, ah = (int(v) for v in avail_rect)
+    if aw <= 0 or ah <= 0:
+        return dict(changed=False, unmaximize=False, resize=None, move=None)
+
+    est_l, est_t, est_r, est_b = (max(0, int(v)) for v in est_frame_margins)
+    m_left = min(64, max(est_l, gx - fx))
+    m_top = min(120, max(est_t, gy - fy))
+    m_right = min(64, max(est_r, (fx + fw) - (gx + gw)))
+    m_bottom = min(64, max(est_b, (fy + fh) - (gy + gh)))
+
+    if is_maximized:
+        # Healthy maximized windows on Windows 10/11 have an invisible ~8 px outer resize frame
+        # above avail.top() while their client area starts below the visible titlebar (gy >= ay).
+        titlebar_clipped = (gy < ay) or (fy < ay - 24)
+        right_clipped = (gx + gw) > (ax + aw + 24)
+        if not titlebar_clipped and not right_clipped:
+            return dict(changed=False, unmaximize=False, resize=None, move=None)
+        max_cw = max(120, aw - m_left - m_right)
+        max_ch = max(120, ah - m_top - m_bottom)
+        eff_min_w = min(int(min_client_w), max_cw)
+        eff_min_h = min(int(min_client_h), max_ch)
+        new_cw = max(eff_min_w, min(int(aw * 0.90) - m_left - m_right, max_cw))
+        new_ch = max(eff_min_h, min(int(ah * 0.88) - m_top - m_bottom, max_ch))
+        new_fw = new_cw + m_left + m_right
+        new_fh = new_ch + m_top + m_bottom
+        new_fx = ax + max(0, (aw - new_fw) // 2)
+        new_fy = ay + max(0, (ah - new_fh) // 2)
+        return dict(changed=True, unmaximize=True, resize=(new_cw, new_ch), move=(new_fx, new_fy))
+
+    # Preserve healthy live windows (including Windows 10/11 Aero Snap with ~7-8 px invisible side/bottom DWM borders)
+    # whenever the top titlebar and visible client rectangle already sit completely inside avail_rect.
+    if est_frame_margins == (0, 0, 0, 0):
+        if fy >= ay and gx >= ax and (gx + gw) <= (ax + aw) and (gy + gh) <= (ay + ah):
+            return dict(changed=False, unmaximize=False, resize=None, move=None)
+
+    max_cw = max(120, aw - m_left - m_right)
+    max_ch = max(120, ah - m_top - m_bottom)
+    eff_min_w = min(int(min_client_w), max_cw)
+    eff_min_h = min(int(min_client_h), max_ch)
+
+    new_cw = max(eff_min_w, min(gw, max_cw)) if allow_shrink else gw
+    new_ch = max(eff_min_h, min(gh, max_ch)) if allow_shrink else gh
+    new_fw = new_cw + m_left + m_right
+    new_fh = new_ch + m_top + m_bottom
+
+    # Clamp right/bottom first, then top/left last so top titlebar and right close buttons always win.
+    max_fx = max(ax, ax + aw - new_fw)
+    new_fx = max(ax, min(fx, max_fx))
+    max_fy = max(ay, ay + ah - new_fh)
+    new_fy = max(ay, min(fy, max_fy))
+
+    need_resize = (new_cw != gw) or (new_ch != gh)
+    need_move = (new_fx != fx) or (new_fy != fy)
+    return dict(
+        changed=bool(need_resize or need_move),
+        unmaximize=False,
+        resize=(new_cw, new_ch) if need_resize else None,
+        move=(new_fx, new_fy) if need_move else None,
+    )
+
+
 class LiveMapWindow(W.QDialog):
     """Non-modal real-time panel map popup window opened from the Task Run tab."""
 
-    def __init__(self, source_provider, parent=None, *, active_event=None):
+    _MIN_CLIENT_W = 460
+    _MIN_CLIENT_H = 340
+
+    def __init__(self, source_provider, parent=None, *, active_event=None, owner=None):
         super().__init__(parent)
         self._source_provider = source_provider
         self._active_event = active_event
+        owner_obj = owner if owner is not None else parent
+        self._owner_ref = weakref.ref(owner_obj) if owner_obj is not None else None
+        self._clamping_geometry = False
+        self._screen_signals_connected = False
+        self._connected_screens = []
         self.model = PanelMapModel()
 
         flags = getattr(QtCore.Qt, 'WindowType', QtCore.Qt)
         self.setWindowFlags(
             flags.Window
+            | flags.WindowTitleHint
+            | flags.WindowSystemMenuHint
             | flags.WindowMinimizeButtonHint
             | flags.WindowMaximizeButtonHint
             | flags.WindowCloseButtonHint
         )
         self.setWindowTitle('实时Map显示 · 大板理论封装与计算状态')
-        self.resize(1080, 760)
+        self.setMinimumSize(self._MIN_CLIENT_W, self._MIN_CLIENT_H)
+
+        sp_enum = getattr(W.QSizePolicy, 'Policy', W.QSizePolicy)
 
         layout = W.QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
         top_bar = W.QHBoxLayout()
+        top_bar.setSpacing(6)
         self.fit_button = W.QPushButton('适应整版')
         self.fit_button.setToolTip('适应整版视图（快捷键：F）')
         self.refresh_button = W.QPushButton('手动刷新')
         self.clear_selection_button = W.QPushButton('清除选中')
         self.summary_label = W.QLabel('正在载入大板坐标…')
         self.summary_label.setStyleSheet('QLabel { color: #1e293b; font-weight: bold; }')
+        self.summary_label.setSizePolicy(sp_enum.Ignored, sp_enum.Preferred)
+        self.summary_label.setMinimumWidth(0)
+        self.minimize_button = W.QPushButton('最小化')
+        self.minimize_button.setToolTip('最小化实时Map窗口（即使外部全屏遮挡标题栏也可一键最小化）')
+        self.close_window_button = W.QPushButton('关闭')
+        self.close_window_button.setToolTip('关闭实时Map窗口（快捷键：Ctrl+W）')
+        self.close_window_button.setStyleSheet(
+            'QPushButton { color: #991b1b; font-weight: bold; padding: 3px 10px; }'
+        )
+        for _btn in (
+            self.fit_button,
+            self.refresh_button,
+            self.clear_selection_button,
+            self.minimize_button,
+            self.close_window_button,
+        ):
+            _btn.setAutoDefault(False)
+            _btn.setDefault(False)
         top_bar.addWidget(self.fit_button)
         top_bar.addWidget(self.refresh_button)
         top_bar.addWidget(self.clear_selection_button)
         top_bar.addSpacing(8)
         top_bar.addWidget(self.summary_label, 1)
+        top_bar.addSpacing(8)
+        top_bar.addWidget(self.minimize_button)
+        top_bar.addWidget(self.close_window_button)
         layout.addLayout(top_bar)
 
         legend_frame = W.QFrame()
         legend_frame.setStyleSheet(
             'QFrame { background: #f1f5f9; border: 1px solid #cbd5e1; border-radius: 5px; }'
         )
-        legend_layout = W.QHBoxLayout(legend_frame)
+        legend_layout = W.QGridLayout(legend_frame)
         legend_layout.setContentsMargins(10, 4, 10, 4)
-        legend_layout.setSpacing(12)
+        legend_layout.setHorizontalSpacing(14)
+        legend_layout.setVerticalSpacing(3)
         legend_items = (
             (COLOR_BORDER_UNMEASURED, STATUS_UNMEASURED, '无量测理论位（仅边框·填原图）'),
             (COLOR_BORDER_MEASURED, STATUS_PENDING, '有量测·未处理（蓝框+斜纹）'),
@@ -1714,35 +1873,45 @@ class LiveMapWindow(W.QDialog):
             (COLOR_BORDER_MEASURED, STATUS_ERROR, '已完成 ERROR（橙实心）'),
             (COLOR_BORDER_MEASURED, STATUS_FAIL, '已完成 FAIL（红实心）'),
         )
-        for border_hex, status_code, caption in legend_items:
-            pair = W.QHBoxLayout()
+        for idx, (border_hex, status_code, caption) in enumerate(legend_items):
+            cell_widget = W.QWidget(legend_frame)
+            cell_widget.setStyleSheet('QWidget { background: transparent; border: none; }')
+            pair = W.QHBoxLayout(cell_widget)
+            pair.setContentsMargins(0, 0, 0, 0)
             pair.setSpacing(4)
-            pair.addWidget(_LegendSwatch(border_hex, status_code, legend_frame))
-            lbl = W.QLabel(caption, legend_frame)
+            pair.addWidget(_LegendSwatch(border_hex, status_code, cell_widget))
+            lbl = W.QLabel(caption, cell_widget)
             lbl.setStyleSheet('QLabel { color: #334155; font-size: 11px; border: none; background: transparent; }')
             pair.addWidget(lbl)
-            legend_layout.addLayout(pair)
-        legend_layout.addStretch(1)
+            legend_layout.addWidget(cell_widget, idx // 3, idx % 3)
+        legend_layout.setColumnStretch(3, 1)
         layout.addWidget(legend_frame)
 
         self.canvas = LiveMapCanvas(self.model, self)
         layout.addWidget(self.canvas, 1)
 
         bottom_bar = W.QHBoxLayout()
-        self.hover_label = W.QLabel('操作提示：滚轮缩放 · 左键/中键拖拽平移 · 单击封装查看右上角状态与问题统计 · 按 F 或双击空白适应整版')
+        self.hover_label = W.QLabel('操作提示：滚轮缩放 · 左键/中键拖拽平移 · 单击封装查看右上角状态与问题统计 · 按 F 适应整版 · Ctrl+W 关闭')
         self.hover_label.setStyleSheet('QLabel { color: #475569; font-size: 11px; }')
+        self.hover_label.setSizePolicy(sp_enum.Ignored, sp_enum.Preferred)
+        self.hover_label.setMinimumWidth(0)
         self.source_label = W.QLabel('')
         self.source_label.setStyleSheet('QLabel { color: #64748b; font-size: 11px; }')
-        bottom_bar.addWidget(self.hover_label, 1)
-        bottom_bar.addWidget(self.source_label)
+        self.source_label.setSizePolicy(sp_enum.Ignored, sp_enum.Preferred)
+        self.source_label.setMinimumWidth(0)
+        self.source_label.setMaximumWidth(280)
+        bottom_bar.addWidget(self.hover_label, 2)
+        bottom_bar.addWidget(self.source_label, 1)
         layout.addLayout(bottom_bar)
 
         self.fit_button.clicked.connect(self.canvas.fit_to_panel)
         self.refresh_button.clicked.connect(lambda: self.refresh_now(force=True))
         self.clear_selection_button.clicked.connect(lambda: self.canvas.select_slot(None))
-        self.canvas.hoverChanged.connect(self.hover_label.setText)
+        self.minimize_button.clicked.connect(self.showMinimized)
+        self.close_window_button.clicked.connect(self.close)
+        self.canvas.hoverChanged.connect(self._set_hover_text)
 
-        # Window-wide 'F' shortcut so pressing F fits the whole panel regardless of child widget focus.
+        # Window-wide 'F' (fit) and 'Ctrl+W' (close) shortcuts regardless of child widget focus.
         shortcut_cls = getattr(QtGui, 'QShortcut', None) or getattr(W, 'QShortcut', None)
         if shortcut_cls is not None:
             ctx = getattr(QtCore.Qt, 'ShortcutContext', QtCore.Qt).WindowShortcut
@@ -1752,10 +1921,268 @@ class LiveMapWindow(W.QDialog):
             self._fit_shortcut_shift = shortcut_cls(QtGui.QKeySequence('Shift+F'), self)
             self._fit_shortcut_shift.setContext(ctx)
             self._fit_shortcut_shift.activated.connect(self.canvas.fit_to_panel)
+            self._close_shortcut = shortcut_cls(QtGui.QKeySequence('Ctrl+W'), self)
+            self._close_shortcut.setContext(ctx)
+            self._close_shortcut.activated.connect(self.close)
 
         self._poll_timer = QtCore.QTimer(self)
         self._poll_timer.setInterval(600)
         self._poll_timer.timeout.connect(self._on_timer)
+
+        self._clamp_timer = QtCore.QTimer(self)
+        self._clamp_timer.setSingleShot(True)
+        self._clamp_timer.timeout.connect(self._run_deferred_clamp)
+
+        self._post_show_clamp_timer = QtCore.QTimer(self)
+        self._post_show_clamp_timer.setSingleShot(True)
+        self._post_show_clamp_timer.timeout.connect(self._run_deferred_clamp)
+
+        self._apply_initial_geometry()
+        self._connect_screen_signals()
+
+    def _set_hover_text(self, text: str):
+        self.hover_label.setText(text)
+        self.hover_label.setToolTip(text)
+
+    def _target_screen(self):
+        """Select the QScreen containing this window (or owner window before first show, or primaryScreen)."""
+        gui_app = getattr(QtGui, 'QGuiApplication', None)
+        screens = list(gui_app.screens()) if gui_app is not None else []
+        if self.isVisible() and screens:
+            fr = self.frameGeometry()
+            if fr.isValid() and fr.width() > 0 and fr.height() > 0:
+                center = fr.center()
+                for sc in screens:
+                    if sc.geometry().contains(center):
+                        return sc
+                best_sc = None
+                best_area = 0
+                for sc in screens:
+                    inter = sc.geometry().intersected(fr)
+                    if inter.isValid():
+                        area = inter.width() * inter.height()
+                        if area > best_area:
+                            best_area = area
+                            best_sc = sc
+                if best_sc is not None:
+                    return best_sc
+        else:
+            # Before first show(), QDialog.screen() defaults to primaryScreen(); prefer owner's monitor first.
+            owner = self._owner_ref() if self._owner_ref is not None else None
+            if owner is not None:
+                try:
+                    sc = owner.screen()
+                    if sc is not None:
+                        return sc
+                except Exception:
+                    pass
+        try:
+            sc = self.screen()
+            if sc is not None:
+                return sc
+        except Exception:
+            pass
+        owner = self._owner_ref() if self._owner_ref is not None else None
+        if owner is not None:
+            try:
+                sc = owner.screen()
+                if sc is not None:
+                    return sc
+            except Exception:
+                pass
+        if gui_app is not None:
+            return gui_app.primaryScreen()
+        return None
+
+    @staticmethod
+    def _all_screen_available_rects() -> list[tuple[int, int, int, int]]:
+        gui_app = getattr(QtGui, 'QGuiApplication', None)
+        screens = list(gui_app.screens()) if gui_app is not None else []
+        rects: list[tuple[int, int, int, int]] = []
+        for sc in screens:
+            try:
+                ag = sc.availableGeometry()
+            except Exception:
+                continue
+            if ag.isValid() and ag.width() > 0 and ag.height() > 0:
+                rects.append((ag.x(), ag.y(), ag.width(), ag.height()))
+        return rects
+
+    def _apply_initial_geometry(self):
+        sc = self._target_screen()
+        avail = sc.availableGeometry() if sc is not None else QtCore.QRect()
+        if avail.isValid() and avail.width() > 0 and avail.height() > 0:
+            est_w_margin = 16
+            est_h_margin = 48
+            max_cw = max(200, avail.width() - est_w_margin)
+            max_ch = max(200, avail.height() - est_h_margin)
+            init_w = min(1080, max(min(self._MIN_CLIENT_W, max_cw), int(avail.width() * 0.90) - est_w_margin))
+            init_h = min(760, max(min(self._MIN_CLIENT_H, max_ch), int(avail.height() * 0.88) - est_h_margin))
+            init_w = min(init_w, max_cw)
+            init_h = min(init_h, max_ch)
+            self.resize(init_w, init_h)
+            pos_x = avail.x() + max(0, (avail.width() - (init_w + est_w_margin)) // 2)
+            pos_y = avail.y() + max(0, (avail.height() - (init_h + est_h_margin)) // 2)
+            self.move(pos_x, pos_y)
+        else:
+            self.resize(1080, 760)
+
+    def _connect_screen_signals(self):
+        if self._screen_signals_connected:
+            return
+        gui_app = getattr(QtGui, 'QGuiApplication', None)
+        app = gui_app.instance() if gui_app is not None else None
+        if app is None:
+            return
+        self._screen_signals_connected = True
+        for sig_name in ('screenAdded', 'screenRemoved', 'primaryScreenChanged'):
+            sig = getattr(app, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.connect(self._on_screens_changed)
+                except Exception:
+                    pass
+        self._bind_current_screens()
+
+    def _bind_current_screens(self):
+        gui_app = getattr(QtGui, 'QGuiApplication', None)
+        screens = list(gui_app.screens()) if gui_app is not None else []
+        live_ids = {id(s) for s in screens}
+        # Prune stale/removed QScreen entries (checking identity without dereferencing deleted C++ wrappers).
+        self._connected_screens = [s for s in self._connected_screens if id(s) in live_ids]
+        connected_ids = {id(s) for s in self._connected_screens}
+        for sc in screens:
+            if id(sc) in connected_ids:
+                continue
+            try:
+                sig = getattr(sc, 'availableGeometryChanged', None)
+                if sig is not None:
+                    sig.connect(self._on_screen_available_changed)
+                    self._connected_screens.append(sc)
+                    connected_ids.add(id(sc))
+            except Exception:
+                pass
+
+    def _disconnect_screen_signals(self):
+        if not self._screen_signals_connected:
+            self._connected_screens.clear()
+            return
+        self._screen_signals_connected = False
+        try:
+            gui_app = getattr(QtGui, 'QGuiApplication', None)
+            app = gui_app.instance() if gui_app is not None else None
+            if app is not None:
+                for sig_name in ('screenAdded', 'screenRemoved', 'primaryScreenChanged'):
+                    try:
+                        sig = getattr(app, sig_name, None)
+                        if sig is not None:
+                            sig.disconnect(self._on_screens_changed)
+                    except Exception:
+                        pass
+            for sc in list(self._connected_screens):
+                try:
+                    sig = getattr(sc, 'availableGeometryChanged', None)
+                    if sig is not None:
+                        sig.disconnect(self._on_screen_available_changed)
+                except Exception:
+                    pass
+        finally:
+            self._connected_screens.clear()
+
+    def _on_screens_changed(self, *_args):
+        self._bind_current_screens()
+        if self.isVisible() and not self.isMinimized():
+            self._schedule_screen_clamp(40)
+
+    def _on_screen_available_changed(self, *_args):
+        if self.isVisible() and not self.isMinimized():
+            self._schedule_screen_clamp(40)
+
+    def _schedule_screen_clamp(self, delay_ms: int = 0):
+        if self._clamping_geometry or self.isMinimized():
+            return
+        self._clamp_timer.start(max(0, int(delay_ms)))
+
+    def _run_deferred_clamp(self):
+        if not self.isVisible() or self.isMinimized():
+            return
+        try:
+            mb_enum = getattr(QtCore.Qt, 'MouseButton', QtCore.Qt)
+            if W.QApplication.mouseButtons() != mb_enum.NoButton:
+                self._clamp_timer.start(120)
+                return
+        except Exception:
+            pass
+        self.ensure_on_screen(shrink_if_needed=True)
+
+    def ensure_on_screen(self, *, shrink_if_needed: bool = True, avail_override=None) -> bool:
+        """Clamp window size and position inside the target screen's availableGeometry().
+
+        Guarantees the OS titlebar (Minimize / Maximize / Close buttons) is never pushed above
+        the top of the screen or off the right edge, even after external fullscreen preemption
+        or DPI/resolution changes. Returns True iff window geometry/state was adjusted.
+        """
+        if self._clamping_geometry or self.isMinimized():
+            return False
+        if avail_override is not None:
+            avail = avail_override
+        else:
+            sc = self._target_screen()
+            avail = sc.availableGeometry() if sc is not None else QtCore.QRect()
+        if not avail.isValid() or avail.width() <= 0 or avail.height() <= 0:
+            return False
+
+        exited_special_state = False
+        self._clamping_geometry = True
+        try:
+            changed_any = False
+            if self.isFullScreen():
+                self.showNormal()
+                changed_any = True
+                exited_special_state = True
+
+            is_max = bool(self.isMaximized())
+            fr = self.frameGeometry()
+            gm = self.geometry()
+            est_margins = (0, 0, 0, 0) if (self.isVisible() and (gm.y() - fr.y()) > 0) else (
+                (0, 0, 0, 0) if avail_override is not None else (8, 36, 8, 8)
+            )
+            plan = compute_clamped_window_geometry(
+                (fr.x(), fr.y(), fr.width(), fr.height()),
+                (gm.x(), gm.y(), gm.width(), gm.height()),
+                (avail.x(), avail.y(), avail.width(), avail.height()),
+                min_client_w=self._MIN_CLIENT_W,
+                min_client_h=self._MIN_CLIENT_H,
+                est_frame_margins=est_margins,
+                is_maximized=is_max,
+                allow_shrink=bool(shrink_if_needed),
+            )
+            if not plan['changed']:
+                return changed_any
+
+            if plan['unmaximize']:
+                self.showNormal()
+                changed_any = True
+                exited_special_state = True
+
+            if shrink_if_needed and plan['resize'] is not None:
+                new_w, new_h = plan['resize']
+                # Cap minimumSize temporarily if screen is smaller than default minimum.
+                if new_w < self.minimumWidth() or new_h < self.minimumHeight():
+                    self.setMinimumSize(min(self.minimumWidth(), new_w), min(self.minimumHeight(), new_h))
+                self.resize(new_w, new_h)
+                changed_any = True
+
+            if plan['move'] is not None:
+                new_x, new_y = plan['move']
+                self.move(new_x, new_y)
+                changed_any = True
+
+            return changed_any
+        finally:
+            self._clamping_geometry = False
+            if exited_special_state and self.isVisible() and not self.isMinimized():
+                self._schedule_screen_clamp(40)
 
     def _update_summary_text(self):
         m = self.model
@@ -1763,21 +2190,28 @@ class LiveMapWindow(W.QDialog):
         if m.count == 0:
             if m.last_error:
                 self.summary_label.setText(m.last_error)
+                self.summary_label.setToolTip(m.last_error)
                 self.summary_label.setStyleSheet('QLabel { color: #b91c1c; font-weight: bold; }')
             else:
-                self.summary_label.setText('未检测到理论坐标或已导入封装')
+                text = '未检测到理论坐标或已导入封装'
+                self.summary_label.setText(text)
+                self.summary_label.setToolTip(text)
                 self.summary_label.setStyleSheet('QLabel { color: #1e293b; font-weight: bold; }')
             self.source_label.setText('')
+            self.source_label.setToolTip('')
             return
         head = f'理论总数 {m.theory_count}' if m.has_theory else f'已导入 {m.count}'
         warn_suffix = f' · 警告：{m.last_error}' if m.last_error else ''
-        self.summary_label.setStyleSheet('QLabel { color: #1e293b; font-weight: bold; }')
-        self.summary_label.setText(
+        summary_text = (
             f'{head} · 有量测 {m.measured_count} · 无量测(原图) {m.unmeasured_count} | '
             f'未处理 {c[STATUS_PENDING]} · 处理中 {c[STATUS_RUNNING]} · '
             f'PASS {c[STATUS_PASS]} · ERROR {c[STATUS_ERROR]} · FAIL {c[STATUS_FAIL]}{warn_suffix}'
         )
+        self.summary_label.setStyleSheet('QLabel { color: #1e293b; font-weight: bold; }')
+        self.summary_label.setText(summary_text)
+        self.summary_label.setToolTip(summary_text)
         self.source_label.setText(m.source_label)
+        self.source_label.setToolTip(m.source_label)
 
     def refresh_now(self, *, force=False, refit=False):
         try:
@@ -1809,14 +2243,64 @@ class LiveMapWindow(W.QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._connect_screen_signals()
         if self.isMinimized():
             self._set_active(False)
             self._poll_timer.stop()
             return
+        self.ensure_on_screen(shrink_if_needed=True)
+        # Re-check after native OS/DWM window frame & DPI scaling settle.
+        self._schedule_screen_clamp(0)
+        self._post_show_clamp_timer.start(120)
         self._set_active(True)
         self.refresh_now(force=False)
         if not self._poll_timer.isActive():
             self._poll_timer.start()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self._clamping_geometry or not self.isVisible() or self.isMinimized():
+            return
+        sc = self._target_screen()
+        avail = sc.availableGeometry() if sc is not None else QtCore.QRect()
+        if not avail.isValid():
+            return
+        fr = self.frameGeometry()
+        gm = self.geometry()
+        if self.isMaximized():
+            if gm.top() < avail.top() or fr.top() < avail.top() - 24 or (gm.x() + gm.width()) > (avail.x() + avail.width() + 24):
+                self._schedule_screen_clamp(60)
+            return
+        avail_rects = self._all_screen_available_rects() or [(avail.x(), avail.y(), avail.width(), avail.height())]
+        if not titlebar_controls_visible_on_screens((fr.x(), fr.y(), fr.width(), fr.height()), avail_rects):
+            self._schedule_screen_clamp(90)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._clamping_geometry or not self.isVisible() or self.isMinimized() or self.isMaximized():
+            return
+        sc = self._target_screen()
+        avail = sc.availableGeometry() if sc is not None else QtCore.QRect()
+        if not avail.isValid():
+            return
+        fr = self.frameGeometry()
+        gm = self.geometry()
+        top_margin = max(0, gm.top() - fr.top())
+        avail_rects = self._all_screen_available_rects() or [(avail.x(), avail.y(), avail.width(), avail.height())]
+        if (
+            not titlebar_controls_visible_on_screens((fr.x(), fr.y(), fr.width(), fr.height()), avail_rects)
+            or (gm.height() + top_margin) > avail.height()
+            or gm.width() > avail.width()
+        ):
+            self._schedule_screen_clamp(90)
+
+    def event(self, ev):
+        ev_type = getattr(QtCore.QEvent, 'Type', QtCore.QEvent)
+        t = ev.type()
+        if t in (ev_type.WindowActivate, ev_type.ApplicationActivate):
+            if self.isVisible() and not self.isMinimized():
+                self._schedule_screen_clamp(0)
+        return super().event(ev)
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -1824,9 +2308,12 @@ class LiveMapWindow(W.QDialog):
         if event.type() == ev_type.WindowStateChange:
             if self.isMinimized():
                 self._poll_timer.stop()
+                self._clamp_timer.stop()
+                self._post_show_clamp_timer.stop()
                 self._set_active(False)
                 self.model.close()
             elif self.isVisible():
+                self._schedule_screen_clamp(0)
                 self._set_active(True)
                 self.refresh_now(force=False)
                 if not self._poll_timer.isActive():
@@ -1834,12 +2321,20 @@ class LiveMapWindow(W.QDialog):
 
     def hideEvent(self, event):
         self._poll_timer.stop()
+        self._clamp_timer.stop()
+        self._post_show_clamp_timer.stop()
         self._set_active(False)
         self.model.close()
         super().hideEvent(event)
 
     def _release_on_close(self):
         self._poll_timer.stop()
+        self._clamp_timer.stop()
+        self._post_show_clamp_timer.stop()
+        try:
+            self._disconnect_screen_signals()
+        except Exception:
+            pass
         self._set_active(False)
         self.model.release_memory()
         self.canvas.release_memory()
