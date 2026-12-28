@@ -29,10 +29,11 @@ def table_file(path):
 
 def measurement_root(excel):
     """Find the DIE directory level, including an archive's enclosing folder."""
+    from .mark_info import is_mark_sidecar_file
     from .theory_coords import is_theory_coords_excel
 
     def _is_measurement_table(path):
-        return table_file(path) and not is_theory_coords_excel(path)
+        return table_file(path) and not is_theory_coords_excel(path) and not is_mark_sidecar_file(path)
 
     root = Path(excel)
     while True:

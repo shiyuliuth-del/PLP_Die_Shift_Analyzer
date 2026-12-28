@@ -18,6 +18,7 @@ from .supplement import (
 )
 from . import quadrants
 from .re_project_format import is_project as is_layer_project
+from .mark_info import is_mark_sidecar_file
 from .theory_coords import discover_theory_coords_files, is_theory_coords_excel
 
 SETTINGS = 'RealDataAnalyse.project.json'
@@ -329,7 +330,7 @@ def load_folder(folder, backend='DieShiftAnalyze'):
                 directories.append(legacy_excel if legacy_excel.is_dir() else root)
             for directory in die_folders or directories:
                 for path in sorted(directory.iterdir()):
-                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path):
+                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path) and not is_mark_sidecar_file(path):
                         path = inside(directory,path)
                         if path not in known and path not in excluded:
                             files.append(dict(path=str(path),enabled=True))
@@ -401,6 +402,8 @@ def load_folder(folder, backend='DieShiftAnalyze'):
             if not theory_coords and 'theory_coords' not in saved:
                 theory_coords = str(path)
             continue
+        if path.is_file() and is_mark_sidecar_file(path):
+            continue
         entry = dict(path=str(path), enabled=bool(item.get('enabled', True)))
         if 'profile' in item:
             entry['profile'] = copy.deepcopy(item['profile'])
@@ -417,9 +420,32 @@ def load_folder(folder, backend='DieShiftAnalyze'):
     profile = copy.deepcopy(saved.get('profile', default_profile))
     if not measurement or not set(profile['columns']).intersection(HEADINGS):
         profile = copy.deepcopy(default_profile if measurement else profile)
+    from .mark_info import analyze_panel_marks, normalize_mark_list
+    mark_search_dirs = []
+    if measurement and measurement.get('root'):
+        mark_search_dirs.append(Path(measurement['root']))
+    mark_search_dirs.append(excel)
+    if legacy_excel.is_dir():
+        mark_search_dirs.append(legacy_excel)
+    mark_search_dirs.append(root)
+    auto_mark_info = analyze_panel_marks(mark_search_dirs, project_root=root)
+    marks_customized = bool(saved.get('marks_customized', False))
+    if marks_customized and isinstance(saved.get('marks'), list):
+        marks_rows = normalize_mark_list(saved.get('marks'))
+        mark_info = dict(
+            auto_mark_info,
+            marks=marks_rows,
+            customized=True,
+            summary=(f'已载入 {len(marks_rows)} 个已保存 Mark（大板坐标，单位 μm；可手动编辑或点击「重新解析Mark」）'
+                     if marks_rows else '已保存为空 Mark 列表（可手动添加或点击「重新解析Mark」）'),
+        )
+    else:
+        marks_rows = list(auto_mark_info['marks'])
+        mark_info = dict(auto_mark_info, marks=marks_rows, customized=False)
     return dict(folder=str(root), workspace=str(workspace), project=str(project), files=normalized,
                 template=template, templates=[str(p) for p in templates], theory_coords=theory_coords,
                 layer_definition_file=layer_def_path,
+                marks=marks_rows, mark_info=mark_info, marks_customized=marks_customized,
                 database=str(database), output=str(output),
                 profile=profile, controls=controls, shared_mapping=bool(saved.get('shared_mapping', True)),
                 measurement=measurement, supplement=supplement, excluded_excel=sorted(map(str,excluded)))
@@ -503,7 +529,7 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
                 if not directory.is_dir():
                     continue
                 for path in sorted(directory.iterdir()):
-                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path):
+                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path) and not is_mark_sidecar_file(path):
                         resolved = inside(directory, path)
                         if resolved not in seen:
                             seen.add(resolved)
@@ -540,6 +566,15 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
     layer_def_path = str(discovered_layerdefs[0]) if discovered_layerdefs else ''
 
     templates = discover_templates(root)
+    from .mark_info import analyze_panel_marks
+    mark_search_dirs = []
+    if measurement and measurement.get('root'):
+        mark_search_dirs.append(Path(measurement['root']))
+    mark_search_dirs.append(excel)
+    if legacy_excel.is_dir():
+        mark_search_dirs.append(legacy_excel)
+    mark_search_dirs.append(root)
+    mark_info = analyze_panel_marks(mark_search_dirs, project_root=root)
     default_profile = dict(DEFAULT_PROFILE, columns={label: label for label in HEADINGS}) if measurement else DEFAULT_PROFILE
     return dict(
         files=files, measurement=measurement, supplement=supplement, die_count=die_count,
@@ -547,11 +582,14 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
         template=format_templates_text(templates), templates=[str(p) for p in templates],
         theory_coords=theory_coords,
         layer_definition_file=layer_def_path,
+        marks=list(mark_info['marks']),
+        mark_info=mark_info,
     )
 
 
 def save_folder(folder, project, files, database, output, profile, controls, shared_mapping=True, template=None,
-                measurement=None, excluded_excel=(), theory_coords=None, layer_definition_file_path=None):
+                measurement=None, excluded_excel=(), theory_coords=None, layer_definition_file_path=None,
+                marks=None, marks_customized=None):
     root = Path(folder).resolve()
     workspace = provision_project(root)
     def relative(path):
@@ -586,6 +624,11 @@ def save_folder(folder, project, files, database, output, profile, controls, sha
         if ld_text:
             ld_path = layer_definition_file(root, ld_text)
             payload['layer_definition_file'] = relative(ld_path)
+    if marks is not None:
+        from .mark_info import normalize_mark_list
+        payload['marks'] = normalize_mark_list(marks)
+    if marks_customized is not None:
+        payload['marks_customized'] = bool(marks_customized)
     if measurement:
         payload['measurement'] = {key: value for key, value in measurement.items() if key != 'root'}
     selected = {inside(root,item['path']) for item in files}

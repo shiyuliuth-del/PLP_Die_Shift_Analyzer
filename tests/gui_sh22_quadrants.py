@@ -108,7 +108,8 @@ def check(root):
         outcome = client('--run', args)
         assert outcome['state'] == 'completed' and verify_crc(output), outcome
         assert outcome.get('yield_excel') and Path(outcome['yield_excel']).is_file() and len(outcome.get('txt_maps') or ()) == 4
-        expected_out = [output.name, Path(outcome['yield_excel']).name, *(Path(p).name for p in outcome['txt_maps'])]
+        assert outcome.get('map_image') and Path(outcome['map_image']).is_file()
+        expected_out = [output.name, Path(outcome['yield_excel']).name, Path(outcome['map_image']).name, *(Path(p).name for p in outcome['txt_maps'])]
         assert sorted(p.name for p in output.parent.iterdir()) == sorted(expected_out)
         with closing(sqlite3.connect(database)) as db:
             committed = dict(db.execute("select seq,task from packages where state in ('committed','committed_with_issues')"))

@@ -34,6 +34,7 @@ from .ws_policy import (
     normalize_ws_gate,
 )
 from . import quadrants
+from .mark_info import MARK_TABLE_HEADERS, analyze_panel_marks, format_mark_number, normalize_mark_list
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
 from .projects import (
     copy_excel,
@@ -379,6 +380,8 @@ class Window(W.QMainWindow):
         self.mapping_file = None
         self.mapping_mode = True
         self.mapping_guard = False
+        self._marks_guard = False
+        self._marks_customized = False
         self.settings = QtCore.QSettings('DieShiftAnalyze', 'RealDataAnalyse')
         self.installation_key = sha256(os.path.normcase(str(installation().resolve())).encode()).hexdigest()[:24]
         self.logger = configure_logging(installation())
@@ -452,7 +455,18 @@ class Window(W.QMainWindow):
             '所有计算后端通用：按设定的线宽/线距下限卡控每个封装；违反时计入 ERROR（不与后端 DRC 重复计数）。'
             '选择「超出规格1自动填充原始图形」时，超规格1的封装将抛弃重构结果并在该位摆放共享原始图形 Cell（G_ORIGINAL）。'
         )
-        form.addRow(self.ws_gate_enabled)
+        self.save_final_map = W.QCheckBox('结束保存Map')
+        self.save_final_map.setChecked(True)
+        self.save_final_map.setToolTip(
+            '默认勾选：整版计算与结果输出完成后，自动在 Output 目录保存高清「实时Map显示」最终状态截图（*_Map.png）。'
+        )
+        ws_header_row = W.QHBoxLayout()
+        ws_header_row.setContentsMargins(0, 0, 0, 0)
+        ws_header_row.addWidget(self.ws_gate_enabled)
+        ws_header_row.addSpacing(18)
+        ws_header_row.addWidget(self.save_final_map)
+        ws_header_row.addStretch()
+        form.addRow(ws_header_row)
         self.ws_gate_params_row = W.QWidget()
         ws_layout = W.QHBoxLayout(self.ws_gate_params_row)
         ws_layout.setContentsMargins(0, 0, 0, 0)
@@ -589,13 +603,49 @@ class Window(W.QMainWindow):
         self.template.setClearButtonEnabled(True)
         self.template.setToolTip('支持单个或多个 GDS/OAS 模板（Template 文件夹内所有 GDS/OAS 会自动以分号分隔载入并合并至最终 OAS）')
         marks.addLayout(mark_form)
-        self.mark_table = W.QTableWidget(0, 4)
-        self.mark_table.setHorizontalHeaderLabels(['Mark名称', '形状', 'X (μm)', 'Y (μm)'])
-        self.mark_table.setEditTriggers(getattr(W.QAbstractItemView, 'EditTrigger', W.QAbstractItemView).NoEditTriggers)
+        mark_actions = W.QHBoxLayout()
+        self.add_mark_button = W.QPushButton('添加Mark')
+        self.add_mark_button.setToolTip('手动新增一行 Mark 记录并可直接编辑名称、形状、X/Y 坐标及 DX/DY 尺寸')
+        self.remove_mark_button = W.QPushButton('删除选中Mark')
+        self.remove_mark_button.setToolTip('删除当前选中的 Mark 表格行')
+        self.reload_marks_button = W.QPushButton('重新解析Mark')
+        self.reload_marks_button.setToolTip('重新读取输入目录中的 *_MarkPos.csv、*_MoveMarkPos.csv 与 TransInfo/OrigTransInfo/TransRecord 换算大板 Mark 坐标')
+        self.mark_status_label = W.QLabel()
+        self.mark_status_label.setStyleSheet('QLabel { color: #334155; font-size: 11px; }')
+        self.mark_status_label.hide()
+        mark_actions.addWidget(self.add_mark_button)
+        mark_actions.addWidget(self.remove_mark_button)
+        mark_actions.addWidget(self.reload_marks_button)
+        mark_actions.addSpacing(8)
+        mark_actions.addWidget(self.mark_status_label, 1)
+        marks.addLayout(mark_actions)
+        self.mark_table = W.QTableWidget(0, len(MARK_TABLE_HEADERS))
+        self.mark_table.setHorizontalHeaderLabels(list(MARK_TABLE_HEADERS))
+        _mark_tooltips = (
+            'Mark 名称（缺失时留空，可双击编辑）',
+            'Mark 形状，如 圆形 / 矩形（缺失时留空，可双击编辑）',
+            'Mark 在大板坐标系中的中心 X 坐标（μm）',
+            'Mark 在大板坐标系中的中心 Y 坐标（μm）',
+            'Mark 宽度尺寸 DX（μm，缺失时留空）',
+            'Mark 高度尺寸 DY（μm，缺失时留空）',
+        )
+        for _col_idx, _tip in enumerate(_mark_tooltips):
+            _hdr_item = self.mark_table.horizontalHeaderItem(_col_idx)
+            if _hdr_item is not None:
+                _hdr_item.setToolTip(_tip)
+        _edit_enum = getattr(W.QAbstractItemView, 'EditTrigger', W.QAbstractItemView)
+        self.mark_table.setEditTriggers(
+            _edit_enum.DoubleClicked | _edit_enum.EditKeyPressed | _edit_enum.AnyKeyPressed
+        )
+        self.mark_table.setSelectionBehavior(
+            getattr(W.QAbstractItemView, 'SelectionBehavior', W.QAbstractItemView).SelectRows
+        )
         self.mark_table.horizontalHeader().setStretchLastSection(True)
-        self.mark_table.setMinimumHeight(85)
-        self.mark_table.setMaximumHeight(180)
-        marks.addWidget(table_frame(self.mark_table, 100, self.settings, 'marks'))
+        for _col_idx, _col_w in enumerate((120, 72, 110, 110, 95, 95)):
+            self.mark_table.setColumnWidth(_col_idx, _col_w)
+        self.mark_table.setMinimumHeight(95)
+        self.mark_table.setMaximumHeight(200)
+        marks.addWidget(table_frame(self.mark_table, 115, self.settings, 'marks'))
         batch_layout.addStretch(1)
 
         self.task_tab = W.QWidget()
@@ -782,6 +832,10 @@ class Window(W.QMainWindow):
         self.reload_excel_button.clicked.connect(self.reload_excel_files)
         self.add_files.clicked.connect(self.select_files)
         self.remove_files.clicked.connect(self.delete_files)
+        self.add_mark_button.clicked.connect(self.add_mark_row)
+        self.remove_mark_button.clicked.connect(self.delete_mark_rows)
+        self.reload_marks_button.clicked.connect(self.reload_mark_info)
+        self.mark_table.itemChanged.connect(self._on_mark_item_changed)
         self.import_button.clicked.connect(self.do_import)
         self.run_button.clicked.connect(self.do_run)
         self.stop_button.clicked.connect(self.stop_work)
@@ -1045,9 +1099,10 @@ class Window(W.QMainWindow):
                        self.folder, self.folder_button, self.import_button, self.run_button, self.send_button,
                        self.command, self.args, self.wait_check,
                        self.endpoint, self.project, self.database, self.output, self.template, self.theory_coords, self.profile,
+                       self.add_mark_button, self.remove_mark_button, self.reload_marks_button, self.mark_table,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
                        *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets,
-                       self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled,
+                       self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled, self.save_final_map,
                        self.omit_error_packages, self.create_cells, self.compress_output):
             widget.setEnabled(not locked)
         self.sync_bypass_fields()
@@ -1374,7 +1429,7 @@ class Window(W.QMainWindow):
         for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(editable)
         self.layer_settings_button.setVisible(False)
         self.backend_dir_button.setVisible(not local)
-        for widget in (self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled,
+        for widget in (self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled, self.save_final_map,
                        self.omit_error_packages, self.create_cells, self.compress_output):
             widget.setEnabled(editable)
         self.sync_bypass_fields()
@@ -1759,6 +1814,7 @@ class Window(W.QMainWindow):
                 compensation_excel=run_val.get('compensation_excel', ''),
                 yield_excel=run_val.get('yield_excel', ''),
                 txt_maps=list(run_val.get('txt_maps') or []),
+                map_image=run_val.get('map_image', ''),
                 database=self.database.text().strip(),
             )
             st_state = 'completed' if run_val.get('state') == 'completed' else 'completed_with_errors'
@@ -1920,9 +1976,18 @@ class Window(W.QMainWindow):
             self.skip_drc_enabled.setChecked(config['controls'].get('skip_drc_enabled') is True)
             ws_saved = config['resume_ws_gate'] if 'resume_ws_gate' in config else config['controls'].get('ws_gate')
             self.set_ws_gate_config(ws_saved)
+            self.save_final_map.setChecked(config['controls'].get('save_final_map', True) is True)
             self.progress.set_show_spec1(
                 is_spec1_strategy(self.ws_gate_config()) or bool(config.get('spec1_packages'))
             )
+            _mi = config.get('mark_info') or {}
+            self.set_marks(
+                config.get('marks', ()),
+                summary=_mi.get('summary', ''),
+                customized=bool(config.get('marks_customized', False)),
+            )
+            for _mw in (_mi.get('warnings') or ()):
+                self.log('Mark信息提示 · ' + str(_mw))
             self.ignore_measurement_failure.setChecked(config.get('resume_skip_failed',
                                                                  config['controls'].get('skip_failed_measurements',False) is True))
             self.omit_error_packages.setChecked(config.get('resume_omit_error_packages',
@@ -2113,6 +2178,199 @@ class Window(W.QMainWindow):
                     enable_arc_uniform=self.opt_arc_uniform.isChecked(),
                     enable_curve_uniform=self.opt_curve_uniform.isChecked())
 
+    def set_marks(self, marks, *, summary='', customized=False):
+        """Populate the 6-column editable Mark table from normalized Mark dicts."""
+        self._marks_guard = True
+        self._marks_customized = bool(customized)
+        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
+        try:
+            normalized = normalize_mark_list(marks)
+            self.mark_table.setRowCount(len(normalized))
+            for r_idx, rec in enumerate(normalized):
+                vals = (
+                    rec['name'],
+                    rec['shape'],
+                    format_mark_number(rec['x_um']),
+                    format_mark_number(rec['y_um']),
+                    format_mark_number(rec['dx_um']),
+                    format_mark_number(rec['dy_um']),
+                )
+                for c_idx, text in enumerate(vals):
+                    item = W.QTableWidgetItem(text)
+                    item.setData(role, text)
+                    if c_idx >= 2:
+                        align = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt)
+                        item.setTextAlignment(align.AlignRight | align.AlignVCenter)
+                    self.mark_table.setItem(r_idx, c_idx, item)
+            self._update_mark_status_label(summary)
+        finally:
+            self._marks_guard = False
+
+    def _update_mark_status_label(self, summary=''):
+        if not hasattr(self, 'mark_status_label'):
+            return
+        text = str(summary or '').strip()
+        if not text:
+            cnt = self.mark_table.rowCount()
+            if cnt > 0:
+                tag = '（已手动编辑）' if self._marks_customized else ''
+                text = f'当前共 {cnt} 个 Mark{tag}'
+        if text:
+            self.mark_status_label.setText(text)
+            self.mark_status_label.setToolTip(text)
+            self.mark_status_label.show()
+        else:
+            self.mark_status_label.clear()
+            self.mark_status_label.hide()
+
+    def mark_entries(self):
+        """Read all Mark rows currently shown in ``self.mark_table`` into canonical dicts."""
+        raw = []
+        for r_idx in range(self.mark_table.rowCount()):
+            def _cell(c_idx):
+                it = self.mark_table.item(r_idx, c_idx)
+                return it.text().strip() if it is not None else ''
+            raw.append(dict(
+                name=_cell(0),
+                shape=_cell(1),
+                x_um=_cell(2),
+                y_um=_cell(3),
+                dx_um=_cell(4),
+                dy_um=_cell(5),
+            ))
+        return normalize_mark_list(raw)
+
+    def _on_mark_item_changed(self, item):
+        if getattr(self, '_marks_guard', False) or item is None:
+            return
+        col = item.column()
+        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
+        text = item.text().strip()
+        prev = str(item.data(role) or '')
+        if col >= 2:
+            if text:
+                try:
+                    val = float(text)
+                    import math as _math
+                    if not _math.isfinite(val) or (col in (4, 5) and val < 0.0):
+                        raise ValueError('invalid')
+                except ValueError:
+                    self._marks_guard = True
+                    try:
+                        item.setText(prev)
+                    finally:
+                        self._marks_guard = False
+                    hdr = MARK_TABLE_HEADERS[col] if col < len(MARK_TABLE_HEADERS) else f'列{col + 1}'
+                    self.log(f'Mark表格「{hdr}」须为有效数值（DX/DY 不能为负），已恢复原值')
+                    return
+                formatted = format_mark_number(val)
+            else:
+                formatted = ''
+            self._marks_guard = True
+            try:
+                if item.text() != formatted:
+                    item.setText(formatted)
+                item.setData(role, formatted)
+            finally:
+                self._marks_guard = False
+        else:
+            self._marks_guard = True
+            try:
+                if item.text() != text:
+                    item.setText(text)
+                item.setData(role, text)
+            finally:
+                self._marks_guard = False
+        self._marks_customized = True
+        self._update_mark_status_label()
+        if self.project_root is not None and self.worker is None and self.folder.text() == str(self.project_root) and self.project.text().strip():
+            try:
+                self.persist(check_folder=False)
+            except (OSError, ValueError):
+                pass
+
+    def add_mark_row(self):
+        """Append one editable blank row to the Mark table and begin editing."""
+        self._marks_guard = True
+        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
+        align = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt)
+        try:
+            row = self.mark_table.rowCount()
+            self.mark_table.insertRow(row)
+            for col in range(len(MARK_TABLE_HEADERS)):
+                item = W.QTableWidgetItem('')
+                item.setData(role, '')
+                if col >= 2:
+                    item.setTextAlignment(align.AlignRight | align.AlignVCenter)
+                self.mark_table.setItem(row, col, item)
+        finally:
+            self._marks_guard = False
+        self._update_mark_status_label()
+        self.mark_table.setCurrentCell(row, 0)
+        first = self.mark_table.item(row, 0)
+        if first is not None:
+            self.mark_table.editItem(first)
+
+    def delete_mark_rows(self):
+        """Remove all currently selected rows from the Mark table."""
+        rows = sorted({index.row() for index in self.mark_table.selectedIndexes()}, reverse=True)
+        if not rows:
+            cur = self.mark_table.currentRow()
+            if cur >= 0:
+                rows = [cur]
+        if not rows:
+            return
+        self._marks_guard = True
+        try:
+            for r_idx in rows:
+                self.mark_table.removeRow(r_idx)
+        finally:
+            self._marks_guard = False
+        self._marks_customized = True
+        self._update_mark_status_label()
+        if self.project_root is not None and self.worker is None and self.folder.text() == str(self.project_root) and self.project.text().strip():
+            try:
+                self.persist(check_folder=False)
+            except (OSError, ValueError):
+                pass
+
+    def reload_mark_info(self):
+        """Re-scan input directory MarkPos / MoveMarkPos / coordinate conversion files and refresh table."""
+        if self.worker:
+            return
+        if self.project_root is None:
+            self.log('请先选择项目文件夹')
+            return
+        root = self.project_root
+        meas = copy.deepcopy(self.measurement)
+
+        def scan(stop, progress):
+            progress(dict(text='正在读取 MarkPos / MoveMarkPos 与坐标换算文件…', current=0, total=1))
+            search_dirs = []
+            if meas and meas.get('root'):
+                search_dirs.append(Path(meas['root']))
+            search_dirs.append(root / REALDATA_DIRECTORY / 'Excel')
+            leg = root / 'Excel'
+            if leg.is_dir():
+                search_dirs.append(leg)
+            search_dirs.append(root)
+            return analyze_panel_marks(search_dirs, project_root=root)
+
+        def done(info):
+            self.set_marks(info.get('marks', ()), summary=info.get('summary', ''), customized=False)
+            try:
+                self.persist(check_folder=False)
+            except (OSError, ValueError) as exc:
+                self.log(exc)
+            for w in (info.get('warnings') or ()):
+                self.log('Mark信息提示 · ' + str(w))
+            if info.get('summary'):
+                self.log(info['summary'])
+            else:
+                self.log('当前输入目录未发现 MarkPos / MoveMarkPos / TransInfo 坐标文件，Mark 表格已清空')
+
+        self.execute(scan, done, operation='重新解析Mark信息')
+
     def controls(self):
         return {**{key:getattr(self,key).value() for key in ('dies','workers','memory','retries','timeout')},
                 'bypass_limits':[field.value() for field in self.bypass_limits],
@@ -2120,6 +2378,7 @@ class Window(W.QMainWindow):
                 'skip_drc_limits':[field.value() for field in self.skip_drc_limits],
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
                 'ws_gate':self.ws_gate_config(),
+                'save_final_map':self.save_final_map.isChecked(),
                 'skip_failed_measurements':self.ignore_measurement_failure.isChecked(),
                 'omit_error_packages':self.omit_error_packages.isChecked(),
                 'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked(),
@@ -2143,11 +2402,14 @@ class Window(W.QMainWindow):
                 ld_save_path = str(layer_definition_file(self.project_root, ld_field))
             except ValueError:
                 ld_save_path = None
+        marks_out = self.mark_entries() if hasattr(self, 'mark_table') else None
+        marks_custom = bool(getattr(self, '_marks_customized', False)) if hasattr(self, 'mark_table') else None
         save_folder(self.project_root, self.project.text(), files, self.database.text(), self.output.text(), profile,
                     persisted_controls, shared_mapping=self.mapping_mode, template=self.template.text().strip(),
                     measurement=self.measurement, excluded_excel=self.excluded_excel,
                     theory_coords=self.theory_coords.text().strip(),
-                    layer_definition_file_path=ld_save_path)
+                    layer_definition_file_path=ld_save_path,
+                    marks=marks_out, marks_customized=marks_custom)
         return files, profile
 
     def select_theory_coords(self, path):
@@ -2248,6 +2510,9 @@ class Window(W.QMainWindow):
             self.set_files(refreshed['files'])
             self.template.setText(refreshed.get('template', ''))
             self.theory_coords.setText(refreshed.get('theory_coords', ''))
+            if not self._marks_customized:
+                _rmi = refreshed.get('mark_info') or {}
+                self.set_marks(refreshed.get('marks', ()), summary=_rmi.get('summary', ''), customized=False)
             # Reloading from disk supersedes stale in-memory startup layer_definition.
             self._startup_layer_definition = None
             self._startup_layer_def_path = None
@@ -2445,6 +2710,7 @@ class Window(W.QMainWindow):
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
                       ws_gate=self.ws_gate_config(),
+                      save_final_map=self.save_final_map.isChecked(),
                       omit_error_packages=self.omit_error_packages.isChecked(),
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),
@@ -2544,6 +2810,7 @@ class Window(W.QMainWindow):
                 compensation_excel=value.get('compensation_excel', ''),
                 yield_excel=value.get('yield_excel', ''),
                 txt_maps=list(value.get('txt_maps') or []),
+                map_image=value.get('map_image', ''),
                 database=self.database.text().strip(),
             )
             st_state = 'completed' if value.get('state') == 'completed' else 'completed_with_errors'

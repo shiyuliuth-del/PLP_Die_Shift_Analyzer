@@ -1595,13 +1595,15 @@ class LiveMapCanvas(W.QWidget):
                 return
         if pr.contains(pos):
             wx, wy = self._screen_to_world(pos.x(), pos.y(), pr)
+            disp_x = 0.0 if abs(wx) < 5e-4 else wx
+            disp_y = 0.0 if abs(wy) < 5e-4 else wy
             hit = self.model.hit_test(wx, wy)
             if hit is not None:
                 pkg_id, meas_pkg = self.model.slot_meta[hit][0], self.model.slot_meta[hit][1]
                 label = meas_pkg or pkg_id
-                self.hoverChanged.emit(f'指针：X={wx / 1000.0:.3f} mm, Y={wy / 1000.0:.3f} mm · 封装：{label}')
+                self.hoverChanged.emit(f'指针：X={disp_x:.3f} μm, Y={disp_y:.3f} μm · 封装：{label}')
             else:
-                self.hoverChanged.emit(f'指针：X={wx / 1000.0:.3f} mm, Y={wy / 1000.0:.3f} mm')
+                self.hoverChanged.emit(f'指针：X={disp_x:.3f} μm, Y={disp_y:.3f} μm')
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -1646,8 +1648,15 @@ class LiveMapCanvas(W.QWidget):
 
     def keyPressEvent(self, event):
         key_enum = getattr(QtCore.Qt, 'Key', QtCore.Qt)
+        mod_enum = getattr(QtCore.Qt, 'KeyboardModifier', QtCore.Qt)
+        mods = event.modifiers()
+        no_ctrl_alt = not bool(mods & (mod_enum.ControlModifier | mod_enum.AltModifier | mod_enum.MetaModifier))
         if event.key() == key_enum.Key_Escape:
             self.select_slot(None)
+            event.accept()
+            return
+        if event.key() == key_enum.Key_F and no_ctrl_alt:
+            self.fit_to_panel()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1678,6 +1687,7 @@ class LiveMapWindow(W.QDialog):
 
         top_bar = W.QHBoxLayout()
         self.fit_button = W.QPushButton('适应整版')
+        self.fit_button.setToolTip('适应整版视图（快捷键：F）')
         self.refresh_button = W.QPushButton('手动刷新')
         self.clear_selection_button = W.QPushButton('清除选中')
         self.summary_label = W.QLabel('正在载入大板坐标…')
@@ -1719,7 +1729,7 @@ class LiveMapWindow(W.QDialog):
         layout.addWidget(self.canvas, 1)
 
         bottom_bar = W.QHBoxLayout()
-        self.hover_label = W.QLabel('操作提示：滚轮缩放 · 左键/中键拖拽平移 · 单击封装查看右上角状态与问题统计 · 双击空白适应整版')
+        self.hover_label = W.QLabel('操作提示：滚轮缩放 · 左键/中键拖拽平移 · 单击封装查看右上角状态与问题统计 · 按 F 或双击空白适应整版')
         self.hover_label.setStyleSheet('QLabel { color: #475569; font-size: 11px; }')
         self.source_label = W.QLabel('')
         self.source_label.setStyleSheet('QLabel { color: #64748b; font-size: 11px; }')
@@ -1731,6 +1741,17 @@ class LiveMapWindow(W.QDialog):
         self.refresh_button.clicked.connect(lambda: self.refresh_now(force=True))
         self.clear_selection_button.clicked.connect(lambda: self.canvas.select_slot(None))
         self.canvas.hoverChanged.connect(self.hover_label.setText)
+
+        # Window-wide 'F' shortcut so pressing F fits the whole panel regardless of child widget focus.
+        shortcut_cls = getattr(QtGui, 'QShortcut', None) or getattr(W, 'QShortcut', None)
+        if shortcut_cls is not None:
+            ctx = getattr(QtCore.Qt, 'ShortcutContext', QtCore.Qt).WindowShortcut
+            self._fit_shortcut = shortcut_cls(QtGui.QKeySequence('F'), self)
+            self._fit_shortcut.setContext(ctx)
+            self._fit_shortcut.activated.connect(self.canvas.fit_to_panel)
+            self._fit_shortcut_shift = shortcut_cls(QtGui.QKeySequence('Shift+F'), self)
+            self._fit_shortcut_shift.setContext(ctx)
+            self._fit_shortcut_shift.activated.connect(self.canvas.fit_to_panel)
 
         self._poll_timer = QtCore.QTimer(self)
         self._poll_timer.setInterval(600)

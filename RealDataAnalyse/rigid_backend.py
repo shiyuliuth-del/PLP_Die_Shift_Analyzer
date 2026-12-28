@@ -306,7 +306,8 @@ def engine_hashes():
 class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
-                 omit_error_packages=False,theory_coords=None,track_running_state=False,layer_definition=None,**kwargs):
+                 omit_error_packages=False,theory_coords=None,track_running_state=False,layer_definition=None,
+                 save_final_map=True,**kwargs):
         from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
         self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
@@ -315,6 +316,7 @@ class RigidRunner:
         if type(omit_error_packages) is not bool:raise ValueError('不输出失效封装须为布尔值')
         self.omit_error_packages=omit_error_packages
         self.theory_coords=theory_coords
+        self.save_final_map=bool(save_final_map)
         self._track_running_state=track_running_state
         self.layer_definition=layer_definition
         from die_shift_studio.jobs import REALDATA_DIRECTORY
@@ -635,6 +637,28 @@ class RigidRunner:
                     )
                 except Exception as exc:
                     self.progress(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}')
+                map_image_path = ''
+                if self.save_final_map:
+                    try:
+                        from .map_snapshot import export_final_map_image
+                        written_map = export_final_map_image(
+                            ledger,
+                            self.output,
+                            theory_coords_path=str(self.theory_coords or ''),
+                            stop=self.stop,
+                            log=lambda msg, level='INFO': self.progress(msg),
+                        )
+                        map_image_path = str(written_map) if written_map is not None else ''
+                    except InterruptedError:
+                        self.progress('收到停止信号，已跳过最终状态 Map 截图保存（最终 OAS 已成功保存）')
+                    except Exception as exc:
+                        self.progress(f'自动保存最终状态 Map 截图失败（最终 OAS 已成功保存）：{exc}')
+                else:
+                    from .map_snapshot import archive_stale_final_map_image
+                    archive_stale_final_map_image(
+                        self.output, cache / 'History', stop=self.stop,
+                        log=lambda msg, level='INFO': self.progress(msg),
+                    )
                 ledger.set('failed_packages',failed);ledger.set('state','completed')
                 ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
                                           unmeasured_original_packages=unmeasured_added_count,
@@ -642,15 +666,18 @@ class RigidRunner:
                                           error_excel='',
                                           error_excel_rows=0,
                                           yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
-                                          txt_maps=panel_reports['txt_maps'] if panel_reports is not None else []))
+                                          txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
+                                          map_image=map_image_path))
                 ledger.set('display_progress',[len(results),failed])
                 self.progress(dict(current=len(results),total=len(results),package_count=True,published=True,failed_packages=failed))
                 self.progress(f'已保存：{self.output}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}'
-                              + (f'；良率报表：{panel_reports["yield_excel"]}（Map {len(panel_reports["txt_maps"])} 份）' if panel_reports is not None else ''))
+                              + (f'；良率报表：{panel_reports["yield_excel"]}（Map {len(panel_reports["txt_maps"])} 份）' if panel_reports is not None else '')
+                              + (f'；最终Map截图：{map_image_path}' if map_image_path else ''))
                 return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
                             failed_packages=failed,passed_packages=len(results)-failed,
                             unmeasured_original_packages=unmeasured_added_count,
                             injected_common_layers=injected_common_layers,
                             error_excel='',
                             yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
-                            txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [])
+                            txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
+                            map_image=map_image_path)

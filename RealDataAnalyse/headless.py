@@ -617,6 +617,7 @@ def example_headless_config() -> dict:
         'bypass_limits': None,
         'skip_drc_limits': None,
         'ws_gate': None,
+        'save_final_map': True,
         'templates': None,
         'theory_coords': None,
         'layer_definition_file': None,
@@ -709,6 +710,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--ws-gate-spacing', type=float, default=None, help='线距卡控下限 μm')
     p.add_argument('--ws-spec1-width', type=float, default=None, help='规格1 线宽下限 μm')
     p.add_argument('--ws-spec1-spacing', type=float, default=None, help='规格1 线距下限 μm')
+    p.add_argument('--save-final-map', dest='save_final_map', action='store_true', default=None,
+                   help='启用「结束保存Map」（默认开启：整版输出完成后保存高清最终状态 Map PNG 截图）')
+    p.add_argument('--no-save-final-map', dest='save_final_map', action='store_false',
+                   help='关闭「结束保存Map」（不输出最终状态 Map PNG 截图）')
 
     p.add_argument('--log', help='单文件实时运行日志路径（默认写入项目 logs/RealDataAnalyse_headless.log）')
     p.add_argument('--log-format', choices=VALID_LOG_FORMATS, default=None,
@@ -1167,6 +1172,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     omit_error = _pick_bool(args.omit_error_packages, 'omit_error_packages', 'omit_error_packages', False)
     create_cells = _pick_bool(args.create_cells, 'create_cells', 'create_cells', False)
     compress_output = _pick_bool(args.compress_output, 'compress_output', 'compress_output', True)
+    save_final_map = _pick_bool(args.save_final_map, 'save_final_map', 'save_final_map', True)
 
     # Result / geometry options
     saved_ro = controls.get('result_options') if isinstance(controls.get('result_options'), dict) else {}
@@ -1642,6 +1648,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         bypass_limits=bypass_limits,
         skip_drc_limits=skip_drc_limits,
         ws_gate=ws_gate,
+        save_final_map=save_final_map,
         resume=resume,
         keep_backends=keep_backends,
         save_project=save_project,
@@ -2113,6 +2120,8 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                     excluded_excel=plan['proj_cfg'].get('excluded_excel') or (),
                     theory_coords=plan['theory_coords'],
                     layer_definition_file_path=saved_ld_path,
+                    marks=plan['proj_cfg'].get('marks') if plan['proj_cfg'].get('marks_customized') else None,
+                    marks_customized=True if plan['proj_cfg'].get('marks_customized') else None,
                 )
             except (OSError, ValueError) as exc:
                 runlog.write(f'保存项目配置失败（不影响本次运行）：{exc}', level='WARNING')
@@ -2188,6 +2197,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         bypass_limits=plan['bypass_limits'],
         skip_drc_limits=plan['skip_drc_limits'],
         ws_gate=plan['ws_gate'],
+        save_final_map=plan.get('save_final_map', True),
         omit_error_packages=plan['omit_error_packages'],
         create_cells=plan['create_cells'],
         compress_output=plan['compress_output'],
@@ -2272,12 +2282,14 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     comp_xlsx = run_res.get('compensation_excel', '')
     yield_xlsx = run_res.get('yield_excel', '')
     txt_maps = list(run_res.get('txt_maps') or [])
+    map_image = run_res.get('map_image', '')
 
     runlog.output('OUTPUT_OAS', out_oas)
     runlog.output('COMPENSATION_EXCEL', comp_xlsx)
     runlog.output('YIELD_EXCEL', yield_xlsx)
     for tm in txt_maps:
         runlog.output('TXT_MAP', tm)
+    runlog.output('MAP_IMAGE', map_image)
     runlog.output('TASK_DATABASE', target_db)
 
     total_pkgs = int((run_res.get('chip_summary') or {}).get('packages', 0) or meta.get('count', 0) or 0)
@@ -2301,6 +2313,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         'compensation_excel': comp_xlsx,
         'yield_excel': yield_xlsx,
         'txt_maps': txt_maps,
+        'map_image': map_image,
         'database': str(target_db),
     }
     final_metrics = {

@@ -107,6 +107,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 | `--no-ws-gate` | 开关 | 显式关闭项目/配置中的「线宽/线距卡控策略」 |
 | `--ws-gate-width` / `--ws-gate-spacing` | μm | 线宽/线距卡控下限 |
 | `--ws-spec1-width` / `--ws-spec1-spacing` | μm | 规格 1 线宽/线距下限（低于此值填充共享 `G_ORIGINAL`） |
+| `--save-final-map` / `--no-save-final-map` | 开关 | 对应界面「结束保存Map」（默认开启，完成后在 `Output/` 输出高清最终状态 Map 截图 `*_Map.png`） |
 
 ### 3.3 资源、日志与控制参数
 
@@ -173,6 +174,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
   "bypass_limits": null,
   "skip_drc_limits": null,
   "ws_gate": null,
+  "save_final_map": true,
   "templates": null,
   "theory_coords": null,
   "layer_definition_file": null,
@@ -220,7 +222,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 - **状态行**：`\[STATUS\] STATUS (启动|运行中|完成|失败|已取消|退出)(?:\s*·\s*(.*))?$`
 - **阶段行**：`\[STAGE\] (.+)$`
 - **进度行**：`\[PROGRESS\] (\d{1,3})%(?:\s*\|\s*(.*))?$`（兼容旧式 `PROGRESS N%` 解析）
-- **产物行**：`\[OUTPUT\] (OUTPUT_OAS|COMPENSATION_EXCEL|YIELD_EXCEL|TXT_MAP|TASK_DATABASE|RESULT_JSON)=(.+)$`
+- **产物行**：`\[OUTPUT\] (OUTPUT_OAS|COMPENSATION_EXCEL|YIELD_EXCEL|TXT_MAP|MAP_IMAGE|TASK_DATABASE|RESULT_JSON)=(.+)$`
 
 示例输出：
 ```text
@@ -234,6 +236,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 2026-12-26 08:30:15 [OUTPUT] OUTPUT_OAS=/work/Jobs/SH22/RealDataAnalyse/Output/SH22.oas
 2026-12-26 08:30:15 [OUTPUT] YIELD_EXCEL=/work/Jobs/SH22/RealDataAnalyse/Output/SH22-A.xlsx
 2026-12-26 08:30:15 [OUTPUT] TXT_MAP=/work/Jobs/SH22/RealDataAnalyse/Output/SH22001.txt
+2026-12-26 08:30:15 [OUTPUT] MAP_IMAGE=/work/Jobs/SH22/RealDataAnalyse/Output/SH22_Map.png
 2026-12-26 08:30:15 [OUTPUT] TASK_DATABASE=/work/Jobs/SH22/RealDataAnalyse/Tasks/measurements.sqlite
 2026-12-26 08:30:15 [PROGRESS] 100% | 封装 400 · PASS 396 · ERROR 4 · FAIL 0 · W/S:11.52/12.10 · 耗时 15.20s
 2026-12-26 08:30:15 [STATUS] STATUS 完成 · 封装 400 · PASS 396 · ERROR 4 · FAIL 0 · W/S:11.52/12.10 · 耗时 15.20s
@@ -276,6 +279,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
     "compensation_excel": "",
     "yield_excel": "D:/Jobs/SH22/RealDataAnalyse/Output/SH22-A.xlsx",
     "txt_maps": ["D:/Jobs/SH22/RealDataAnalyse/Output/SH22001.txt"],
+    "map_image": "D:/Jobs/SH22/RealDataAnalyse/Output/SH22_Map.png",
     "database": "D:/Jobs/SH22/RealDataAnalyse/Tasks/measurements.sqlite"
   },
   "metrics": {

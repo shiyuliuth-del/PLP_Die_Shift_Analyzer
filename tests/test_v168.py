@@ -389,7 +389,7 @@ class TestV168CoordinateAlignment(unittest.TestCase):
             self.assertTrue(Path(res['txt_maps'][0]).is_file())
             self.assertEqual(
                 sorted(p.name for p in out_dir.iterdir()),
-                ['WarpedPanel.oas', 'WarpedPanel.xlsx', 'WarpedPanel_002.txt'],
+                ['WarpedPanel.oas', 'WarpedPanel.xlsx', 'WarpedPanel_002.txt', 'WarpedPanel_Map.png'],
             )
 
             # Verify G_ORIGINAL references in final OAS landed at aligned warped positions (NOT raw CAD)!
@@ -496,7 +496,7 @@ class TestV168CoordinateAlignment(unittest.TestCase):
             self.assertTrue(Path(lres['compensation_excel']).is_file())
             self.assertEqual(
                 sorted(p.name for p in out_dir.iterdir()),
-                ['CaseB.oas', 'CaseB.xlsx', 'CaseB_001.txt', 'CaseB_compensation.xlsx', 'CaseB_reports'],
+                ['CaseB.oas', 'CaseB.xlsx', 'CaseB_001.txt', 'CaseB_Map.png', 'CaseB_compensation.xlsx', 'CaseB_reports'],
             )
 
     def test_live_map_displays_aligned_unmeasured_coordinates(self):
