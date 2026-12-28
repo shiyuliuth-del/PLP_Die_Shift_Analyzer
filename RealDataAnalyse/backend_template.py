@@ -113,6 +113,7 @@ def merge_templates_into_oas(
     add_unmeasured_original_cells=None,
     original_cell_builder=None,
     extra_common_injector=None,
+    mark_injector=None,
     flatten_packages=False,
     level=3,
     compact=False,
@@ -177,7 +178,7 @@ def merge_templates_into_oas(
     # Packages actively filled with the shared original drawing are never omitted by omit_error_packages.
     omit_set = {str(name) for name in (omit_package_cells or ()) if name} - set(orig_map)
     has_other_ops = bool(templates or omit_set or orig_map or unmeasured_origins or flatten_packages or force_rewrite)
-    if not has_other_ops and extra_common_injector is None:
+    if not has_other_ops and extra_common_injector is None and mark_injector is None:
         return dict(
             merged_templates=0,
             replaced_packages=0,
@@ -190,6 +191,7 @@ def merge_templates_into_oas(
             injected_common_polygons=0,
             empty_source_common_layers=[],
             unmatched_flat_templates=[],
+            mark_info={},
             rewrote_oas=False,
         )
     if stop is not None and stop.is_set():
@@ -269,7 +271,7 @@ def merge_templates_into_oas(
         res_inj = extra_common_injector(out_lib, out_top)
         if isinstance(res_inj, dict):
             injected_common_info = res_inj
-        if not has_other_ops and not injected_common_info.get('modified'):
+        if not has_other_ops and mark_injector is None and not injected_common_info.get('modified'):
             return dict(
                 merged_templates=0,
                 replaced_packages=0,
@@ -282,6 +284,7 @@ def merge_templates_into_oas(
                 injected_common_polygons=int(injected_common_info.get('injected_polygons') or 0),
                 empty_source_common_layers=list(injected_common_info.get('empty_source_layers') or ()),
                 unmatched_flat_templates=[],
+                mark_info={},
                 rewrote_oas=False,
             )
 
@@ -432,6 +435,32 @@ def merge_templates_into_oas(
                 out_top.add(gdstk.Reference(wrapper))
 
     out_lib.layer_names = merged_layer_names
+
+    mark_info_stats = {}
+    if mark_injector is not None:
+        if on_progress:
+            on_progress('正在写入独立 Mark 总单元 G_MARK 与共享子 Cell')
+        res_mark = mark_injector(out_lib, out_top)
+        if isinstance(res_mark, dict):
+            mark_info_stats = res_mark
+    if (not has_other_ops and not injected_common_info.get('modified')
+            and not mark_info_stats.get('modified')):
+        return dict(
+            merged_templates=0,
+            replaced_packages=0,
+            omitted_packages=0,
+            replaced_with_original=0,
+            added_unmeasured_original=0,
+            original_cell_name='',
+            injected_common_layers=list(injected_common_info.get('injected_layers') or ()),
+            injected_common_cell=str(injected_common_info.get('common_cell_name') or ''),
+            injected_common_polygons=int(injected_common_info.get('injected_polygons') or 0),
+            empty_source_common_layers=list(injected_common_info.get('empty_source_layers') or ()),
+            unmatched_flat_templates=[],
+            mark_info=mark_info_stats,
+            rewrote_oas=False,
+        )
+
     tmp_path = dest_path.parent / f'.merge-tpl-{uuid.uuid4().hex}.oas'
     try:
         if stop is not None and stop.is_set():
@@ -460,5 +489,6 @@ def merge_templates_into_oas(
         injected_common_polygons=int(injected_common_info.get('injected_polygons') or 0),
         empty_source_common_layers=list(injected_common_info.get('empty_source_layers') or ()),
         unmatched_flat_templates=unmatched_flat_templates,
+        mark_info=mark_info_stats,
         rewrote_oas=True,
     )

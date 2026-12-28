@@ -34,7 +34,18 @@ from .ws_policy import (
     normalize_ws_gate,
 )
 from . import quadrants
-from .mark_info import MARK_TABLE_HEADERS, analyze_panel_marks, format_mark_number, normalize_mark_list
+from .mark_info import (
+    DEFAULT_MARK_ARC_POINTS,
+    MARK_SHAPES,
+    MARK_TABLE_HEADERS,
+    MAX_MARK_ARC_POINTS,
+    MIN_MARK_ARC_POINTS,
+    analyze_panel_marks,
+    format_mark_number,
+    normalize_mark_arc_points,
+    normalize_mark_list,
+    normalize_mark_shape,
+)
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
 from .projects import (
     copy_excel,
@@ -137,6 +148,20 @@ class _BackendComboBox(W.QComboBox):
         if canonical:
             return super().findText(backend_display_name(canonical), *args, **kwargs)
         return -1
+
+
+class _NoWheelComboBox(W.QComboBox):
+    """QComboBox for table cells that ignores accidental mouse-wheel scrolling when unfocused."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(getattr(QtCore.Qt, 'FocusPolicy', QtCore.Qt).StrongFocus)
+
+    def wheelEvent(self, event):
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
 
 
 class Worker(QtCore.QThread):
@@ -610,24 +635,30 @@ class Window(W.QMainWindow):
         self.remove_mark_button.setToolTip('删除当前选中的 Mark 表格行')
         self.reload_marks_button = W.QPushButton('重新解析Mark')
         self.reload_marks_button.setToolTip('重新读取输入目录中的 *_MarkPos.csv、*_MoveMarkPos.csv 与 TransInfo/OrigTransInfo/TransRecord 换算大板 Mark 坐标')
-        self.mark_status_label = W.QLabel()
-        self.mark_status_label.setStyleSheet('QLabel { color: #334155; font-size: 11px; }')
-        self.mark_status_label.hide()
+        self.mark_arc_label = W.QLabel('Mark圆弧精度')
+        self.mark_arc_points = W.QSpinBox()
+        self.mark_arc_points.setRange(MIN_MARK_ARC_POINTS, MAX_MARK_ARC_POINTS)
+        self.mark_arc_points.setSingleStep(16)
+        self.mark_arc_points.setValue(DEFAULT_MARK_ARC_POINTS)
+        self.mark_arc_points.setToolTip('同 KLayout 中的圆弧边数（完整圆周的多段线顶点数，默认 128）；数值越大圆弧边缘多段线越细。')
+        self.mark_arc_label.setToolTip(self.mark_arc_points.toolTip())
         mark_actions.addWidget(self.add_mark_button)
         mark_actions.addWidget(self.remove_mark_button)
         mark_actions.addWidget(self.reload_marks_button)
-        mark_actions.addSpacing(8)
-        mark_actions.addWidget(self.mark_status_label, 1)
+        mark_actions.addSpacing(12)
+        mark_actions.addWidget(self.mark_arc_label)
+        mark_actions.addWidget(self.mark_arc_points)
+        mark_actions.addStretch(1)
         marks.addLayout(mark_actions)
         self.mark_table = W.QTableWidget(0, len(MARK_TABLE_HEADERS))
         self.mark_table.setHorizontalHeaderLabels(list(MARK_TABLE_HEADERS))
         _mark_tooltips = (
             'Mark 名称（缺失时留空，可双击编辑）',
-            'Mark 形状，如 圆形 / 矩形（缺失时留空，可双击编辑）',
+            'Mark 形状下拉选择（仅支持：圆形、矩形、多边形；多边形的 DX/DY 为外接包围盒 bbox 尺寸）',
             'Mark 在大板坐标系中的中心 X 坐标（μm）',
             'Mark 在大板坐标系中的中心 Y 坐标（μm）',
-            'Mark 宽度尺寸 DX（μm，缺失时留空）',
-            'Mark 高度尺寸 DY（μm，缺失时留空）',
+            'Mark 宽度尺寸 DX（μm；多边形为 bbox 宽度）',
+            'Mark 高度尺寸 DY（μm；多边形为 bbox 高度）',
         )
         for _col_idx, _tip in enumerate(_mark_tooltips):
             _hdr_item = self.mark_table.horizontalHeaderItem(_col_idx)
@@ -641,7 +672,7 @@ class Window(W.QMainWindow):
             getattr(W.QAbstractItemView, 'SelectionBehavior', W.QAbstractItemView).SelectRows
         )
         self.mark_table.horizontalHeader().setStretchLastSection(True)
-        for _col_idx, _col_w in enumerate((120, 72, 110, 110, 95, 95)):
+        for _col_idx, _col_w in enumerate((120, 88, 110, 110, 95, 95)):
             self.mark_table.setColumnWidth(_col_idx, _col_w)
         self.mark_table.setMinimumHeight(95)
         self.mark_table.setMaximumHeight(200)
@@ -1099,7 +1130,7 @@ class Window(W.QMainWindow):
                        self.folder, self.folder_button, self.import_button, self.run_button, self.send_button,
                        self.command, self.args, self.wait_check,
                        self.endpoint, self.project, self.database, self.output, self.template, self.theory_coords, self.profile,
-                       self.add_mark_button, self.remove_mark_button, self.reload_marks_button, self.mark_table,
+                       self.add_mark_button, self.remove_mark_button, self.reload_marks_button, self.mark_arc_points, self.mark_table,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
                        *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets,
                        self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled, self.save_final_map,
@@ -1293,21 +1324,32 @@ class Window(W.QMainWindow):
             ld_sum = summarize_layer_definition(ld_obj)
         except Exception:
             ld_obj, ld_src, ld_sum = None, '', {'total_via_route': 0, 'non_recon_layers': [], 'rows': []}
-        if ld_sum['total_via_route'] > 0:
+        mark_row = ld_sum.get('mark_layer') if isinstance(ld_sum, dict) else None
+        if ld_sum['total_via_route'] > 0 or mark_row is not None:
             non_rec = ld_sum['non_recon_layers']
             src_tag = f'（来源：{ld_src}）' if ld_src else ''
-            if non_rec:
-                summary = (
-                    f'图层定义已就绪{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层，'
-                    f'其中 {len(non_rec)} 个不参与重构层（{"、".join(non_rec)}）将自动写入 G_COMMON'
-                )
+            mark_tag = ''
+            if isinstance(mark_row, dict):
+                m_name = mark_row.get('name') or 'G_MARK'
+                m_key = f' ({mark_row["layer_key"]})' if mark_row.get('layer_key') else ''
+                mark_tag = f' · Mark层 {m_name}{m_key}'
+            if ld_sum['total_via_route'] > 0:
+                if non_rec:
+                    summary = (
+                        f'图层定义已就绪{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层，'
+                        f'其中 {len(non_rec)} 个不参与重构层（{"、".join(non_rec)}）将自动写入 G_COMMON{mark_tag}'
+                    )
+                else:
+                    summary = f'图层定义已就绪{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层（全部已核验）{mark_tag}'
             else:
-                summary = f'图层定义已就绪{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层（全部已核验）'
+                summary = f'图层定义已就绪{src_tag}：已配置 G_MARK 图层（{mark_row.get("name") or "G_MARK"}）'
             lines = [
                 f'{r["layer_key"]}  {r["name"] or "-"}  [{r["function"]} / {r["reconstruct"]}]'
                 + (f'  补偿 {r["compensation_um"]:+.3f} μm' if r.get('compensation_um') else '')
                 for r in ld_sum['rows']
             ]
+            if isinstance(mark_row, dict):
+                lines.append(f'{mark_row.get("layer_key") or "新层"}  {mark_row.get("name") or "G_MARK"}  [G_MARK]')
             self.layer_def_status.setStyleSheet('QLabel { color: #1e4620; background: #edf7ed; padding: 3px 8px; border-radius: 3px; }')
             self.layer_def_status.setText(summary)
             self.layer_def_status.setToolTip('\n'.join(lines))
@@ -1977,13 +2019,15 @@ class Window(W.QMainWindow):
             ws_saved = config['resume_ws_gate'] if 'resume_ws_gate' in config else config['controls'].get('ws_gate')
             self.set_ws_gate_config(ws_saved)
             self.save_final_map.setChecked(config['controls'].get('save_final_map', True) is True)
+            self.mark_arc_points.setValue(
+                normalize_mark_arc_points(config['controls'].get('mark_arc_points', DEFAULT_MARK_ARC_POINTS))
+            )
             self.progress.set_show_spec1(
                 is_spec1_strategy(self.ws_gate_config()) or bool(config.get('spec1_packages'))
             )
             _mi = config.get('mark_info') or {}
             self.set_marks(
                 config.get('marks', ()),
-                summary=_mi.get('summary', ''),
                 customized=bool(config.get('marks_customized', False)),
             )
             for _mw in (_mi.get('warnings') or ()):
@@ -2178,72 +2222,121 @@ class Window(W.QMainWindow):
                     enable_arc_uniform=self.opt_arc_uniform.isChecked(),
                     enable_curve_uniform=self.opt_curve_uniform.isChecked())
 
+    def _make_mark_shape_combo(self, shape=''):
+        combo = _NoWheelComboBox()
+        combo.addItems(list(MARK_SHAPES))
+        norm = normalize_mark_shape(shape)
+        if norm in MARK_SHAPES:
+            combo.setCurrentText(norm)
+        else:
+            combo.setCurrentIndex(-1)
+        combo.currentTextChanged.connect(lambda txt, cb=combo: self._on_mark_shape_changed(cb, txt))
+        return combo
+
+    def _populate_mark_row(self, row, rec):
+        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
+        align = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt)
+        flags_enum = getattr(QtCore.Qt, 'ItemFlag', QtCore.Qt)
+        norm_shape = normalize_mark_shape(rec.get('shape'))
+        vals = (
+            str(rec.get('name') or ''),
+            norm_shape,
+            format_mark_number(rec.get('x_um')),
+            format_mark_number(rec.get('y_um')),
+            format_mark_number(rec.get('dx_um')),
+            format_mark_number(rec.get('dy_um')),
+        )
+        for c_idx, text in enumerate(vals):
+            item = W.QTableWidgetItem(text)
+            item.setData(role, text)
+            if c_idx == 0 and norm_shape == '多边形' and rec.get('vertices_um'):
+                item.setData(role + 1, copy.deepcopy(rec['vertices_um']))
+            if c_idx == 1:
+                item.setFlags(item.flags() & ~flags_enum.ItemIsEditable)
+            elif c_idx >= 2:
+                item.setTextAlignment(align.AlignRight | align.AlignVCenter)
+            self.mark_table.setItem(row, c_idx, item)
+        self.mark_table.setCellWidget(row, 1, self._make_mark_shape_combo(norm_shape))
+
+    def _on_mark_shape_changed(self, combo, text):
+        if getattr(self, '_marks_guard', False):
+            return
+        target_row = -1
+        for r_idx in range(self.mark_table.rowCount()):
+            if self.mark_table.cellWidget(r_idx, 1) is combo:
+                target_row = r_idx
+                break
+        if target_row < 0:
+            return
+        norm = normalize_mark_shape(text)
+        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
+        self._marks_guard = True
+        try:
+            it_shape = self.mark_table.item(target_row, 1)
+            if it_shape is not None:
+                it_shape.setText(norm)
+                it_shape.setData(role, norm)
+            if norm != '多边形':
+                it_name = self.mark_table.item(target_row, 0)
+                if it_name is not None:
+                    it_name.setData(role + 1, None)
+        finally:
+            self._marks_guard = False
+        self._marks_customized = True
+        if self.project_root is not None and self.worker is None and self.folder.text() == str(self.project_root) and self.project.text().strip():
+            try:
+                self.persist(check_folder=False)
+            except (OSError, ValueError):
+                pass
+
     def set_marks(self, marks, *, summary='', customized=False):
         """Populate the 6-column editable Mark table from normalized Mark dicts."""
+        _ = summary
         self._marks_guard = True
         self._marks_customized = bool(customized)
-        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
         try:
             normalized = normalize_mark_list(marks)
+            self.mark_table.setRowCount(0)
             self.mark_table.setRowCount(len(normalized))
             for r_idx, rec in enumerate(normalized):
-                vals = (
-                    rec['name'],
-                    rec['shape'],
-                    format_mark_number(rec['x_um']),
-                    format_mark_number(rec['y_um']),
-                    format_mark_number(rec['dx_um']),
-                    format_mark_number(rec['dy_um']),
-                )
-                for c_idx, text in enumerate(vals):
-                    item = W.QTableWidgetItem(text)
-                    item.setData(role, text)
-                    if c_idx >= 2:
-                        align = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt)
-                        item.setTextAlignment(align.AlignRight | align.AlignVCenter)
-                    self.mark_table.setItem(r_idx, c_idx, item)
-            self._update_mark_status_label(summary)
+                self._populate_mark_row(r_idx, rec)
         finally:
             self._marks_guard = False
 
-    def _update_mark_status_label(self, summary=''):
-        if not hasattr(self, 'mark_status_label'):
-            return
-        text = str(summary or '').strip()
-        if not text:
-            cnt = self.mark_table.rowCount()
-            if cnt > 0:
-                tag = '（已手动编辑）' if self._marks_customized else ''
-                text = f'当前共 {cnt} 个 Mark{tag}'
-        if text:
-            self.mark_status_label.setText(text)
-            self.mark_status_label.setToolTip(text)
-            self.mark_status_label.show()
-        else:
-            self.mark_status_label.clear()
-            self.mark_status_label.hide()
-
     def mark_entries(self):
         """Read all Mark rows currently shown in ``self.mark_table`` into canonical dicts."""
+        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
         raw = []
         for r_idx in range(self.mark_table.rowCount()):
             def _cell(c_idx):
                 it = self.mark_table.item(r_idx, c_idx)
                 return it.text().strip() if it is not None else ''
-            raw.append(dict(
+            combo = self.mark_table.cellWidget(r_idx, 1)
+            if isinstance(combo, W.QComboBox):
+                shape_val = combo.currentText().strip() if combo.currentIndex() >= 0 else ''
+            else:
+                shape_val = _cell(1)
+            entry = dict(
                 name=_cell(0),
-                shape=_cell(1),
+                shape=shape_val,
                 x_um=_cell(2),
                 y_um=_cell(3),
                 dx_um=_cell(4),
                 dy_um=_cell(5),
-            ))
+            )
+            it0 = self.mark_table.item(r_idx, 0)
+            verts = it0.data(role + 1) if it0 is not None else None
+            if verts and normalize_mark_shape(shape_val) == '多边形':
+                entry['vertices_um'] = copy.deepcopy(verts)
+            raw.append(entry)
         return normalize_mark_list(raw)
 
     def _on_mark_item_changed(self, item):
         if getattr(self, '_marks_guard', False) or item is None:
             return
         col = item.column()
+        if col == 1:
+            return
         role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
         text = item.text().strip()
         prev = str(item.data(role) or '')
@@ -2282,7 +2375,6 @@ class Window(W.QMainWindow):
             finally:
                 self._marks_guard = False
         self._marks_customized = True
-        self._update_mark_status_label()
         if self.project_root is not None and self.worker is None and self.folder.text() == str(self.project_root) and self.project.text().strip():
             try:
                 self.persist(check_folder=False)
@@ -2292,20 +2384,12 @@ class Window(W.QMainWindow):
     def add_mark_row(self):
         """Append one editable blank row to the Mark table and begin editing."""
         self._marks_guard = True
-        role = getattr(QtCore.Qt, 'ItemDataRole', QtCore.Qt).UserRole
-        align = getattr(QtCore.Qt, 'AlignmentFlag', QtCore.Qt)
         try:
             row = self.mark_table.rowCount()
             self.mark_table.insertRow(row)
-            for col in range(len(MARK_TABLE_HEADERS)):
-                item = W.QTableWidgetItem('')
-                item.setData(role, '')
-                if col >= 2:
-                    item.setTextAlignment(align.AlignRight | align.AlignVCenter)
-                self.mark_table.setItem(row, col, item)
+            self._populate_mark_row(row, dict(name='', shape='', x_um=None, y_um=None, dx_um=None, dy_um=None))
         finally:
             self._marks_guard = False
-        self._update_mark_status_label()
         self.mark_table.setCurrentCell(row, 0)
         first = self.mark_table.item(row, 0)
         if first is not None:
@@ -2327,7 +2411,6 @@ class Window(W.QMainWindow):
         finally:
             self._marks_guard = False
         self._marks_customized = True
-        self._update_mark_status_label()
         if self.project_root is not None and self.worker is None and self.folder.text() == str(self.project_root) and self.project.text().strip():
             try:
                 self.persist(check_folder=False)
@@ -2357,7 +2440,7 @@ class Window(W.QMainWindow):
             return analyze_panel_marks(search_dirs, project_root=root)
 
         def done(info):
-            self.set_marks(info.get('marks', ()), summary=info.get('summary', ''), customized=False)
+            self.set_marks(info.get('marks', ()), customized=False)
             try:
                 self.persist(check_folder=False)
             except (OSError, ValueError) as exc:
@@ -2379,6 +2462,7 @@ class Window(W.QMainWindow):
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
                 'ws_gate':self.ws_gate_config(),
                 'save_final_map':self.save_final_map.isChecked(),
+                'mark_arc_points':self.mark_arc_points.value(),
                 'skip_failed_measurements':self.ignore_measurement_failure.isChecked(),
                 'omit_error_packages':self.omit_error_packages.isChecked(),
                 'create_cells':self.create_cells.isChecked(), 'compress_output':self.compress_output.isChecked(),
@@ -2511,8 +2595,7 @@ class Window(W.QMainWindow):
             self.template.setText(refreshed.get('template', ''))
             self.theory_coords.setText(refreshed.get('theory_coords', ''))
             if not self._marks_customized:
-                _rmi = refreshed.get('mark_info') or {}
-                self.set_marks(refreshed.get('marks', ()), summary=_rmi.get('summary', ''), customized=False)
+                self.set_marks(refreshed.get('marks', ()), customized=False)
             # Reloading from disk supersedes stale in-memory startup layer_definition.
             self._startup_layer_definition = None
             self._startup_layer_def_path = None
@@ -2711,6 +2794,8 @@ class Window(W.QMainWindow):
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
                       ws_gate=self.ws_gate_config(),
                       save_final_map=self.save_final_map.isChecked(),
+                      marks=self.mark_entries(),
+                      mark_arc_points=self.mark_arc_points.value(),
                       omit_error_packages=self.omit_error_packages.isChecked(),
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),

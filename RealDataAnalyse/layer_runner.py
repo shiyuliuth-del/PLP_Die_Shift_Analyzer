@@ -19,6 +19,13 @@ from .layer_def_common import (
     resolve_layer_definition,
     summarize_layer_definition,
 )
+from .mark_info import (
+    DEFAULT_MARK_ARC_POINTS,
+    has_drawable_marks,
+    inject_g_mark_into_oas,
+    normalize_mark_arc_points,
+    normalize_mark_list,
+)
 from .ws_policy import (
     build_original_cell_in_library,
     evaluate_package_ws,
@@ -180,7 +187,8 @@ class LayerRunner:
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
                  templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
-                 theory_coords=None, track_running_state=False, layer_definition=None, save_final_map=True, **unused):
+                 theory_coords=None, track_running_state=False, layer_definition=None, save_final_map=True,
+                 marks=None, mark_arc_points=None, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
@@ -227,6 +235,12 @@ class LayerRunner:
         self.on_launch = on_launch
         self.theory_coords = theory_coords
         self.save_final_map = bool(save_final_map)
+        self._marks_explicit = marks is not None
+        self._marks = normalize_mark_list(marks) if marks is not None else []
+        self._mark_arc_points_explicit = mark_arc_points is not None
+        self._mark_arc_points = normalize_mark_arc_points(
+            mark_arc_points if mark_arc_points is not None else DEFAULT_MARK_ARC_POINTS
+        )
         self._theory_meta = None
         self._unmeasured_original_sites = []
         self.layer_definition = layer_definition
@@ -509,6 +523,18 @@ class LayerRunner:
                 ledger.set('layer_definition', self._layer_definition)
                 if self._layer_def_source and self._layer_def_source != '任务账本恢复':
                     ledger.set('layer_def_source', self._layer_def_source)
+            if self._marks_explicit:
+                ledger.set('marks', self._marks)
+            else:
+                saved_marks = ledger.get('marks')
+                if isinstance(saved_marks, list):
+                    self._marks = normalize_mark_list(saved_marks)
+            if self._mark_arc_points_explicit:
+                ledger.set('mark_arc_points', self._mark_arc_points)
+            else:
+                saved_arc = ledger.get('mark_arc_points')
+                if saved_arc is not None:
+                    self._mark_arc_points = normalize_mark_arc_points(saved_arc)
             if self._required_via_route_layers:
                 ld_sum = summarize_layer_definition(self._layer_definition)
                 src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
@@ -517,7 +543,21 @@ class LayerRunner:
                     f'；其中未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将核验并写入 G_COMMON'
                     if non_rec else '（全部过孔/线路层均已核验）'
                 )
-                self.note(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}')
+                mark_row = ld_sum.get('mark_layer')
+                mark_tag = (
+                    f'；G_MARK 层名：{mark_row.get("name") or "G_MARK"}'
+                    if isinstance(mark_row, dict) else ''
+                )
+                self.note(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}{mark_tag}')
+            elif self._layer_definition is not None:
+                ld_sum = summarize_layer_definition(self._layer_definition)
+                mark_row = ld_sum.get('mark_layer')
+                src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                if isinstance(mark_row, dict):
+                    self.note(
+                        f'已载入图层定义{src_tag}：已配置 G_MARK 层名 {mark_row.get("name") or "G_MARK"}'
+                        + (f'（{mark_row["layer_key"]}）' if mark_row.get('layer_key') else '')
+                    )
             else:
                 self.note('未检测到图层定义（.layerdef.json / 启动配置 / 工程内嵌），将仅输出分层服务自身导出的图层')
             total = ledger.get('count', 0)
@@ -885,9 +925,19 @@ class LayerRunner:
                     unmeasured_sites = [] if is_supplement else list(self._unmeasured_original_sites)
                     unmeasured_added_count = 0
                     injected_common_layers = []
+                    mark_stats = {}
                     need_layer_def_check = bool(self._required_via_route_layers)
+                    need_mark_inject = has_drawable_marks(self._marks)
+                    if self._marks and not need_mark_inject:
+                        from .mark_info import drawable_marks
+                        _, skipped_m = drawable_marks(self._marks)
+                        if skipped_m:
+                            self.note(
+                                f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸未绘制到 G_MARK',
+                                'WARNING',
+                            )
                     if (spec1_orig_map or omit_cells or post_templates or need_flatten
-                            or self.compact or unmeasured_sites or need_layer_def_check):
+                            or self.compact or unmeasured_sites or need_layer_def_check or need_mark_inject):
                         for tpath in post_templates:
                             if sha256(tpath, self.stop) != template_digests[tpath]:
                                 raise ValueError(f'分层补偿期间模板已改变（{Path(tpath).name}），请重新创建任务')
@@ -895,6 +945,8 @@ class LayerRunner:
                         actions = []
                         if need_layer_def_check:
                             actions.append(f'核对图层定义 {len(self._required_via_route_layers)} 层写入 G_COMMON')
+                        if need_mark_inject:
+                            actions.append('写入 G_MARK')
                         if spec1_orig_map:
                             actions.append(f'超规格1填充原始图形 {len(spec1_orig_map)} 封装')
                         if unmeasured_sites:
@@ -953,6 +1005,16 @@ class LayerRunner:
                                 layer_definition=self._layer_definition,
                                 project_root=self._project_root,
                             )
+                        mark_injector = (
+                            (lambda out_lib, out_top: inject_g_mark_into_oas(
+                                out_lib,
+                                out_top,
+                                self._marks,
+                                arc_points=self._mark_arc_points,
+                                layer_definition=self._layer_definition,
+                            ))
+                            if need_mark_inject else None
+                        )
                         post_stats = merge_templates_into_oas(
                             stage,
                             post_templates,
@@ -964,12 +1026,28 @@ class LayerRunner:
                             add_unmeasured_original_cells=unmeasured_sites,
                             original_cell_builder=orig_builder,
                             extra_common_injector=extra_common_injector,
+                            mark_injector=mark_injector,
                             flatten_packages=need_flatten,
                             level=self.compact_level if self.compact else 0,
                             compact=self.compact,
                             force_rewrite=self.compact,
                             on_progress=self.phase,
                         )
+                        mark_stats = post_stats.get('mark_info') if isinstance(post_stats.get('mark_info'), dict) else {}
+                        if mark_stats.get('collision_reallocated'):
+                            self.note(
+                                f'图层定义中 G_MARK 指定层 {mark_stats.get("requested_key")} 已被其他图形占用，'
+                                f'已自动改分配独立新层 {mark_stats.get("layer_key")}（层名：{mark_stats.get("layer_name")}）',
+                                'WARNING',
+                            )
+                        if mark_stats.get('skipped_count'):
+                            self.note(f'Mark 表格中有 {mark_stats["skipped_count"]} 行缺少完整形状/坐标/有效尺寸，已跳过绘制', 'WARNING')
+                        if mark_stats.get('modified'):
+                            self.note(
+                                f'已输出独立 Mark 总单元 {mark_stats.get("cell_name", "G_MARK")}（共 {mark_stats.get("mark_count", 0)} 个 Mark，'
+                                f'合并为 {mark_stats.get("sub_cell_count", 0)} 个共享子 Cell，独立图层 {mark_stats.get("layer_name", "")} '
+                                f'({mark_stats.get("layer_key", "")})，圆弧精度 {mark_stats.get("arc_points", self._mark_arc_points)} 边）'
+                            )
                         if post_stats.get('empty_source_common_layers'):
                             empty_names = '、'.join(post_stats['empty_source_common_layers'])
                             self.note(
@@ -1123,6 +1201,11 @@ class LayerRunner:
                         error_excel_rows=0,
                         unmeasured_original_packages=unmeasured_added_count,
                         injected_common_layers=injected_common_layers,
+                        mark_cell=str(mark_stats.get('cell_name') or ''),
+                        mark_count=int(mark_stats.get('mark_count', 0) or 0),
+                        mark_sub_cells=int(mark_stats.get('sub_cell_count', 0) or 0),
+                        mark_layer_key=str(mark_stats.get('layer_key') or ''),
+                        mark_layer_name=str(mark_stats.get('layer_name') or ''),
                         yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                         txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
                         map_image=map_image_path,
@@ -1151,6 +1234,11 @@ class LayerRunner:
                         failed_packages=eff_failed, issue_packages=eff_errors, spec1_packages=spec1_count,
                         unmeasured_original_packages=unmeasured_added_count,
                         injected_common_layers=injected_common_layers,
+                        mark_cell=str(mark_stats.get('cell_name') or ''),
+                        mark_count=int(mark_stats.get('mark_count', 0) or 0),
+                        mark_sub_cells=int(mark_stats.get('sub_cell_count', 0) or 0),
+                        mark_layer_key=str(mark_stats.get('layer_key') or ''),
+                        mark_layer_name=str(mark_stats.get('layer_name') or ''),
                         error_rectangles=rectangles, error2_rectangles=edge_rectangles,
                         min_width_um=self.min_width_um, min_spacing_um=self.min_spacing_um,
                         compensation_report=str(report), output_mode='per_layer_cells',

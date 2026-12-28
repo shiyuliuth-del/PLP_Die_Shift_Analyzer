@@ -307,8 +307,9 @@ class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
                  omit_error_packages=False,theory_coords=None,track_running_state=False,layer_definition=None,
-                 save_final_map=True,**kwargs):
+                 save_final_map=True,marks=None,mark_arc_points=None,**kwargs):
         from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
+        from .mark_info import DEFAULT_MARK_ARC_POINTS, normalize_mark_arc_points, normalize_mark_list
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
         self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
         self.progress=progress; self.workers=min(8,workers or min(4,os.cpu_count() or 1))
@@ -317,6 +318,12 @@ class RigidRunner:
         self.omit_error_packages=omit_error_packages
         self.theory_coords=theory_coords
         self.save_final_map=bool(save_final_map)
+        self._marks_explicit=marks is not None
+        self._marks=normalize_mark_list(marks) if marks is not None else []
+        self._mark_arc_points_explicit=mark_arc_points is not None
+        self._mark_arc_points=normalize_mark_arc_points(
+            mark_arc_points if mark_arc_points is not None else DEFAULT_MARK_ARC_POINTS
+        )
         self._track_running_state=track_running_state
         self.layer_definition=layer_definition
         from die_shift_studio.jobs import REALDATA_DIRECTORY
@@ -374,13 +381,41 @@ class RigidRunner:
                 ledger.set('layer_definition', self._layer_definition)
                 if self._layer_def_source and self._layer_def_source != '任务账本恢复':
                     ledger.set('layer_def_source', self._layer_def_source)
+            from .mark_info import has_drawable_marks, inject_g_mark_into_oas, normalize_mark_arc_points, normalize_mark_list
+            if self._marks_explicit:
+                ledger.set('marks', self._marks)
+            else:
+                saved_marks = ledger.get('marks')
+                if isinstance(saved_marks, list):
+                    self._marks = normalize_mark_list(saved_marks)
+            if self._mark_arc_points_explicit:
+                ledger.set('mark_arc_points', self._mark_arc_points)
+            else:
+                saved_arc = ledger.get('mark_arc_points')
+                if saved_arc is not None:
+                    self._mark_arc_points = normalize_mark_arc_points(saved_arc)
             if self._required_via_route_layers:
                 from .layer_def_common import summarize_layer_definition
                 ld_sum = summarize_layer_definition(self._layer_definition)
                 src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
                 non_rec = ld_sum['non_recon_layers']
                 non_rec_tag = f'；未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将写入 G_COMMON' if non_rec else ''
-                self.progress(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}')
+                mark_row = ld_sum.get('mark_layer')
+                mark_tag = (
+                    f'；G_MARK 层名：{mark_row.get("name") or "G_MARK"}'
+                    if isinstance(mark_row, dict) else ''
+                )
+                self.progress(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}{mark_tag}')
+            elif self._layer_definition is not None:
+                from .layer_def_common import summarize_layer_definition
+                ld_sum = summarize_layer_definition(self._layer_definition)
+                mark_row = ld_sum.get('mark_layer')
+                src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                if isinstance(mark_row, dict):
+                    self.progress(
+                        f'已载入图层定义{src_tag}：已配置 G_MARK 层名 {mark_row.get("name") or "G_MARK"}'
+                        + (f'（{mark_row["layer_key"]}）' if mark_row.get('layer_key') else '')
+                    )
             if ledger.get('die_count')!=len(doc.dies(base.die_layer)):raise ValueError('任务芯片数量与补偿图纸不一致')
             from .measurements import nominal_geometry
             if ledger.get('nominal_geometry')!=nominal_geometry(project_info(self.project)):
@@ -506,8 +541,15 @@ class RigidRunner:
                 staged=stage/'panel.oas';lib.write_oas(staged,validation='crc32')
                 unmeasured_added_count = 0
                 injected_common_layers = []
+                mark_stats = {}
                 need_layer_def_check = bool(self._required_via_route_layers)
-                if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites or need_layer_def_check:
+                need_mark_inject = has_drawable_marks(self._marks)
+                if self._marks and not need_mark_inject:
+                    from .mark_info import drawable_marks
+                    _, skipped_m = drawable_marks(self._marks)
+                    if skipped_m:
+                        self.progress(f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸未绘制到 G_MARK')
+                if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites or need_layer_def_check or need_mark_inject:
                     from .backend_template import merge_templates_into_oas
                     from .layer_def_common import inject_missing_via_route_into_g_common
                     from .ws_policy import build_original_cell_in_library
@@ -534,6 +576,16 @@ class RigidRunner:
                             layer_definition=self._layer_definition,
                             project_root=self._project_root,
                         )
+                    mark_injector = (
+                        (lambda out_lib, out_top: inject_g_mark_into_oas(
+                            out_lib,
+                            out_top,
+                            self._marks,
+                            arc_points=self._mark_arc_points,
+                            layer_definition=self._layer_definition,
+                        ))
+                        if need_mark_inject else None
+                    )
                     merged_staged = stage / 'panel_merged.oas'
                     merge_stats = merge_templates_into_oas(
                         staged, post_tpls, merged_staged, self.stop,
@@ -541,8 +593,23 @@ class RigidRunner:
                         add_unmeasured_original_cells=unmeasured_sites,
                         original_cell_builder=orig_builder,
                         extra_common_injector=extra_common_injector,
+                        mark_injector=mark_injector,
                         level=0, compact=False,
                     )
+                    mark_stats = merge_stats.get('mark_info') if isinstance(merge_stats.get('mark_info'), dict) else {}
+                    if mark_stats.get('collision_reallocated'):
+                        self.progress(
+                            f'图层定义中 G_MARK 指定层 {mark_stats.get("requested_key")} 已被其他图形占用，'
+                            f'已自动改分配独立新层 {mark_stats.get("layer_key")}（层名：{mark_stats.get("layer_name")}）'
+                        )
+                    if mark_stats.get('skipped_count'):
+                        self.progress(f'Mark 表格中有 {mark_stats["skipped_count"]} 行缺少完整形状/坐标/有效尺寸，已跳过绘制')
+                    if mark_stats.get('modified'):
+                        self.progress(
+                            f'已输出独立 Mark 总单元 {mark_stats.get("cell_name", "G_MARK")}（共 {mark_stats.get("mark_count", 0)} 个 Mark，'
+                            f'合并为 {mark_stats.get("sub_cell_count", 0)} 个共享子 Cell，独立图层 {mark_stats.get("layer_name", "")} '
+                            f'({mark_stats.get("layer_key", "")})，圆弧精度 {mark_stats.get("arc_points", self._mark_arc_points)} 边）'
+                        )
                     if merge_stats.get('empty_source_common_layers'):
                         empty_names = '、'.join(merge_stats['empty_source_common_layers'])
                         self.progress(
@@ -663,6 +730,11 @@ class RigidRunner:
                 ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
                                           unmeasured_original_packages=unmeasured_added_count,
                                           injected_common_layers=injected_common_layers,
+                                          mark_cell=str(mark_stats.get('cell_name') or ''),
+                                          mark_count=int(mark_stats.get('mark_count', 0) or 0),
+                                          mark_sub_cells=int(mark_stats.get('sub_cell_count', 0) or 0),
+                                          mark_layer_key=str(mark_stats.get('layer_key') or ''),
+                                          mark_layer_name=str(mark_stats.get('layer_name') or ''),
                                           error_excel='',
                                           error_excel_rows=0,
                                           yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
@@ -677,6 +749,11 @@ class RigidRunner:
                             failed_packages=failed,passed_packages=len(results)-failed,
                             unmeasured_original_packages=unmeasured_added_count,
                             injected_common_layers=injected_common_layers,
+                            mark_cell=str(mark_stats.get('cell_name') or ''),
+                            mark_count=int(mark_stats.get('mark_count', 0) or 0),
+                            mark_sub_cells=int(mark_stats.get('sub_cell_count', 0) or 0),
+                            mark_layer_key=str(mark_stats.get('layer_key') or ''),
+                            mark_layer_name=str(mark_stats.get('layer_name') or ''),
                             error_excel='',
                             yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                             txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],

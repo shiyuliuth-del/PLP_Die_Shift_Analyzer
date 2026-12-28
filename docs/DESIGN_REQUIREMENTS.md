@@ -1,5 +1,10 @@
 # 当前设计合同
 
+## V178 RealDataAnalyse Mark 形状下拉/圆弧精度、独立 `G_MARK` OAS 输出与工作台 `G_MARK` 图层名联动合同
+
+1. **Mark 表格形状 3 选 1 下拉菜单与多边形 bbox 尺寸**：GUI「信息读取 → Mark信息」表格的「形状」列须采用防误滚轮下拉菜单，仅允许选择 `圆形`、`矩形`、`多边形` 三种（缺省未定形态时显示空白不填入非法文本，行删改时须按控件对象身份动态寻行严禁闭包行号错位）。`多边形` 的 `DX`/`DY` 须严格表示大板坐标系下的外接包围盒（bbox）宽和高；解析多顶点 `MoveMark` 时须保留有效非退化局部顶点并在用户编辑 `DX`/`DY` 后按 bbox 等比缩放，手动新增无顶点多边形须输出精确贴合 `DX × DY` bbox 的正八边形。「重新解析Mark」按钮右侧须移除文字状态标签，并在其右侧放置默认值为 `128`（范围 `8～4096`，同 KLayout 圆弧边数）的「Mark圆弧精度」数值输入框（完整持久化并同步提供无窗口 CLI `--mark-arc-points`）。
+2. **输出 OAS 独立 `G_MARK` 分级 Cell、共享子 Cell 与 `[0]DieShiftWorkbench` `G_MARK` 独立新层**：全部计算后端（`Runner`、`LayerRunner`、`RigidRunner`）与无窗口 CLI 在输出最终 OAS 时，须于图纸优化、封装展平及模板合并之后在 `TopCell` 下输出独立顶层 Cell `G_MARK`（即使未勾选「结果自动建Cell」亦不得展平，且圆形边数须严格等于「Mark圆弧精度」不被简化），下一级为按相同形状与尺寸合并复用的共享子 Cell；Mark 图形须位于单独的新层，实际输出的 OASIS 图层名须优先采用 `[0]DieShiftWorkbench` 图层定义中功能列名称为 `G_MARK` 的行所定义的层名（未配置时默认 `G_MARK`），层号若与现有图形/保留诊断层/异名层冲突须自动分配全新未占用层号，补充模式须通过全图 BFS 清理旧 `G_MARK`/`G_TPL*_G_MARK` 并复用旧 Mark 层号避免层号递增漂移。
+
 ## V177 RealDataAnalyse Mark 信息自动解析/可编辑 6 列表格与实时 Map 快捷键/微米坐标/高清终态截图合同
 
 1. **「信息读取 → Mark信息」自动解析、侧车隔离与 6 列手动编辑（本轮仅展示与编辑）**：`RealDataAnalyse/mark_info.py`（须保持 100% 零 Qt）须自动发现并解析输入目录中的 `Partition0..4_MoveMarkPos.csv`、`*_MarkPos.csv`、`TransInfo.txt`、`OrigTransInfo.txt` 与 `TransRecord.csv`，将真实 Mark 位置统一换算至大板坐标系（μm）并提取形状与宽高 `DX`/`DY`（缺失字段严格留空，50 μm 物理去重，缺少坐标换算文件时不得填入裸机台坐标，UTF-16/NUL/畸形 CSV 不得崩溃，`_find_csv_col()` 严禁误匹配 `DX`/`DY`/`Layer`/`Index`）；Mark/坐标/统计侧车 CSV 须严格隔离于量测表及二层 DIE 目录之外（含清理预 V177 历史工程中的已保存侧车）。GUI「Mark信息」表格须为 6 列（`Mark名称`、`形状`、`X (μm)`、`Y (μm)`、`DX (μm)`、`DY (μm)`），支持手动添加/删除/双击编辑调整、非法数值与负尺寸自动回滚、随工程持久化及一键「重新解析Mark」（空白加行在未录入内容前不覆盖自动解析状态）；本轮严禁对 Mark 执行任何 OAS/GDS 绘制或修改下游重构计算行为。
