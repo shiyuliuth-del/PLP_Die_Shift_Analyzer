@@ -38,8 +38,37 @@ from pathlib import Path
 import re
 
 from . import quadrants
+from .layer_def_common import extract_mark_layer_from_layer_def
 
 MARK_TABLE_HEADERS = ('Mark名称', '形状', 'X (μm)', 'Y (μm)', 'DX (μm)', 'DY (μm)')
+MARK_SHAPES = ('圆形', '矩形', '多边形')
+DEFAULT_MARK_ARC_POINTS = 128
+MIN_MARK_ARC_POINTS = 8
+MAX_MARK_ARC_POINTS = 4096
+
+_SHAPE_ALIASES = {
+    '圆形': '圆形',
+    '圆': '圆形',
+    'circle': '圆形',
+    'oval': '圆形',
+    'ellipse': '圆形',
+    '矩形': '矩形',
+    '矩': '矩形',
+    '方形': '矩形',
+    '正方形': '矩形',
+    '长方形': '矩形',
+    'rect': '矩形',
+    'rectangle': '矩形',
+    'box': '矩形',
+    'square': '矩形',
+    '多边形': '多边形',
+    'polygon': '多边形',
+    'poly': '多边形',
+    '十字': '多边形',
+    '十字框': '多边形',
+    'cross': '多边形',
+    '任意多边形': '多边形',
+}
 
 _SKIP_DIR_NAMES = frozenset({
     'output', 'cache', 'tasks', 'logs', 'template', 'layerdef', 'layer_def',
@@ -96,12 +125,64 @@ def format_mark_number(value) -> str:
     return f'{num:.3f}'
 
 
+def normalize_mark_shape(value) -> str:
+    """Normalize Mark shape strictly to one of ``('圆形', '矩形', '多边形')``, or ``''`` if unset/unknown."""
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    return _SHAPE_ALIASES.get(text.casefold(), '')
+
+
+def normalize_mark_arc_points(value, default: int = DEFAULT_MARK_ARC_POINTS) -> int:
+    """Normalize KLayout-style circle polygon vertex count (clamped to ``[8, 4096]``, default ``128``)."""
+    if value is None or isinstance(value, bool):
+        return int(default)
+    try:
+        num = int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return int(default)
+    if num < MIN_MARK_ARC_POINTS:
+        return MIN_MARK_ARC_POINTS
+    if num > MAX_MARK_ARC_POINTS:
+        return MAX_MARK_ARC_POINTS
+    return num
+
+
+def _normalize_vertices_um(raw_vertices) -> list[list[float]] | None:
+    """Validate optional relative polygon vertices ``[[x_um, y_um], ...]`` (>= 3 finite points, non-zero bbox)."""
+    if not isinstance(raw_vertices, (list, tuple)) or len(raw_vertices) < 3:
+        return None
+    pts: list[list[float]] = []
+    for item in raw_vertices:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return None
+        vx = _safe_float(item[0])
+        vy = _safe_float(item[1])
+        if vx is None or vy is None:
+            return None
+        pts.append([round(vx, 4), round(vy, 4)])
+    if len(pts) > 3 and abs(pts[-1][0] - pts[0][0]) <= 1e-6 and abs(pts[-1][1] - pts[0][1]) <= 1e-6:
+        pts.pop()
+    if len(pts) < 3:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    if (max(xs) - min(xs)) <= 1e-6 or (max(ys) - min(ys)) <= 1e-6:
+        return None
+    # Reject degenerate collinear polygons (zero signed shoelace area).
+    m = len(pts)
+    area2 = sum(pts[i][0] * pts[(i + 1) % m][1] - pts[(i + 1) % m][0] * pts[i][1] for i in range(m))
+    if abs(area2) <= 1e-6:
+        return None
+    return pts
+
+
 def normalize_mark_record(raw: dict) -> dict:
     """Normalize one Mark table record dict into canonical serializable form."""
     if not isinstance(raw, dict):
         return dict(name='', shape='', x_um=None, y_um=None, dx_um=None, dy_um=None)
     name = str(raw.get('name', '') or '').strip()
-    shape = str(raw.get('shape', '') or '').strip()
+    shape = normalize_mark_shape(raw.get('shape'))
     x_um = _safe_float(raw.get('x_um'))
     y_um = _safe_float(raw.get('y_um'))
     dx_um = _safe_float(raw.get('dx_um'))
@@ -110,6 +191,14 @@ def normalize_mark_record(raw: dict) -> dict:
         dx_um = None
     if dy_um is not None and dy_um < 0:
         dy_um = None
+    verts = _normalize_vertices_um(raw.get('vertices_um')) if shape == '多边形' else None
+    if verts is not None:
+        xs = [p[0] for p in verts]
+        ys = [p[1] for p in verts]
+        if dx_um is None:
+            dx_um = max(xs) - min(xs)
+        if dy_um is None:
+            dy_um = max(ys) - min(ys)
     rec = dict(
         name=name,
         shape=shape,
@@ -118,6 +207,8 @@ def normalize_mark_record(raw: dict) -> dict:
         dx_um=round(dx_um, 4) if dx_um is not None else None,
         dy_um=round(dy_um, 4) if dy_um is not None else None,
     )
+    if verts is not None:
+        rec['vertices_um'] = verts
     if raw.get('source'):
         rec['source'] = str(raw['source'])
     return rec
@@ -319,13 +410,15 @@ def parse_trans_record_full(path: Path) -> dict:
     return dict(origin=origin, angles=angles)
 
 
-def _analyze_movemark_geometry(pts_um: list[tuple[float, float]], rot_rad: float = 0.0) -> tuple[float, float, str, float | None, float | None]:
-    """Derive (center_x_um, center_y_um, shape, dx_um, dy_um) from MoveMark coordinate vertices."""
+def _analyze_movemark_geometry(
+    pts_um: list[tuple[float, float]], rot_rad: float = 0.0
+) -> tuple[float, float, str, float | None, float | None, list[tuple[float, float]] | None]:
+    """Derive (center_x_um, center_y_um, shape, dx_um, dy_um, raw_polygon_verts) from MoveMark vertices."""
     n = len(pts_um)
     if n == 0:
         raise ValueError('MoveMark 坐标为空')
     if n == 1:
-        return pts_um[0][0], pts_um[0][1], '', None, None
+        return pts_um[0][0], pts_um[0][1], '', None, None, None
 
     if n == 3 and abs(pts_um[2][0] - pts_um[0][0]) <= 1e-6 and abs(pts_um[2][1] - pts_um[0][1]) <= 1e-6:
         # Machine 2-point closed circle representation: p1 -> opposite p2 -> p1.
@@ -333,8 +426,8 @@ def _analyze_movemark_geometry(pts_um: list[tuple[float, float]], rot_rad: float
         cy = 0.5 * (pts_um[0][1] + pts_um[1][1])
         diam = math.hypot(pts_um[1][0] - pts_um[0][0], pts_um[1][1] - pts_um[0][1])
         if diam > 1e-6:
-            return cx, cy, '圆形', diam, diam
-        return cx, cy, '', None, None
+            return cx, cy, '圆形', diam, diam, None
+        return cx, cy, '', None, None, None
 
     if n == 2:
         cx = 0.5 * (pts_um[0][0] + pts_um[1][0])
@@ -345,12 +438,12 @@ def _analyze_movemark_geometry(pts_um: list[tuple[float, float]], rot_rad: float
         du = abs(co * vx - si * vy)
         dv = abs(si * vx + co * vy)
         if du > 1e-3 and dv <= 1e-3:
-            return cx, cy, '圆形', du, du
+            return cx, cy, '圆形', du, du, None
         if dv > 1e-3 and du <= 1e-3:
-            return cx, cy, '圆形', dv, dv
+            return cx, cy, '圆形', dv, dv, None
         if du > 1e-3 and dv > 1e-3:
-            return cx, cy, '', du, dv
-        return cx, cy, '', None, None
+            return cx, cy, '', du, dv, None
+        return cx, cy, '', None, None, None
 
     # n >= 4 (or n == 3 non-closed): strip closing duplicate vertex if present.
     verts = list(pts_um)
@@ -370,14 +463,25 @@ def _analyze_movemark_geometry(pts_um: list[tuple[float, float]], rot_rad: float
     co_f, si_f = math.cos(rot_rad), math.sin(rot_rad)
     cx = mx + co_f * cu - si_f * cv
     cy = my + si_f * cu + co_f * cv
-    shape = ''
     if len(verts) == 4 and dx > 1e-3 and dy > 1e-3:
         # Check if all 4 vertices sit on the de-rotated bounding box corners -> rectangle.
         tol = max(0.5, 1e-3 * max(dx, dy))
         if all((abs(u - u0) <= tol or abs(u - u1) <= tol) and (abs(v - v0) <= tol or abs(v - v1) <= tol)
                for u, v in zip(us, vs)):
-            shape = '矩形'
-    return cx, cy, shape, (dx if dx > 1e-6 else None), (dy if dy > 1e-6 else None)
+            return cx, cy, '矩形', dx, dy, None
+    # Non-rectangular polygon (>= 3 vertices with positive bbox): classify as '多边形' with bbox DX/DY.
+    if len(verts) >= 3 and dx > 1e-6 and dy > 1e-6:
+        raw_x0, raw_x1 = min(p[0] for p in verts), max(p[0] for p in verts)
+        raw_y0, raw_y1 = min(p[1] for p in verts), max(p[1] for p in verts)
+        return (
+            0.5 * (raw_x0 + raw_x1),
+            0.5 * (raw_y0 + raw_y1),
+            '多边形',
+            raw_x1 - raw_x0,
+            raw_y1 - raw_y0,
+            verts,
+        )
+    return cx, cy, '', (dx if dx > 1e-6 else None), (dy if dy > 1e-6 else None), None
 
 
 def _parse_movemark_line(line: str, rot_rad: float = 0.0) -> dict | None:
@@ -395,7 +499,7 @@ def _parse_movemark_line(line: str, rot_rad: float = 0.0) -> dict | None:
             return None
         # TransInfo / OrigTransInfo integer coordinates are in 0.1 μm (1/10000 mm).
         pts_um.append((x / 10.0, y / 10.0))
-    cx, cy, shape, dx, dy = _analyze_movemark_geometry(pts_um, rot_rad=rot_rad)
+    cx, cy, shape, dx, dy, raw_verts = _analyze_movemark_geometry(pts_um, rot_rad=rot_rad)
     layer_name = parts[2].strip() if len(parts) >= 3 else ''
     return dict(
         layer_name=layer_name,
@@ -404,6 +508,7 @@ def _parse_movemark_line(line: str, rot_rad: float = 0.0) -> dict | None:
         shape=shape,
         dx_um=dx,
         dy_um=dy,
+        raw_vertices_um=raw_verts,
     )
 
 
@@ -782,8 +887,29 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
         raw_conv_ref_zero_um = (-ox * 1000.0, -oy * 1000.0)
         raw_conv_mode = 'trans_record_only'
 
-    # Build geometry lookup pool (board x/y, shape, dx, dy, layer_name) from OrigTransInfo & TransInfo MoveMarks.
+    # Build geometry lookup pool (board x/y, shape, dx, dy, vertices_um, layer_name) from OrigTransInfo & TransInfo.
     # Prefer OrigTransInfo first for exact unrotated DX/DY (zero 0.1 μm rotation rounding jitter).
+    def _convert_poly_board(raw_verts, *, rotated_machine: bool):
+        if not raw_verts or len(raw_verts) < 3:
+            return None, None, None, None, None
+        if rotated_machine:
+            bpts = [
+                _rotate_machine_to_board_um(
+                    vx, vy, angle_rad=raw_conv_angle, ref_zero_um=raw_conv_ref_zero_um,
+                )
+                for vx, vy in raw_verts
+            ]
+        else:
+            rx0, ry0 = trans_info['ref_zero_um']
+            bpts = [(vx - rx0, -(vy - ry0)) for vx, vy in raw_verts]
+        xs = [p[0] for p in bpts]
+        ys = [p[1] for p in bpts]
+        x0, x1 = min(xs), max(xs)
+        y0, y1 = min(ys), max(ys)
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        rel = [[round(p[0] - cx, 4), round(p[1] - cy, 4)] for p in bpts]
+        return cx, cy, (x1 - x0), (y1 - y0), rel
+
     geom_pool: list[dict] = []
     if orig_info and orig_info.get('moves') and raw_conv_angle is not None and raw_conv_ref_zero_um is not None:
         for mv in orig_info['moves']:
@@ -791,9 +917,14 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
                 mv['raw_x_um'], mv['raw_y_um'],
                 angle_rad=raw_conv_angle, ref_zero_um=raw_conv_ref_zero_um,
             )
+            dx_use, dy_use, verts_use = mv['dx_um'], mv['dy_um'], None
+            if mv['shape'] == '多边形' and mv.get('raw_vertices_um'):
+                pcx, pcy, pdx, pdy, prel = _convert_poly_board(mv['raw_vertices_um'], rotated_machine=True)
+                if prel is not None:
+                    bx, by, dx_use, dy_use, verts_use = pcx, pcy, pdx, pdy, prel
             geom_pool.append(dict(
                 bx=bx, by=by, layer_name=mv['layer_name'],
-                shape=mv['shape'], dx_um=mv['dx_um'], dy_um=mv['dy_um'],
+                shape=mv['shape'], dx_um=dx_use, dy_um=dy_use, vertices_um=verts_use,
                 priority=0, source=discovered['orig_trans_info'].name,
             ))
     if trans_info and trans_info.get('ref_zero_um') is not None:
@@ -802,13 +933,18 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
             for mv in mv_list:
                 bx = mv['raw_x_um'] - rx
                 by = -(mv['raw_y_um'] - ry)
+                dx_use, dy_use, verts_use = mv['dx_um'], mv['dy_um'], None
+                if mv['shape'] == '多边形' and mv.get('raw_vertices_um'):
+                    pcx, pcy, pdx, pdy, prel = _convert_poly_board(mv['raw_vertices_um'], rotated_machine=False)
+                    if prel is not None:
+                        bx, by, dx_use, dy_use, verts_use = pcx, pcy, pdx, pdy, prel
                 geom_pool.append(dict(
                     bx=bx, by=by, layer_name=mv['layer_name'],
-                    shape=mv['shape'], dx_um=mv['dx_um'], dy_um=mv['dy_um'],
+                    shape=mv['shape'], dx_um=dx_use, dy_um=dy_use, vertices_um=verts_use,
                     priority=1, source=discovered['trans_info'].name,
                 ))
 
-    def _enrich_from_geom_pool(bx: float, by: float, layer_name: str, shape: str, dx_um, dy_um):
+    def _enrich_from_geom_pool(bx: float, by: float, layer_name: str, shape: str, dx_um, dy_um, vertices_um=None):
         best_match = None
         best_key = None
         for g in geom_pool:
@@ -821,12 +957,13 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
                 best_key = key
                 best_match = g
         if best_match is None:
-            return layer_name, shape, dx_um, dy_um, None
+            return layer_name, shape, dx_um, dy_um, vertices_um, None
         out_name = layer_name or best_match['layer_name']
         out_shape = shape or best_match['shape']
         out_dx = dx_um if dx_um is not None else best_match['dx_um']
         out_dy = dy_um if dy_um is not None else best_match['dy_um']
-        return out_name, out_shape, out_dx, out_dy, best_match['source']
+        out_verts = vertices_um if vertices_um is not None else (best_match.get('vertices_um') if out_shape == '多边形' else None)
+        return out_name, out_shape, out_dx, out_dy, out_verts, best_match['source']
 
     records: list[dict] = []
 
@@ -863,7 +1000,7 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
                 r['x_mm'], r['y_mm'], r['partition'],
                 trans_record=trans_record, trans_info=trans_info,
             )
-            name, shape, dx_um, dy_um, geom_src = _enrich_from_geom_pool(
+            name, shape, dx_um, dy_um, verts_um, geom_src = _enrich_from_geom_pool(
                 bx, by, r['layer_name'], r['shape'], r['dx_um'], r['dy_um'],
             )
             if geom_src:
@@ -873,10 +1010,13 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
                     _mark_used(discovered['trans_info'])
             dup_i = _find_duplicate_idx(bx, by)
             if dup_i is None:
-                records.append(dict(
+                rec = dict(
                     name=name, shape=shape, x_um=bx, y_um=by, dx_um=dx_um, dy_um=dy_um,
                     source=r['source'],
-                ))
+                )
+                if verts_um is not None:
+                    rec['vertices_um'] = verts_um
+                records.append(rec)
             else:
                 cur = records[dup_i]
                 if not cur['name'] and name:
@@ -887,6 +1027,8 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
                     cur['dx_um'] = dx_um
                 if cur['dy_um'] is None and dy_um is not None:
                     cur['dy_um'] = dy_um
+                if not cur.get('vertices_um') and verts_um is not None:
+                    cur['vertices_um'] = verts_um
 
     # 2. TransInfo.txt MoveMarks (covers panels without Partition*_MoveMarkPos.csv, e.g. SH22_四象限验证).
     if trans_info and trans_info.get('ref_zero_um') is not None:
@@ -895,19 +1037,27 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
         for mv in ti_moves:
             bx = mv['raw_x_um'] - rx
             by = -(mv['raw_y_um'] - ry)
+            dx_use, dy_use, verts_use = mv['dx_um'], mv['dy_um'], None
+            if mv['shape'] == '多边形' and mv.get('raw_vertices_um'):
+                pcx, pcy, pdx, pdy, prel = _convert_poly_board(mv['raw_vertices_um'], rotated_machine=False)
+                if prel is not None:
+                    bx, by, dx_use, dy_use, verts_use = pcx, pcy, pdx, pdy, prel
             dup_i = _find_duplicate_idx(bx, by)
             if dup_i is not None:
                 continue
-            name, shape, dx_um, dy_um, geom_src = _enrich_from_geom_pool(
-                bx, by, mv['layer_name'], mv['shape'], mv['dx_um'], mv['dy_um'],
+            name, shape, dx_um, dy_um, verts_um, geom_src = _enrich_from_geom_pool(
+                bx, by, mv['layer_name'], mv['shape'], dx_use, dy_use, verts_use,
             )
             _mark_used(discovered['trans_info'])
             if geom_src and discovered['orig_trans_info'] and geom_src == discovered['orig_trans_info'].name:
                 _mark_used(discovered['orig_trans_info'])
-            records.append(dict(
+            rec = dict(
                 name=name, shape=shape, x_um=bx, y_um=by, dx_um=dx_um, dy_um=dy_um,
                 source=discovered['trans_info'].name,
-            ))
+            )
+            if verts_um is not None:
+                rec['vertices_um'] = verts_um
+            records.append(rec)
 
     # 3. OrigTransInfo.txt MoveMarks (fallback if neither MoveMarkPos.csv nor TransInfo.txt provided them).
     if not records and orig_info and orig_info.get('moves') and raw_conv_angle is not None and raw_conv_ref_zero_um is not None:
@@ -919,12 +1069,20 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
                 mv['raw_x_um'], mv['raw_y_um'],
                 angle_rad=raw_conv_angle, ref_zero_um=raw_conv_ref_zero_um,
             )
+            dx_use, dy_use, verts_use = mv['dx_um'], mv['dy_um'], None
+            if mv['shape'] == '多边形' and mv.get('raw_vertices_um'):
+                pcx, pcy, pdx, pdy, prel = _convert_poly_board(mv['raw_vertices_um'], rotated_machine=True)
+                if prel is not None:
+                    bx, by, dx_use, dy_use, verts_use = pcx, pcy, pdx, pdy, prel
             if _find_duplicate_idx(bx, by) is None:
-                records.append(dict(
+                rec = dict(
                     name=mv['layer_name'], shape=mv['shape'], x_um=bx, y_um=by,
-                    dx_um=mv['dx_um'], dy_um=mv['dy_um'],
+                    dx_um=dx_use, dy_um=dy_use,
                     source=discovered['orig_trans_info'].name,
-                ))
+                )
+                if verts_use is not None:
+                    rec['vertices_um'] = verts_use
+                records.append(rec)
 
     # 4. *_MarkPos.csv (raw machine coordinates -> panel board via TransInfo/OrigTransInfo/TransRecord).
     for mp_path in discovered['mark_pos_files']:
@@ -961,13 +1119,16 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
             if dup_i is not None:
                 # Same physical Mark already recorded (e.g. corner global alignment reading of a MoveMark).
                 continue
-            name, shape, dx_um, dy_um, _ = _enrich_from_geom_pool(
+            name, shape, dx_um, dy_um, verts_um, _ = _enrich_from_geom_pool(
                 bx, by, r['layer_name'], r['shape'], r['dx_um'], r['dy_um'],
             )
-            records.append(dict(
+            rec = dict(
                 name=name, shape=shape, x_um=bx, y_um=by, dx_um=dx_um, dy_um=dy_um,
                 source=mp_path.name,
-            ))
+            )
+            if verts_um is not None:
+                rec['vertices_um'] = verts_um
+            records.append(rec)
 
     # 5. Global alignment Marks from TransInfo.txt / OrigTransInfo.txt (keep only distinct non-overlapping Marks).
     if trans_info and trans_info.get('ref_zero_um') is not None:
@@ -1009,4 +1170,347 @@ def analyze_panel_marks(search_dirs: list[Path], *, project_root: Path | None = 
         warnings=warnings,
         directory=str(discovered['directory']),
         summary=summary,
+    )
+
+
+# ---------------------------------------------------------------------------
+# OAS G_MARK Hierarchical Cell Export (Zero-Qt, lazy gdstk)
+# ---------------------------------------------------------------------------
+
+_RESERVED_DIAG_NAMES = frozenset({'error', 'error2', 'fail'})
+_RESERVED_DIAG_LAYERS = frozenset({900, 60000, 60001, 60002})
+_STALE_GMARK_REF_RE = re.compile(r'^(?:G_TPL\d+_)?G_MARK$')
+
+
+def drawable_marks(marks) -> tuple[list[dict], list[dict]]:
+    """Split normalized Mark records into ``(drawable, skipped)``.
+
+    A Mark is drawable iff it has a valid shape in ``MARK_SHAPES`` (``圆形``/``矩形``/``多边形``),
+    finite ``x_um`` and ``y_um``, and strictly positive finite ``dx_um`` and ``dy_um``.
+    """
+    normalized = normalize_mark_list(marks)
+    valid: list[dict] = []
+    skipped: list[dict] = []
+    for idx, rec in enumerate(normalized, start=1):
+        missing = []
+        if rec['shape'] not in MARK_SHAPES:
+            missing.append('形状')
+        if rec['x_um'] is None or rec['y_um'] is None:
+            missing.append('X/Y坐标')
+        if rec['dx_um'] is None or rec['dx_um'] <= 0 or rec['dy_um'] is None or rec['dy_um'] <= 0:
+            missing.append('DX/DY尺寸')
+        if missing:
+            skipped.append(dict(index=idx, name=rec['name'] or f'第{idx}行', missing=missing))
+        else:
+            valid.append(rec)
+    return valid, skipped
+
+
+def has_drawable_marks(marks) -> bool:
+    """Return True if at least one Mark record has complete shape, coordinates, and positive DX/DY."""
+    valid, _ = drawable_marks(marks)
+    return bool(valid)
+
+
+def _format_dim_token(value: float) -> str:
+    rounded = round(float(value), 3)
+    if abs(rounded - round(rounded)) <= 1e-6:
+        return str(int(round(rounded)))
+    return f'{rounded:.3f}'.rstrip('0').rstrip('.').replace('.', 'p')
+
+
+def _build_mark_polygon_points(mark: dict, arc_points: int):
+    """Build centered ``(N, 2)`` float64 polygon coordinates + ``(shape_tag, dedup_key)`` for one Mark."""
+    import numpy as np
+
+    shape = mark['shape']
+    dx = float(mark['dx_um'])
+    dy = float(mark['dy_um'])
+    hx = 0.5 * dx
+    hy = 0.5 * dy
+
+    if shape == '圆形':
+        n_pts = normalize_mark_arc_points(arc_points)
+        angles = np.linspace(0.0, 2.0 * np.pi, n_pts, endpoint=False, dtype=np.float64)
+        pts = np.column_stack((hx * np.cos(angles), hy * np.sin(angles)))
+        key = ('circle', round(dx, 4), round(dy, 4), n_pts)
+        return pts, 'CIRCLE', key
+
+    if shape == '矩形':
+        pts = np.array([
+            (-hx, -hy),
+            (hx, -hy),
+            (hx, hy),
+            (-hx, hy),
+        ], dtype=np.float64)
+        key = ('rect', round(dx, 4), round(dy, 4))
+        return pts, 'RECT', key
+
+    # 多边形: preserve parsed vertices scaled to exact (DX, DY) bbox if available;
+    # otherwise draw a clean regular chamfered octagon whose exact axis-aligned bbox is DX x DY.
+    raw_verts = mark.get('vertices_um')
+    if isinstance(raw_verts, (list, tuple)) and len(raw_verts) >= 3:
+        arr = np.asarray(raw_verts, dtype=np.float64)
+        x0, y0 = float(np.min(arr[:, 0])), float(np.min(arr[:, 1]))
+        x1, y1 = float(np.max(arr[:, 0])), float(np.max(arr[:, 1]))
+        vw, vh = x1 - x0, y1 - y0
+        if vw > 1e-6 and vh > 1e-6:
+            cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+            pts = np.column_stack(((arr[:, 0] - cx) * (dx / vw), (arr[:, 1] - cy) * (dy / vh)))
+            q_verts = tuple((round(float(px), 3), round(float(py), 3)) for px, py in pts)
+            return pts, 'POLY', ('poly', round(dx, 4), round(dy, 4), q_verts)
+
+    c = math.sqrt(2.0) - 1.0
+    pts = np.array([
+        (-hx, -hy * c),
+        (-hx * c, -hy),
+        (hx * c, -hy),
+        (hx, -hy * c),
+        (hx, hy * c),
+        (hx * c, hy),
+        (-hx * c, hy),
+        (-hx, hy * c),
+    ], dtype=np.float64)
+    q_verts = tuple((round(float(px), 3), round(float(py), 3)) for px, py in pts)
+    return pts, 'POLY', ('poly', round(dx, 4), round(dy, 4), q_verts)
+
+
+def _is_diag_layer_name(entry) -> bool:
+    if isinstance(entry, str):
+        return entry.strip().casefold() in _RESERVED_DIAG_NAMES
+    if isinstance(entry, (tuple, list)):
+        return any(isinstance(tok, str) and tok.strip().casefold() in _RESERVED_DIAG_NAMES for tok in entry)
+    return False
+
+
+def _allocate_separate_mark_layer(occupied_pairs: set[tuple[int, int]]) -> tuple[int, int]:
+    """Allocate a brand-new unused ``(layer, 0)`` pair distinct from all existing layers and diagnostic layers."""
+    used_layers = {int(l) for l, _d in occupied_pairs}
+    low_layers = [l for l in used_layers if 0 <= l < 900]
+    cand = (max(low_layers) + 1) if low_layers else 100
+    while cand <= 65535:
+        if cand not in _RESERVED_DIAG_LAYERS and cand not in used_layers:
+            return cand, 0
+        cand += 1
+    for fallback in range(1, 65536):
+        if fallback not in _RESERVED_DIAG_LAYERS and (fallback, 0) not in occupied_pairs:
+            return fallback, 0
+    return 50000, 0
+
+
+def _extract_primary_layer_name(entry) -> str:
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, (tuple, list)):
+        for tok in entry:
+            if isinstance(tok, str) and tok.strip():
+                return tok.strip()
+    return ''
+
+
+def _resolve_mark_output_layer(out_lib, layer_definition=None, *, reusable_stale_layers=()) -> dict:
+    """Determine ``(layer, datatype, layer_name, collision_reallocated, requested_key)`` for ``G_MARK``."""
+    shape_layers: set[tuple[int, int]] = set()
+    for cell in out_lib.cells:
+        if cell.name == 'G_MARK' or cell.name.startswith('G_MARK_'):
+            continue
+        for poly in cell.polygons:
+            shape_layers.add((int(poly.layer), int(poly.datatype)))
+        for path_obj in cell.paths:
+            shape_layers.add((int(path_obj.layer), int(path_obj.datatype)))
+        for label in cell.labels:
+            shape_layers.add((int(label.layer), int(label.texttype)))
+
+    existing_names = dict(out_lib.layer_names or {})
+    mark_def = extract_mark_layer_from_layer_def(layer_definition)
+    layer_name = (mark_def.get('name') or '').strip() if isinstance(mark_def, dict) else ''
+    if not layer_name:
+        layer_name = 'G_MARK'
+
+    # Clean stale empty Mark layer_names left behind by pruned Supplement-mode G_MARK cells,
+    # and remember them for reuse so repeated Supplement runs never creep layer numbers.
+    accepted_mark_names = {layer_name.casefold(), 'g_mark'}
+    reusable_candidates: list[tuple[int, int]] = []
+    cleaned_names = dict(existing_names)
+    for pair in reusable_stale_layers:
+        if pair in shape_layers or int(pair[0]) in _RESERVED_DIAG_LAYERS:
+            continue
+        prev_name = _extract_primary_layer_name(existing_names.get(pair))
+        if not prev_name or prev_name.casefold() in accepted_mark_names:
+            cleaned_names.pop(pair, None)
+            if pair not in reusable_candidates:
+                reusable_candidates.append(pair)
+    if cleaned_names != existing_names:
+        out_lib.layer_names = cleaned_names
+        existing_names = cleaned_names
+
+    named_layers = {(int(k[0]), int(k[1])) for k in existing_names}
+    diag_named_layers = {
+        (int(k[0]), int(k[1])) for k, v in existing_names.items() if _is_diag_layer_name(v)
+    }
+
+    collision_reallocated = False
+    requested_key = ''
+    if isinstance(mark_def, dict) and mark_def.get('layer') is not None:
+        req_l = int(mark_def['layer'])
+        req_d = int(mark_def.get('datatype') or 0)
+        requested_key = f'{req_l}/{req_d}'
+        existing_req_name = _extract_primary_layer_name(existing_names.get((req_l, req_d)))
+        name_conflict = bool(existing_req_name) and existing_req_name.casefold() not in accepted_mark_names
+        if (
+            (req_l, req_d) not in shape_layers
+            and (req_l, req_d) not in diag_named_layers
+            and req_l not in _RESERVED_DIAG_LAYERS
+            and not name_conflict
+        ):
+            mark_layer, mark_datatype = req_l, req_d
+        else:
+            mark_layer, mark_datatype = _allocate_separate_mark_layer(shape_layers | named_layers)
+            collision_reallocated = True
+    elif reusable_candidates:
+        mark_layer, mark_datatype = reusable_candidates[0]
+    else:
+        mark_layer, mark_datatype = _allocate_separate_mark_layer(shape_layers | named_layers)
+
+    return dict(
+        layer=mark_layer,
+        datatype=mark_datatype,
+        layer_key=f'{mark_layer}/{mark_datatype}',
+        layer_name=layer_name,
+        collision_reallocated=collision_reallocated,
+        requested_key=requested_key,
+        from_layer_def=bool(mark_def is not None),
+    )
+
+
+def inject_g_mark_into_oas(
+    out_lib,
+    out_top,
+    marks,
+    *,
+    arc_points: int = DEFAULT_MARK_ARC_POINTS,
+    layer_definition=None,
+) -> dict:
+    """Build hierarchical ``G_MARK`` Cell with deduplicated child Mark Cells on a separate new OAS layer.
+
+    Hierarchy in final OAS:
+    - ``TopCell`` references ``G_MARK`` at ``(0.0, 0.0)`` (never flattened even when ``create_cells=False``).
+    - ``G_MARK`` references one shared child Cell per distinct ``(shape, size, geometry)`` Mark
+      (e.g. ``G_MARK_CIRCLE_600x600``, ``G_MARK_RECT_800x400``, ``G_MARK_POLY_500x500``) placed at
+      each Mark's panel board coordinate ``(x_um, y_um)``.
+    - All Mark polygons reside on a separate new layer whose OASIS layer name comes from the
+      ``DieShiftWorkbench`` layer definition row with ``function == "G_MARK"`` (default ``"G_MARK"``).
+    """
+    from collections import deque
+    import gdstk
+
+    eff_arc = normalize_mark_arc_points(arc_points)
+    valid, skipped = drawable_marks(marks)
+    if not valid:
+        return dict(
+            modified=False,
+            mark_count=0,
+            sub_cell_count=0,
+            sub_cell_names=[],
+            cell_name='',
+            layer=None,
+            datatype=None,
+            layer_key='',
+            layer_name='',
+            arc_points=eff_arc,
+            skipped_count=len(skipped),
+            skipped_details=skipped,
+            collision_reallocated=False,
+            requested_key='',
+        )
+
+    # Remove stale G_MARK / G_TPL*_G_MARK references on TopCell (e.g. merged from Supplement templates),
+    # record their layers for reuse, and prune ONLY unreachable cells via full BFS from TopCell.
+    stale_refs = [ref for ref in list(out_top.references) if _STALE_GMARK_REF_RE.match(ref.cell_name or '')]
+    reusable_stale_layers: list[tuple[int, int]] = []
+    if stale_refs:
+        out_top.remove(*stale_refs)
+        by_name = {c.name: c for c in out_lib.cells}
+        reachable_ids = {id(out_top)}
+        queue = deque([out_top])
+        while queue:
+            cur = queue.popleft()
+            for ref in cur.references:
+                target = ref.cell if isinstance(ref.cell, gdstk.Cell) else by_name.get(ref.cell_name)
+                if target is not None and id(target) not in reachable_ids:
+                    reachable_ids.add(id(target))
+                    queue.append(target)
+        dead_cells = [c for c in list(out_lib.cells) if id(c) not in reachable_ids]
+        for cell in dead_cells:
+            for poly in cell.polygons:
+                pair = (int(poly.layer), int(poly.datatype))
+                if pair not in reusable_stale_layers:
+                    reusable_stale_layers.append(pair)
+        if dead_cells:
+            out_lib.remove(*dead_cells)
+
+    layer_info = _resolve_mark_output_layer(
+        out_lib, layer_definition=layer_definition, reusable_stale_layers=reusable_stale_layers,
+    )
+    mark_layer = int(layer_info['layer'])
+    mark_datatype = int(layer_info['datatype'])
+    mark_layer_name = str(layer_info['layer_name'])
+
+    used_names = {c.name for c in out_lib.cells}
+    g_mark_name = 'G_MARK'
+    if g_mark_name in used_names:
+        seq = 1
+        while f'G_MARK_{seq}' in used_names:
+            seq += 1
+        g_mark_name = f'G_MARK_{seq}'
+    used_names.add(g_mark_name)
+    g_mark_cell = out_lib.new_cell(g_mark_name)
+
+    def _alloc_sub_name(shape_tag: str, dx_um: float, dy_um: float) -> str:
+        base = f'G_MARK_{shape_tag}_{_format_dim_token(dx_um)}x{_format_dim_token(dy_um)}'
+        if base not in used_names:
+            used_names.add(base)
+            return base
+        seq = 2
+        while f'{base}_{seq}' in used_names:
+            seq += 1
+        final = f'{base}_{seq}'
+        used_names.add(final)
+        return final
+
+    sub_cells_by_key: dict[tuple, object] = {}
+    sub_cell_names: list[str] = []
+    for rec in valid:
+        pts, shape_tag, key = _build_mark_polygon_points(rec, eff_arc)
+        sub_cell = sub_cells_by_key.get(key)
+        if sub_cell is None:
+            sub_name = _alloc_sub_name(shape_tag, float(rec['dx_um']), float(rec['dy_um']))
+            sub_cell = out_lib.new_cell(sub_name)
+            sub_cell.add(gdstk.Polygon(pts, layer=mark_layer, datatype=mark_datatype))
+            sub_cells_by_key[key] = sub_cell
+            sub_cell_names.append(sub_name)
+        g_mark_cell.add(gdstk.Reference(sub_cell, origin=(float(rec['x_um']), float(rec['y_um']))))
+
+    out_top.add(gdstk.Reference(g_mark_cell, origin=(0.0, 0.0)))
+
+    # Reassign lib.layer_names dict (gdstk returns a copy from the property, so in-place mutation is lost!).
+    updated_names = dict(out_lib.layer_names or {})
+    updated_names[(mark_layer, mark_datatype)] = (mark_layer_name, '')
+    out_lib.layer_names = updated_names
+
+    return dict(
+        modified=True,
+        mark_count=len(valid),
+        sub_cell_count=len(sub_cells_by_key),
+        sub_cell_names=sub_cell_names,
+        cell_name=g_mark_name,
+        layer=mark_layer,
+        datatype=mark_datatype,
+        layer_key=layer_info['layer_key'],
+        layer_name=mark_layer_name,
+        arc_points=eff_arc,
+        skipped_count=len(skipped),
+        skipped_details=skipped,
+        collision_reallocated=bool(layer_info['collision_reallocated']),
+        requested_key=str(layer_info['requested_key'] or ''),
     )

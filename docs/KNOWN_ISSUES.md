@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V178 RealDataAnalyse Mark 形状下拉/圆弧精度、独立 `G_MARK` 分级共享 Cell OAS 输出与工作台 `G_MARK` 图层名联动
+
+Mark 表格内若存在缺少形状、坐标或正 `DX`/`DY` 的不完整行（例如仅来自 `*_MarkPos.csv` 而无尺寸定义的全局对位 Mark），输出最终 OAS 时会自动跳过这些不完整行并在运行日志发出明确提醒，其余完整 Mark 行正常写入独立 `G_MARK` Cell；用户可在表格下拉框选定形状并补齐 `DX`/`DY` 后直接输出。对于手动新增且未附带多边形顶点的「多边形」Mark，软件默认生成精确贴合 `DX × DY` 包围盒的正八边形（若源 `TransInfo.txt`/`OrigTransInfo.txt` 包含真实多顶点轮廓则按真实轮廓输出并随 `DX`/`DY` 等比缩放）。当 `[0]DieShiftWorkbench` 图层定义中的 `G_MARK` 行尚未正式落盘或未指定层号时，RealDataAnalyse 会自动分配独立未占用新层并应用该行定义的层名（若未配置 `G_MARK` 行则默认层名 `G_MARK`）。本轮 20 套 RealDataAnalyse 专项与关联回归测试（164 项，含 `tests/test_v178.py` 8 项专项、KLayout 真图回读与全部 6 项独立代码审计闭环回归）及 `tools/check_contribution.py` 均验证通过；Windows 实机与 `[0]DieShiftWorkbench` 最新 `G_MARK` 图层定义连线联调观感待 CI 及用户侧确认。
+
 ## V177 RealDataAnalyse Mark 信息自动解析/可编辑 6 列表格、实时 Map `F` 快捷键/微米坐标与「结束保存Map」高清终态截图
 
 本版本中「信息读取 → Mark信息」严格按照用户要求仅做真实大板 Mark 位置与 `DX`/`DY` 的自动解析、表格展示与手动增删编辑持久化，**暂不执行任何 OAS/GDS 绘制操作，亦暂不与后续重构或输出流程关联**；待用户核对解析结果并明确后续 Mark 绘制规范后再接入出图阶段。当输入目录仅包含裸机台坐标的 `*_MarkPos.csv` 而缺少任何坐标换算文件（`TransInfo.txt` / `OrigTransInfo.txt` / `TransRecord.csv`）时，软件会明确提示「缺少坐标换算文件」而不填入未换算的错误机台坐标。高清最终状态截图 `<输出名>_Map.png` 基于零 Qt 的 NumPy + Pillow 渲染（2.5K～4K 自适应分辨率、1:1 长宽比、52,224 封装约 `0.7 s`），在 Linux 服务器若未安装任何 CJK 字体则会自动回退至 DejaVu 无衬线字体并保证坐标数字/英文状态正常渲染；在 Windows 上自动优先选用微软雅黑/黑体/等线等系统 CJK 字体。本轮 156 项全量 RealDataAnalyse 专项与回归测试（含 `tests/test_v177.py` 9 项专项、52k 高清渲染、零 Qt 子进程及全部 9 项独立代码审计闭环回归测试）与 `tools/check_contribution.py` 均验证通过；Windows 实机大板端到端观感待 CI 及用户侧确认。

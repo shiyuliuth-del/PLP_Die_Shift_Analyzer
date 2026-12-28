@@ -54,6 +54,12 @@ from .layer_def_common import (
     resolve_layer_definition,
     summarize_layer_definition,
 )
+from .mark_info import (
+    DEFAULT_MARK_ARC_POINTS,
+    MAX_MARK_ARC_POINTS,
+    MIN_MARK_ARC_POINTS,
+    normalize_mark_list,
+)
 from .measurements import nominal_geometry
 from .projects import (
     format_templates_text,
@@ -618,6 +624,8 @@ def example_headless_config() -> dict:
         'skip_drc_limits': None,
         'ws_gate': None,
         'save_final_map': True,
+        'mark_arc_points': DEFAULT_MARK_ARC_POINTS,
+        'marks': None,
         'templates': None,
         'theory_coords': None,
         'layer_definition_file': None,
@@ -714,6 +722,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help='启用「结束保存Map」（默认开启：整版输出完成后保存高清最终状态 Map PNG 截图）')
     p.add_argument('--no-save-final-map', dest='save_final_map', action='store_false',
                    help='关闭「结束保存Map」（不输出最终状态 Map PNG 截图）')
+    p.add_argument('--mark-arc-points', type=int, default=None,
+                   help=f'Mark 圆弧精度（完整圆周多段线边数，{MIN_MARK_ARC_POINTS}～{MAX_MARK_ARC_POINTS}，默认 {DEFAULT_MARK_ARC_POINTS}）')
 
     p.add_argument('--log', help='单文件实时运行日志路径（默认写入项目 logs/RealDataAnalyse_headless.log）')
     p.add_argument('--log-format', choices=VALID_LOG_FORMATS, default=None,
@@ -1173,6 +1183,36 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     create_cells = _pick_bool(args.create_cells, 'create_cells', 'create_cells', False)
     compress_output = _pick_bool(args.compress_output, 'compress_output', 'compress_output', True)
     save_final_map = _pick_bool(args.save_final_map, 'save_final_map', 'save_final_map', True)
+
+    raw_mark_arc = args.mark_arc_points
+    if raw_mark_arc is None and 'mark_arc_points' in cfg_raw and cfg_raw['mark_arc_points'] is not None:
+        raw_mark_arc = cfg_raw['mark_arc_points']
+    if raw_mark_arc is None and 'mark_arc_points' in controls and controls['mark_arc_points'] is not None:
+        raw_mark_arc = controls['mark_arc_points']
+    mark_arc_points_explicit = raw_mark_arc is not None
+    if raw_mark_arc is not None:
+        if isinstance(raw_mark_arc, (bool, float)):
+            raise HeadlessConfigError(f'mark_arc_points 须为整数：{raw_mark_arc!r}')
+        try:
+            arc_int = int(raw_mark_arc)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HeadlessConfigError(f'mark_arc_points 无效：{raw_mark_arc!r}') from exc
+        if not (MIN_MARK_ARC_POINTS <= arc_int <= MAX_MARK_ARC_POINTS):
+            raise HeadlessConfigError(
+                f'mark_arc_points 超出允许范围（{MIN_MARK_ARC_POINTS}～{MAX_MARK_ARC_POINTS}）：{arc_int}'
+            )
+        mark_arc_points = arc_int
+    else:
+        mark_arc_points = DEFAULT_MARK_ARC_POINTS
+
+    if 'marks' in cfg_raw and cfg_raw['marks'] is not None:
+        if not isinstance(cfg_raw['marks'], list):
+            raise HeadlessConfigError('配置项 marks 须为 JSON 数组')
+        marks_list = normalize_mark_list(cfg_raw['marks'])
+        marks_explicit = True
+    else:
+        marks_list = normalize_mark_list(proj_cfg.get('marks') or [])
+        marks_explicit = bool(proj_cfg.get('marks_customized')) or bool(marks_list)
 
     # Result / geometry options
     saved_ro = controls.get('result_options') if isinstance(controls.get('result_options'), dict) else {}
@@ -1649,6 +1689,10 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         skip_drc_limits=skip_drc_limits,
         ws_gate=ws_gate,
         save_final_map=save_final_map,
+        marks=marks_list,
+        marks_explicit=marks_explicit,
+        mark_arc_points=mark_arc_points,
+        mark_arc_points_explicit=mark_arc_points_explicit,
         resume=resume,
         keep_backends=keep_backends,
         save_project=save_project,
@@ -1730,6 +1774,9 @@ def _inspect_project(plan: dict) -> dict:
         layer_definition_source=resolved_ld_src,
         required_via_route_layers=[r['layer_key'] for r in req_vr],
         non_reconstructed_via_route_layers=list(ld_sum['non_recon_layers']),
+        mark_layer=ld_sum.get('mark_layer'),
+        marks_count=len(plan.get('marks') or ()),
+        mark_arc_points=int(plan.get('mark_arc_points', DEFAULT_MARK_ARC_POINTS)),
         output=plan['output'],
         existing_task=task_info,
     )
@@ -2082,20 +2129,24 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         for w in import_result.get('warnings', ()):
             live['warnings'].append(str(w))
             runlog.write(f'导入警告 · {w}', level='WARNING')
-        # Record active layer_definition into the newly created ledger so standalone `--action run` retains it.
+        # Record active layer_definition and marks into the newly created ledger so standalone `--action run` retains them.
         try:
             imp_ld, imp_ld_src = resolve_layer_definition(
                 project,
                 explicit_layer_def=plan.get('layer_definition'),
                 project_root=folder,
             )
-            if imp_ld is not None and target_db.is_file():
+            if target_db.is_file():
                 from .storage import Ledger
                 imp_ledger = Ledger(target_db)
                 try:
-                    imp_ledger.set('layer_definition', imp_ld)
-                    if imp_ld_src:
-                        imp_ledger.set('layer_def_source', imp_ld_src)
+                    if imp_ld is not None:
+                        imp_ledger.set('layer_definition', imp_ld)
+                        if imp_ld_src:
+                            imp_ledger.set('layer_def_source', imp_ld_src)
+                    if plan.get('marks'):
+                        imp_ledger.set('marks', list(plan['marks']))
+                    imp_ledger.set('mark_arc_points', int(plan.get('mark_arc_points', DEFAULT_MARK_ARC_POINTS)))
                 finally:
                     imp_ledger.close()
         except Exception:
@@ -2198,6 +2249,16 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         skip_drc_limits=plan['skip_drc_limits'],
         ws_gate=plan['ws_gate'],
         save_final_map=plan.get('save_final_map', True),
+        marks=(
+            list(plan.get('marks') or [])
+            if (plan.get('marks_explicit') or not isinstance(meta.get('marks'), list))
+            else None
+        ),
+        mark_arc_points=(
+            int(plan.get('mark_arc_points', DEFAULT_MARK_ARC_POINTS))
+            if (plan.get('mark_arc_points_explicit') or meta.get('mark_arc_points') is None)
+            else None
+        ),
         omit_error_packages=plan['omit_error_packages'],
         create_cells=plan['create_cells'],
         compress_output=plan['compress_output'],
@@ -2328,6 +2389,11 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         'required_via_route_layers': [r['layer_key'] for r in run_ld_sum['rows']],
         'non_reconstructed_via_route_layers': list(run_ld_sum['non_recon_layers']),
         'injected_common_layers': list(run_res.get('injected_common_layers') or []),
+        'mark_cell': str(run_res.get('mark_cell') or ''),
+        'mark_count': int(run_res.get('mark_count', 0) or 0),
+        'mark_sub_cells': int(run_res.get('mark_sub_cells', 0) or 0),
+        'mark_layer_key': str(run_res.get('mark_layer_key') or ''),
+        'mark_layer_name': str(run_res.get('mark_layer_name') or ''),
         'min_width_um': mw,
         'min_spacing_um': ms,
         'elapsed_sec': elapsed,

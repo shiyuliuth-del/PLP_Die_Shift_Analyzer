@@ -274,7 +274,7 @@ class TestV177GuiMarkTableAndControls(unittest.TestCase):
                 win.add_mark_row()
                 self.assertEqual(win.mark_table.rowCount(), 3)
                 win.mark_table.item(2, 0).setText('手动MARK')
-                win.mark_table.item(2, 1).setText('十字')
+                win.mark_table.cellWidget(2, 1).setCurrentText('多边形')
                 win.mark_table.item(2, 2).setText('1000')
                 win.mark_table.item(2, 3).setText('-2000')
                 win.mark_table.item(2, 4).setText('300')

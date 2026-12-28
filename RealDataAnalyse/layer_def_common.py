@@ -46,6 +46,7 @@ _RECONSTRUCT_VIA_ROLES = frozenset({'固定过孔', '运动过孔'})
 _RECONSTRUCT_ROUTE_ROLES = frozenset({'固定RDL', '运动RDL', '固定rdl', '运动rdl'})
 _BORDER_FUNCTIONS = frozenset({'封装边框', '封装边界', 'pkg_ref', 'pkg_edge', 'package_border', 'package'})
 _BORDER_LAYER_NAME_HINTS = frozenset({'pkg_ref', 'pkg_edge', 'package_border', '封装边框', '封装边界'})
+_MARK_FUNCTIONS = frozenset({'g_mark', 'gmark'})
 
 _ENV_LAYERDEF_FILE_KEYS = (
     'PLP_WF_LAYER_DEF_FILE',
@@ -572,8 +573,37 @@ def extract_required_via_route_layers(layer_def):
     return out
 
 
+def extract_mark_layer_from_layer_def(layer_def):
+    """Return the ``G_MARK`` layer definition row (layer name & optional layer/datatype), or ``None``.
+
+    Matches any row in ``layer_def['layers']`` (or ``spatial_stack.spatial_layers``) whose
+    ``function`` column is ``G_MARK`` (case-insensitive). Even if the Workbench layer row is a
+    newly added virtual layer without a numeric ``layer``/``layer_key`` yet, its configured
+    ``name`` is still extracted so RealDataAnalyse uses that exact layer name on the new Mark layer.
+    """
+    rows = _extract_layer_rows(layer_def)
+    if not rows:
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_fn = str(row.get('function') or '').strip()
+        if raw_fn.casefold() not in _MARK_FUNCTIONS:
+            continue
+        parsed = _parse_layer_pair(row)
+        raw_name = str(row.get('name') or row.get('layer_name') or '').strip()
+        return dict(
+            layer=parsed[0] if parsed is not None else None,
+            datatype=parsed[1] if parsed is not None else None,
+            layer_key=parsed[2] if parsed is not None else '',
+            name=raw_name,
+            function=raw_fn,
+        )
+    return None
+
+
 def summarize_layer_definition(layer_def):
-    """Summarize required via/route layers and highlight non-reconstructed layers."""
+    """Summarize required via/route layers, highlight non-reconstructed layers, and include G_MARK layer."""
     rows = extract_required_via_route_layers(layer_def)
     non_recon = [r for r in rows if str(r.get('reconstruct') or '').strip() in ('', '不参与')]
     recon = [r for r in rows if str(r.get('reconstruct') or '').strip() not in ('', '不参与')]
@@ -584,6 +614,7 @@ def summarize_layer_definition(layer_def):
         route_layers=[r['layer_key'] for r in rows if r['function'] == '线路'],
         recon_layers=[r['layer_key'] for r in recon],
         non_recon_layers=[r['layer_key'] for r in non_recon],
+        mark_layer=extract_mark_layer_from_layer_def(layer_def),
     )
 
 
@@ -618,6 +649,8 @@ def _is_template_or_orig_name(name):
         or name.startswith('G_TPL')
         or name.startswith('TEMPLATE_')
         or name.startswith('RDA_TEMPLATE_')
+        or name == 'G_MARK'
+        or name.startswith('G_MARK_')
         or _is_original_cell_name(name)
     )
 
