@@ -1,5 +1,10 @@
 # 当前设计合同
 
+## V177 RealDataAnalyse Mark 信息自动解析/可编辑 6 列表格与实时 Map 快捷键/微米坐标/高清终态截图合同
+
+1. **「信息读取 → Mark信息」自动解析、侧车隔离与 6 列手动编辑（本轮仅展示与编辑）**：`RealDataAnalyse/mark_info.py`（须保持 100% 零 Qt）须自动发现并解析输入目录中的 `Partition0..4_MoveMarkPos.csv`、`*_MarkPos.csv`、`TransInfo.txt`、`OrigTransInfo.txt` 与 `TransRecord.csv`，将真实 Mark 位置统一换算至大板坐标系（μm）并提取形状与宽高 `DX`/`DY`（缺失字段严格留空，50 μm 物理去重，缺少坐标换算文件时不得填入裸机台坐标，UTF-16/NUL/畸形 CSV 不得崩溃，`_find_csv_col()` 严禁误匹配 `DX`/`DY`/`Layer`/`Index`）；Mark/坐标/统计侧车 CSV 须严格隔离于量测表及二层 DIE 目录之外（含清理预 V177 历史工程中的已保存侧车）。GUI「Mark信息」表格须为 6 列（`Mark名称`、`形状`、`X (μm)`、`Y (μm)`、`DX (μm)`、`DY (μm)`），支持手动添加/删除/双击编辑调整、非法数值与负尺寸自动回滚、随工程持久化及一键「重新解析Mark」（空白加行在未录入内容前不覆盖自动解析状态）；本轮严禁对 Mark 执行任何 OAS/GDS 绘制或修改下游重构计算行为。
+2. **「实时Map显示」交互与默认勾选「结束保存Map」高清截图**：`RealDataAnalyse/live_map.py` 须支持按 `F`（忽略 `Ctrl`/`Alt`/`Meta`，含画布按键与窗口级 `QShortcut`）适应整版，左下角指针位置须以微米（`μm`）保留 3 位小数显示且不出现 `-0.000`。GUI「任务运行」页须在「线宽/线距卡控策略」复选框右侧提供默认勾选的「结束保存Map」复选框（完整持久化并同步暴露无窗口 CLI `--save-final-map`/`--no-save-final-map`）；勾选时三大后端与本地 `RigidRunner` 须在整版 OAS 输出后通过零 Qt 模块 `RealDataAnalyse/map_snapshot.py` 同目录原子保存 2.5K～4K 高清 `<输出名>_Map.png`（严格 1:1 长宽比、升序严重度 Z 序、CJK 字体先于拉丁回退、长窄板自动缩放防文字截断），未勾选时须归档历史残留 `*_Map.png`，且切开关不得破坏已有任务的冻结配置续算、后置截图阶段的取消或异常不得阻断已保存 OAS 与任务账本提交。
+
 ## V176 RealDataAnalyse 图层定义全通道接入与非重构过孔/线路层保真合同
 
 1. **全通道发现、严格作用域隔离与持久化**：`RealDataAnalyse` 须按 `显式传入（CLI --layer-definition/--layer-def 或 startup.json/config 的 layer_definition/layer_definition_file/layerdef_file/layer_def）> 工作台环境变量（PLP_WF_LAYER_DEF_FILE/PLP_WF_LAYER_DEFINITION_FILE/PLP_WF_LAYER_DEFINITION 或受 PLP_WF_JOB_DIR fail-closed 隔离的 PLP_WF_INPUT_DIR/layer_def/*.layerdef.json）> RealDataAnalyse.project.json 的 layer_definition_file > 项目 6 处目录 *.layerdef.json > 工程 JSON 内嵌 > SQLite 任务账本` 的优先级解析 `plp_layer_definition.v1`（同步支持 `spatial_stack.spatial_layers` 及 `/`/`:`/`,`/裸层号格式，保持 `layer_def_common.py` 零 Qt、零 `scipy`）。工作台或启动配置传入的图层定义须原子同步至 `RealDataAnalyse/LayerDef/workbench.layerdef.json`（处理粗粒度 `mtime` 冲突并同步清单）与 SQLite 账本以保障重启/续算不丢层；GUI「信息读取」页须可视化展示并允许手动切换、清空与刷新重载。

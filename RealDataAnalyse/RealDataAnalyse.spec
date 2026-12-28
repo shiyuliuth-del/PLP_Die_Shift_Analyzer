@@ -37,6 +37,8 @@ a = Analysis(
         'RealDataAnalyse.layer_def_common',
         'RealDataAnalyse.progress_model',
         'RealDataAnalyse.live_map',
+        'RealDataAnalyse.map_snapshot',
+        'RealDataAnalyse.mark_info',
         'RealDataAnalyse.panel_reports',
         'RealDataAnalyse.theory_coords',
         'RealDataAnalyse.supplement',

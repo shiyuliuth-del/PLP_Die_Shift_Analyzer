@@ -263,7 +263,7 @@ class Runner:
                  expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
                  create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
                  templates=None, omit_error_packages=False, ws_gate=None, theory_coords=None,
-                 track_running_state=False, layer_definition=None):
+                 track_running_state=False, layer_definition=None, save_final_map=True):
         backend = normalize_backend(backend)
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
@@ -352,6 +352,7 @@ class Runner:
         self._rigid_base_enabled = False
         self._rigid_base_geom = None
         self.theory_coords = theory_coords
+        self.save_final_map = bool(save_final_map)
         self._theory_meta = None
         self._unmeasured_original_sites = []
         self.layer_definition = layer_definition
@@ -2502,6 +2503,34 @@ class Runner:
             ledger.set('publish', record)
         except Exception as exc:
             self.note(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
+        map_image_path = ''
+        if self.save_final_map:
+            self.phase('正在保存高清最终状态 Map 截图', stage_fraction=0.82)
+            try:
+                from .map_snapshot import export_final_map_image
+                written_map = export_final_map_image(
+                    ledger,
+                    self.output,
+                    theory_coords_path=str(self.theory_coords or ''),
+                    min_width_um=self.min_width_um,
+                    min_spacing_um=self.min_spacing_um,
+                    spec1_packages=int(ledger.get('spec1_packages', 0) or 0),
+                    stop=self.stop,
+                    log=self.note,
+                )
+                map_image_path = str(written_map) if written_map is not None else ''
+            except InterruptedError:
+                self.note('收到停止信号，已跳过最终状态 Map 截图保存（最终 OAS 已成功保存）', 'WARNING')
+            except Exception as exc:
+                self.note(f'自动保存最终状态 Map 截图失败（最终 OAS 已成功保存）：{self._error_brief(exc)}', 'WARNING')
+        elif not self.managed_output:
+            from .map_snapshot import archive_stale_final_map_image
+            archive_stale_final_map_image(
+                self.output, self.cache / 'History' / ledger.get('run_id') / 'OtherOutputFiles',
+                stop=self.stop, log=self.note,
+            )
+        record['map_image'] = map_image_path
+        ledger.set('publish', record)
         self.phase('正在清理临时缓存并提交任务状态', stage_fraction=0.95)
         ledger.set('recovery_limits', None)
         ledger.set('elapsed_seconds', self._current_elapsed())
@@ -2516,6 +2545,8 @@ class Runner:
         self.note(f'完成：{ledger.get("count")}封装（原图直出{nominal}），{self.output}')
         if panel_reports is not None:
             self.note(f'良率报表已输出：{panel_reports["yield_excel"]}；芯片失效检查 Map {len(panel_reports["txt_maps"])} 份')
+        if map_image_path:
+            self.note(f'最终状态 Map 截图已保存：{map_image_path}')
         serious = ledger.get('error2_rectangles', 0)
         ordinary = ledger.get('error_rectangles', 0) - serious
         eff_errors = ledger.get('effective_error_packages')
@@ -2547,6 +2578,7 @@ class Runner:
                 'error_excel': '',
                 'yield_excel': pub.get('yield_excel', ''),
                 'txt_maps': pub.get('txt_maps', []),
+                'map_image': pub.get('map_image', ''),
                 'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
                 'issue_packages': eff_errors, 'failed_packages': eff_failed,
                 'spec1_packages': ledger.get('spec1_packages', 0),

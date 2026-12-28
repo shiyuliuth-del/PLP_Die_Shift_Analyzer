@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V177 RealDataAnalyse Mark 信息自动解析/可编辑 6 列表格、实时 Map `F` 快捷键/微米坐标与「结束保存Map」高清终态截图
+
+本版本中「信息读取 → Mark信息」严格按照用户要求仅做真实大板 Mark 位置与 `DX`/`DY` 的自动解析、表格展示与手动增删编辑持久化，**暂不执行任何 OAS/GDS 绘制操作，亦暂不与后续重构或输出流程关联**；待用户核对解析结果并明确后续 Mark 绘制规范后再接入出图阶段。当输入目录仅包含裸机台坐标的 `*_MarkPos.csv` 而缺少任何坐标换算文件（`TransInfo.txt` / `OrigTransInfo.txt` / `TransRecord.csv`）时，软件会明确提示「缺少坐标换算文件」而不填入未换算的错误机台坐标。高清最终状态截图 `<输出名>_Map.png` 基于零 Qt 的 NumPy + Pillow 渲染（2.5K～4K 自适应分辨率、1:1 长宽比、52,224 封装约 `0.7 s`），在 Linux 服务器若未安装任何 CJK 字体则会自动回退至 DejaVu 无衬线字体并保证坐标数字/英文状态正常渲染；在 Windows 上自动优先选用微软雅黑/黑体/等线等系统 CJK 字体。本轮 156 项全量 RealDataAnalyse 专项与回归测试（含 `tests/test_v177.py` 9 项专项、52k 高清渲染、零 Qt 子进程及全部 9 项独立代码审计闭环回归测试）与 `tools/check_contribution.py` 均验证通过；Windows 实机大板端到端观感待 CI 及用户侧确认。
+
 ## V176 RealDataAnalyse 彻底修复未参与重构过孔/线路层空白缺失与 DieShiftWorkbench 图层定义全通道接入
 
 `RealDataAnalyse` 现已全面打通与 `[0]DieShiftWorkbench`「图层定义」卡片的全部投递渠道（`RealDataAnalyse.startup.json` 内联/路径、`PLP_WF_LAYER_DEF_FILE`、`PLP_WF_INPUT_DIR/layer_def/*.layerdef.json`、`RealDataAnalyse/LayerDef/*.layerdef.json`、CLI `--layer-definition`/`--layer-def`、GUI 手动选择与工程 JSON 内嵌）并彻底修复默认展平+压缩+优化、模板子 Cell、多顶层源图及 Stage-2 裁切源图下漏注 `G_COMMON`/`G_ORIGINAL` 的几何缺陷；后续仅需在 `[0]DieShiftWorkbench` 流程引擎侧将「图层定义」输出连线投递至上述任一渠道（推荐同步落盘至 `RealDataAnalyse/LayerDef/` 或写入 `RealDataAnalyse.startup.json`），即可全自动补齐全部未参与重构的过孔与线路层。若运行日志提示「未检测到图层定义（`layer_definition`）」，说明上游既未传入 `.layerdef.json` 且工程 JSON 内亦未携带该字段，此时可在 GUI「信息读取 → 图层定义」栏直接选择对应 `.layerdef.json` 后运行。本轮 154 项全量专项与关联回归测试（含 `tests/test_v176.py` 9 项真实二进制 OAS 管线与 12 项独立审计闭环回归测试）及 `tools/check_contribution.py` 均验证通过；Windows 实机大板输出与 `[0]DieShiftWorkbench` 连线联调观感待 CI 及用户侧确认。

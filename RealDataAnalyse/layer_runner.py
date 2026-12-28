@@ -180,7 +180,7 @@ class LayerRunner:
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
                  templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
-                 theory_coords=None, track_running_state=False, layer_definition=None, **unused):
+                 theory_coords=None, track_running_state=False, layer_definition=None, save_final_map=True, **unused):
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
@@ -226,6 +226,7 @@ class LayerRunner:
         self.app_dir = app_dir
         self.on_launch = on_launch
         self.theory_coords = theory_coords
+        self.save_final_map = bool(save_final_map)
         self._theory_meta = None
         self._unmeasured_original_sites = []
         self.layer_definition = layer_definition
@@ -1081,6 +1082,31 @@ class LayerRunner:
                         )
                     except Exception as exc:
                         self.note(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                    map_image_path = ''
+                    if self.save_final_map:
+                        self.phase('正在保存高清最终状态 Map 截图', stage_fraction=0.85)
+                        try:
+                            from .map_snapshot import export_final_map_image
+                            written_map = export_final_map_image(
+                                ledger,
+                                self.output,
+                                theory_coords_path=str(self.theory_coords or ''),
+                                min_width_um=self.min_width_um,
+                                min_spacing_um=self.min_spacing_um,
+                                spec1_packages=spec1_count,
+                                stop=self.stop,
+                                log=self.note,
+                            )
+                            map_image_path = str(written_map) if written_map is not None else ''
+                        except InterruptedError:
+                            self.note('收到停止信号，已跳过最终状态 Map 截图保存（最终 OAS 已成功保存）', 'WARNING')
+                        except Exception as exc:
+                            self.note(f'自动保存最终状态 Map 截图失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                    else:
+                        from .map_snapshot import archive_stale_final_map_image
+                        archive_stale_final_map_image(
+                            self.output, cache / 'History' / owner, stop=self.stop, log=self.note,
+                        )
                     self.phase('正在提交任务账本与汇总统计', stage_fraction=0.95)
                     for key_name, value in dict(
                         state='completed', failed_packages=eff_failed, issue_packages=eff_errors,
@@ -1099,6 +1125,7 @@ class LayerRunner:
                         injected_common_layers=injected_common_layers,
                         yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                         txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
+                        map_image=map_image_path,
                     ))
                     stats = ledger.completion_counts()
                     from .storage import completion_text
@@ -1107,6 +1134,8 @@ class LayerRunner:
                         self.note(f'方案二补偿报告 Excel 已输出：{comp_excel}')
                     if panel_reports is not None:
                         self.note(f'良率报表已输出：{panel_reports["yield_excel"]}；芯片失效检查 Map {len(panel_reports["txt_maps"])} 份')
+                    if map_image_path:
+                        self.note(f'最终状态 Map 截图已保存：{map_image_path}')
                     self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存', stage_fraction=1.0)
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
@@ -1129,6 +1158,7 @@ class LayerRunner:
                         error_excel='',
                         yield_excel=panel_reports['yield_excel'] if panel_reports is not None else '',
                         txt_maps=panel_reports['txt_maps'] if panel_reports is not None else [],
+                        map_image=map_image_path,
                     )
             finally:
                 try:
