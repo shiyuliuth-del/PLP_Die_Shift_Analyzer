@@ -110,11 +110,14 @@ def merge_templates_into_oas(
     omit_package_cells=(),
     replace_package_cells=(),
     replace_with_original_cells=None,
+    add_bypass_original_cells=None,
     add_unmeasured_original_cells=None,
+    pose_bin_groups=None,
     original_cell_builder=None,
     extra_common_injector=None,
     mark_injector=None,
     flatten_packages=False,
+    create_cells=None,
     level=3,
     compact=False,
     force_rewrite=False,
@@ -151,6 +154,23 @@ def merge_templates_into_oas(
     else:
         orig_map = {}
 
+    if isinstance(add_bypass_original_cells, dict):
+        bypass_orig_map = {
+            str(k): (float(v[0]), float(v[1]))
+            for k, v in add_bypass_original_cells.items()
+            if k and v is not None and str(k) not in orig_map
+        }
+    elif add_bypass_original_cells:
+        bypass_orig_map = {
+            str(k): (float(v[0]), float(v[1]))
+            for k, v in add_bypass_original_cells
+            if k and v is not None and str(k) not in orig_map
+        }
+    else:
+        bypass_orig_map = {}
+
+    bin_groups = dict(pose_bin_groups) if isinstance(pose_bin_groups, dict) and pose_bin_groups else {}
+
     unmeasured_origins = []
     seen_unmeasured = set()
     raw_unmeasured = (
@@ -176,15 +196,21 @@ def merge_templates_into_oas(
             unmeasured_origins.append(origin_xy)
 
     # Packages actively filled with the shared original drawing are never omitted by omit_error_packages.
-    omit_set = {str(name) for name in (omit_package_cells or ()) if name} - set(orig_map)
-    has_other_ops = bool(templates or omit_set or orig_map or unmeasured_origins or flatten_packages or force_rewrite)
+    omit_set = {str(name) for name in (omit_package_cells or ()) if name} - set(orig_map) - set(bypass_orig_map)
+    has_other_ops = bool(
+        templates or omit_set or orig_map or bypass_orig_map or unmeasured_origins
+        or bin_groups or flatten_packages or force_rewrite
+    )
     if not has_other_ops and extra_common_injector is None and mark_injector is None:
         return dict(
             merged_templates=0,
             replaced_packages=0,
             omitted_packages=0,
             replaced_with_original=0,
+            added_bypass_original=0,
             added_unmeasured_original=0,
+            pose_bin_unique_cells=0,
+            pose_bin_expanded_packages=0,
             original_cell_name='',
             injected_common_layers=[],
             injected_common_cell='',
@@ -213,15 +239,19 @@ def merge_templates_into_oas(
                 out_top.add(gdstk.Reference(cell))
 
     replaced_orig_total = 0
+    added_bypass_total = 0
     added_unmeasured_total = 0
+    pose_bin_unique_cells = 0
+    pose_bin_expanded_packages = 0
     original_cell_name = ''
     g_orig = None
-    if orig_map or unmeasured_origins:
+    if orig_map or bypass_orig_map or unmeasured_origins:
         if original_cell_builder is None:
             raise ValueError('填充共享原始封装图形缺少 original_cell_builder')
         used_init = {c.name for c in out_lib.cells}
         g_orig = original_cell_builder(out_lib, used_init)
         original_cell_name = g_orig.name
+    direct_shared_refs = bool(flatten_packages) if create_cells is None else (not bool(create_cells))
     if orig_map:
         if on_progress:
             on_progress(f'正在将 {len(orig_map)} 个超规格1封装替换为共享原始图形 Cell')
@@ -232,7 +262,7 @@ def merge_templates_into_oas(
         old_cells = [c for c in list(out_lib.cells) if c.name in orig_map]
         if old_cells:
             out_lib.remove(*old_cells)
-        if flatten_packages:
+        if direct_shared_refs:
             out_top.add(*(gdstk.Reference(g_orig, origin=origin_xy) for origin_xy in orig_map.values()))
             replaced_orig_total = len(orig_map)
         else:
@@ -244,6 +274,29 @@ def merge_templates_into_oas(
                 replaced_orig_total += 1
             if wrapper_refs:
                 out_top.add(*wrapper_refs)
+        _prune_unreachable_cells(out_lib, [out_top])
+
+    if bypass_orig_map:
+        if on_progress:
+            on_progress(f'正在为 {len(bypass_orig_map)} 个忽略重构封装摆放共享原始图形 Cell（{original_cell_name}）')
+        old_brefs = [ref for ref in list(out_top.references) if ref.cell_name in bypass_orig_map]
+        if old_brefs:
+            out_top.remove(*old_brefs)
+        old_bcells = [c for c in list(out_lib.cells) if c.name in bypass_orig_map]
+        if old_bcells:
+            out_lib.remove(*old_bcells)
+        if direct_shared_refs:
+            out_top.add(*(gdstk.Reference(g_orig, origin=origin_xy) for origin_xy in bypass_orig_map.values()))
+            added_bypass_total = len(bypass_orig_map)
+        else:
+            b_wrapper_refs = []
+            for pkg_name, origin_xy in bypass_orig_map.items():
+                wrapper = out_lib.new_cell(pkg_name)
+                wrapper.add(gdstk.Reference(g_orig, origin=(0.0, 0.0)))
+                b_wrapper_refs.append(gdstk.Reference(wrapper, origin=origin_xy))
+                added_bypass_total += 1
+            if b_wrapper_refs:
+                out_top.add(*b_wrapper_refs)
         _prune_unreachable_cells(out_lib, [out_top])
 
     if unmeasured_origins:
@@ -277,7 +330,10 @@ def merge_templates_into_oas(
                 replaced_packages=0,
                 omitted_packages=0,
                 replaced_with_original=0,
+                added_bypass_original=0,
                 added_unmeasured_original=0,
+                pose_bin_unique_cells=0,
+                pose_bin_expanded_packages=0,
                 original_cell_name='',
                 injected_common_layers=list(injected_common_info.get('injected_layers') or ()),
                 injected_common_cell=str(injected_common_info.get('common_cell_name') or ''),
@@ -287,6 +343,88 @@ def merge_templates_into_oas(
                 mark_info={},
                 rewrote_oas=False,
             )
+
+    if bin_groups:
+        if on_progress:
+            on_progress(f'正在将 {len(bin_groups)} 个姿态量化桶展开为共享 Cell（G_BIN_*）')
+        top_refs_by_name = {}
+        for ref in list(out_top.references):
+            top_refs_by_name.setdefault(ref.cell_name, []).append(ref)
+        cells_by_name = {c.name: c for c in out_lib.cells}
+        used_bin_names = set(cells_by_name)
+        for rep_name, grp in bin_groups.items():
+            if stop is not None and stop.is_set():
+                raise InterruptedError('已停止展开姿态量化分桶 Cell')
+            rep_refs = top_refs_by_name.get(rep_name)
+            if not rep_refs:
+                continue
+            rep_ref = rep_refs[0]
+            rep_cell = rep_ref.cell if isinstance(rep_ref.cell, gdstk.Cell) else cells_by_name.get(rep_name)
+            members = list(grp.get('members') or ())
+            if rep_cell is None or not members:
+                continue
+            rep_orig = grp.get('rep_origin')
+            if isinstance(rep_orig, (list, tuple)) and len(rep_orig) == 2:
+                ref_dx = float(rep_ref.origin[0]) - float(rep_orig[0])
+                ref_dy = float(rep_ref.origin[1]) - float(rep_orig[1])
+            else:
+                ref_dx = ref_dy = 0.0
+            pref_bin = str(grp.get('bin_cell') or f'G_BIN_{rep_name}')
+            if not pref_bin.startswith('G_'):
+                pref_bin = f'G_BIN_{pref_bin}'
+            bin_name = pref_bin
+            if bin_name in used_bin_names:
+                seq_b = 1
+                while f'{pref_bin}_{seq_b}' in used_bin_names:
+                    seq_b += 1
+                bin_name = f'{pref_bin}_{seq_b}'
+            used_bin_names.add(bin_name)
+
+            g_bin = out_lib.new_cell(bin_name)
+            if rep_cell.polygons:
+                g_bin.add(*(p.copy() for p in rep_cell.polygons))
+            if rep_cell.paths:
+                g_bin.add(*(p.copy() for p in rep_cell.paths))
+            if rep_cell.labels:
+                g_bin.add(*(lb.copy() for lb in rep_cell.labels))
+            if rep_cell.references:
+                g_bin.add(*(r.copy() for r in rep_cell.references))
+            cells_by_name[bin_name] = g_bin
+
+            out_top.remove(*rep_refs)
+            out_lib.remove(rep_cell)
+            cells_by_name.pop(rep_name, None)
+            used_bin_names.discard(rep_name)
+
+            ref_rot = rep_ref.rotation
+            ref_mag = rep_ref.magnification
+            ref_xref = rep_ref.x_reflection
+            new_top_refs = []
+            for m_name, m_pos in members:
+                m_xy = (float(m_pos[0]) + ref_dx, float(m_pos[1]) + ref_dy)
+                if direct_shared_refs:
+                    new_top_refs.append(gdstk.Reference(
+                        g_bin, origin=m_xy, rotation=ref_rot,
+                        magnification=ref_mag, x_reflection=ref_xref,
+                    ))
+                else:
+                    old_m = cells_by_name.pop(m_name, None)
+                    if old_m is not None:
+                        out_lib.remove(old_m)
+                    m_wrap = out_lib.new_cell(m_name)
+                    m_wrap.add(gdstk.Reference(g_bin, origin=(0.0, 0.0)))
+                    cells_by_name[m_name] = m_wrap
+                    used_bin_names.add(m_name)
+                    new_top_refs.append(gdstk.Reference(
+                        m_wrap, origin=m_xy, rotation=ref_rot,
+                        magnification=ref_mag, x_reflection=ref_xref,
+                    ))
+                pose_bin_expanded_packages += 1
+            if new_top_refs:
+                out_top.add(*new_top_refs)
+            pose_bin_unique_cells += 1
+        if pose_bin_unique_cells:
+            _prune_unreachable_cells(out_lib, [out_top])
 
     if flatten_packages:
         shared_prefixes = ('G_', 'RDA_LAYER_', 'RDA_TEMPLATE_')
@@ -455,7 +593,10 @@ def merge_templates_into_oas(
             replaced_packages=0,
             omitted_packages=0,
             replaced_with_original=0,
+            added_bypass_original=0,
             added_unmeasured_original=0,
+            pose_bin_unique_cells=0,
+            pose_bin_expanded_packages=0,
             original_cell_name='',
             injected_common_layers=list(injected_common_info.get('injected_layers') or ()),
             injected_common_cell=str(injected_common_info.get('common_cell_name') or ''),
@@ -487,7 +628,10 @@ def merge_templates_into_oas(
         replaced_packages=replaced_total,
         omitted_packages=omitted_total,
         replaced_with_original=replaced_orig_total,
+        added_bypass_original=added_bypass_total,
         added_unmeasured_original=added_unmeasured_total,
+        pose_bin_unique_cells=pose_bin_unique_cells,
+        pose_bin_expanded_packages=pose_bin_expanded_packages,
         original_cell_name=original_cell_name,
         injected_common_layers=list(injected_common_info.get('injected_layers') or ()),
         injected_common_cell=str(injected_common_info.get('common_cell_name') or ''),

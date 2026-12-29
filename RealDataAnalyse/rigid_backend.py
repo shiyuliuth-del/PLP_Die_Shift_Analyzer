@@ -565,6 +565,7 @@ class RigidRunner:
                         (lambda out_lib, used: build_original_cell_in_library(
                             out_lib, self.project, p_info, used_names=used,
                             layer_definition=self._layer_definition, project_root=self._project_root,
+                            result_options=getattr(self, 'result_options', None),
                         ))
                         if unmeasured_sites else None
                     )

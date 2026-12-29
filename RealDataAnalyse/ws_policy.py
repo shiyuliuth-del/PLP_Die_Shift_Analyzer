@@ -444,7 +444,8 @@ def _resolve_project_source_and_options(project_path, server_info=None, *, layer
 
 def build_original_cell_in_library(out_lib, project_path, server_info=None, *,
                                    cell_name=ORIGINAL_CELL_NAME, used_names=None,
-                                   layer_definition=None, project_root=None):
+                                   layer_definition=None, project_root=None,
+                                   result_options=None):
     """Build ONE shared nominal original package Cell in ``out_lib`` with origin at (0, 0).
 
     Includes configured project export layers, all via/route layers declared in
@@ -581,6 +582,13 @@ def build_original_cell_in_library(out_lib, project_path, server_info=None, *,
         cell.add(clone)
     for clone in secondary_labels:
         cell.add(clone)
+
+    if isinstance(result_options, dict) and result_options.get('optimize_drawing') and cell.polygons:
+        try:
+            from .result_geometry import optimize_single_cell
+            optimize_single_cell(cell, dbu_um, result_options)
+        except Exception:
+            pass
 
     def _has_gname(entry):
         if isinstance(entry, (tuple, list)):

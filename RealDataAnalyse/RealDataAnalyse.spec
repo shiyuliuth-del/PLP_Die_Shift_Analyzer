@@ -40,6 +40,7 @@ a = Analysis(
         'RealDataAnalyse.map_snapshot',
         'RealDataAnalyse.mark_info',
         'RealDataAnalyse.panel_reports',
+        'RealDataAnalyse.pose_bin',
         'RealDataAnalyse.theory_coords',
         'RealDataAnalyse.supplement',
         'RealDataAnalyse.ws_policy',

@@ -38,6 +38,11 @@ from .mark_info import (
     normalize_mark_arc_points,
     normalize_mark_list,
 )
+from .pose_bin import (
+    is_pose_bin_active,
+    normalize_pose_bin_limits,
+    quantize_package_poses,
+)
 from .ws_policy import (
     build_original_cell_in_library,
     evaluate_package_ws,
@@ -267,7 +272,8 @@ class Runner:
 
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0,
                  retries=3, timeout=0, stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
-                 expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0), on_launch=None,
+                 expected_template_sha256=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
+                 pose_bin_limits=(0,0,0), on_launch=None,
                  create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
                  templates=None, omit_error_packages=False, ws_gate=None, theory_coords=None,
                  track_running_state=False, layer_definition=None, save_final_map=True,
@@ -326,6 +332,8 @@ class Runner:
         self.bypass_limits = limits if all(limits) else None
         limits = nominal_limits(skip_drc_limits)
         self.skip_drc_limits = limits if all(limits) else None
+        pb_limits = normalize_pose_bin_limits(pose_bin_limits)
+        self.pose_bin_limits = pb_limits if is_pose_bin_active(pb_limits) else None
         if type(create_cells) is not bool:
             raise ValueError('结果自动建Cell须为布尔值')
         self.create_cells = create_cells
@@ -346,7 +354,16 @@ class Runner:
         self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
                                                 backend=backend, app_dir=app_dir)
         self._is_diewarp = getattr(self.transport, 'backend', backend) == BACKEND_DIE_WARP
-        self._needs_post_package_cells = bool(self.omit_error_packages or self._ws_spec1)
+        self._needs_post_package_cells = bool(
+            self.omit_error_packages or self._ws_spec1 or self.pose_bin_limits
+        )
+        self._local_bypass_seqs = set()
+        self._has_legacy_backend_bypass = False
+        self._bin_rep_for_seq = {}
+        self._bin_members_by_rep = {}
+        self._bin_meta_by_rep = {}
+        self._bin_follower_seqs = set()
+        self._pose_bin_stats = None
         self._needs_package_cells = bool(
             self._needs_post_package_cells
             or (ws_gate_needs_per_package_ws(self.ws_gate) and (
@@ -480,20 +497,39 @@ class Runner:
                 continue
             if not isinstance(receipt, dict):
                 continue
-            ev = evaluate_package_ws(self.ws_gate, receipt, min_width_um=mw, min_spacing_um=ms)
-            if ev['spec1_violated']:
-                spec1_hits += 1
-            elif ev['primary_violated']:
-                primary_hits += 1
-            new_state = state
-            if ev['is_error']:
-                new_state = {
-                    'computed': 'computed_with_issues',
-                    'sealing': 'sealing_with_issues',
-                    'saved': 'saved_with_issues',
-                    'committed': 'committed_with_issues',
-                }.get(state, state)
-            updates.append((new_state, dumps(ev['receipt']), seq))
+            target_seqs = [seq]
+            if seq in self._bin_members_by_rep:
+                target_seqs = [m[0] for m in self._bin_members_by_rep[seq]]
+            for t_seq in target_seqs:
+                if t_seq == seq:
+                    t_state, t_rec = state, receipt
+                else:
+                    frow = self.ledger.db.execute(
+                        'select state, result from packages where seq=?', (t_seq,)
+                    ).fetchone()
+                    if frow is None or not frow[1]:
+                        continue
+                    t_state = frow[0]
+                    try:
+                        t_rec = json.loads(frow[1])
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(t_rec, dict):
+                        continue
+                ev = evaluate_package_ws(self.ws_gate, t_rec, min_width_um=mw, min_spacing_um=ms)
+                if ev['spec1_violated']:
+                    spec1_hits += 1
+                elif ev['primary_violated']:
+                    primary_hits += 1
+                new_state = t_state
+                if ev['is_error']:
+                    new_state = {
+                        'computed': 'computed_with_issues',
+                        'sealing': 'sealing_with_issues',
+                        'saved': 'saved_with_issues',
+                        'committed': 'committed_with_issues',
+                    }.get(t_state, t_state)
+                updates.append((new_state, dumps(ev['receipt']), t_seq))
         if updates:
             with self.ledger.db:
                 self.ledger.db.executemany('update packages set state=?, result=? where seq=?', updates)
@@ -988,6 +1024,167 @@ class Runner:
         except RuntimeError:
             return False
 
+    def _prepare_compression_plan(self):
+        """Classify packages for local shared G_ORIGINAL bypass and optional pose-quantization Cell reuse."""
+        ledger = self.ledger
+        self._local_bypass_seqs = set()
+        self._has_legacy_backend_bypass = False
+        self._bin_rep_for_seq = {}
+        self._bin_members_by_rep = {}
+        self._bin_meta_by_rep = {}
+        self._bin_follower_seqs = set()
+        self._pose_bin_stats = None
+
+        if not self.bypass_limits and not self.pose_bin_limits:
+            return
+
+        newly_bypassed = []
+        buckets_by_key = {}
+        existing_backend_nominal = 0
+        for seq, cell, state, raw_payload, raw_res in ledger.db.execute(
+            'select seq, cell, state, payload, result from packages order by seq'
+        ):
+            try:
+                payload = json.loads(raw_payload)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            saved_res = None
+            if raw_res:
+                try:
+                    parsed_res = json.loads(raw_res)
+                    if isinstance(parsed_res, dict):
+                        saved_res = parsed_res
+                except (TypeError, ValueError):
+                    saved_res = None
+            pos = payload.get('position_um')
+            has_pos = (
+                isinstance(pos, (list, tuple)) and len(pos) == 2
+                and math.isfinite(float(pos[0])) and math.isfinite(float(pos[1]))
+            )
+            has_rigid_base = bool(
+                self._is_diewarp and (
+                    payload.get('rigid_base')
+                    or (self._has_scheme2_base and payload.get('scheme2_compensation') is not None)
+                )
+            )
+            use_nominal, skip_drc = apply_thresholds(
+                dict(payload),
+                None if has_rigid_base else self.bypass_limits,
+                self.skip_drc_limits,
+                self.production,
+            )
+            if use_nominal and not has_rigid_base:
+                if has_pos and (
+                    state not in ('saved', 'saved_with_issues', 'committed', 'committed_with_issues')
+                    or (saved_res is not None and saved_res.get('bypass_shared_original') is True)
+                ):
+                    self._local_bypass_seqs.add(seq)
+                    if state not in ('saved', 'saved_with_issues', 'committed', 'committed_with_issues'):
+                        rec = dict(
+                            cell=cell,
+                            use_nominal=True,
+                            skip_drc=False,
+                            bypass_shared_original=True,
+                            fixed_rdl_drc_checked=False,
+                            drc_passed=None,
+                            connection_failure_count=0,
+                            drc_count=0,
+                            error_rectangles=0,
+                            error2_rectangles=0,
+                            failed_packages=0,
+                            partial_output=False,
+                            omitted_region_count=0,
+                        )
+                        newly_bypassed.append(('saved', None, dumps(rec), seq))
+                    continue
+                if state in ('saved', 'saved_with_issues', 'committed', 'committed_with_issues'):
+                    existing_backend_nominal += 1
+                else:
+                    self._has_legacy_backend_bypass = True
+                continue
+
+            if (self.pose_bin_limits and not has_rigid_base and has_pos
+                    and isinstance(payload.get('dies'), list) and payload['dies']):
+                qinfo = quantize_package_poses(payload['dies'], self.pose_bin_limits, skip_drc=skip_drc)
+                bkey = qinfo['bin_key']
+                pos_xy = (float(pos[0]), float(pos[1]))
+                if bkey not in buckets_by_key:
+                    buckets_by_key[bkey] = seq
+                    self._bin_members_by_rep[seq] = [(seq, cell, pos_xy)]
+                    self._bin_meta_by_rep[seq] = qinfo
+                    self._bin_rep_for_seq[seq] = seq
+                else:
+                    rep_seq = buckets_by_key[bkey]
+                    self._bin_members_by_rep[rep_seq].append((seq, cell, pos_xy))
+                    self._bin_rep_for_seq[seq] = rep_seq
+                    self._bin_follower_seqs.add(seq)
+
+        if newly_bypassed:
+            with ledger.db:
+                ledger.db.executemany(
+                    'update packages set state=?, task=?, result=? where seq=?',
+                    newly_bypassed,
+                )
+        if self._local_bypass_seqs:
+            local_cnt = len(self._local_bypass_seqs)
+            ledger.set('local_bypass_count', local_cnt)
+            prev_nom = int(ledger.get('nominal_packages', 0) or 0)
+            eff_nom = max(prev_nom, local_cnt + existing_backend_nominal)
+            ledger.set('nominal_packages', eff_nom)
+            ratio_pct = 100.0 * local_cnt / max(1, self.total)
+            self.note(
+                f'忽略重构命中 {local_cnt}/{self.total} 个封装（占比 {ratio_pct:.1f}%），'
+                f'将直接摆放单一共享原始图形 Cell（G_ORIGINAL），跳过冗余重构与多边形展开'
+            )
+        if self._bin_members_by_rep:
+            total_binned = sum(len(v) for v in self._bin_members_by_rep.values())
+            unique_bins = len(self._bin_members_by_rep)
+            reused = total_binned - unique_bins
+            ratio = round(total_binned / max(1, unique_bins), 3)
+            sx, sy, sa = self.pose_bin_limits
+            self._pose_bin_stats = dict(
+                limits=[sx, sy, sa],
+                eligible_packages=total_binned,
+                unique_bins=unique_bins,
+                reused_packages=reused,
+                compression_ratio=ratio,
+            )
+            ledger.set('pose_bin_summary', self._pose_bin_stats)
+            self.note(
+                f'姿态量化分桶已启用（步长 X={sx} μm / Y={sy} μm / 角度={sa}°）：'
+                f'{total_binned} 个待重构封装归并为 {unique_bins} 个共享桶 Cell（G_BIN_*），'
+                f'复用 {reused} 个封装，压缩比 {ratio:.2f}x'
+            )
+
+    def _synthesize_empty_base_oas(self, dest_path: Path) -> Path:
+        """Create a minimal empty TopCell OAS matching project source unit/precision (for 100% bypassed panels)."""
+        import gdstk
+
+        unit, precision = 1e-6, 1e-9
+        try:
+            from .ws_policy import _resolve_project_source_and_options
+            spec = _resolve_project_source_and_options(
+                self.project,
+                self.ledger.get('server_info') or {},
+                layer_definition=self._layer_definition,
+                project_root=self._project_root,
+            )
+            src_path = spec['source_path']
+            reader = gdstk.read_gds if src_path.suffix.lower() in ('.gds', '.gdsii') else gdstk.read_oas
+            src_lib = reader(str(src_path))
+            if src_lib.unit and src_lib.precision:
+                unit, precision = float(src_lib.unit), float(src_lib.precision)
+            del src_lib
+        except Exception:
+            pass
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        lib = gdstk.Library(unit=unit, precision=precision)
+        lib.new_cell('TopCell')
+        lib.write_oas(str(dest_path), compression_level=1, validation=None)
+        return dest_path
+
     def _one(self, seq, payload, batch, attempt, abort, poller=None, submit_slots=None):
         if abort.is_set():
             raise InterruptedError(stop_reason(abort, '批次已中止，停止提交'))
@@ -995,8 +1192,10 @@ class Runner:
         stop = abort
         rpc_payload = dict(payload)
         rpc_payload.pop('measured_position_um', None)
+        rpc_payload.pop('measured_max', None)
         scheme2_comp = rpc_payload.pop('scheme2_compensation', None)
-        if self._is_diewarp and self._rigid_base_enabled:
+        has_explicit_rigid = bool(rpc_payload.get('rigid_base'))
+        if self._is_diewarp and (self._rigid_base_enabled or has_explicit_rigid):
             if 'rigid_base' not in rpc_payload and scheme2_comp is not None and self._rigid_base_geom is not None:
                 from .supplement import compute_scheme2_rigid_base
                 rpc_payload['rigid_base'] = compute_scheme2_rigid_base(
@@ -1004,12 +1203,23 @@ class Runner:
                 )
         else:
             rpc_payload.pop('rigid_base', None)
-        use_nominal, skip_drc = apply_thresholds(
-            rpc_payload,
-            None if rpc_payload.get('rigid_base') else self.bypass_limits,
-            self.skip_drc_limits,
-            self.production,
-        )
+        bin_meta = self._bin_meta_by_rep.get(seq)
+        if bin_meta is not None:
+            rpc_payload['dies'] = [dict(d) for d in bin_meta['quantized_dies']]
+            rpc_payload.pop('use_nominal', None)
+            use_nominal = False
+            skip_drc = bool(bin_meta['skip_drc'])
+            if skip_drc:
+                rpc_payload['skip_drc'] = True
+            else:
+                rpc_payload.pop('skip_drc', None)
+        else:
+            use_nominal, skip_drc = apply_thresholds(
+                rpc_payload,
+                None if rpc_payload.get('rigid_base') else self.bypass_limits,
+                self.skip_drc_limits,
+                self.production,
+            )
         if getattr(self, '_center_translation', False) and not any('rotation_center_um' in pose for pose in rpc_payload['dies']):
             rpc_payload['translation_at_die_center'] = True
             rpc_payload['dies'] = [{key: value for key, value in pose.items() if key != 'rotation_center_um'}
@@ -1111,30 +1321,35 @@ class Runner:
         ledger = self.ledger
         stage = seal['stage']
         completed = seal['completed']
+        backend_completed = seal.get('backend_completed', completed)
         counts = seal['counts']
+        backend_counts = seal.get('backend_counts', counts)
         begin = seal['begin']
         locked = seal['locked']
         legacy_diewarp = seal['legacy_diewarp']
         is_diewarp = seal['is_diewarp']
         receipt_had_ws = seal['receipt_had_ws']
         receipt_missing_gate_ws = bool(seal.get('receipt_missing_gate_ws'))
-        if receipt.get('cells') != completed or Path(receipt['path']).resolve() != stage:
+        if receipt.get('cells') != backend_completed or Path(receipt['path']).resolve() != stage:
             raise ValueError('OAS完成回执与请求数量或路径不符')
         if not legacy_diewarp and (not isinstance(receipt.get('error_layer'), dict) or receipt['error_layer'].get('name') != 'ERROR'):
             raise ValueError('OAS完成回执没有ERROR命名层')
-        if not legacy_diewarp and (receipt.get('error_packages', 0) != counts['issue_packages'] or receipt.get('error_rectangles', 0) != counts['error_rectangles']):
+        if not legacy_diewarp and (receipt.get('error_packages', 0) != backend_counts['issue_packages'] or receipt.get('error_rectangles', 0) != backend_counts['error_rectangles']):
             raise ValueError('OAS的ERROR标记数量与逐封装回执不一致')
         if begin.get('error2_layer') and (receipt.get('error2_layer') != begin['error2_layer']
-                or receipt.get('error2_rectangles', 0) != counts['error2_rectangles']):
+                or receipt.get('error2_rectangles', 0) != backend_counts['error2_rectangles']):
             raise ValueError('OAS的ERROR2图层或标记数量与逐封装回执不一致')
-        self.validate_failure_receipt(receipt, counts, backend=True)
+        self.validate_failure_receipt(receipt, backend_counts, backend=True)
         if self.template and receipt.get('template_sha256') != self.backend_template_sha256:
             raise ValueError('最终OAS缺少匹配的模板回执')
         if not stage.is_file() or stage.stat().st_size <= 0:
             raise ValueError('封存 OAS 文件缺失或为空')
         digest = file_stamp(stage)
         self._remember_digest(stage, digest)
-        part = dict(stage=str(stage), sha256=digest, receipt=receipt, counts=counts)
+        part = dict(
+            stage=str(stage), sha256=digest, receipt=receipt,
+            counts=counts, backend_counts=backend_counts, logical_cells=completed,
+        )
         rdl_ws_layers = ()
         need_ws_fallback = (
             (not receipt_had_ws and getattr(self, '_is_diewarp', False))
@@ -1165,7 +1380,9 @@ class Runner:
                                             bounds=locked.get('board_bounds_um'),
                                             ws_rdl_layers=rdl_ws_layers if need_ws_fallback else ())
         segments = ledger.get('sealed_segments', [])
-        prior_sealed = sum(seg['receipt']['cells'] for seg in segments)
+        prior_sealed = len(self._local_bypass_seqs) + sum(
+            seg.get('logical_cells', seg['receipt']['cells']) for seg in segments
+        )
         if need_ws_fallback and 'optimize' not in part and rdl_ws_layers:
             # Never block Stage 4 sealing on W/S fallback: queue sequentially on 1 background worker.
             part['ws_fallback_layers'] = [list(pair) for pair in rdl_ws_layers]
@@ -1290,11 +1507,26 @@ class Runner:
                         raise
             self._configured_server = configuration
         segments = ledger.get('sealed_segments', [])
-        sealed_count = sum(segment['receipt']['cells'] for segment in segments)
+        sealed_count = len(self._local_bypass_seqs) + sum(
+            segment.get('logical_cells', segment['receipt']['cells']) for segment in segments
+        )
         sealing_count = sum(item['completed'] for item in self._pending_seals)
         base_count = sealed_count + sealing_count
+        skip_seqs = self._local_bypass_seqs | self._bin_follower_seqs
+        unsealed_where = (
+            "state not in ('saved','saved_with_issues','sealing','sealing_with_issues','committed','committed_with_issues')"
+            if self._pending_seals
+            else "state not in ('saved','saved_with_issues','committed','committed_with_issues')"
+        )
+        if skip_seqs:
+            pending_backend = sum(
+                1 for (p_seq,) in ledger.db.execute(f"select seq from packages where {unsealed_where}")
+                if p_seq not in skip_seqs
+            )
+        else:
+            pending_backend = ledger.db.execute(f"select count(*) from packages where {unsealed_where}").fetchone()[0]
         remaining = self.total - base_count
-        limit = min(remaining, getattr(self, 'shard_limit', DEFAULT_SHARD_LIMIT),
+        limit = min(pending_backend, getattr(self, 'shard_limit', DEFAULT_SHARD_LIMIT),
                     max(16, min(DEFAULT_SHARD_LIMIT, budget_mb // 2)))
         self.last_shard_limit = limit
         expected_policy = 'retain_best_candidate' if getattr(t, 'backend', None) == 'LayerCompensation' else 'omit_failed_regions'
@@ -1308,7 +1540,8 @@ class Runner:
             request['compress_output'] = self.compress_output
         if not is_diewarp and self.result_options and not self.result_options.get('share_fixed_rdl', True):
             request['share_fixed_rdl'] = False
-        if self.bypass_limits:
+        need_backend_nominal = bool(self.bypass_limits and self._has_legacy_backend_bypass)
+        if need_backend_nominal:
             request['nominal_bypass'] = True
         if self.skip_drc_limits:
             request['allow_drc_skip'] = True
@@ -1349,7 +1582,7 @@ class Runner:
             raise ValueError('配套预演软件未确认所选的结果Cell输出方式')
         if begin.get('compress_output') is not self.compress_output:
             raise ValueError('配套预演软件未确认所选的结果图纸压缩方式')
-        if self.bypass_limits and begin.get('nominal_bypass') is not True:
+        if need_backend_nominal and begin.get('nominal_bypass') is not True:
             raise ValueError('预演软件不支持原图直出，请使用配套新版本')
         if self.skip_drc_limits and begin.get('allow_drc_skip') is not True:
             raise ValueError('预演软件不支持忽略DRC，请使用配套新版本')
@@ -1358,11 +1591,13 @@ class Runner:
         if not legacy_diewarp and begin.get('output_policy') != expected_policy:
             raise ValueError('预演软件不支持局部问题输出与ERROR层，请使用配套新版本')
         counts = dict.fromkeys(COUNT_FIELDS, 0)
+        backend_counts = dict.fromkeys(COUNT_FIELDS, 0)
         prior = {
             key: sum(segment['counts'].get(key, 0) for segment in segments)
                  + sum(item['counts'].get(key, 0) for item in self._pending_seals)
             for key in COUNT_FIELDS
         }
+        prior['nominal_packages'] += len(self._local_bypass_seqs)
         if not prior['effective_error_packages'] and prior['issue_packages']:
             prior['effective_error_packages'] = max(prior['failed_packages'], prior['issue_packages'])
         if not prior['effective_failed_packages'] and prior['failed_packages'] and not prior['spec1_packages']:
@@ -1415,6 +1650,7 @@ class Runner:
         else:
             cursor = ledger.db.execute(pending_query + ' order by seq')
         dispatched = 0
+        backend_completed = 0
         completed = 0
         # Only O(workers) Futures; never enqueue the entire lot in Python.
         # An interrupted SELECT can retain a Windows file handle through the
@@ -1498,6 +1734,8 @@ class Runner:
                 ready = []
                 while not exhausted and not abort.is_set() and len(pending) + len(ready) < window:
                     row = cursor.fetchone()
+                    while row is not None and row[0] in skip_seqs:
+                        row = cursor.fetchone()
                     if row is None:
                         exhausted = True
                         break
@@ -1550,8 +1788,15 @@ class Runner:
                                 self.note(f'封装序号{seq}失败：{reason}', 'ERROR')
                         exhausted = True
                     else:
-                        completed += 1
-                        batch_seqs.append(seq)
+                        backend_completed += 1
+                        bin_members = self._bin_members_by_rep.get(seq)
+                        bin_meta = self._bin_meta_by_rep.get(seq)
+                        member_count = len(bin_members) if bin_members else 1
+                        completed += member_count
+                        if bin_members:
+                            batch_seqs.extend(m[0] for m in bin_members)
+                        else:
+                            batch_seqs.append(seq)
                         before_ws = (self.min_width_um, self.min_spacing_um)
                         self._update_ws(result.get('min_width_um'), result.get('min_spacing_um'))
                         has_any_valid_ws = (
@@ -1585,28 +1830,53 @@ class Runner:
                             eff_error = bool(had_backend_issues or raw_failed)
                             eff_fail = bool(raw_failed or result.get('connection_failure_count', 0))
                             eff_spec1 = False
-                        pending_receipts.append(('computed_with_issues' if eff_error else 'computed', task, dumps(result), seq))
-                        counts['failed_packages'] += raw_failed
-                        counts['nominal_packages'] += int(result.get('use_nominal', False))
-                        counts['effective_error_packages'] += int(eff_error)
-                        counts['effective_failed_packages'] += int(eff_fail)
-                        counts['spec1_packages'] += int(eff_spec1)
+                        pkg_state = 'computed_with_issues' if eff_error else 'computed'
+                        if bin_members and bin_meta is not None:
+                            rep_cell_name = bin_members[0][1]
+                            result = dict(
+                                result,
+                                bin_key=bin_meta['bin_key'],
+                                bin_cell=bin_meta['bin_cell'],
+                                bin_representative=rep_cell_name,
+                                bin_is_representative=True,
+                                bin_size=member_count,
+                                bin_quantized_dies=bin_meta['quantized_dies'],
+                            )
+                            pending_receipts.append((pkg_state, task, dumps(result), seq))
+                            for f_seq, f_cell, _f_pos in bin_members[1:]:
+                                f_rec = dict(result, cell=f_cell, bin_is_representative=False)
+                                pending_receipts.append((pkg_state, task, dumps(f_rec), f_seq))
+                        else:
+                            pending_receipts.append((pkg_state, task, dumps(result), seq))
+                        backend_counts['failed_packages'] += raw_failed
+                        backend_counts['nominal_packages'] += int(result.get('use_nominal', False))
+                        backend_counts['effective_error_packages'] += int(eff_error)
+                        backend_counts['effective_failed_packages'] += int(eff_fail)
+                        backend_counts['spec1_packages'] += int(eff_spec1)
+                        counts['failed_packages'] += raw_failed * member_count
+                        counts['nominal_packages'] += int(result.get('use_nominal', False)) * member_count
+                        counts['effective_error_packages'] += int(eff_error) * member_count
+                        counts['effective_failed_packages'] += int(eff_fail) * member_count
+                        counts['spec1_packages'] += int(eff_spec1) * member_count
                         if had_backend_issues:
-                            counts['issue_packages'] += 1
-                            counts['error_rectangles'] += result.get('error_rectangles', 0)
-                            counts['error2_rectangles'] += result.get('error2_rectangles', 0)
+                            backend_counts['issue_packages'] += 1
+                            backend_counts['error_rectangles'] += result.get('error_rectangles', 0)
+                            backend_counts['error2_rectangles'] += result.get('error2_rectangles', 0)
+                            counts['issue_packages'] += member_count
+                            counts['error_rectangles'] += result.get('error_rectangles', 0) * member_count
+                            counts['error2_rectangles'] += result.get('error2_rectangles', 0) * member_count
                             logging.getLogger('RealDataAnalyse').warning(
                                 '封装%s：DRC %s项，连接失败 %s项，诊断矩形 %s个（ERROR2 %s个）', seq,
                                 result.get('drc_count', 0), result.get('connection_failure_count', 0),
                                 result.get('error_rectangles', 0), result.get('error2_rectangles', 0))
-                        if completed == 1 or completed % 50 == 0 or completed == limit:
+                        if backend_completed == 1 or backend_completed % 50 == 0 or backend_completed == limit:
                             self.note(f'计算完成 {base_count + completed}/{self.total}；等待图纸提交')
                 if pending_receipts and (len(pending_receipts) >= flush_batch or time.monotonic() - last_flush >= flush_interval or abort.is_set() or not pending):
                     flush_receipts()
             flush_receipts()
         if error:
             raise error
-        if not completed:
+        if not backend_completed:
             if self._pending_seals:
                 self._poll_pending_seals(block=True)
             if self.stop.is_set():
@@ -1616,7 +1886,8 @@ class Runner:
         use_async_seal = bool(begin.get('async_seal')) and more_remaining and not self.stop.is_set()
         seg_no = len(ledger.get('sealed_segments', [])) + len(self._pending_seals) + 1
         seal_info = dict(
-            stage=stage, completed=completed, counts=counts, begin=begin, locked=locked,
+            stage=stage, completed=completed, backend_completed=backend_completed,
+            counts=counts, backend_counts=backend_counts, begin=begin, locked=locked,
             legacy_diewarp=legacy_diewarp, is_diewarp=is_diewarp, receipt_had_ws=receipt_had_ws,
             receipt_missing_gate_ws=receipt_missing_gate_ws,
             seqs=batch_seqs, async_mode=use_async_seal,
@@ -1633,7 +1904,7 @@ class Runner:
             )
             seal_info['task_id'] = reply['task_id']
             self._pending_seals.append(seal_info)
-            if completed != limit:
+            if backend_completed != limit:
                 raise ValueError('实际封装数量与待算数量不符')
             return
         self.set_stage(4, 'OAS 分段封存', f'封存第 {seg_no} 段（{completed} 封装）')
@@ -1645,10 +1916,12 @@ class Runner:
             self._poll_pending_seals(block=True, submit_polisher=False)
         receipt = t.wait_task(reply['task_id'], sealing, 0)
         segments = self._finalize_seal(seal_info, receipt)
-        total_sealed = sum(seg['receipt']['cells'] for seg in segments)
+        total_sealed = len(self._local_bypass_seqs) + sum(
+            seg.get('logical_cells', seg['receipt']['cells']) for seg in segments
+        )
         if self.stop.is_set():
             raise InterruptedError(f'已封存 {total_sealed}/{self.total} 个封装，继续时只计算缺失封装')
-        if completed != limit:
+        if backend_completed != limit:
             raise ValueError('实际封装数量与待算数量不符')
 
     def validate_failure_receipt(self, receipt, counts=None, *, backend=False):
@@ -1689,8 +1962,18 @@ class Runner:
             if path.resolve().parent != directory.resolve() or not path.is_file() or not file_matches(path, segment.get('sha256'), self.stop):
                 raise ValueError('封存图纸缺失或校验不符，保留旧输出')
         saved = ledger.db.execute("select count(*) from packages where state in ('saved','saved_with_issues')").fetchone()[0]
-        if saved != sum(segment['receipt']['cells'] for segment in segments):
+        expected_saved = len(self._local_bypass_seqs) + sum(
+            segment.get('logical_cells', segment['receipt']['cells']) for segment in segments
+        )
+        if saved != expected_saved:
             raise ValueError('封存图纸与任务记录的封装数不一致')
+        saved_backend = ledger.db.execute(
+            "select count(*) from packages where state in ('saved','saved_with_issues') "
+            "and coalesce(json_extract(result,'$.bypass_shared_original'),0)=0 "
+            "and coalesce(json_extract(result,'$.bin_is_representative'),1)!=0"
+        ).fetchone()[0]
+        if saved_backend != sum(segment['receipt']['cells'] for segment in segments):
+            raise ValueError('封存图纸与任务记录的后端封装数不一致')
         return saved
 
     def _polish_args(self, segment, *, multi_segment=False):
@@ -1985,6 +2268,8 @@ class Runner:
         return bool(
             self._post_merge_templates
             or need_flatten
+            or bool(self._local_bypass_seqs)
+            or bool(self._bin_members_by_rep)
             or (self._unmeasured_original_sites and not self._is_supplement)
             or has_likely_missing_via_route_layers(self.project, self._required_via_route_layers)
             or has_drawable_marks(self._marks)
@@ -2008,7 +2293,9 @@ class Runner:
         available = profile['available_memory_mb']
         if self.memory_mb:
             available = min(available, self.memory_mb)
-        count = sum(s['receipt']['cells'] for s in segments)
+        count = len(self._local_bypass_seqs) + sum(
+            s.get('logical_cells', s['receipt']['cells']) for s in segments
+        )
         # CBlockJoin streams segments straight to disk in O(1) RAM (only 1 segment in memory at a time).
         if available < 384:
             if join:
@@ -2059,7 +2346,7 @@ class Runner:
             self.note(f'后台流式合图中断（{self._error_brief(exc)}），将改用已校验分段重新合并；封存封装无损失', 'WARNING')
         return None
 
-    def _postprocess_final_stage(self, stage, digest, receipt, *, force_rewrite=False):
+    def _postprocess_final_stage(self, stage, digest, receipt, *, force_rewrite=False, merge_all_templates=False):
         """Apply optional Spec-1 shared original cell fill, omit_error_packages stripping, and/or multi-template merge."""
         from .excel import ERROR_FILTER_WHERE, SPEC1_FILTER_WHERE
         if is_ws_gate_enabled(self.ws_gate):
@@ -2076,16 +2363,48 @@ class Runner:
                     pos = None
                 if isinstance(pos, (list, tuple)) and len(pos) == 2:
                     spec1_orig_map[cell_name] = (float(pos[0]), float(pos[1]))
+        bypass_orig_map = {}
+        for cell_name, raw_payload in self.ledger.db.execute(
+            "select cell, payload from packages where coalesce(json_extract(result,'$.bypass_shared_original'),0)=1 order by seq"
+        ):
+            if cell_name in spec1_orig_map:
+                continue
+            try:
+                pos = json.loads(raw_payload).get('position_um')
+            except (TypeError, ValueError):
+                pos = None
+            if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                bypass_orig_map[cell_name] = (float(pos[0]), float(pos[1]))
         omit_cells = []
         if self.omit_error_packages:
             omit_cells = [
                 row[0]
                 for row in self.ledger.db.execute(
                     f"select cell from packages where ({ERROR_FILTER_WHERE}) "
-                    "and coalesce(json_extract(result,'$.ws_spec1_filled'),0)=0 order by seq"
+                    "and coalesce(json_extract(result,'$.ws_spec1_filled'),0)=0 "
+                    "and coalesce(json_extract(result,'$.bypass_shared_original'),0)=0 order by seq"
                 )
             ]
-        post_templates = list(self.templates) if self._post_merge_templates else []
+        pose_bin_groups = {}
+        bin_follower_cells = set()
+        if self._bin_members_by_rep:
+            excluded_bin = set(omit_cells) | set(spec1_orig_map) | set(bypass_orig_map)
+            for rep_seq, members in self._bin_members_by_rep.items():
+                if not members:
+                    continue
+                rep_cell = members[0][1]
+                rep_origin = members[0][2]
+                qinfo = self._bin_meta_by_rep[rep_seq]
+                for _s, f_cell, _pos in members[1:]:
+                    bin_follower_cells.add(f_cell)
+                surviving = [(m_cell, m_pos) for (_s, m_cell, m_pos) in members if m_cell not in excluded_bin]
+                if surviving:
+                    pose_bin_groups[rep_cell] = dict(
+                        bin_cell=qinfo['bin_cell'],
+                        rep_origin=rep_origin,
+                        members=surviving,
+                    )
+        post_templates = list(self.templates) if (self._post_merge_templates or merge_all_templates) else []
         replace_cells = (
             [row[0] for row in self.ledger.db.execute('select cell from packages order by seq')]
             if (self._is_supplement and post_templates)
@@ -2109,9 +2428,9 @@ class Runner:
                     )
             else:
                 self.note('未检测到 Mark 信息，已跳过添加 G_MARK 环节')
-        if (not spec1_orig_map and not omit_cells and not post_templates
-                and not need_flatten and not unmeasured_sites and not need_layer_def_check
-                and not need_mark_inject and not force_rewrite):
+        if (not spec1_orig_map and not bypass_orig_map and not pose_bin_groups and not omit_cells
+                and not post_templates and not need_flatten and not unmeasured_sites
+                and not need_layer_def_check and not need_mark_inject and not force_rewrite):
             return stage, digest, receipt
         for tpath in post_templates:
             expected = self.template_digests.get(tpath)
@@ -2127,12 +2446,13 @@ class Runner:
             (lambda out_lib, used: build_original_cell_in_library(
                 out_lib, self.project, server_info, used_names=used,
                 layer_definition=self._layer_definition, project_root=self._project_root,
+                result_options=self.result_options,
             ))
-            if (spec1_orig_map or unmeasured_sites) else None
+            if (spec1_orig_map or bypass_orig_map or unmeasured_sites) else None
         )
         extra_common_injector = None
         if need_layer_def_check:
-            excluded_cells = set(omit_cells) | set(spec1_orig_map)
+            excluded_cells = set(omit_cells) | set(spec1_orig_map) | set(bypass_orig_map) | bin_follower_cells
             surviving_positions = {}
             for cname, raw_payload in self.ledger.db.execute('select cell, payload from packages order by seq'):
                 if cname in excluded_cells:
@@ -2143,16 +2463,17 @@ class Runner:
                     pos = None
                 if isinstance(pos, (list, tuple)) and len(pos) == 2:
                     surviving_positions[cname] = (float(pos[0]), float(pos[1]))
-            extra_common_injector = lambda out_lib, out_top: inject_missing_via_route_into_g_common(
-                out_lib,
-                out_top,
-                self.project,
-                server_info,
-                self._required_via_route_layers,
-                surviving_package_positions=surviving_positions,
-                layer_definition=self._layer_definition,
-                project_root=self._project_root,
-            )
+            if surviving_positions:
+                extra_common_injector = lambda out_lib, out_top: inject_missing_via_route_into_g_common(
+                    out_lib,
+                    out_top,
+                    self.project,
+                    server_info,
+                    self._required_via_route_layers,
+                    surviving_package_positions=surviving_positions,
+                    layer_definition=self._layer_definition,
+                    project_root=self._project_root,
+                )
         mark_injector = (
             (lambda out_lib, out_top: inject_g_mark_into_oas(
                 out_lib,
@@ -2163,7 +2484,7 @@ class Runner:
             ))
             if need_mark_inject else None
         )
-        self.phase('正在后处理最终 OAS（G_COMMON 补层 / G_MARK / 模板合并 / 原始图形 / 展平）', stage_fraction=0.82)
+        self.phase('正在后处理最终 OAS（G_COMMON 补层 / G_ORIGINAL / G_BIN / G_MARK / 模板合并 / 展平）', stage_fraction=0.82)
         stats = merge_templates_into_oas(
             stage,
             post_templates,
@@ -2172,11 +2493,14 @@ class Runner:
             omit_package_cells=omit_cells,
             replace_package_cells=replace_cells,
             replace_with_original_cells=spec1_orig_map,
+            add_bypass_original_cells=bypass_orig_map,
             add_unmeasured_original_cells=unmeasured_sites,
+            pose_bin_groups=pose_bin_groups,
             original_cell_builder=orig_builder,
             extra_common_injector=extra_common_injector,
             mark_injector=mark_injector,
             flatten_packages=need_flatten,
+            create_cells=self.create_cells,
             level=level,
             compact=compact,
             force_rewrite=bool(force_rewrite),
@@ -2200,6 +2524,33 @@ class Runner:
         digest = file_stamp(final_stage)
         self._remember_digest(final_stage, digest)
         receipt = dict(receipt, path=str(final_stage), bytes=final_stage.stat().st_size, create_cells=self.create_cells)
+        if stats.get('added_bypass_original'):
+            receipt['bypass_original_packages'] = stats['added_bypass_original']
+            receipt['nominal_packages'] = int(receipt.get('nominal_packages', 0) or 0) + int(stats['added_bypass_original'])
+            receipt['cells'] = int(receipt.get('cells', 0) or 0) + int(stats['added_bypass_original'])
+            receipt['original_cell_name'] = stats.get('original_cell_name', '')
+            self.note(
+                f'已将 {stats["added_bypass_original"]} 个忽略重构封装摆放为单一共享原始图形 Cell'
+                f'（{stats.get("original_cell_name") or "G_ORIGINAL"}）'
+            )
+        if stats.get('pose_bin_unique_cells') or self._pose_bin_stats:
+            receipt['pose_bin_unique_cells'] = int(stats.get('pose_bin_unique_cells', 0) or 0)
+            receipt['pose_bin_expanded_packages'] = int(stats.get('pose_bin_expanded_packages', 0) or 0)
+            if self._pose_bin_stats:
+                receipt['pose_bin_summary'] = dict(
+                    self._pose_bin_stats,
+                    output_unique_cells=receipt['pose_bin_unique_cells'],
+                    output_expanded_packages=receipt['pose_bin_expanded_packages'],
+                )
+            # Align final logical failure count with expanded bucket members for validate_failure_receipt.
+            receipt['failed_packages'] = int(self.ledger.get('failed_packages', 0) or 0)
+            receipt['cells'] = int(self.total)
+            self.note(
+                f'姿态量化分桶已展开写入最终 OAS：{receipt["pose_bin_expanded_packages"]} 个封装共享 '
+                f'{receipt["pose_bin_unique_cells"]} 个 G_BIN_* Cell'
+            )
+        elif self._local_bypass_seqs:
+            receipt['cells'] = int(self.total)
         if stats.get('injected_common_layers'):
             injected_list = list(stats['injected_common_layers'])
             common_cname = stats.get('injected_common_cell') or 'G_COMMON'
@@ -2229,6 +2580,8 @@ class Runner:
             self.note(f'已按「不输出失效封装」从最终 OAS 留空 {stats["omitted_packages"]} 个 ERROR/FAIL 封装')
         if stats['merged_templates']:
             receipt['merged_templates'] = stats['merged_templates']
+            if merge_all_templates and self.template and self.template_sha256:
+                receipt['template_sha256'] = self.template_sha256
             extra = f'（自动替换旧失败封装 {stats["replaced_packages"]} 个）' if stats['replaced_packages'] else ''
             self.note(f'已合并 {stats["merged_templates"]} 份模板图纸至最终 OAS{extra}')
         if stats.get('unmatched_flat_templates'):
@@ -2257,8 +2610,38 @@ class Runner:
     def publish_segments(self, *, premerged_stage=None):
         ledger = self.ledger
         segments = ledger.get('sealed_segments', [])
-        if sum(segment['receipt']['cells'] for segment in segments) != self.total:
+        logical_sealed = len(self._local_bypass_seqs) + sum(
+            segment.get('logical_cells', segment['receipt']['cells']) for segment in segments
+        )
+        if logical_sealed != self.total:
             raise ValueError('还有封装未封存，不能提交最终图纸')
+        if not segments:
+            # 100% of measured packages hit local bypass_limits -> synthesize minimal base OAS
+            # and assemble all shared G_ORIGINAL references (plus templates/unmeasured/G_MARK).
+            self.set_stage(6, '合并最终 OAS 图纸', f'全部 {self.total} 个封装命中忽略重构，直接摆放共享 G_ORIGINAL Cell', stage_fraction=0.5)
+            run_dir = self.cache / 'Batches' / ledger.get('run_id')
+            base_stage = self._synthesize_empty_base_oas(run_dir / 'BypassBase.oas')
+            digest = file_stamp(base_stage)
+            self._remember_digest(base_stage, digest)
+            receipt = dict(
+                path=str(base_stage),
+                bytes=base_stage.stat().st_size,
+                cells=0,
+                nominal_packages=0,
+                failed_packages=0,
+                error_packages=0,
+                error_rectangles=0,
+                error2_rectangles=0,
+                create_cells=self.create_cells,
+                compress_output=self.compress_output,
+            )
+            stage, digest, receipt = self._postprocess_final_stage(
+                base_stage, digest, receipt, force_rewrite=True, merge_all_templates=True,
+            )
+            self.validate_failure_receipt(receipt)
+            ledger.set('publish', dict(stage=str(stage), sha256=digest, receipt=receipt))
+            self.publish()
+            return
         template_text = self.warp_template()[2] if self._is_diewarp and self.template else {}
         if premerged_stage is not None and Path(premerged_stage).is_file() and (len(segments) > 1 or template_text):
             stage = Path(premerged_stage)
@@ -2646,6 +3029,9 @@ class Runner:
                 'min_width_um': self.min_width_um, 'min_spacing_um': self.min_spacing_um,
                 'issue_packages': eff_errors, 'failed_packages': eff_failed,
                 'spec1_packages': ledger.get('spec1_packages', 0),
+                'nominal_packages': ledger.get('nominal_packages', 0),
+                'bypass_original_packages': int((pub.get('receipt') or {}).get('bypass_original_packages', 0) or 0),
+                'pose_bin_summary': (pub.get('receipt') or {}).get('pose_bin_summary') or ledger.get('pose_bin_summary'),
                 'unmeasured_original_packages': int((pub.get('receipt') or {}).get('unmeasured_original_packages', 0) or 0),
                 'injected_common_layers': list((pub.get('receipt') or {}).get('injected_common_layers') or []),
                 'mark_cell': str((pub.get('receipt') or {}).get('mark_cell') or ''),
@@ -2731,8 +3117,9 @@ class Runner:
                 if not self.total:
                     raise ValueError('数据库没有完整导入的封装')
                 self.completed_count = 0
-                self.sealed_count = sum(
-                    seg.get('receipt', {}).get('cells', 0) for seg in (ledger.get('sealed_segments') or [])
+                self.sealed_count = int(ledger.get('local_bypass_count', 0) or 0) + sum(
+                    seg.get('logical_cells', seg.get('receipt', {}).get('cells', 0))
+                    for seg in (ledger.get('sealed_segments') or [])
                 )
                 self.failed_count = 0
                 self.error_count = 0
@@ -2795,6 +3182,8 @@ class Runner:
                     if self.production and not ledger.get('measured_max_available'):
                         raise ValueError('旧实测任务缺少原始偏移摘要，请重新创建任务后使用忽略DRC')
                     config['skip_drc_limits'] = self.skip_drc_limits
+                if self.pose_bin_limits:
+                    config['pose_bin_limits'] = list(self.pose_bin_limits)
                 ws_entry = ws_gate_config_entry(self.ws_gate)
                 if ws_entry is not None:
                     config['ws_gate'] = ws_entry
@@ -2851,6 +3240,7 @@ class Runner:
                     # Config is the initialization commit marker; cancellation
                     # during initialization must leave this retryable.
                     ledger.set('config', config)
+                self._prepare_compression_plan()
                 if ledger.get('publish'):
                     finalize_guard = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
                                       if isinstance(self.transport, Transport) else nullcontext())
@@ -2915,7 +3305,9 @@ class Runner:
                                     if self._pending_seals:
                                         self._poll_pending_seals(block=False)
                                     segments = ledger.get('sealed_segments', [])
-                                    saved = sum(part['receipt']['cells'] for part in segments)
+                                    saved = len(self._local_bypass_seqs) + sum(
+                                        part.get('logical_cells', part['receipt']['cells']) for part in segments
+                                    )
                                     bg_polisher.collect_ready(segments, block=False)
                                     in_flight = saved + sum(s['completed'] for s in self._pending_seals)
                                     if in_flight < self.total:

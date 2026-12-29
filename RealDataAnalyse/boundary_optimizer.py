@@ -1046,12 +1046,13 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
     if not (1e-6 < abs(sweep) < TWO_PI - 1e-9):
         return None
 
-    # Exact geometric lower-bound early exit: ONLY short-circuit if BOTH the global chord count
-    # AND every local 3-point chord deviation exceed tol_dbu (so non-uniformly sampled arcs with
-    # clustered redundant vertices still fall through to RDP/uniform simplification!).
+    # Exact geometric lower-bound early exit (using Minimax balanced-radius step so
+    # Minimax compression opportunities are never short-circuited): ONLY bail out if BOTH
+    # the global Minimax chord count AND every local 3-point chord deviation exceed tol_dbu.
     eps_opt = tol_dbu + max_fit_error + 1e-6
     if eps_opt < radius:
-        step_opt = 2.0 * math.acos(max(-1.0, 1.0 - eps_opt / radius))
+        ratio_opt = max(-1.0, min(1.0, (radius - eps_opt) / (radius + eps_opt)))
+        step_opt = 2.0 * math.acos(ratio_opt)
         if math.isfinite(step_opt) and step_opt > 1e-12:
             if max(2, int(math.ceil(abs(sweep) / step_opt))) + 1 >= n:
                 tol2_chk = tol_dbu * tol_dbu
@@ -1064,28 +1065,63 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
                     return ChainResult(chain.copy(), False, 0.0, 'kept')
 
     eps_eff = max(tol_dbu - max_fit_error - 0.75, 0.25 * tol_dbu)
-    ratio = min(1.0, max(-1.0, 1.0 - eps_eff / radius))
-    step = 2.0 * math.acos(ratio)
-    if not np.isfinite(step) or step <= 1e-12:
+    ratio_in = min(1.0, max(-1.0, 1.0 - eps_eff / radius))
+    step_in = 2.0 * math.acos(ratio_in)
+    if not np.isfinite(step_in) or step_in <= 1e-12:
         return None
-    segments = max(2, int(math.ceil(abs(sweep) / step)))
-    if segments + 1 > n:
+    seg_in = max(2, int(math.ceil(abs(sweep) / step_in)))
+
+    ratio_mm = min(1.0, max(-1.0, (radius - eps_eff) / (radius + eps_eff)))
+    step_mm = 2.0 * math.acos(ratio_mm)
+    seg_mm = max(2, int(math.ceil(abs(sweep) / step_mm))) if (np.isfinite(step_mm) and step_mm > 1e-12) else seg_in
+
+    if min(seg_mm, seg_in) + 1 > n:
         return None
 
     orig_u = orig_u / sweep
     orig_u[0] = 0.0
     orig_u[-1] = 1.0
     limit2 = (tol_dbu + 1e-9) ** 2
-    for _ in range(3):
-        if segments + 1 > n:
-            break
-        ts_full = np.linspace(0.0, 1.0, segments + 1, dtype=np.float64)
+    sweep_sign = 1.0 if sweep > 0.0 else -1.0
+
+    # Original signed chord-relative area (2x) for winding / non-degeneracy protection.
+    ox0, oy0 = float(xs[0]), float(ys[0])
+    orig_area2 = 0.0
+    for k in range(1, n - 1):
+        orig_area2 += (xs[k] - ox0) * (ys[k + 1] - oy0) - (ys[k] - oy0) * (xs[k + 1] - ox0)
+
+    def _build_arc_candidate(seg_count: int, balanced: bool) -> Optional[ChainResult]:
+        if seg_count < 2 or seg_count + 1 > n:
+            return None
+        if balanced and seg_count >= 3:
+            # Because chain[0] and chain[-1] stay pinned on radius R while interior vertices
+            # lie on balanced radius R' > R, weighting the two end chords by sqrt(3)/2 equalizes
+            # end-chord and interior-chord radial sag to the Minimax bound [-eps, +eps] without
+            # widening interior spans past the tolerance cap.
+            w_end = 0.8660254037844386  # sqrt(3) / 2
+            total_w = float(seg_count - 2) + 2.0 * w_end
+            u_vals = np.empty(seg_count + 1, dtype=np.float64)
+            u_vals[0] = 0.0
+            u_vals[-1] = 1.0
+            u_vals[1:-1] = (w_end + np.arange(seg_count - 1, dtype=np.float64)) / total_w
+            ts_full = u_vals
+            half_step = abs(sweep) / (2.0 * total_w)
+        else:
+            ts_full = np.linspace(0.0, 1.0, seg_count + 1, dtype=np.float64)
+            half_step = abs(sweep) / (2.0 * float(seg_count))
         angles = start_angle + ts_full[1:-1] * sweep
-        candidate = np.empty((segments + 1, 2), dtype=np.int64)
+        if balanced:
+            cos_half = math.cos(half_step)
+            if 1.0 + cos_half <= 1e-12:
+                return None
+            r_use = min((2.0 * radius) / (1.0 + cos_half), radius + eps_eff)
+        else:
+            r_use = radius
+        candidate = np.empty((seg_count + 1, 2), dtype=np.int64)
         candidate[0] = chain[0]
         candidate[-1] = chain[-1]
-        candidate[1:-1, 0] = np.rint(cx + radius * np.cos(angles)).astype(np.int64)
-        candidate[1:-1, 1] = np.rint(cy + radius * np.sin(angles)).astype(np.int64)
+        candidate[1:-1, 0] = np.rint(cx + r_use * np.cos(angles)).astype(np.int64)
+        candidate[1:-1, 1] = np.rint(cy + r_use * np.sin(angles)).astype(np.int64)
         if len(candidate) > 1:
             keep = np.ones(len(candidate), dtype=bool)
             keep[1:] = np.any(candidate[1:] != candidate[:-1], axis=1)
@@ -1096,22 +1132,83 @@ def _optimize_arc(chain: np.ndarray, tol_dbu: float) -> Optional[ChainResult]:
                 cand_u = ts_full
         else:
             cand_u = ts_full
-        if len(candidate) >= 2:
-            dev2, mapped_idx = _local_monotone_dev2(
-                xs, ys, orig_u, candidate[:, 0].tolist(), candidate[:, 1].tolist(), cand_u, limit2,
-            )
-            if dev2 <= limit2:
-                return ChainResult(candidate, True, math.sqrt(dev2), 'arc', orig_indices=mapped_idx)
-            dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
-            if dev2 <= limit2:
-                return ChainResult(candidate, True, math.sqrt(dev2), 'arc')
-        segments = max(segments + 1, int(math.ceil(segments * 1.3)))
-    return None
+        m_c = len(candidate)
+        if m_c < 2:
+            return None
+        # Winding & angular-monotonicity non-degeneracy check relative to circle center.
+        cxs = candidate[:, 0].tolist()
+        cys = candidate[:, 1].tolist()
+        if m_c >= 3:
+            prev_a = math.atan2(cys[0] - cy, cxs[0] - cx)
+            cand_area2 = 0.0
+            for k in range(1, m_c):
+                cur_a = math.atan2(cys[k] - cy, cxs[k] - cx)
+                da = (cur_a - prev_a + math.pi) % TWO_PI - math.pi
+                if da * sweep_sign <= 1e-9 or abs(da) >= math.pi - 1e-6:
+                    return None
+                prev_a = cur_a
+                if k < m_c - 1:
+                    cand_area2 += (cxs[k] - ox0) * (cys[k + 1] - oy0) - (cys[k] - oy0) * (cxs[k + 1] - ox0)
+            if abs(orig_area2) > 1.0 and cand_area2 * orig_area2 <= 0.0:
+                return None
+        dev2, mapped_idx = _local_monotone_dev2(xs, ys, orig_u, cxs, cys, cand_u, limit2)
+        if dev2 <= limit2:
+            return ChainResult(candidate, True, math.sqrt(dev2), 'arc', orig_indices=mapped_idx)
+        dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
+        if dev2 <= limit2:
+            return ChainResult(candidate, True, math.sqrt(dev2), 'arc')
+        return None
+
+    # 1. Try Minimax balanced-radius resampling (including seg_mm - 1 and seg_mm + 1 to catch tight rounding).
+    best_mm: Optional[ChainResult] = None
+    mm_probes = []
+    for seg_cand in (
+        seg_mm - 1 if seg_mm > 2 else None,
+        seg_mm,
+        seg_mm + 1,
+        max(seg_mm + 2, int(math.ceil(seg_mm * 1.15))),
+        max(seg_mm + 3, int(math.ceil(seg_mm * 1.30))),
+    ):
+        if seg_cand is not None and 2 <= seg_cand and seg_cand + 1 <= n and seg_cand not in mm_probes:
+            mm_probes.append(seg_cand)
+    for seg_try in mm_probes:
+        res = _build_arc_candidate(seg_try, True)
+        if res is not None:
+            best_mm = res
+            break
+
+    # 2. If Minimax already strictly beat the inscribed segment count, return immediately;
+    #    otherwise also evaluate classic inscribed resampling and pick the better candidate
+    #    so Minimax never produces more vertices than the original inscribed algorithm.
+    if best_mm is not None and len(best_mm.pts) < min(n, seg_in + 1):
+        return best_mm
+
+    best_in: Optional[ChainResult] = None
+    seg_cur = seg_in
+    for _ in range(3):
+        if seg_cur + 1 > n:
+            break
+        if best_mm is not None and seg_cur + 1 > len(best_mm.pts):
+            break
+        res = _build_arc_candidate(seg_cur, False)
+        if res is not None:
+            best_in = res
+            break
+        seg_cur = max(seg_cur + 1, int(math.ceil(seg_cur * 1.3)))
+
+    if best_mm is not None and best_in is not None:
+        if len(best_mm.pts) < len(best_in.pts):
+            return best_mm
+        if len(best_in.pts) < len(best_mm.pts):
+            return best_in
+        return best_mm if best_mm.max_dev <= best_in.max_dev else best_in
+    return best_mm if best_mm is not None else best_in
 
 
 def _uniform_resample_precomputed(chain: np.ndarray, p: np.ndarray, lengths: np.ndarray,
-                                  cumulative: np.ndarray, total: float, segments: int):
-    """Zero-recompute uniform arc-length resampling returning (candidate_int, orig_idx, cand_u)."""
+                                  cumulative: np.ndarray, total: float, segments: int,
+                                  *, return_float: bool = False):
+    """Zero-recompute uniform arc-length resampling returning (candidate_int, orig_idx, cand_u[, pts_float])."""
     cand_u = np.arange(segments + 1, dtype=np.float64) / float(segments)
     s = cand_u[1:-1] * total
     idx = np.clip(np.searchsorted(cumulative, s, side='right') - 1, 0, len(lengths) - 1)
@@ -1128,7 +1225,51 @@ def _uniform_resample_precomputed(chain: np.ndarray, p: np.ndarray, lengths: np.
     orig_idx[-1] = len(chain) - 1
     if segments > 1:
         orig_idx[1:-1] = idx
+    if return_float:
+        pts_f = np.empty((segments + 1, 2), dtype=np.float64)
+        pts_f[0] = p[0]
+        pts_f[-1] = p[-1]
+        if segments > 1:
+            pts_f[1:-1] = source
+        return out, orig_idx, cand_u, pts_f
     return out, orig_idx, cand_u
+
+
+def _balanced_normal_curve_candidate(chain: np.ndarray, pts_f: np.ndarray, tol_dbu: float) -> Optional[np.ndarray]:
+    """Apply bounded chord-midpoint normal half-offset to interior uniform curve samples.
+
+    For a smooth quadratic curve with uniform step ``h``, the midpoint sagitta between
+    ``P[j-1]`` and ``P[j+1]`` equals ``4 * e`` where ``e`` is the half-span chord error.
+    Shifting interior vertices outward along the local chord normal by ``0.125 * s_perp``
+    (capped at ``0.5 * tol_dbu``) balances chord deviation symmetrically across ``[-e/2, +e/2]``
+    while keeping both chain endpoints fixed.
+    """
+    m = len(pts_f)
+    if m < 3 or tol_dbu <= 0.0:
+        return None
+    a = pts_f[:-2]
+    b = pts_f[2:]
+    mid = 0.5 * (a + b)
+    chord = b - a
+    chord_len = np.hypot(chord[:, 0], chord[:, 1])
+    valid = chord_len > 1e-9
+    if not np.any(valid):
+        return None
+    safe_len = np.where(valid, chord_len, 1.0)
+    nx = -chord[:, 1] / safe_len
+    ny = chord[:, 0] / safe_len
+    sag = pts_f[1:-1] - mid
+    s_perp = sag[:, 0] * nx + sag[:, 1] * ny
+    max_shift = 0.5 * float(tol_dbu)
+    shift = np.where(valid, np.clip(0.125 * s_perp, -max_shift, max_shift), 0.0)
+    if float(np.max(np.abs(shift))) < 0.25:
+        return None
+    out = np.empty((m, 2), dtype=np.int64)
+    out[0] = chain[0]
+    out[-1] = chain[-1]
+    out[1:-1, 0] = np.rint(pts_f[1:-1, 0] + shift * nx).astype(np.int64)
+    out[1:-1, 1] = np.rint(pts_f[1:-1, 1] + shift * ny).astype(np.int64)
+    return out
 
 
 def _optimize_mixed_straight_curved(chain: np.ndarray, tol_dbu: float, config: OptimizeConfig,
@@ -1282,32 +1423,74 @@ def _optimize_general(chain: np.ndarray, tol_dbu: float, enable_uniform: bool,
                 orig_y = p_f[:, 1].tolist()
                 seen = set()
                 max_allowed = min(n - 1, max(rdp_count + 2, int(math.ceil(rdp_count * 1.35))))
-                prev_fail_ratio = 0.0
-                for cand_seg in (segments, segments + 1, int(math.ceil(segments * 1.25)),
-                                 int(math.ceil(segments * 1.5)), 2 * segments):
-                    if cand_seg in seen or not (1 <= cand_seg < max_allowed):
-                        continue
-                    if prev_fail_ratio > 16.0 and cand_seg < int(math.ceil(segments * 1.5)):
-                        continue
-                    seen.add(cand_seg)
-                    candidate, cand_orig_idx, cand_u = _uniform_resample_precomputed(
-                        chain, p_f, lengths, cumulative, total, cand_seg,
-                    )
-                    if len(candidate) < 3:
-                        continue
-                    # O(n + m) upper-bound monotone check avoids O(n * m) 2D NumPy broadcast!
+                fewer_segs = sorted({s for s in (max(2, segments - 2), max(2, segments - 1)) if 2 <= s < segments})
+                probe_segs = [
+                    *fewer_segs,
+                    segments,
+                    segments + 1,
+                    int(math.ceil(segments * 1.25)),
+                    int(math.ceil(segments * 1.5)),
+                    2 * segments,
+                ]
+
+                def _eval_curve_cand(cand_arr, cand_u_arr, fallback_orig_idx):
+                    if len(cand_arr) < 3:
+                        return None, float('inf')
+                    if len(cand_arr) > 1:
+                        keep_c = np.ones(len(cand_arr), dtype=bool)
+                        keep_c[1:] = np.any(cand_arr[1:] != cand_arr[:-1], axis=1)
+                        if not keep_c.all():
+                            cand_arr = cand_arr[keep_c]
+                            cand_u_arr = cand_u_arr[keep_c]
+                            if fallback_orig_idx is not None:
+                                fallback_orig_idx = fallback_orig_idx[keep_c].copy()
+                                if len(fallback_orig_idx) >= 2:
+                                    fallback_orig_idx[0] = 0
+                                    fallback_orig_idx[-1] = n - 1
+                            if len(cand_arr) < 3:
+                                return None, float('inf')
                     dev2, mapped_idx = _local_monotone_dev2(
                         orig_x, orig_y, orig_u,
-                        candidate[:, 0].tolist(), candidate[:, 1].tolist(), cand_u, limit2,
+                        cand_arr[:, 0].tolist(), cand_arr[:, 1].tolist(), cand_u_arr, limit2,
                     )
                     if dev2 <= limit2:
-                        return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform', orig_indices=mapped_idx)
-                    # Only run exact O(n*m) check when monotone upper bound was a close near-miss.
+                        return ChainResult(cand_arr, True, math.sqrt(dev2), 'curve-uniform', orig_indices=mapped_idx), dev2
                     if dev2 <= 4.0 * limit2:
-                        dev2 = _chain_max_deviation2(chain, candidate, limit2=limit2)
+                        dev2 = _chain_max_deviation2(chain, cand_arr, limit2=limit2)
                         if dev2 <= limit2:
-                            return ChainResult(candidate, True, math.sqrt(dev2), 'curve-uniform', orig_indices=cand_orig_idx)
-                    prev_fail_ratio = dev2 / max(limit2, 1e-18)
+                            return ChainResult(cand_arr, True, math.sqrt(dev2), 'curve-uniform', orig_indices=fallback_orig_idx), dev2
+                    return None, dev2
+
+                prev_fail_ratio = 0.0
+                for cand_seg in probe_segs:
+                    if cand_seg in seen or not (2 <= cand_seg < max_allowed):
+                        continue
+                    if cand_seg > segments and prev_fail_ratio > 16.0 and cand_seg < int(math.ceil(segments * 1.5)):
+                        continue
+                    seen.add(cand_seg)
+                    want_bal = cand_seg <= segments + 1
+                    if want_bal:
+                        candidate, cand_orig_idx, cand_u, pts_f = _uniform_resample_precomputed(
+                            chain, p_f, lengths, cumulative, total, cand_seg, return_float=True,
+                        )
+                    else:
+                        candidate, cand_orig_idx, cand_u = _uniform_resample_precomputed(
+                            chain, p_f, lengths, cumulative, total, cand_seg,
+                        )
+                        pts_f = None
+                    res_u, dev2_u = _eval_curve_cand(candidate, cand_u, cand_orig_idx)
+                    if res_u is not None:
+                        return res_u
+                    if want_bal and pts_f is not None and dev2_u <= 16.0 * limit2:
+                        cand_bal = _balanced_normal_curve_candidate(chain, pts_f, tol_dbu)
+                        if cand_bal is not None and not np.array_equal(cand_bal, candidate):
+                            res_b, dev2_b = _eval_curve_cand(cand_bal, cand_u, cand_orig_idx)
+                            if res_b is not None:
+                                return res_b
+                            if dev2_b < dev2_u:
+                                dev2_u = dev2_b
+                    if cand_seg >= segments:
+                        prev_fail_ratio = dev2_u / max(limit2, 1e-18)
     simplified = chain[rdp_keep]
     if 2 <= len(simplified) < n:
         if rdp_dev2 is not None and rdp_dev2 <= limit2:
@@ -1639,7 +1822,8 @@ def optimize_ring(pts: np.ndarray, tol_dbu: float, config: Optional[OptimizeConf
                 if tol_dbu < rad_f < 1e9 and err_f <= 0.45 * tol_dbu:
                     eps_opt = tol_dbu + err_f + 1e-6
                     if eps_opt < rad_f:
-                        step_opt = 2.0 * math.acos(max(-1.0, 1.0 - eps_opt / rad_f))
+                        ratio_opt_f = max(-1.0, min(1.0, (rad_f - eps_opt) / (rad_f + eps_opt)))
+                        step_opt = 2.0 * math.acos(ratio_opt_f)
                         if math.isfinite(step_opt) and step_opt > 1e-12:
                             if int(math.ceil(TWO_PI / step_opt)) >= len(cleaned):
                                 cf = cleaned.astype(np.float64)

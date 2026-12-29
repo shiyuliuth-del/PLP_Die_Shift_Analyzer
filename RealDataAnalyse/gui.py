@@ -47,6 +47,7 @@ from .mark_info import (
     safe_analyze_panel_marks,
 )
 from .measurements import HEADINGS, SUFFIXES, folders, nominal_geometry, skips_failed_measurements
+from .pose_bin import is_pose_bin_active, normalize_pose_bin_limits
 from .projects import (
     copy_excel,
     copy_inputs,
@@ -376,6 +377,8 @@ class Window(W.QMainWindow):
         self._startup_layer_definition = None
         self._startup_layer_def_folder = None
         self._startup_layer_def_path = None
+        self._startup_compute_overrides = None
+        self._startup_compute_folder = None
         self._applying_startup_resources = False
         self._wf_status_file = None
         self._wf_result_file = None
@@ -472,9 +475,15 @@ class Window(W.QMainWindow):
         self.timeout.setSpecialValueText('0（无超时）')
         form.addRow(controls)
         self.bypass_enabled, self.bypass_limits = self.threshold_row(
-            form, '忽略重构', '封装内每颗 DIE 的绝对偏移与旋转均严格小于对应阈值时，输出名义封装图形。')
+            form, '忽略重构', '封装内每颗 DIE 的绝对偏移与旋转均严格小于对应阈值时，直接摆放共享原始图形 Cell（G_ORIGINAL），跳过重构。')
         self.skip_drc_enabled, self.skip_drc_limits = self.threshold_row(
             form, '忽略DRC', '封装内每颗 DIE 的绝对偏移与旋转均严格小于对应阈值时，按实测姿态重构并跳过普通 DRC，保留连接安全检查。')
+        self.pose_bin_enabled, self.pose_bin_limits = self.threshold_row(
+            form,
+            '姿态量化分桶',
+            '按 X(μm) / Y(μm) / 角度(°) 步长将同桶封装量化到同一代表姿态，同桶仅计算 1 次并复用共享 Cell（G_BIN_*），'
+            '显著压缩最终大板 OAS 体积。最大单 DIE 姿态量化偏差为 ±步长/2，建议结合过孔 overlap 余量谨慎开启（默认关闭）。',
+        )
         self.ws_gate_enabled = W.QCheckBox('线宽/线距卡控策略')
         self.ws_gate_enabled.setToolTip(
             '所有计算后端通用：按设定的线宽/线距下限卡控每个封装；违反时计入 ERROR（不与后端 DRC 重复计数）。'
@@ -1119,7 +1128,8 @@ class Window(W.QMainWindow):
 
     def sync_bypass_fields(self):
         for check, fields in ((self.bypass_enabled, self.bypass_limits),
-                              (self.skip_drc_enabled,self.skip_drc_limits)):
+                              (self.skip_drc_enabled, self.skip_drc_limits),
+                              (self.pose_bin_enabled, self.pose_bin_limits)):
             for field in fields:
                 field.setEnabled(check.isEnabled() and check.isChecked())
         self.sync_ws_gate_fields()
@@ -1133,7 +1143,7 @@ class Window(W.QMainWindow):
                        self.add_mark_button, self.remove_mark_button, self.reload_marks_button, self.mark_arc_points, self.mark_table,
                        self.workers, self.memory, self.retries, self.timeout, self.file_view, self.sheet, self.header_row, self.mapping_shared,
                        *self.path_buttons, *self.geometry_widgets, *self.optimize_param_widgets,
-                       self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled, self.save_final_map,
+                       self.bypass_enabled, self.skip_drc_enabled, self.pose_bin_enabled, self.ws_gate_enabled, self.save_final_map,
                        self.omit_error_packages, self.create_cells, self.compress_output):
             widget.setEnabled(not locked)
         self.sync_bypass_fields()
@@ -1279,6 +1289,65 @@ class Window(W.QMainWindow):
                 self._startup_layer_def_path = None
         else:
             self._startup_layer_def_path = None
+
+    def set_startup_compute_overrides(self, overrides, folder=None):
+        """Attach session-local compute/compression overrides passed via DieShiftWorkbench startup JSON."""
+        self._startup_compute_overrides = copy.deepcopy(overrides) if isinstance(overrides, dict) and overrides else None
+        if folder is not None:
+            try:
+                self._startup_compute_folder = Path(folder).expanduser().resolve()
+            except OSError:
+                self._startup_compute_folder = None
+        else:
+            self._startup_compute_folder = None
+
+    def _apply_startup_compute_overrides(self, cur_folder_resolved, *, resuming_frozen=False):
+        if self._startup_compute_folder is not None and self._startup_compute_folder != cur_folder_resolved:
+            self._startup_compute_overrides = None
+            self._startup_compute_folder = None
+            return
+        overrides = self._startup_compute_overrides
+        if not isinstance(overrides, dict) or not overrides:
+            return
+        if self._startup_compute_folder is None:
+            self._startup_compute_folder = cur_folder_resolved
+        if resuming_frozen:
+            return
+        if overrides.get('bypass_limits') is not None:
+            for field, value in zip(self.bypass_limits, nominal_limits(overrides['bypass_limits'])):
+                field.setValue(value)
+        if overrides.get('bypass_enabled') is not None:
+            self.bypass_enabled.setChecked(bool(overrides['bypass_enabled']))
+        if overrides.get('skip_drc_limits') is not None:
+            for field, value in zip(self.skip_drc_limits, nominal_limits(overrides['skip_drc_limits'])):
+                field.setValue(value)
+        if overrides.get('skip_drc_enabled') is not None:
+            self.skip_drc_enabled.setChecked(bool(overrides['skip_drc_enabled']))
+        if overrides.get('pose_bin_limits') is not None:
+            for field, value in zip(self.pose_bin_limits, normalize_pose_bin_limits(overrides['pose_bin_limits'])):
+                field.setValue(value)
+        if overrides.get('pose_bin_enabled') is not None:
+            self.pose_bin_enabled.setChecked(bool(overrides['pose_bin_enabled']))
+        ro = overrides.get('result_options')
+        if isinstance(ro, dict):
+            if (ro.get('optimize_drawing') is True or ro.get('compact') is True) and not self.compress_output.isChecked():
+                self.compress_output.setChecked(True)
+            if 'optimize_drawing' in ro:
+                self.optimize_drawing.setChecked(bool(ro['optimize_drawing']))
+            if 'tolerance_um' in ro:
+                self.opt_tolerance.setValue(float(ro['tolerance_um']))
+            if 'corner_angle_deg' in ro:
+                self.opt_corner_angle.setValue(float(ro['corner_angle_deg']))
+            if 'enable_arc_uniform' in ro:
+                self.opt_arc_uniform.setChecked(bool(ro['enable_arc_uniform']))
+            if 'enable_curve_uniform' in ro:
+                self.opt_curve_uniform.setChecked(bool(ro['enable_curve_uniform']))
+            if 'compact' in ro:
+                self.encoding.setChecked(bool(ro['compact']))
+            if 'level' in ro:
+                self.level.setValue(int(ro['level']))
+        self.sync_bypass_fields()
+        self.show_geometry_options()
 
     def _active_explicit_layer_definition(self):
         if self._startup_layer_definition is not None:
@@ -1471,7 +1540,7 @@ class Window(W.QMainWindow):
         for widget in (self.memory,self.retries,self.timeout):widget.setEnabled(editable)
         self.layer_settings_button.setVisible(False)
         self.backend_dir_button.setVisible(not local)
-        for widget in (self.bypass_enabled, self.skip_drc_enabled, self.ws_gate_enabled, self.save_final_map,
+        for widget in (self.bypass_enabled, self.skip_drc_enabled, self.pose_bin_enabled, self.ws_gate_enabled, self.save_final_map,
                        self.omit_error_packages, self.create_cells, self.compress_output):
             widget.setEnabled(editable)
         self.sync_bypass_fields()
@@ -1944,6 +2013,7 @@ class Window(W.QMainWindow):
                     if meta.get('measurement') and meta.get('state') != 'completed':
                         config['resume_skip_failed'] = skips_failed_measurements(meta)
                     if meta.get('state') != 'completed' and frozen.get('project') == config['project']:
+                        config['resume_frozen'] = True
                         config['resume_endpoint'] = frozen.get('endpoint')
                         config['resume_options'] = frozen.get('result_options')
                         config['resume_create_cells'] = frozen.get('create_cells',True)
@@ -1951,6 +2021,9 @@ class Window(W.QMainWindow):
                         config['resume_omit_error_packages'] = frozen.get('omit_error_packages', False)
                         config['resume_ws_gate'] = frozen.get('ws_gate')
                         config['resume_theory_coords'] = frozen.get('theory_coords', '')
+                        config['resume_bypass_limits'] = frozen.get('bypass_limits')
+                        config['resume_skip_drc_limits'] = frozen.get('skip_drc_limits')
+                        config['resume_pose_bin_limits'] = frozen.get('pose_bin_limits')
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     self.logger.warning('读取任务恢复信息失败：%s', exc)
             if link:
@@ -2010,12 +2083,31 @@ class Window(W.QMainWindow):
             finally:
                 self._applying_startup_resources = False
             self._apply_startup_resource_limits(automation)
-            for field, value in zip(self.bypass_limits, nominal_limits(config['controls'].get('bypass_limits',(0,0,0)))):
-                field.setValue(value)
-            self.bypass_enabled.setChecked(config['controls'].get('bypass_enabled') is True)
-            for field, value in zip(self.skip_drc_limits, nominal_limits(config['controls'].get('skip_drc_limits',(0,0,0)))):
-                field.setValue(value)
-            self.skip_drc_enabled.setChecked(config['controls'].get('skip_drc_enabled') is True)
+            resuming_frozen = bool(config.get('resume_frozen'))
+            if resuming_frozen:
+                b_vals = nominal_limits(config.get('resume_bypass_limits') or (0, 0, 0))
+                for field, value in zip(self.bypass_limits, b_vals):
+                    field.setValue(value)
+                self.bypass_enabled.setChecked(all(b_vals))
+                s_vals = nominal_limits(config.get('resume_skip_drc_limits') or (0, 0, 0))
+                for field, value in zip(self.skip_drc_limits, s_vals):
+                    field.setValue(value)
+                self.skip_drc_enabled.setChecked(all(s_vals))
+                pb_vals = normalize_pose_bin_limits(config.get('resume_pose_bin_limits') or (0, 0, 0))
+                for field, value in zip(self.pose_bin_limits, pb_vals):
+                    field.setValue(value)
+                self.pose_bin_enabled.setChecked(is_pose_bin_active(pb_vals))
+            else:
+                for field, value in zip(self.bypass_limits, nominal_limits(config['controls'].get('bypass_limits',(0,0,0)))):
+                    field.setValue(value)
+                self.bypass_enabled.setChecked(config['controls'].get('bypass_enabled') is True)
+                for field, value in zip(self.skip_drc_limits, nominal_limits(config['controls'].get('skip_drc_limits',(0,0,0)))):
+                    field.setValue(value)
+                self.skip_drc_enabled.setChecked(config['controls'].get('skip_drc_enabled') is True)
+                pb_vals = normalize_pose_bin_limits(config['controls'].get('pose_bin_limits', (0, 0, 0)))
+                for field, value in zip(self.pose_bin_limits, pb_vals):
+                    field.setValue(value)
+                self.pose_bin_enabled.setChecked(config['controls'].get('pose_bin_enabled') is True)
             ws_saved = config['resume_ws_gate'] if 'resume_ws_gate' in config else config['controls'].get('ws_gate')
             self.set_ws_gate_config(ws_saved)
             self.save_final_map.setChecked(config['controls'].get('save_final_map', True) is True)
@@ -2092,6 +2184,7 @@ class Window(W.QMainWindow):
             self.opt_curve_uniform.setChecked(options.get('enable_curve_uniform', True))
             self.encoding.setChecked(options.get('compact', False if resuming else True))
             self.level.setValue(options.get('level', 6))
+            self._apply_startup_compute_overrides(cur_folder_resolved, resuming_frozen=resuming_frozen)
             self.logger = configure_logging(config['workspace'])
             self.page = 0
             self.table.setRowCount(0)
@@ -2460,6 +2553,8 @@ class Window(W.QMainWindow):
                 'bypass_enabled':self.bypass_enabled.isChecked(),
                 'skip_drc_limits':[field.value() for field in self.skip_drc_limits],
                 'skip_drc_enabled':self.skip_drc_enabled.isChecked(),
+                'pose_bin_limits':[field.value() for field in self.pose_bin_limits],
+                'pose_bin_enabled':self.pose_bin_enabled.isChecked(),
                 'ws_gate':self.ws_gate_config(),
                 'save_final_map':self.save_final_map.isChecked(),
                 'mark_arc_points':self.mark_arc_points.value(),
@@ -2794,6 +2889,7 @@ class Window(W.QMainWindow):
                       retries=self.retries.value(), timeout=self.timeout.value(),
                       bypass_limits=[field.value() for field in self.bypass_limits] if self.bypass_enabled.isChecked() else (0,0,0),
                       skip_drc_limits=[field.value() for field in self.skip_drc_limits] if self.skip_drc_enabled.isChecked() else (0,0,0),
+                      pose_bin_limits=[field.value() for field in self.pose_bin_limits] if self.pose_bin_enabled.isChecked() else (0,0,0),
                       ws_gate=self.ws_gate_config(),
                       save_final_map=self.save_final_map.isChecked(),
                       marks=self.mark_entries(),
@@ -2840,7 +2936,10 @@ class Window(W.QMainWindow):
                               failed_packages=0, error_packages=0,
                               spec1_packages=0, show_spec1=is_spec1_strategy(active_ws)))
             else:
-                prior_sealed = sum(seg.get('receipt', {}).get('cells', 0) for seg in (meta.get('sealed_segments') or []))
+                prior_sealed = int(meta.get('local_bypass_count', 0) or 0) + sum(
+                    seg.get('logical_cells', seg.get('receipt', {}).get('cells', 0))
+                    for seg in (meta.get('sealed_segments') or [])
+                )
                 progress(dict(current=max(completed, prior_sealed), sealed=prior_sealed,
                               total=meta.get('count', 0), package_count=True, published=False,
                               stage=f'[1/{stage_total}] 核对配置与输入',
@@ -2875,6 +2974,7 @@ class Window(W.QMainWindow):
                         kwargs['result_options'] = frozen['result_options']
                     kwargs['bypass_limits'] = frozen.get('bypass_limits', (0, 0, 0))
                     kwargs['skip_drc_limits'] = frozen.get('skip_drc_limits', (0, 0, 0))
+                    kwargs['pose_bin_limits'] = frozen.get('pose_bin_limits', (0, 0, 0))
                     kwargs['ws_gate'] = frozen.get('ws_gate')
                     if 'templates' in frozen:
                         kwargs['templates'] = frozen['templates']
@@ -3502,6 +3602,17 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
             window.logger.warning('%s', warn_ld)
             window.log(warn_ld)
 
+    def _collect_startup_compute_overrides(startup_cfg):
+        out = {}
+        for k in ('result_options', 'bypass_enabled', 'bypass_limits', 'skip_drc_enabled',
+                  'skip_drc_limits', 'pose_bin_enabled', 'pose_bin_limits'):
+            v = getattr(startup_cfg, k, None)
+            if v is not None:
+                out[k] = v
+        return out
+
+    startup_compute_overrides = _collect_startup_compute_overrides(cfg)
+
     if project:
         if cfg.backend_dirs:
             window.set_startup_backend_dirs(cfg.backend_dirs)
@@ -3527,6 +3638,11 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
             window.set_startup_layer_definition(cli_layer_def, target, source_path=cli_ld_src)
         elif _startup_layer_def_matches(target):
             window.set_startup_layer_definition(cfg.layer_definition, target, source_path=cfg.layer_definition_path)
+        if startup_compute_overrides and (
+            (cfg.project is not None and cfg.project.resolve() == target.resolve())
+            or (not cfg.raw_project and not cfg.explicit_disable)
+        ):
+            window.set_startup_compute_overrides(startup_compute_overrides, target)
         cli_auto = None
         if cfg.enabled:
             if (cfg.auto_create_task or cfg.auto_compute_panel or eff_auto_close_err
@@ -3563,6 +3679,16 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
             return cfg
     if cfg.backend_dirs:
         window.set_startup_backend_dirs(cfg.backend_dirs)
+    if startup_compute_overrides:
+        if cfg.project is not None:
+            window.set_startup_compute_overrides(startup_compute_overrides, cfg.project)
+        elif cfg.raw_project:
+            cfg_base = cfg.config_path.parent if cfg.config_path is not None else root
+            raw_target = resolve_startup_folder(cfg.raw_project, base_dir=cfg_base, allow_cwd=False)
+            if raw_target is not None:
+                window.set_startup_compute_overrides(startup_compute_overrides, raw_target)
+        elif not cfg.explicit_disable:
+            window.set_startup_compute_overrides(startup_compute_overrides, None)
     if cli_layer_def is not None:
         cli_ld_src = layer_definition if isinstance(layer_definition, (str, Path)) else None
         window.set_startup_layer_definition(cli_layer_def, cfg.project, source_path=cli_ld_src)

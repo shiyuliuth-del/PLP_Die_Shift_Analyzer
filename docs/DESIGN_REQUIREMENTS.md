@@ -1,5 +1,12 @@
 # 当前设计合同
 
+## V180 RealDataAnalyse 大板输出图纸深度压缩与 Cell 复用合同
+
+1. **Minimax 平衡圆弧与平滑曲线边界优化合同**：`RealDataAnalyse/boundary_optimizer.py` 的 `_optimize_arc()` 须采用双侧平衡半径 $R'=\min(\frac{2R}{1+\cos(\Delta\theta/2)}, R+\varepsilon_{\text{eff}})$ 与 $\cos(\Delta\theta/2)=\frac{R-\varepsilon_{\text{eff}}}{R+\varepsilon_{\text{eff}}}$ 重采样（固定起止端点、采用 $\sqrt{3}/2$ 端弦权重、同步更新整圆早退下界），经双向偏差（`<= tol_dbu`）、绕向与非退化检查并与原内接算法择优比较，确保任意容差下顶点数不劣于原内接算法且在 `0.10–0.50 μm` 显著更优；`_optimize_general()` 须向下探测更少段数并支持有界弦中点法向半偏移，同样严格受限于 `<= tol_dbu` 与同层防碰触校验。
+2. **「忽略重构 (`bypass_limits`)」共享 `G_ORIGINAL` 与原图优化合同**：方案三与方案一命中 `bypass_limits` 且无 `rigid_base` 覆盖的封装，须跳过冗余后端重构与多边形展开，在最终 OAS 中复用单一共享 `G_ORIGINAL` Cell（`create_cells=False` 直接 `TopCell` `SREF` 绝不展平；`create_cells=True` 写 `Package_* -> SREF(G_ORIGINAL)`；100% 命中时须完整合并单模板/`G_MARK` 且无需后端算铜），同时在启用 `optimize_drawing` 时对 `G_ORIGINAL` 执行共线点清理与同容差边界优化（带同层防碰触保护），SQLite 台账、良率报表、TXT Map 与日志完整保留命中计数与占比。
+3. **可选「姿态量化分桶（Cell 复用）」合同**：默认关闭（`controls.pose_bin_enabled=False`），仅在三项步长 `[dx_um, dy_um, dtheta_deg]` 均严格大于 0 时启用，自动跳过 `rigid_base` 与 `bypass` 封装并将 `skip_drc` 纳入桶键；同桶封装仅向后端提交量化代表姿态计算 1 次，其输出封装为共享 Cell `G_BIN_<hash>`（归入 `G_` 共享前缀，无论 `create_cells` 开/关均不展平），按精确 `ref_delta` 摆放至每个存活成员理论原点；SQLite `payload` 严格保留真实实测偏移/旋转，`result` 与日志/完成报告记录 `bin_key` 与压缩比，ERROR/FAIL/Spec-1/`omit_error_packages`/断点续算冻结与批次重试计数均须精确一致。
+4. **工作台配置全通道透传与方案二+方案三级联共享 Cell 保护合同**：`die_shift_studio/startup_config.py`、`RealDataAnalyse/gui.py` 与 `RealDataAnalyse/headless.py` 须全通道透传 `result_options`、`bypass_*`、`skip_drc_*`、`pose_bin_*`（严守范围校验、新工程优先生效且不被旧默认值静默覆盖、未完成任务续算严格保留冻结设置、按工程作用域严格隔离防泄漏）；方案二+方案三级联中无论两阶段 `create_cells` 开关组合为何，方案二达标封装的共享物理层 Cell（`RDA_LAYER_*`）均须严格以 `SREF` 保留而不展平。
+
 ## V179 RealDataAnalyse「实时Map显示」防顶出屏幕与无 Mark 安全跳过合同
 
 1. **「实时Map显示」窗口工作区钳制与常驻最小化/关闭入口**：`LiveMapWindow` 须作为独立顶层窗口（`parent=None, owner=self`，主窗关闭时同步关闭并销毁）运行，具备完整系统标题栏标志，并在首次打开（优先定位至 `owner.screen()`）、`showEvent`、`WindowActivate`/`ApplicationActivate`、`WindowStateChange`、`moveEvent`/`resizeEvent`、`QScreen` 分辨率/屏幕变更事件及再次点击「实时Map显示」时自动将窗口钳制在所在显示器 `availableGeometry()` 内，确保顶部标题栏与右上角最小化/关闭按钮永不被顶出屏幕或挤入异形多屏死区，同时兼容 Windows 10/11 最大化/Aero Snap 不可见边框、上下堆叠屏正常拖拽与最小化保持，且删除 `QScreen` 包装对象不得阻断关闭清理；窗口顶部工具栏右侧须常驻「最小化」「关闭」按钮（禁 `autoDefault`）并支持 `Ctrl+W` 与空选中 `Esc` 关闭。
