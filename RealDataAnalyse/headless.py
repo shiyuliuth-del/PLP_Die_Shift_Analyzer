@@ -1820,6 +1820,13 @@ def _inspect_project(plan: dict) -> dict:
             plan['measurement'].get('format', 'production_2level') if plan['measurement']
             else ('supplement' if plan['supplement'] else 'legacy_excel')
         ),
+        no_layout_output=bool(
+            isinstance(plan.get('measurement'), dict)
+            and (
+                plan['measurement'].get('format') == 'partitions_only'
+                or plan['measurement'].get('no_layout_output') is True
+            )
+        ),
         die_count=plan['die_count'],
         selected_files=list(plan['selected_files']),
         templates=list(plan['templates']),
@@ -2104,8 +2111,11 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
             do_run_step = True
             target_db = _new_task_database_path(workspace, plan['explicit_database'])
 
+    from .quadrants import is_partitions_only_measurement
+    plan_no_layout = is_partitions_only_measurement(plan.get('measurement'))
     live['database'] = str(target_db)
-    runlog.status('运行中', f'项目 {folder.name} · 后端 {backend_display_name(backend)} · 输出 {output}')
+    out_desc = '仅统计良率与失效分布（不输出图纸）' if plan_no_layout else f'输出 {output}'
+    runlog.status('运行中', f'项目 {folder.name} · 后端 {backend_display_name(backend)} · {out_desc}')
     reporter.update(
         state='running',
         action=action,
@@ -2183,27 +2193,28 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
             live['warnings'].append(str(w))
             runlog.write(f'导入警告 · {w}', level='WARNING')
         # Record active layer_definition and marks into the newly created ledger so standalone `--action run` retains them.
-        try:
-            imp_ld, imp_ld_src = resolve_layer_definition(
-                project,
-                explicit_layer_def=plan.get('layer_definition'),
-                project_root=folder,
-            )
-            if target_db.is_file():
-                from .storage import Ledger
-                imp_ledger = Ledger(target_db)
-                try:
-                    if imp_ld is not None:
-                        imp_ledger.set('layer_definition', imp_ld)
-                        if imp_ld_src:
-                            imp_ledger.set('layer_def_source', imp_ld_src)
-                    if plan.get('marks_explicit') or plan.get('marks'):
-                        imp_ledger.set('marks', list(plan.get('marks') or []))
-                    imp_ledger.set('mark_arc_points', int(plan.get('mark_arc_points', DEFAULT_MARK_ARC_POINTS)))
-                finally:
-                    imp_ledger.close()
-        except Exception:
-            pass
+        if not plan_no_layout:
+            try:
+                imp_ld, imp_ld_src = resolve_layer_definition(
+                    project,
+                    explicit_layer_def=plan.get('layer_definition'),
+                    project_root=folder,
+                )
+                if target_db.is_file():
+                    from .storage import Ledger
+                    imp_ledger = Ledger(target_db)
+                    try:
+                        if imp_ld is not None:
+                            imp_ledger.set('layer_definition', imp_ld)
+                            if imp_ld_src:
+                                imp_ledger.set('layer_def_source', imp_ld_src)
+                        if plan.get('marks_explicit') or plan.get('marks'):
+                            imp_ledger.set('marks', list(plan.get('marks') or []))
+                        imp_ledger.set('mark_arc_points', int(plan.get('mark_arc_points', DEFAULT_MARK_ARC_POINTS)))
+                    finally:
+                        imp_ledger.close()
+            except Exception:
+                pass
         if plan['save_project']:
             try:
                 manifest_output = output
@@ -2233,6 +2244,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     if not do_run_step:
         elapsed = round(max(0.0, time.monotonic() - started_mono), 2)
         runlog.output('TASK_DATABASE', target_db)
+        imp_no_layout = bool(plan_no_layout or (import_result or {}).get('no_layout_output'))
         summary = f'任务导入完成 · 共 {import_result["packages"]} 封装 · {import_result["dies"]} DIE · 耗时 {elapsed:.2f}s'
         runlog.status('完成', summary)
         out_payload = dict(
@@ -2241,7 +2253,8 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
             exit_code=EXIT_OK,
             backend=backend,
             database=str(target_db),
-            output=output,
+            output='' if imp_no_layout else output,
+            no_layout_output=imp_no_layout,
             packages=import_result['packages'],
             dies=import_result['dies'],
             elapsed_sec=elapsed,
@@ -2287,6 +2300,21 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         if sha256(src['path'], stop) != src['sha256']:
             raise HeadlessConfigError(f'测量输入文件已修改（{Path(src["path"]).name}），请重新导入新任务')
 
+    no_layout_mode = bool(
+        plan_no_layout
+        or meta.get('no_layout_output')
+        or is_partitions_only_measurement(meta.get('measurement'))
+        or frozen.get('no_layout_output')
+    )
+    if no_layout_mode:
+        warn_msg = (
+            '未检测到 TransInfo 坐标换算信息，仅包含 Partition 分区目录：'
+            '本次计算将逐象限、逐封装计算并仅输出良率报表与失效分布，不输出正式 OAS 图纸'
+        )
+        if warn_msg not in live['warnings']:
+            live['warnings'].append(warn_msg)
+        runlog.write(warn_msg, level='WARNING')
+
     runner_kwargs = dict(
         database=str(target_db),
         endpoint=plan['endpoint'],
@@ -2324,6 +2352,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         backend=backend,
         app_dir=plan['app_dir'],
         track_running_state=False,
+        no_layout_output=True if no_layout_mode else None,
     )
     if transport_override is not None:
         runner_kwargs['transport'] = transport_override
@@ -2400,6 +2429,9 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     elapsed = round(max(0.0, time.monotonic() - started_mono), 2)
 
     out_oas = run_res.get('output', '')
+    is_no_layout = bool(run_res.get('no_layout_output') or no_layout_mode)
+    if is_no_layout:
+        out_oas = ''
     comp_xlsx = run_res.get('compensation_excel', '')
     yield_xlsx = run_res.get('yield_excel', '')
     txt_maps = list(run_res.get('txt_maps') or [])
@@ -2430,13 +2462,15 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         f'({pb_summary.get("compression_ratio", 1.0):.2f}x)'
         if pb_summary and pb_summary.get('eligible_packages') else ''
     )
+    mode_note = ' · 仅统计良率与失效分布（未输出图纸）' if is_no_layout else ''
     summary = (
         f'封装 {total_pkgs} · PASS {pass_pkgs} · ERROR {err_pkgs} · FAIL {fail_pkgs}'
-        f'{unm_note}{pb_note}{ws_note} · 耗时 {elapsed:.2f}s'
+        f'{unm_note}{pb_note}{ws_note}{mode_note} · 耗时 {elapsed:.2f}s'
     )
 
     outputs_map = {
         'output_oas': out_oas,
+        'no_layout_output': is_no_layout,
         'error_excel': '',
         'compensation_excel': comp_xlsx,
         'yield_excel': yield_xlsx,
@@ -2455,6 +2489,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         'bypass_original_packages': bypass_orig_pkgs,
         'pose_bin_summary': pb_summary,
         'unmeasured_original_packages': unm_pkgs,
+        'no_layout_output': is_no_layout,
         'layer_definition_source': resolved_run_ld_src,
         'required_via_route_layers': [r['layer_key'] for r in run_ld_sum['rows']],
         'non_reconstructed_via_route_layers': list(run_ld_sum['non_recon_layers']),

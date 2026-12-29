@@ -1,5 +1,11 @@
 # 当前设计合同
 
+## V181 RealDataAnalyse 无 TransInfo 多 Partition 仅统计良率与失效分布合同
+
+1. **无 TransInfo 多 Partition 自动发现与导入合同**：当输入目录缺少 `TransInfo.txt` 且包含 2 个及以上含有效测量表的 `Partition*` 目录（至少 1 个正分区 `Partition1+`）时，`RealDataAnalyse/quadrants.py` 与 `projects.py` 须自动识别为 `format='partitions_only'`、`no_layout_output=True`（跳过 `Partition0` 参照与 `*Tolerance*.csv`，支持 `.csv`/`.xlsx` 含浮点 `1.0`/`0.0` 成功标志、机台 TXT Map `@@@` 掩膜及跨象限有效位推断、安全拦截越界符号链接与重复分区目录，同时 100% 保持单 `Partition0` 归档外层目录与标准四象限模式不变）。
+2. **启动计算前警告弹窗合同**：GUI 须在「信息读取」展示无 TransInfo 仅统计模式提示条，并在点击运行启动计算前弹出模态警告对话框（含「继续计算」与默认「取消」按钮）；用户选择「取消」时不得启动计算后端或修改任务状态；选择「继续计算」时须强制以 `no_layout_output=True` 执行；无窗口 CLI（`--headless`）与工作台无人值守模式不得弹出阻塞模态框，改以 `[WARNING]` 日志及 `status.json`/`result.json` 字段声明。
+3. **全后端不输出正式图纸、完整输出统计报告与分布合同**：`Runner`（方案一/三）、`LayerRunner`（方案二）与 `RigidRunner` 在 `no_layout_output=True` 下须逐象限、逐封装完成计算，**严禁在 `Output/` 生成或覆盖任何 `.oas`/`.gds` 文件**，不得启动 `CBlockJoin`/图纸优化/模板合并/`G_COMMON`/`G_MARK` 并须在结束/失败/取消后清理全部临时缓存；必须正常输出良率报表 Excel（未计算象限留空）、已算象限 TXT Map、高清最终状态 Map 截图、实时 Map（忽略全局理论坐标 Excel 防错位）及方案二补偿表，且在主报表导出失败或中止时不得误标任务 `completed`。
+
 ## V180 RealDataAnalyse 大板输出图纸深度压缩与 Cell 复用合同
 
 1. **Minimax 平衡圆弧与平滑曲线边界优化合同**：`RealDataAnalyse/boundary_optimizer.py` 的 `_optimize_arc()` 须采用双侧平衡半径 $R'=\min(\frac{2R}{1+\cos(\Delta\theta/2)}, R+\varepsilon_{\text{eff}})$ 与 $\cos(\Delta\theta/2)=\frac{R-\varepsilon_{\text{eff}}}{R+\varepsilon_{\text{eff}}}$ 重采样（固定起止端点、采用 $\sqrt{3}/2$ 端弦权重、同步更新整圆早退下界），经双向偏差（`<= tol_dbu`）、绕向与非退化检查并与原内接算法择优比较，确保任意容差下顶点数不劣于原内接算法且在 `0.10–0.50 μm` 显著更优；`_optimize_general()` 须向下探测更少段数并支持有界弦中点法向半偏移，同样严格受限于 `<= tol_dbu` 与同层防碰触校验。

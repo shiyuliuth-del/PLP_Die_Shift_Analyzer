@@ -1568,8 +1568,23 @@ class Window(W.QMainWindow):
             return
         supp = getattr(self, 'supplement', None)
         if not supp:
+            if quadrants.is_partitions_only_measurement(getattr(self, 'measurement', None)):
+                parts = list((self.measurement or {}).get('partitions') or ())
+                part_text = '、'.join(f'Partition{q}' for q in parts) if parts else 'Partition*'
+                self.supplement_label.setStyleSheet(
+                    'QLabel { color: #8a4b08; background: #fff4e5; padding: 4px 8px; border-radius: 3px; }'
+                )
+                self.supplement_label.setText(
+                    f'无 TransInfo 仅统计模式：当前输入未检测到 TransInfo 坐标换算文件，仅检测到 {part_text} 分区目录。'
+                    '启动计算前将弹出警告确认；继续计算后仅逐象限、逐封装统计良率与失效分布并输出良率报表等统计结果，不输出正式 OAS 图纸。'
+                )
+                self.supplement_label.show()
+                return
             self.supplement_label.hide()
             return
+        self.supplement_label.setStyleSheet(
+            'QLabel { color: #0b5394; background: #e8f1fb; padding: 4px 8px; border-radius: 3px; }'
+        )
         err_names = [Path(p).name for p in supp.get('error_files', ())]
         comp_names = [Path(p).name for p in supp.get('compensation_files', ())]
         auto_dis = [Path(p).name for p in supp.get('auto_disabled', ())]
@@ -1920,8 +1935,10 @@ class Window(W.QMainWindow):
             if not completed_ok:
                 _fail_auto('自动整版计算未正常完成，窗口保持打开以展示错误信息便于排查。', stage='run')
                 return
+            is_no_layout_auto = bool(run_val.get('no_layout_output'))
             outputs = dict(
-                output_oas=run_val.get('output', ''),
+                output_oas='' if is_no_layout_auto else run_val.get('output', ''),
+                no_layout_output=is_no_layout_auto,
                 compensation_excel=run_val.get('compensation_excel', ''),
                 yield_excel=run_val.get('yield_excel', ''),
                 txt_maps=list(run_val.get('txt_maps') or []),
@@ -1929,17 +1946,18 @@ class Window(W.QMainWindow):
                 database=self.database.text().strip(),
             )
             st_state = 'completed' if run_val.get('state') == 'completed' else 'completed_with_errors'
-            self._wf_emit_status(st_state, progress=100, stage='done', message='自动整版计算完成', outputs=outputs, force=True)
+            done_msg = '仅统计良率与失效分布计算完成（未输出图纸）' if is_no_layout_auto else '自动整版计算完成'
+            self._wf_emit_status(st_state, progress=100, stage='done', message=done_msg, outputs=outputs, force=True)
             self._wf_write_result(dict(run_val, outputs=outputs, exit_code=0))
             if auto_close:
-                self.logger.info('Automated panel run finished (%s); closing window cleanly.', run_val.get('output', ''))
-                self.log('自动整版计算已完成，结果已输出，正在无弹窗干净退出…')
+                self.logger.info('Automated panel run finished (%s); closing window cleanly.', run_val.get('output', '') or run_val.get('yield_excel', ''))
+                self.log('仅统计模式计算已完成，统计报表已输出（未输出图纸），正在无弹窗干净退出…' if is_no_layout_auto else '自动整版计算已完成，结果已输出，正在无弹窗干净退出…')
                 QtCore.QTimer.singleShot(
                     0,
                     lambda: (not getattr(self, '_closed', False)) and self.close(),
                 )
             else:
-                self.log('自动整版计算已完成，结果已输出（未启用自动关闭，保留窗口）。')
+                self.log('仅统计模式计算已完成，统计报表已输出（未输出图纸，未启用自动关闭，保留窗口）。' if is_no_layout_auto else '自动整版计算已完成，结果已输出（未启用自动关闭，保留窗口）。')
 
         def _after_import(imp_ok, _imp_val):
             if not imp_ok:
@@ -2621,7 +2639,10 @@ class Window(W.QMainWindow):
         if getattr(self, 'live_map_window', None) is None:
             from .live_map import LiveMapWindow
             self.live_map_window = LiveMapWindow(
-                lambda: (self.database.text().strip(), self.theory_coords.text().strip()),
+                lambda: (
+                    self.database.text().strip(),
+                    '' if quadrants.is_partitions_only_measurement(self.measurement) else self.theory_coords.text().strip(),
+                ),
                 parent=None,
                 active_event=self._live_map_active,
                 owner=self,
@@ -2768,8 +2789,11 @@ class Window(W.QMainWindow):
         if self.project_root is None:
             self.log('请先选择项目文件夹')
             return
-        if self.measurement and self.measurement.get('format') == quadrants.FORMAT:
-            self.log('四象限测量按项目目录发现，请将全部设备原始文件放入同一数据目录后重新选择项目')
+        if self.measurement and quadrants.is_quadrant_measurement(self.measurement):
+            if quadrants.is_partitions_only_measurement(self.measurement):
+                self.log('Partition 分区测量按项目目录发现，请将全部 Partition 目录放入同一输入目录后重新读取或重新选择项目')
+            else:
+                self.log('四象限测量按项目目录发现，请将全部设备原始文件放入同一数据目录后重新选择项目')
             return
         pattern = '测量表 (*.xlsx *.csv)' if self.measurement else 'Excel / 补偿表 (*.xlsx *.csv)'
         files, _ = W.QFileDialog.getOpenFileNames(self, '添加各DIE测量表或补充输出Excel', str(self.project_root), pattern)
@@ -2877,6 +2901,28 @@ class Window(W.QMainWindow):
             return result
         return bool(self.execute(prepare, done, operation='校验Excel并创建任务', on_finished=on_finished))
 
+    def _confirm_no_transinfo_run(self, partitions=()):
+        """Show warning dialog before starting computation when TransInfo is absent and only Partition* folders exist."""
+        parts = [f'Partition{q}' for q in partitions] if partitions else ['Partition*']
+        box = W.QMessageBox(self)
+        box.setIcon(W.QMessageBox.Icon.Warning)
+        box.setWindowTitle('缺少 TransInfo 信息（仅统计良率与失效分布）')
+        box.setText(
+            f'当前量测输入中未检测到 TransInfo 相关坐标换算信息，仅检测到分区目录：{"、".join(parts)}。'
+        )
+        box.setInformativeText(
+            '由于缺少大板全局坐标换算信息：\n'
+            '• 继续计算将逐象限、逐封装完成计算，仅用于查看良率与失效分布；\n'
+            '• 本次不会输出正式的 OAS 图纸文件；\n'
+            '• 良率报表 Excel、芯片失效检查 Map（TXT）、最终状态 Map 截图及方案二补偿表等已有统计信息将正常输出。\n\n'
+            '是否继续计算？'
+        )
+        continue_btn = box.addButton('继续计算', W.QMessageBox.ButtonRole.AcceptRole)
+        cancel_btn = box.addButton('取消', W.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is continue_btn
+
     def do_run(self, _checked=False, *, suppress_completion_dialog=False, on_finished=None):
         try:
             self.persist()
@@ -2905,6 +2951,33 @@ class Window(W.QMainWindow):
                 compress_output=None,
                 result_options=dict(compact=self.encoding.isChecked(), level=self.level.value()),
             )
+        meta_preview = {}
+        try:
+            if kwargs['database'] and Path(kwargs['database']).is_file():
+                meta_preview = read_task_metadata(kwargs['database'])
+        except Exception:
+            meta_preview = {}
+        no_layout_mode = bool(
+            quadrants.is_partitions_only_measurement(self.measurement)
+            or meta_preview.get('no_layout_output')
+            or quadrants.is_partitions_only_measurement(meta_preview.get('measurement'))
+            or (meta_preview.get('config') or {}).get('no_layout_output')
+        )
+        if no_layout_mode:
+            kwargs['no_layout_output'] = True
+            parts = (
+                (meta_preview.get('board_summary') or {}).get('partitions')
+                or (self.measurement or {}).get('partitions')
+                or (meta_preview.get('measurement') or {}).get('partitions')
+                or ()
+            )
+            if suppress_completion_dialog:
+                self.log('警告：未检测到 TransInfo 信息，仅包含 Partition 分区目录；已按仅统计良率与失效分布模式继续，不输出正式 OAS 图纸')
+            else:
+                if not self._confirm_no_transinfo_run(parts):
+                    self.log('已取消启动计算：当前量测输入缺少 TransInfo 坐标换算信息')
+                    return False
+                self.log('已确认在无 TransInfo 模式下继续计算：将逐象限、逐封装计算并输出良率报表与失效分布，不输出正式 OAS 图纸')
         entries = self.file_entries()
         selected = sorted(p['path'] for p in entries if p['enabled'])
         profile = copy.deepcopy(self.shared_profile)
@@ -2966,6 +3039,8 @@ class Window(W.QMainWindow):
             if frozen and frozen.get('project') == kwargs['project']:
                 if frozen.get('endpoint'):
                     kwargs['endpoint'] = frozen['endpoint']
+                if frozen.get('no_layout_output'):
+                    kwargs['no_layout_output'] = True
                 if meta.get('state') != 'completed':
                     kwargs['create_cells'] = frozen.get('create_cells', True)
                     kwargs['omit_error_packages'] = frozen.get('omit_error_packages', False)
@@ -2992,8 +3067,10 @@ class Window(W.QMainWindow):
         def done(value):
             if not isinstance(value, dict) or value.get('state') not in ('completed', 'completed_with_errors') or self.pending_close:
                 return
+            is_no_layout = bool(value.get('no_layout_output') or no_layout_mode)
             outputs = dict(
-                output_oas=value.get('output', ''),
+                output_oas='' if is_no_layout else value.get('output', ''),
+                no_layout_output=is_no_layout,
                 compensation_excel=value.get('compensation_excel', ''),
                 yield_excel=value.get('yield_excel', ''),
                 txt_maps=list(value.get('txt_maps') or []),
@@ -3001,12 +3078,18 @@ class Window(W.QMainWindow):
                 database=self.database.text().strip(),
             )
             st_state = 'completed' if value.get('state') == 'completed' else 'completed_with_errors'
-            self._wf_emit_status(st_state, progress=100, stage='done', message='整版计算完成', outputs=outputs, force=True)
+            done_msg = '仅统计良率与失效分布计算完成（未输出图纸）' if is_no_layout else '整版计算完成'
+            self._wf_emit_status(st_state, progress=100, stage='done', message=done_msg, outputs=outputs, force=True)
             self._wf_write_result(dict(value, outputs=outputs, exit_code=0))
             if suppress_completion_dialog:
-                out_str = value.get('output', '')
-                self.logger.info('Automated batch completed without modal dialog: %s (state=%s)', out_str, value.get('state'))
-                self.log(f'最终 OAS 已保存：{out_str}')
+                if is_no_layout:
+                    y_str = value.get('yield_excel') or str(Path(kwargs['output']).parent)
+                    self.logger.info('Automated report-only batch completed without modal dialog: %s (state=%s)', y_str, value.get('state'))
+                    self.log(f'仅统计模式计算完成（未输出正式 OAS 图纸）· 良率报表：{y_str}')
+                else:
+                    out_str = value.get('output', '')
+                    self.logger.info('Automated batch completed without modal dialog: %s (state=%s)', out_str, value.get('state'))
+                    self.log(f'最终 OAS 已保存：{out_str}')
                 return
             if value.get('state') != 'completed':
                 return
@@ -3027,28 +3110,46 @@ class Window(W.QMainWindow):
                 layout.addWidget(buttons)
                 self.completion_dialog = dialog
                 self.completion_path = output_path
-            self.completion_path.setText(value['output'])
-            if self.current_backend() == 'LayerCompensation':
-                total=value.get('chip_summary',{}).get('packages',0);failed=value.get('failed_packages',0)
-                spec1=value.get('spec1_packages',0)
-                errors=max(failed, spec1, value.get('issue_packages', 0))
-                spec1_part = f' / 超规格1(原始图形) {spec1}' if spec1 else ''
-                if kwargs.get('omit_error_packages'):
-                    detail_line = '未达标封装已按「不输出失效封装」在最终 OAS 中留空（超规格1已填原始图形；详见任务表、良率报表与 *_compensation.xlsx）。'
+            if is_no_layout:
+                self.completion_dialog.setWindowTitle('统计计算完成（未输出图纸）')
+                display_target = value.get('yield_excel') or str(Path(kwargs['output']).parent)
+                self.completion_path.setText(display_target)
+                total = (value.get('chip_summary') or {}).get('packages') or value.get('packages', 0)
+                failed = value.get('failed_packages', 0)
+                spec1 = value.get('spec1_packages', 0)
+                errors = max(failed, spec1, value.get('issue_packages', 0))
+                spec1_part = f' / 超规格1 {spec1}' if spec1 else ''
+                maps_cnt = len(value.get('txt_maps') or ())
+                comp_note = '、*_compensation.xlsx' if value.get('compensation_excel') else ''
+                self.completion_summary.setText(
+                    f'已完成逐象限、逐封装计算（缺少 TransInfo，未输出正式 OAS 图纸）\n'
+                    f'PASS {max(0, total - errors)} / ERROR {errors} / FAIL {failed}{spec1_part}\n'
+                    f'已输出良率报表 Excel、芯片失效检查 Map（{maps_cnt} 份）{comp_note} 等统计结果。'
+                )
+            else:
+                self.completion_dialog.setWindowTitle('任务完成')
+                self.completion_path.setText(value['output'])
+                if self.current_backend() == 'LayerCompensation':
+                    total=value.get('chip_summary',{}).get('packages',0);failed=value.get('failed_packages',0)
+                    spec1=value.get('spec1_packages',0)
+                    errors=max(failed, spec1, value.get('issue_packages', 0))
+                    spec1_part = f' / 超规格1(原始图形) {spec1}' if spec1 else ''
+                    if kwargs.get('omit_error_packages'):
+                        detail_line = '未达标封装已按「不输出失效封装」在最终 OAS 中留空（超规格1已填原始图形；详见任务表、良率报表与 *_compensation.xlsx）。'
+                    else:
+                        detail_line = '未达标封装保留搜索到的最接近补偿方案，并标注 FAIL / ERROR。'
+                    self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-errors)} / ERROR {errors} / FAIL {failed}{spec1_part}\n{detail_line}')
                 else:
-                    detail_line = '未达标封装保留搜索到的最接近补偿方案，并标注 FAIL / ERROR。'
-                self.completion_summary.setText(f'最终 OAS 已保存 · PASS {max(0,total-errors)} / ERROR {errors} / FAIL {failed}{spec1_part}\n{detail_line}')
-            else:self.completion_summary.setText('最终 OAS 已保存')
+                    self.completion_summary.setText('最终 OAS 已保存')
             self.completion_dialog.show()
         prior_elapsed = 0.0
         try:
-            if Path(kwargs['database']).is_file():
-                meta_preview = read_task_metadata(kwargs['database'])
-                if meta_preview.get('state') != 'completed':
-                    prior_elapsed = float(meta_preview.get('elapsed_seconds', 0.0) or 0.0)
+            if meta_preview and meta_preview.get('state') != 'completed':
+                prior_elapsed = float(meta_preview.get('elapsed_seconds', 0.0) or 0.0)
         except Exception:
             prior_elapsed = 0.0
-        return bool(self.execute(run, done, operation='批量计算与OAS输出', count_only=True,
+        op_name = '批量计算与良率统计（不输出图纸）' if no_layout_mode else '批量计算与OAS输出'
+        return bool(self.execute(run, done, operation=op_name, count_only=True,
                                  base_elapsed=prior_elapsed, on_finished=on_finished))
 
     def command_changed(self, command):

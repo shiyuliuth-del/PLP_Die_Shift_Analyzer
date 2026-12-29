@@ -309,33 +309,57 @@ def load_folder(folder, backend='DieShiftAnalyze'):
         if panel is not None:
             _, tables = quadrants.inputs(panel)
             measurement = dict(saved.get('measurement') or {}, root=str(panel), format=quadrants.FORMAT)
+            measurement.pop('partitions', None)
+            measurement.pop('no_layout_output', None)
             primary = [path.resolve() for (q, _), path in tables.items() if q]
             files_by_path = {inside(root, item['path']): item for item in files}
             files = [files_by_path.get(path, dict(path=str(path), enabled=True)) for path in primary]
             die_count = len({chip for q, chip in tables if q})
         else:
-            die_root = measurement_root(excel)
-            die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
-            measurement = None
-            if die_folders:
-                measurement = dict(saved.get('measurement') or {}, root=str(die_root))
-                measurement.pop('format', None)
-                files = [item for item in files if inside(root, item['path']).parent in die_folders]
-                known = {inside(root, item['path']) for item in files}
-            directories = [excel]
-            legacy_selection = any(path.parent == legacy_excel for path in known)
-            if legacy_excel.is_dir() and (manifest.parent == root or legacy_selection):
-                directories.append(legacy_excel)
-            elif not had_workspace and 'files' not in saved and not manifest.is_file():
-                directories.append(legacy_excel if legacy_excel.is_dir() else root)
-            for directory in die_folders or directories:
-                for path in sorted(directory.iterdir()):
-                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path) and not is_mark_sidecar_file(path):
-                        path = inside(directory,path)
-                        if path not in known and path not in excluded:
-                            files.append(dict(path=str(path),enabled=True))
-                            known.add(path)
-            die_count = len(die_folders)
+            po_panel = quadrants.discover_partitions_only(root, workspace)
+            if po_panel is not None:
+                part_qs, tables = quadrants.partition_only_inputs(po_panel, project_root=root)
+                measurement = dict(
+                    saved.get('measurement') or {},
+                    root=str(po_panel),
+                    format=quadrants.PARTITIONS_ONLY_FORMAT,
+                    partitions=list(part_qs),
+                    no_layout_output=True,
+                )
+                primary = [
+                    path.resolve()
+                    for (q, _), plist in sorted(tables.items())
+                    if q >= 1
+                    for path in plist
+                ]
+                files_by_path = {inside(root, item['path']): item for item in files}
+                files = [files_by_path.get(path, dict(path=str(path), enabled=True)) for path in primary]
+                die_count = len({chip for q, chip in tables if q >= 1})
+            else:
+                die_root = measurement_root(excel)
+                die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+                measurement = None
+                if die_folders:
+                    measurement = dict(saved.get('measurement') or {}, root=str(die_root))
+                    measurement.pop('format', None)
+                    measurement.pop('partitions', None)
+                    measurement.pop('no_layout_output', None)
+                    files = [item for item in files if inside(root, item['path']).parent in die_folders]
+                    known = {inside(root, item['path']) for item in files}
+                directories = [excel]
+                legacy_selection = any(path.parent == legacy_excel for path in known)
+                if legacy_excel.is_dir() and (manifest.parent == root or legacy_selection):
+                    directories.append(legacy_excel)
+                elif not had_workspace and 'files' not in saved and not manifest.is_file():
+                    directories.append(legacy_excel if legacy_excel.is_dir() else root)
+                for directory in die_folders or directories:
+                    for path in sorted(directory.iterdir()):
+                        if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path) and not is_mark_sidecar_file(path):
+                            path = inside(directory,path)
+                            if path not in known and path not in excluded:
+                                files.append(dict(path=str(path),enabled=True))
+                                known.add(path)
+                die_count = len(die_folders)
     theory_dirs = [excel]
     if legacy_excel.is_dir():
         theory_dirs.append(legacy_excel)
@@ -502,6 +526,8 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
         if panel is not None:
             _, tables = quadrants.inputs(panel)
             measurement = dict(previous_measurement or {}, root=str(panel), format=quadrants.FORMAT)
+            measurement.pop('partitions', None)
+            measurement.pop('no_layout_output', None)
             primary = [path.resolve() for (q, _), path in tables.items() if q]
             files = []
             for path in primary:
@@ -512,43 +538,70 @@ def reload_folder_files(folder, previous_files=(), previous_measurement=None):
                 files.append(entry)
             die_count = len({chip for q, chip in tables if q})
         else:
-            die_root = measurement_root(excel)
-            die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
-            measurement = None
-            if die_folders:
-                measurement = dict(previous_measurement or {}, root=str(die_root))
-                measurement.pop('format', None)
-                scan_dirs = die_folders
+            po_panel = quadrants.discover_partitions_only(root, workspace)
+            if po_panel is not None:
+                part_qs, tables = quadrants.partition_only_inputs(po_panel, project_root=root)
+                measurement = dict(
+                    previous_measurement or {},
+                    root=str(po_panel),
+                    format=quadrants.PARTITIONS_ONLY_FORMAT,
+                    partitions=list(part_qs),
+                    no_layout_output=True,
+                )
+                primary = [
+                    path.resolve()
+                    for (q, _), plist in sorted(tables.items())
+                    if q >= 1
+                    for path in plist
+                ]
+                files = []
+                for path in primary:
+                    prev = prev_by_path.get(path)
+                    entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
+                    if prev and 'profile' in prev:
+                        entry['profile'] = copy.deepcopy(prev['profile'])
+                    files.append(entry)
+                die_count = len({chip for q, chip in tables if q >= 1})
             else:
-                scan_dirs = [excel]
-                if legacy_excel.is_dir():
-                    scan_dirs.append(legacy_excel)
-            discovered = []
-            seen = set()
-            for directory in scan_dirs:
-                if not directory.is_dir():
-                    continue
-                for path in sorted(directory.iterdir()):
-                    if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path) and not is_mark_sidecar_file(path):
-                        resolved = inside(directory, path)
-                        if resolved not in seen:
-                            seen.add(resolved)
-                            discovered.append(resolved)
-            if not discovered and not measurement:
-                for path in sorted(root.iterdir()):
-                    if table_file(path) and path.suffix.lower() == '.xlsx' and not is_theory_coords_excel(path):
-                        resolved = inside(root, path)
-                        if resolved not in seen:
-                            seen.add(resolved)
-                            discovered.append(resolved)
-            files = []
-            for path in discovered:
-                prev = prev_by_path.get(path)
-                entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
-                if prev and 'profile' in prev:
-                    entry['profile'] = copy.deepcopy(prev['profile'])
-                files.append(entry)
-            die_count = len(die_folders)
+                die_root = measurement_root(excel)
+                die_folders = [inside(excel, path) for path in folders(die_root)] if die_root else []
+                measurement = None
+                if die_folders:
+                    measurement = dict(previous_measurement or {}, root=str(die_root))
+                    measurement.pop('format', None)
+                    measurement.pop('partitions', None)
+                    measurement.pop('no_layout_output', None)
+                    scan_dirs = die_folders
+                else:
+                    scan_dirs = [excel]
+                    if legacy_excel.is_dir():
+                        scan_dirs.append(legacy_excel)
+                discovered = []
+                seen = set()
+                for directory in scan_dirs:
+                    if not directory.is_dir():
+                        continue
+                    for path in sorted(directory.iterdir()):
+                        if table_file(path) and (measurement or path.suffix.lower() == '.xlsx') and not is_theory_coords_excel(path) and not is_mark_sidecar_file(path):
+                            resolved = inside(directory, path)
+                            if resolved not in seen:
+                                seen.add(resolved)
+                                discovered.append(resolved)
+                if not discovered and not measurement:
+                    for path in sorted(root.iterdir()):
+                        if table_file(path) and path.suffix.lower() == '.xlsx' and not is_theory_coords_excel(path):
+                            resolved = inside(root, path)
+                            if resolved not in seen:
+                                seen.add(resolved)
+                                discovered.append(resolved)
+                files = []
+                for path in discovered:
+                    prev = prev_by_path.get(path)
+                    entry = dict(path=str(path), enabled=bool(prev.get('enabled', True)) if prev else True)
+                    if prev and 'profile' in prev:
+                        entry['profile'] = copy.deepcopy(prev['profile'])
+                    files.append(entry)
+                die_count = len(die_folders)
 
     theory_dirs = [excel]
     if legacy_excel.is_dir():
