@@ -142,7 +142,9 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
     if not isinstance(profile, dict):
         raise ValueError('共用列映射须为对象')
 
-    theory_coords_text = str(theory_coords).strip() if theory_coords else ''
+    from . import quadrants as _quadrants_mod
+    is_partitions_only_early = _quadrants_mod.is_partitions_only_measurement(measurement)
+    theory_coords_text = '' if is_partitions_only_early else (str(theory_coords).strip() if theory_coords else '')
     loaded_theory = None
     if theory_coords_text:
         from .theory_coords import load_theory_coords_excel
@@ -249,11 +251,16 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         workers = resource_profile()['workers']
     from . import quadrants
     four_quadrants = bool(measurement and measurement.get('format') == quadrants.FORMAT)
+    partitions_only = bool(measurement and measurement.get('format') == quadrants.PARTITIONS_ONLY_FORMAT)
+    quadrant_mode = four_quadrants or partitions_only
     if measurement:
         from .measurements import POSE_COLUMNS, folders, import_part, infer_die_indices, nominal_geometry, package_rows, table_file
         directory = Path(measurement['root']).resolve()
         if four_quadrants:
             names, primary, sidecars, reference = quadrants.selected_tables(directory, paths, die_count)
+            scale = 1000
+        elif partitions_only:
+            selected_qs, names, primary = quadrants.selected_partition_tables(directory, paths, die_count)
             scale = 1000
         else:
             die_folders = folders(directory)
@@ -312,6 +319,13 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                     tolerance, skip_failed_measurements, workers, stop, progress, warn)
                 ledger.set('board_summary', board)
                 ledger.set('coordinate_sources', metadata)
+            elif partitions_only:
+                sources, order, seq, skipped, board, metadata = quadrants.ingest_partitions_only(
+                    ledger.db, paths, selected_qs, names, primary, profiles, profile, geometry,
+                    tolerance, skip_failed_measurements, workers, stop, progress, warn)
+                ledger.set('board_summary', board)
+                ledger.set('coordinate_sources', metadata)
+                ledger.set('no_layout_output', True)
             else:
                 if geometry:
                     ledger.db.execute(f'create table production({POSE_COLUMNS})')
@@ -355,14 +369,16 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                         warn(f'机台理论中心与旧工程芯片顺序不同。按图纸DIE位置匹配为 {"、".join(order)}')
                     seq, skipped = package_rows(ledger.db, geometry, scale, tolerance, stop, progress, order, warn, counts)
             if geometry:
-                skipped_packages = sum(row['skipped'] for row in board['quadrants']) if four_quadrants else skipped
+                skipped_packages = sum(row['skipped'] for row in board['quadrants']) if quadrant_mode else skipped
                 if not seq:
-                    progress(dict(text=import_summary(board if four_quadrants else None,0,skipped_packages,0),import_summary=True))
+                    progress(dict(text=import_summary(board if quadrant_mode else None,0,skipped_packages,0),import_summary=True))
                     raise ValueError(f'没有可运行的完整实测封装（跳过 {skipped_packages} 封装）')
-                if not four_quadrants:
+                if not quadrant_mode:
                     ledger.db.execute('drop table production')
                 ledger.db.commit()
                 ledger.set('measurement', measurement)
+                if partitions_only:
+                    ledger.set('no_layout_output', True)
                 ledger.set('skip_failed_measurements', skip_failed_measurements)
                 ledger.set('measured_max_available', True)
                 ledger.set('nominal_geometry', geometry)
@@ -376,7 +392,7 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
             else:
                 seq = join_legacy(ledger.db, sources, die_count, stop, progress)
             theory_summary = None
-            if loaded_theory is not None:
+            if loaded_theory is not None and not partitions_only:
                 from .theory_coords import format_alignment_note, store_theory_coords_in_ledger
                 board_sz = None
                 bnds = (geometry or {}).get('board_bounds_um')
@@ -405,7 +421,9 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
                     f'理论总数 {theory_summary["count"]}，匹配实测 {theory_summary["matched"]}，'
                     f'无量测待摆原始封装 Cell {theory_summary["unmeasured"]}{align_note}'
                 )
-            summary = import_summary(board if four_quadrants else None,seq,skipped if geometry else 0,counts['substituted'])
+            summary = import_summary(board if quadrant_mode else None,seq,skipped if geometry else 0,counts['substituted'])
+            if partitions_only:
+                summary += '\n提示：未检测到 TransInfo 坐标换算信息，仅按 Partition 分区导入；计算将仅输出良率报表与失效分布，不输出正式 OAS 图纸'
             if theory_summary is not None:
                 summary += (
                     f'\n理论坐标统计 · 理论封装 {theory_summary["count"]}，有量测匹配 {theory_summary["matched"]}，'
@@ -441,8 +459,10 @@ def import_files(paths, database, die_count, workers, stop, progress=lambda _: N
         result.update(die_names=order, skipped_packages=skipped, warning_count=warning_count,
                       warnings=warning_preview, repaired_rows=sum(source['repaired_rows'] for source in sources),
                       rejected_rows=sum(source['rejected_rows'] for source in sources))
-    if four_quadrants:
+    if quadrant_mode:
         result['board_summary'] = board
+    if partitions_only:
+        result['no_layout_output'] = True
     return result
 
 

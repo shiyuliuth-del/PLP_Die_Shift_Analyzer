@@ -182,6 +182,21 @@ def publish_panel(stage, output, source_report, stop):
     return report
 
 
+def publish_panel_report_only(output, source_report, stop):
+    """Publish only the compensation CSV report (without writing or touching any OAS file)."""
+    folder = output.parent / (output.stem + '_reports')
+    folder.mkdir(parents=True, exist_ok=True)
+    report = folder / 'compensation.csv'
+    from die_shift_studio.worker_health import SafeTemporaryDirectory
+    with SafeTemporaryDirectory(prefix='.compensation-', dir=folder) as work:
+        pending = Path(work) / 'new.csv'
+        shutil.copy2(source_report, pending)
+        if stop.is_set():
+            raise InterruptedError('分层补偿已取消，原报告未替换。')
+        atomic_replace(pending, report, stop, replace_fn=os.replace)
+    return report
+
+
 class LayerRunner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0, retries=3, timeout=0,
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
@@ -189,7 +204,7 @@ class LayerRunner:
                  pose_bin_limits=(0,0,0),
                  templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
                  theory_coords=None, track_running_state=False, layer_definition=None, save_final_map=True,
-                 marks=None, mark_arc_points=None, **unused):
+                 marks=None, mark_arc_points=None, no_layout_output=None, **unused):
         from .pose_bin import is_pose_bin_active, normalize_pose_bin_limits
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
@@ -240,6 +255,8 @@ class LayerRunner:
         self.on_launch = on_launch
         self.theory_coords = theory_coords
         self.save_final_map = bool(save_final_map)
+        self._no_layout_output_explicit = no_layout_output
+        self.no_layout_output = bool(no_layout_output)
         self._marks_explicit = marks is not None
         self._marks = normalize_mark_list(marks) if marks is not None else []
         self._mark_arc_points_explicit = mark_arc_points is not None
@@ -272,16 +289,29 @@ class LayerRunner:
             {str(Path(k).resolve()): v for k, v in expected_template_sha256.items()}
             if isinstance(expected_template_sha256, dict) else {}
         )
-        raw_templates = templates if templates is not None else template
+        raw_templates = None if no_layout_output is True else (templates if templates is not None else template)
         if raw_templates:
-            from .projects import template_files
-            resolved = template_files(Path(self.project).parent, raw_templates)
-            for tpath in resolved:
-                if Path(tpath) == self.output:
-                    raise ValueError('输出不得覆盖模板图纸')
-            self.templates = [str(p) for p in resolved]
-            if len(self.templates) == 1:
-                self.template = self.templates[0]
+            skip_tpl_check = False
+            if no_layout_output is None and self.database.is_file():
+                try:
+                    from .quadrants import is_partitions_only_measurement
+                    from .storage import read_task_metadata
+                    _m = read_task_metadata(self.database)
+                    skip_tpl_check = bool(
+                        _m.get('no_layout_output')
+                        or is_partitions_only_measurement(_m.get('measurement'))
+                    )
+                except Exception:
+                    skip_tpl_check = False
+            if not skip_tpl_check:
+                from .projects import template_files
+                resolved = template_files(Path(self.project).parent, raw_templates)
+                for tpath in resolved:
+                    if Path(tpath) == self.output:
+                        raise ValueError('输出不得覆盖模板图纸')
+                self.templates = [str(p) for p in resolved]
+                if len(self.templates) == 1:
+                    self.template = self.templates[0]
         self.ledger = None
         self.total = 0
         self.completed_count = 0
@@ -513,58 +543,78 @@ class LayerRunner:
             self._elapsed_base = float(ledger.get('elapsed_seconds', 0.0) or 0.0)
             self._run_started = time.monotonic()
             self.set_stage(1, '核对配置与输入', '校验任务账本与测量文件')
-            if self._layer_definition is None:
-                saved_ledger_ld = ledger.get('layer_definition')
-                if isinstance(saved_ledger_ld, dict):
-                    self._layer_definition, self._layer_def_source = resolve_layer_definition(
-                        self.project,
-                        ledger_layer_def=saved_ledger_ld,
-                        project_root=self._project_root,
+            from .quadrants import is_partitions_only_measurement
+            self.no_layout_output = bool(
+                self._no_layout_output_explicit
+                or ledger.get('no_layout_output')
+                or is_partitions_only_measurement(ledger.get('measurement'))
+            )
+            if self.no_layout_output:
+                ledger.set('no_layout_output', True)
+                self._layer_definition = None
+                self._layer_def_source = ''
+                self._required_via_route_layers = []
+                self._marks = []
+                self._marks_explicit = False
+                self._unmeasured_original_sites = []
+                self._theory_meta = None
+                self.theory_coords = None
+                self.templates = []
+                self.template = None
+                self.note('当前为「无 TransInfo 仅统计模式」：将逐象限、逐封装计算并输出良率报表与失效分布，不输出正式 OAS 图纸')
+            if not self.no_layout_output:
+                if self._layer_definition is None:
+                    saved_ledger_ld = ledger.get('layer_definition')
+                    if isinstance(saved_ledger_ld, dict):
+                        self._layer_definition, self._layer_def_source = resolve_layer_definition(
+                            self.project,
+                            ledger_layer_def=saved_ledger_ld,
+                            project_root=self._project_root,
+                        )
+                        if self._layer_def_source == '任务账本恢复' and ledger.get('layer_def_source'):
+                            self._layer_def_source = str(ledger.get('layer_def_source'))
+                        self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
+                if self._layer_definition is not None:
+                    ledger.set('layer_definition', self._layer_definition)
+                    if self._layer_def_source and self._layer_def_source != '任务账本恢复':
+                        ledger.set('layer_def_source', self._layer_def_source)
+                if self._marks_explicit:
+                    ledger.set('marks', self._marks)
+                else:
+                    saved_marks = ledger.get('marks')
+                    if isinstance(saved_marks, list):
+                        self._marks = normalize_mark_list(saved_marks)
+                if self._mark_arc_points_explicit:
+                    ledger.set('mark_arc_points', self._mark_arc_points)
+                else:
+                    saved_arc = ledger.get('mark_arc_points')
+                    if saved_arc is not None:
+                        self._mark_arc_points = normalize_mark_arc_points(saved_arc)
+                if self._required_via_route_layers:
+                    ld_sum = summarize_layer_definition(self._layer_definition)
+                    src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                    non_rec = ld_sum['non_recon_layers']
+                    non_rec_tag = (
+                        f'；其中未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将核验并写入 G_COMMON'
+                        if non_rec else '（全部过孔/线路层均已核验）'
                     )
-                    if self._layer_def_source == '任务账本恢复' and ledger.get('layer_def_source'):
-                        self._layer_def_source = str(ledger.get('layer_def_source'))
-                    self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
-            if self._layer_definition is not None:
-                ledger.set('layer_definition', self._layer_definition)
-                if self._layer_def_source and self._layer_def_source != '任务账本恢复':
-                    ledger.set('layer_def_source', self._layer_def_source)
-            if self._marks_explicit:
-                ledger.set('marks', self._marks)
-            else:
-                saved_marks = ledger.get('marks')
-                if isinstance(saved_marks, list):
-                    self._marks = normalize_mark_list(saved_marks)
-            if self._mark_arc_points_explicit:
-                ledger.set('mark_arc_points', self._mark_arc_points)
-            else:
-                saved_arc = ledger.get('mark_arc_points')
-                if saved_arc is not None:
-                    self._mark_arc_points = normalize_mark_arc_points(saved_arc)
-            if self._required_via_route_layers:
-                ld_sum = summarize_layer_definition(self._layer_definition)
-                src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
-                non_rec = ld_sum['non_recon_layers']
-                non_rec_tag = (
-                    f'；其中未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将核验并写入 G_COMMON'
-                    if non_rec else '（全部过孔/线路层均已核验）'
-                )
-                mark_row = ld_sum.get('mark_layer')
-                mark_tag = (
-                    f'；G_MARK 层名：{mark_row.get("name") or "G_MARK"}'
-                    if isinstance(mark_row, dict) else ''
-                )
-                self.note(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}{mark_tag}')
-            elif self._layer_definition is not None:
-                ld_sum = summarize_layer_definition(self._layer_definition)
-                mark_row = ld_sum.get('mark_layer')
-                src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
-                if isinstance(mark_row, dict):
-                    self.note(
-                        f'已载入图层定义{src_tag}：已配置 G_MARK 层名 {mark_row.get("name") or "G_MARK"}'
-                        + (f'（{mark_row["layer_key"]}）' if mark_row.get('layer_key') else '')
+                    mark_row = ld_sum.get('mark_layer')
+                    mark_tag = (
+                        f'；G_MARK 层名：{mark_row.get("name") or "G_MARK"}'
+                        if isinstance(mark_row, dict) else ''
                     )
-            else:
-                self.note('未检测到图层定义（.layerdef.json / 启动配置 / 工程内嵌），将仅输出分层服务自身导出的图层')
+                    self.note(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}{mark_tag}')
+                elif self._layer_definition is not None:
+                    ld_sum = summarize_layer_definition(self._layer_definition)
+                    mark_row = ld_sum.get('mark_layer')
+                    src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                    if isinstance(mark_row, dict):
+                        self.note(
+                            f'已载入图层定义{src_tag}：已配置 G_MARK 层名 {mark_row.get("name") or "G_MARK"}'
+                            + (f'（{mark_row["layer_key"]}）' if mark_row.get('layer_key') else '')
+                        )
+                else:
+                    self.note('未检测到图层定义（.layerdef.json / 启动配置 / 工程内嵌），将仅输出分层服务自身导出的图层')
             total = ledger.get('count', 0)
             if not total:
                 raise ValueError('任务没有完整导入的封装')
@@ -628,10 +678,13 @@ class LayerRunner:
                 supplement_meta = ledger.get('supplement')
                 is_supplement = isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
                 from .theory_coords import format_alignment_note, resolve_run_theory_coords
-                self._theory_meta, self._unmeasured_original_sites = resolve_run_theory_coords(
-                    ledger, self.theory_coords, stop=self.stop, progress=self.progress,
-                    is_supplement=is_supplement, allow_snap_when_computed=True,
-                )
+                if self.no_layout_output:
+                    self._theory_meta, self._unmeasured_original_sites = None, []
+                else:
+                    self._theory_meta, self._unmeasured_original_sites = resolve_run_theory_coords(
+                        ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+                        is_supplement=is_supplement, allow_snap_when_computed=True,
+                    )
                 if self._theory_meta is not None:
                     if is_supplement:
                         self.note('补充运行模式沿用 Template 整板底图，保持原封装坐标且不重复叠加无量测原始封装 Cell')
@@ -933,9 +986,9 @@ class LayerRunner:
                     unmeasured_added_count = 0
                     injected_common_layers = []
                     mark_stats = {}
-                    need_layer_def_check = bool(self._required_via_route_layers)
-                    need_mark_inject = has_drawable_marks(self._marks)
-                    if not need_mark_inject:
+                    need_layer_def_check = bool(self._required_via_route_layers) and not self.no_layout_output
+                    need_mark_inject = has_drawable_marks(self._marks) and not self.no_layout_output
+                    if not self.no_layout_output and not need_mark_inject:
                         if self._marks:
                             from .mark_info import drawable_marks
                             _, skipped_m = drawable_marks(self._marks)
@@ -946,7 +999,7 @@ class LayerRunner:
                                 )
                         else:
                             self.note('未检测到 Mark 信息，已跳过添加 G_MARK 环节')
-                    if (spec1_orig_map or omit_cells or post_templates or need_flatten
+                    if not self.no_layout_output and (spec1_orig_map or omit_cells or post_templates or need_flatten
                             or self.compact or unmeasured_sites or need_layer_def_check or need_mark_inject):
                         for tpath in post_templates:
                             if sha256(tpath, self.stop) != template_digests[tpath]:
@@ -1114,35 +1167,49 @@ class LayerRunner:
                     except Exception:
                         pass
                     ledger.set('state', 'interrupted' if self.stop.is_set() else 'error')
+                    if self.no_layout_output:
+                        from die_shift_studio.worker_health import safe_rmtree
+                        safe_rmtree(directory, ignore_errors=True)
                     raise
             # Compute queue lock released; publish under finalize lock so the next instance can compute!
             try:
                 with GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress):
-                    self.set_stage(5, '原子替换与报告发布', '核对目标图纸并发布结果与补偿报告')
-                    if self.stop.is_set():
-                        raise InterruptedError('已停止发布，旧图纸未替换')
-                    if self.output.is_symlink():
-                        raise ValueError('目标输出路径为符号链接，已保留旧图纸未覆盖')
-                    if self.output.exists() and not self.output.is_file():
-                        raise ValueError('目标输出路径已被同名文件夹占用，未覆盖')
-                    if self.output.is_file():
-                        same_as_previous = (previous is not None and file_matches(self.output, previous, self.stop))
-                        if not same_as_previous:
-                            history_dir = cache / 'History' / owner
-                            history_dir.mkdir(parents=True, exist_ok=True)
-                            archive = history_dir / self.output.name
-                            if archive.exists():
-                                archive = history_dir / f'{self.output.stem}_{uuid.uuid4().hex[:8]}{self.output.suffix}'
-                            archive_file(self.output, archive, self.stop)
-                            self.note(
-                                f'检测到目标图纸在计算期间发生变化，已自动归档当前旧图纸至 {archive} 后继续发布新结果',
-                                'WARNING',
-                            )
-                    elif previous is not None:
-                        self.note('任务启动时的旧目标图纸已不存在，直接发布新结果', 'INFO')
-                    report = publish_panel(stage, self.output, report_source, self.stop)
-                    finished = True
-                    self.phase('最终 OAS 已落盘 · 正在输出补偿报告与良率报表', stage_fraction=0.35)
+                    if self.no_layout_output:
+                        self.set_stage(5, '报告发布（不输出图纸）', '缺少 TransInfo 信息，跳过正式 OAS 图纸保存并发布统计报告')
+                        if self.stop.is_set():
+                            raise InterruptedError('已停止发布，统计报告未替换')
+                        report = publish_panel_report_only(self.output, report_source, self.stop)
+                    else:
+                        self.set_stage(5, '原子替换与报告发布', '核对目标图纸并发布结果与补偿报告')
+                        if self.stop.is_set():
+                            raise InterruptedError('已停止发布，旧图纸未替换')
+                        if self.output.is_symlink():
+                            raise ValueError('目标输出路径为符号链接，已保留旧图纸未覆盖')
+                        if self.output.exists() and not self.output.is_file():
+                            raise ValueError('目标输出路径已被同名文件夹占用，未覆盖')
+                        if self.output.is_file():
+                            same_as_previous = (previous is not None and file_matches(self.output, previous, self.stop))
+                            if not same_as_previous:
+                                history_dir = cache / 'History' / owner
+                                history_dir.mkdir(parents=True, exist_ok=True)
+                                archive = history_dir / self.output.name
+                                if archive.exists():
+                                    archive = history_dir / f'{self.output.stem}_{uuid.uuid4().hex[:8]}{self.output.suffix}'
+                                archive_file(self.output, archive, self.stop)
+                                self.note(
+                                    f'检测到目标图纸在计算期间发生变化，已自动归档当前旧图纸至 {archive} 后继续发布新结果',
+                                    'WARNING',
+                                )
+                        elif previous is not None:
+                            self.note('任务启动时的旧目标图纸已不存在，直接发布新结果', 'INFO')
+                        report = publish_panel(stage, self.output, report_source, self.stop)
+                    if not self.no_layout_output:
+                        finished = True
+                    self.phase(
+                        '正在输出补偿报告与良率报表（不输出正式 OAS 图纸）' if self.no_layout_output
+                        else '最终 OAS 已落盘 · 正在输出补偿报告与良率报表',
+                        stage_fraction=0.35,
+                    )
                     with ledger.db:
                         ledger.db.execute("update packages set state=case when state='computed_with_issues' then 'committed_with_issues' else 'committed' end")
                     # Archive any stale legacy *_ERROR.xlsx from older versions; V168+ no longer emits *_ERROR.xlsx.
@@ -1159,6 +1226,7 @@ class LayerRunner:
                                 pass
                     except Exception:
                         pass
+                    oas_saved_suffix = '' if self.no_layout_output else '（最终 OAS 已成功保存）'
                     comp_excel = None
                     try:
                         comp_excel = publish_compensation_xlsx(
@@ -1166,7 +1234,7 @@ class LayerRunner:
                             cache=cache, owner=owner, log=self.note,
                         )
                     except Exception as exc:
-                        self.note(f'自动导出方案二补偿 Excel 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                        self.note(f'自动导出方案二补偿 Excel 失败{oas_saved_suffix}：{exc}', 'WARNING')
                     self.phase('正在输出良率报表与芯片失效检查 Map', stage_fraction=0.75)
                     panel_reports = None
                     try:
@@ -1176,7 +1244,10 @@ class LayerRunner:
                             archive_dir=cache / 'History' / owner, stop=self.stop, log=self.note,
                         )
                     except Exception as exc:
-                        self.note(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                        if self.no_layout_output:
+                            raise
+                        self.note(f'自动导出良率报表/芯片失效检查 Map 失败{oas_saved_suffix}：{exc}', 'WARNING')
+                    finished = True
                     map_image_path = ''
                     if self.save_final_map:
                         self.phase('正在保存高清最终状态 Map 截图', stage_fraction=0.85)
@@ -1194,9 +1265,9 @@ class LayerRunner:
                             )
                             map_image_path = str(written_map) if written_map is not None else ''
                         except InterruptedError:
-                            self.note('收到停止信号，已跳过最终状态 Map 截图保存（最终 OAS 已成功保存）', 'WARNING')
+                            self.note(f'收到停止信号，已跳过最终状态 Map 截图保存{oas_saved_suffix}', 'WARNING')
                         except Exception as exc:
-                            self.note(f'自动保存最终状态 Map 截图失败（最终 OAS 已成功保存）：{exc}', 'WARNING')
+                            self.note(f'自动保存最终状态 Map 截图失败{oas_saved_suffix}：{exc}', 'WARNING')
                     else:
                         from .map_snapshot import archive_stale_final_map_image
                         archive_stale_final_map_image(
@@ -1212,7 +1283,9 @@ class LayerRunner:
                     ).items():
                         ledger.set(key_name, value)
                     ledger.set('layer_native_output', dict(
-                        output=str(self.output), compensation_report=str(report), output_mode='per_layer_cells',
+                        output='' if self.no_layout_output else str(self.output),
+                        no_layout_output=bool(self.no_layout_output),
+                        compensation_report=str(report), output_mode='per_layer_cells',
                         compensation_excel=str(comp_excel) if comp_excel is not None else '',
                         error_excel='',
                         error_excel_rows=0,
@@ -1236,7 +1309,13 @@ class LayerRunner:
                         self.note(f'良率报表已输出：{panel_reports["yield_excel"]}；芯片失效检查 Map {len(panel_reports["txt_maps"])} 份')
                     if map_image_path:
                         self.note(f'最终状态 Map 截图已保存：{map_image_path}')
-                    self.set_stage(6, '本轮任务完成', f'共 {total} 封装 · 整板图纸已保存', stage_fraction=1.0)
+                    self.set_stage(
+                        6,
+                        '本轮任务完成',
+                        (f'共 {total} 封装 · 仅输出良率报表与失效分布（未输出图纸）' if self.no_layout_output
+                         else f'共 {total} 封装 · 整板图纸已保存'),
+                        stage_fraction=1.0,
+                    )
                     self.progress(dict(
                         current=total, total=total, package_count=True, published=True,
                         failed_packages=eff_failed, error_packages=eff_errors,
@@ -1247,7 +1326,10 @@ class LayerRunner:
                         stage=self._stage_prefix(),
                     ))
                     return dict(
-                        state='completed', output=str(self.output), chip_summary=stats,
+                        state='completed',
+                        output='' if self.no_layout_output else str(self.output),
+                        no_layout_output=bool(self.no_layout_output),
+                        chip_summary=stats,
                         failed_packages=eff_failed, issue_packages=eff_errors, spec1_packages=spec1_count,
                         unmeasured_original_packages=unmeasured_added_count,
                         injected_common_layers=injected_common_layers,
@@ -1266,6 +1348,9 @@ class LayerRunner:
                         map_image=map_image_path,
                     )
             finally:
+                if self.no_layout_output:
+                    from die_shift_studio.worker_health import safe_rmtree
+                    safe_rmtree(directory, ignore_errors=True)
                 try:
                     ledger.set('elapsed_seconds', self._current_elapsed())
                 except Exception:

@@ -279,6 +279,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
   "result_path": "D:/Jobs/SH22/result.json",
   "outputs": {
     "output_oas": "D:/Jobs/SH22/RealDataAnalyse/Output/SH22.oas",
+    "no_layout_output": false,
     "error_excel": "",
     "compensation_excel": "",
     "yield_excel": "D:/Jobs/SH22/RealDataAnalyse/Output/SH22-A.xlsx",
@@ -294,6 +295,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
     "failed_packages": 0,
     "spec1_packages": 0,
     "unmeasured_original_packages": 0,
+    "no_layout_output": false,
     "min_width_um": 11.52,
     "min_spacing_um": 12.1,
     "elapsed_sec": 15.2
@@ -304,6 +306,8 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
   "updated_at": "2026-12-24 21:10:15"
 }
 ```
+
+> **无 TransInfo 多 Partition 仅统计模式（V181+）**：当输入目录缺少 `TransInfo.txt` 且仅含多个 `Partition*` 目录时，`--inspect` 返回 `measurement_mode="partitions_only"`、`no_layout_output=true`；执行计算时无窗口模式不弹出阻塞确认框，而是记录 `[WARNING]` 日志并自动以仅统计模式运行，完成后输出良率报表 Excel、已算象限 TXT Map、高清 Map 截图（及方案二补偿表），**不生成任何 `.oas`/`.gds` 文件**，且 `outputs.no_layout_output=true`、`outputs.output_oas=""`。
 
 `state` 枚举值：`starting` → `running` → `success` | `warning` | `failed` | `cancelled`。
 

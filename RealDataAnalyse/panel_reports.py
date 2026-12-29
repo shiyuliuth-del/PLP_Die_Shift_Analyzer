@@ -1059,13 +1059,13 @@ def export_panel_reports(source, output_path, *, project_path=None, inspection_t
         quadrant_metrics = None
         if has_board_sites:
             quadrant_metrics = {}
-            by_q_sites = {q: [] for q in (1, 2, 3, 4)}
+            by_q_sites = {}
             for row in site_rows:
                 q = int(row[1])
-                if q in by_q_sites:
-                    by_q_sites[q].append(row)
+                by_q_sites.setdefault(q, []).append(row)
+            all_qs = sorted(by_q_sites)
             tot_sc = tot_un = tot_off = tot_w = tot_s = tot_ok = 0
-            for q in (1, 2, 3, 4):
+            for q in all_qs:
                 q_sc = q_un = q_off = q_w = q_s = q_ok = 0
                 for pkg, _q, _r, _c, _ctr, listed_raw, _skip in by_q_sites[q]:
                     listed = _safe_json(listed_raw, [])
@@ -1080,9 +1080,13 @@ def export_panel_reports(source, output_path, *, project_path=None, inspection_t
                         q_w += int(st['width_over'])
                         q_s += int(st['spacing_over'])
                         q_ok += int(st['compliant'])
-                quadrant_metrics[q] = _compute_block_metrics(q_sc, q_un, q_off, q_w, q_s, q_ok)
+                q_metrics = _compute_block_metrics(q_sc, q_un, q_off, q_w, q_s, q_ok)
+                if q in (1, 2, 3, 4):
+                    quadrant_metrics[q] = q_metrics
                 tot_sc += q_sc; tot_un += q_un; tot_off += q_off
                 tot_w += q_w; tot_s += q_s; tot_ok += q_ok
+            for q in (1, 2, 3, 4):
+                quadrant_metrics.setdefault(q, None)
             total_metrics = _compute_block_metrics(tot_sc, tot_un, tot_off, tot_w, tot_s, tot_ok)
         elif pkg_quad_rc and len(pkg_quad_rc) == len(pkg_status):
             # Supplement Mode from a four-quadrant run: package IDs carry q:r:c.
@@ -1130,11 +1134,10 @@ def export_panel_reports(source, output_path, *, project_path=None, inspection_t
             xd_mm, yd_mm = _infer_step_mm_from_board_sites(site_rows, nominal_geom)
             xd_str = txt_xdies or _format_step_mm(xd_mm)
             yd_str = txt_ydies or _format_step_mm(yd_mm)
-            by_q_sites = {q: [] for q in (1, 2, 3, 4)}
+            by_q_sites = {}
             for row in site_rows:
                 q = int(row[1])
-                if q in by_q_sites:
-                    by_q_sites[q].append(row)
+                by_q_sites.setdefault(q, []).append(row)
 
             # Match discovered input TXT maps to quadrants 1..4 if present.
             # Only entries without an inferred quadrant index may fill remaining slots (never duplicate Q1 into Q2).
@@ -1152,8 +1155,8 @@ def export_panel_reports(source, output_path, *, project_path=None, inspection_t
                     if q not in in_maps_by_q and unassigned:
                         in_maps_by_q[q] = unassigned.pop(0)
 
-            for q in (1, 2, 3, 4):
-                q_rows = by_q_sites[q]
+            for q in sorted(by_q_sites):
+                q_rows = by_q_sites.get(q, [])
                 if not q_rows and q not in in_maps_by_q:
                     continue
                 rc_status = {}

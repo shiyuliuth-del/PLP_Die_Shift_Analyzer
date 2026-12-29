@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V181 RealDataAnalyse 无 TransInfo 多 Partition 仅统计良率与失效分布模式
+
+当量测目录无 `TransInfo.txt` 且仅含多个 `Partition*` 目录时，因缺少全局大板坐标换算与旋转参数，系统默认仅做逐象限、逐封装计算以输出良率报表（Excel）、芯片失效检查 TXT Map、实时/最终状态 Map 截图及方案二补偿表，**严禁输出正式 `.oas`/`.gds` 生产图纸**；待补齐 `TransInfo.txt` 后重新载入工程即可自动切换回标准四象限正式出图流程。若目录中同时存在机台导出的分象限 TXT Map，导入会优先采用其 `@@@` 边框掩膜判定有效封装位；否则按跨象限有效位合并推断（对称多象限在 `SH22_四象限验证` 上达到 100% 精确匹配，若仅勾选单一象限且无 TXT Map，全零失败空位与实测失败位在几何上不可区分，将按空位处理以免误算假良率）。本轮新增 `tests/test_v181.py`（11 项含全部 13 项独立审计闭环回归），全部 RealDataAnalyse 关联回归套件与 `tools/check_contribution.py` 均通过；Windows 实机弹窗交互观感待 CI 与用户侧确认。
+
 ## V180 RealDataAnalyse 大板输出图纸深度压缩与 Cell 复用升级
 
 「姿态量化分桶（Cell 复用）」默认关闭，开启后每颗 DIE 的姿态量化偏差上限为 `±步长/2`，建议结合工艺过孔 overlap 与 RDL 线距余量谨慎设定步长；方案二（`LayerCompensation`）原生已按物理层共享 `RDA_LAYER_*` Cell，启用姿态量化分桶时仅提示并沿用原生分层共享机制。在真实 52k 双 DIE 大板上，结合 Minimax 圆弧重采样、共享 `G_ORIGINAL`（已清理冗余共线点）与可选姿态量化分桶，可在严格维持容差与 DRC 可靠性的前提下大幅削减最终 OAS 与下游拆分 GDS 体积。本轮新增 `tests/test_v180.py`（14 项含全部 8 项独立代码审计闭环回归），全部 RealDataAnalyse 关联回归套件（`V142`～`V180`、`test_realdata_errors`、`test_realdata_stability`）与 `tools/check_contribution.py` 均验证通过；Windows 实机大板端到端压测与最终 GDS 体积实测待用户侧与 CI 确认。

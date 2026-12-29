@@ -307,7 +307,7 @@ class RigidRunner:
     def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
                  omit_error_packages=False,theory_coords=None,track_running_state=False,layer_definition=None,
-                 save_final_map=True,marks=None,mark_arc_points=None,**kwargs):
+                 save_final_map=True,marks=None,mark_arc_points=None,no_layout_output=None,**kwargs):
         from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
         from .mark_info import DEFAULT_MARK_ARC_POINTS, normalize_mark_arc_points, normalize_mark_list
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
@@ -318,6 +318,8 @@ class RigidRunner:
         self.omit_error_packages=omit_error_packages
         self.theory_coords=theory_coords
         self.save_final_map=bool(save_final_map)
+        self._no_layout_output_explicit=no_layout_output
+        self.no_layout_output=bool(no_layout_output)
         self._marks_explicit=marks is not None
         self._marks=normalize_mark_list(marks) if marks is not None else []
         self._mark_arc_points_explicit=mark_arc_points is not None
@@ -360,62 +362,80 @@ class RigidRunner:
         if self.output in (Path(doc.path),Path(self.project),self.database):raise ValueError('输出不能覆盖输入文件')
         from .projects import template_files
         raw_templates = self.templates if self.templates is not None else self.template
-        resolved_templates = template_files(Path(self.project).parent, raw_templates) if raw_templates else []
-        if any(Path(p).resolve()==self.output for p in resolved_templates):raise ValueError('输出不能覆盖模板')
         cache=Path(self.project).parent/'RealDataAnalyse'/'Cache'/'LayerCompensation'
         cache.mkdir(parents=True,exist_ok=True)
         with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),GlobalRunQueue(stop=self.stop,progress=self.progress),closing(Ledger(self.database)) as ledger:
-            if self._layer_definition is None:
-                saved_ledger_ld = ledger.get('layer_definition')
-                if isinstance(saved_ledger_ld, dict):
-                    from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
-                    self._layer_definition, self._layer_def_source = resolve_layer_definition(
-                        self.project,
-                        ledger_layer_def=saved_ledger_ld,
-                        project_root=self._project_root,
-                    )
-                    if self._layer_def_source == '任务账本恢复' and ledger.get('layer_def_source'):
-                        self._layer_def_source = str(ledger.get('layer_def_source'))
-                    self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
-            if self._layer_definition is not None:
-                ledger.set('layer_definition', self._layer_definition)
-                if self._layer_def_source and self._layer_def_source != '任务账本恢复':
-                    ledger.set('layer_def_source', self._layer_def_source)
+            from .quadrants import is_partitions_only_measurement
+            self.no_layout_output = bool(
+                self._no_layout_output_explicit
+                or ledger.get('no_layout_output')
+                or is_partitions_only_measurement(ledger.get('measurement'))
+            )
+            if self.no_layout_output:
+                resolved_templates = []
+                ledger.set('no_layout_output', True)
+                self._layer_definition = None
+                self._layer_def_source = ''
+                self._required_via_route_layers = []
+                self._marks = []
+                self._marks_explicit = False
+                self.theory_coords = None
+                self.progress('当前为「无 TransInfo 仅统计模式」：将逐象限、逐封装计算并输出良率报表与失效分布，不输出正式 OAS 图纸')
+            else:
+                resolved_templates = template_files(Path(self.project).parent, raw_templates) if raw_templates else []
+                if any(Path(p).resolve()==self.output for p in resolved_templates):raise ValueError('输出不能覆盖模板')
             from .mark_info import has_drawable_marks, inject_g_mark_into_oas, normalize_mark_arc_points, normalize_mark_list
-            if self._marks_explicit:
-                ledger.set('marks', self._marks)
-            else:
-                saved_marks = ledger.get('marks')
-                if isinstance(saved_marks, list):
-                    self._marks = normalize_mark_list(saved_marks)
-            if self._mark_arc_points_explicit:
-                ledger.set('mark_arc_points', self._mark_arc_points)
-            else:
-                saved_arc = ledger.get('mark_arc_points')
-                if saved_arc is not None:
-                    self._mark_arc_points = normalize_mark_arc_points(saved_arc)
-            if self._required_via_route_layers:
-                from .layer_def_common import summarize_layer_definition
-                ld_sum = summarize_layer_definition(self._layer_definition)
-                src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
-                non_rec = ld_sum['non_recon_layers']
-                non_rec_tag = f'；未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将写入 G_COMMON' if non_rec else ''
-                mark_row = ld_sum.get('mark_layer')
-                mark_tag = (
-                    f'；G_MARK 层名：{mark_row.get("name") or "G_MARK"}'
-                    if isinstance(mark_row, dict) else ''
-                )
-                self.progress(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}{mark_tag}')
-            elif self._layer_definition is not None:
-                from .layer_def_common import summarize_layer_definition
-                ld_sum = summarize_layer_definition(self._layer_definition)
-                mark_row = ld_sum.get('mark_layer')
-                src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
-                if isinstance(mark_row, dict):
-                    self.progress(
-                        f'已载入图层定义{src_tag}：已配置 G_MARK 层名 {mark_row.get("name") or "G_MARK"}'
-                        + (f'（{mark_row["layer_key"]}）' if mark_row.get('layer_key') else '')
+            if not self.no_layout_output:
+                if self._layer_definition is None:
+                    saved_ledger_ld = ledger.get('layer_definition')
+                    if isinstance(saved_ledger_ld, dict):
+                        from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
+                        self._layer_definition, self._layer_def_source = resolve_layer_definition(
+                            self.project,
+                            ledger_layer_def=saved_ledger_ld,
+                            project_root=self._project_root,
+                        )
+                        if self._layer_def_source == '任务账本恢复' and ledger.get('layer_def_source'):
+                            self._layer_def_source = str(ledger.get('layer_def_source'))
+                        self._required_via_route_layers = extract_required_via_route_layers(self._layer_definition)
+                if self._layer_definition is not None:
+                    ledger.set('layer_definition', self._layer_definition)
+                    if self._layer_def_source and self._layer_def_source != '任务账本恢复':
+                        ledger.set('layer_def_source', self._layer_def_source)
+                if self._marks_explicit:
+                    ledger.set('marks', self._marks)
+                else:
+                    saved_marks = ledger.get('marks')
+                    if isinstance(saved_marks, list):
+                        self._marks = normalize_mark_list(saved_marks)
+                if self._mark_arc_points_explicit:
+                    ledger.set('mark_arc_points', self._mark_arc_points)
+                else:
+                    saved_arc = ledger.get('mark_arc_points')
+                    if saved_arc is not None:
+                        self._mark_arc_points = normalize_mark_arc_points(saved_arc)
+                if self._required_via_route_layers:
+                    from .layer_def_common import summarize_layer_definition
+                    ld_sum = summarize_layer_definition(self._layer_definition)
+                    src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                    non_rec = ld_sum['non_recon_layers']
+                    non_rec_tag = f'；未参与重构层 {len(non_rec)} 个（{"、".join(non_rec)}）将写入 G_COMMON' if non_rec else ''
+                    mark_row = ld_sum.get('mark_layer')
+                    mark_tag = (
+                        f'；G_MARK 层名：{mark_row.get("name") or "G_MARK"}'
+                        if isinstance(mark_row, dict) else ''
                     )
+                    self.progress(f'已载入图层定义{src_tag}：共 {ld_sum["total_via_route"]} 个过孔/线路层{non_rec_tag}{mark_tag}')
+                elif self._layer_definition is not None:
+                    from .layer_def_common import summarize_layer_definition
+                    ld_sum = summarize_layer_definition(self._layer_definition)
+                    mark_row = ld_sum.get('mark_layer')
+                    src_tag = f'（{self._layer_def_source}）' if self._layer_def_source else ''
+                    if isinstance(mark_row, dict):
+                        self.progress(
+                            f'已载入图层定义{src_tag}：已配置 G_MARK 层名 {mark_row.get("name") or "G_MARK"}'
+                            + (f'（{mark_row["layer_key"]}）' if mark_row.get('layer_key') else '')
+                        )
             if ledger.get('die_count')!=len(doc.dies(base.die_layer)):raise ValueError('任务芯片数量与补偿图纸不一致')
             from .measurements import nominal_geometry
             if ledger.get('nominal_geometry')!=nominal_geometry(project_info(self.project)):
@@ -433,10 +453,13 @@ class RigidRunner:
             supplement_meta = ledger.get('supplement')
             is_supplement = isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
             from .theory_coords import format_alignment_note, resolve_run_theory_coords
-            _theory_meta, unmeasured_sites = resolve_run_theory_coords(
-                ledger, self.theory_coords, stop=self.stop, progress=self.progress,
-                is_supplement=is_supplement, allow_snap_when_computed=True,
-            )
+            if self.no_layout_output:
+                _theory_meta, unmeasured_sites = None, []
+            else:
+                _theory_meta, unmeasured_sites = resolve_run_theory_coords(
+                    ledger, self.theory_coords, stop=self.stop, progress=self.progress,
+                    is_supplement=is_supplement, allow_snap_when_computed=True,
+                )
             if is_supplement:
                 unmeasured_sites = []
                 if _theory_meta is not None:
@@ -512,148 +535,150 @@ class RigidRunner:
                         stop_pool(pool)
                 if self.stop.is_set():raise InterruptedError('已停止；原输出未替换')
                 results.sort(key=lambda r:r['seq'])
-                self.progress(dict(phase=True,stage_index=4,stage_total=6,stage_fraction=0.1,
-                                   completed=len(results),total=len(jobs),
-                                   text='[4/6] 生成整板分层 Cell 图纸 · 校验并合成大板 OAS 与补偿明细'))
-                lib=gdstk.Library(unit=1e-6,precision=max(1e-12,doc.grid_um*1e-6));panel=lib.new_cell('LAYER_COMPENSATED_PANEL')
-                emitted_count = 0
-                for record in results:
-                    if self.omit_error_packages and not record['feasible']:
-                        continue
-                    sub=gdstk.read_oas(stage/f'{record["seq"]}.oas')
-                    cell=sub.top_level()[0];lib.add(*sub.cells)
-                    panel.add(gdstk.Reference(cell,origin=record['position_um']))
-                    emitted_count += 1
-                if resolved_templates:
-                    if len(resolved_templates) == 1 and not is_supplement:
-                        path=resolved_templates[0]
-                        template_lib=(gdstk.read_gds if path.suffix.lower()=='.gds' else gdstk.read_oas)(path)
-                        scale=template_lib.unit*1e6
-                        existing={c.name for c in lib.cells}
-                        # Rename template cells consistently; references keep their object identity.
-                        for i,cell in enumerate(template_lib.cells):
-                            name=f'TEMPLATE_{i:06d}'
-                            if name in existing:raise ValueError('模板 Cell 名称冲突')
-                            cell.name=name
-                        lib.add(*template_lib.cells)
-                        for cell in template_lib.top_level():panel.add(gdstk.Reference(cell,magnification=scale))
-                        snapshot['template_sha256']=sha256(path,self.stop)
-                staged=stage/'panel.oas';lib.write_oas(staged,validation='crc32')
                 unmeasured_added_count = 0
                 injected_common_layers = []
                 mark_stats = {}
-                need_layer_def_check = bool(self._required_via_route_layers)
-                need_mark_inject = has_drawable_marks(self._marks)
-                if not need_mark_inject:
-                    if self._marks:
-                        from .mark_info import drawable_marks
-                        _, skipped_m = drawable_marks(self._marks)
-                        if skipped_m:
-                            self.progress(
-                                f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸已跳过添加 G_MARK 环节，继续输出大板 OAS'
+                staged = None
+                if not self.no_layout_output:
+                    self.progress(dict(phase=True,stage_index=4,stage_total=6,stage_fraction=0.1,
+                                       completed=len(results),total=len(jobs),
+                                       text='[4/6] 生成整板分层 Cell 图纸 · 校验并合成大板 OAS 与补偿明细'))
+                    lib=gdstk.Library(unit=1e-6,precision=max(1e-12,doc.grid_um*1e-6));panel=lib.new_cell('LAYER_COMPENSATED_PANEL')
+                    emitted_count = 0
+                    for record in results:
+                        if self.omit_error_packages and not record['feasible']:
+                            continue
+                        sub=gdstk.read_oas(stage/f'{record["seq"]}.oas')
+                        cell=sub.top_level()[0];lib.add(*sub.cells)
+                        panel.add(gdstk.Reference(cell,origin=record['position_um']))
+                        emitted_count += 1
+                    if resolved_templates:
+                        if len(resolved_templates) == 1 and not is_supplement:
+                            path=resolved_templates[0]
+                            template_lib=(gdstk.read_gds if path.suffix.lower()=='.gds' else gdstk.read_oas)(path)
+                            scale=template_lib.unit*1e6
+                            existing={c.name for c in lib.cells}
+                            # Rename template cells consistently; references keep their object identity.
+                            for i,cell in enumerate(template_lib.cells):
+                                name=f'TEMPLATE_{i:06d}'
+                                if name in existing:raise ValueError('模板 Cell 名称冲突')
+                                cell.name=name
+                            lib.add(*template_lib.cells)
+                            for cell in template_lib.top_level():panel.add(gdstk.Reference(cell,magnification=scale))
+                            snapshot['template_sha256']=sha256(path,self.stop)
+                    staged=stage/'panel.oas';lib.write_oas(staged,validation='crc32')
+                    need_layer_def_check = bool(self._required_via_route_layers)
+                    need_mark_inject = has_drawable_marks(self._marks)
+                    if not need_mark_inject:
+                        if self._marks:
+                            from .mark_info import drawable_marks
+                            _, skipped_m = drawable_marks(self._marks)
+                            if skipped_m:
+                                self.progress(
+                                    f'Mark 表格中 {len(skipped_m)} 行因缺少形状/坐标/有效尺寸已跳过添加 G_MARK 环节，继续输出大板 OAS'
+                                )
+                        else:
+                            self.progress('未检测到 Mark 信息，已跳过添加 G_MARK 环节')
+                    if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites or need_layer_def_check or need_mark_inject:
+                        from .backend_template import merge_templates_into_oas
+                        from .layer_def_common import inject_missing_via_route_into_g_common
+                        from .ws_policy import build_original_cell_in_library
+                        replace_cells = [r['cell'] for r in results] if is_supplement else []
+                        post_tpls = resolved_templates if (len(resolved_templates) > 1 or is_supplement) else []
+                        p_info = project_info(self.project) if (unmeasured_sites or need_layer_def_check) else None
+                        orig_builder = (
+                            (lambda out_lib, used: build_original_cell_in_library(
+                                out_lib, self.project, p_info, used_names=used,
+                                layer_definition=self._layer_definition, project_root=self._project_root,
+                                result_options=getattr(self, 'result_options', None),
+                            ))
+                            if unmeasured_sites else None
+                        )
+                        extra_common_injector = None
+                        if need_layer_def_check:
+                            surviving_positions = {
+                                r['cell']: (float(r['position_um'][0]), float(r['position_um'][1]))
+                                for r in results if r.get('feasible')
+                            }
+                            extra_common_injector = lambda out_lib, out_top: inject_missing_via_route_into_g_common(
+                                out_lib, out_top, self.project, p_info,
+                                self._required_via_route_layers,
+                                surviving_package_positions=surviving_positions,
+                                layer_definition=self._layer_definition,
+                                project_root=self._project_root,
                             )
-                    else:
-                        self.progress('未检测到 Mark 信息，已跳过添加 G_MARK 环节')
-                if (resolved_templates and (len(resolved_templates) > 1 or is_supplement)) or unmeasured_sites or need_layer_def_check or need_mark_inject:
-                    from .backend_template import merge_templates_into_oas
-                    from .layer_def_common import inject_missing_via_route_into_g_common
-                    from .ws_policy import build_original_cell_in_library
-                    replace_cells = [r['cell'] for r in results] if is_supplement else []
-                    post_tpls = resolved_templates if (len(resolved_templates) > 1 or is_supplement) else []
-                    p_info = project_info(self.project) if (unmeasured_sites or need_layer_def_check) else None
-                    orig_builder = (
-                        (lambda out_lib, used: build_original_cell_in_library(
-                            out_lib, self.project, p_info, used_names=used,
-                            layer_definition=self._layer_definition, project_root=self._project_root,
-                            result_options=getattr(self, 'result_options', None),
-                        ))
-                        if unmeasured_sites else None
-                    )
-                    extra_common_injector = None
-                    if need_layer_def_check:
-                        surviving_positions = {
-                            r['cell']: (float(r['position_um'][0]), float(r['position_um'][1]))
-                            for r in results if r.get('feasible')
-                        }
-                        extra_common_injector = lambda out_lib, out_top: inject_missing_via_route_into_g_common(
-                            out_lib, out_top, self.project, p_info,
-                            self._required_via_route_layers,
-                            surviving_package_positions=surviving_positions,
-                            layer_definition=self._layer_definition,
-                            project_root=self._project_root,
+                        mark_injector = (
+                            (lambda out_lib, out_top: inject_g_mark_into_oas(
+                                out_lib,
+                                out_top,
+                                self._marks,
+                                arc_points=self._mark_arc_points,
+                                layer_definition=self._layer_definition,
+                            ))
+                            if need_mark_inject else None
                         )
-                    mark_injector = (
-                        (lambda out_lib, out_top: inject_g_mark_into_oas(
-                            out_lib,
-                            out_top,
-                            self._marks,
-                            arc_points=self._mark_arc_points,
-                            layer_definition=self._layer_definition,
-                        ))
-                        if need_mark_inject else None
-                    )
-                    merged_staged = stage / 'panel_merged.oas'
-                    merge_stats = merge_templates_into_oas(
-                        staged, post_tpls, merged_staged, self.stop,
-                        replace_package_cells=replace_cells,
-                        add_unmeasured_original_cells=unmeasured_sites,
-                        original_cell_builder=orig_builder,
-                        extra_common_injector=extra_common_injector,
-                        mark_injector=mark_injector,
-                        level=0, compact=False,
-                    )
-                    mark_stats = merge_stats.get('mark_info') if isinstance(merge_stats.get('mark_info'), dict) else {}
-                    if mark_stats.get('error'):
-                        self.progress(
-                            f'写入 G_MARK 失败（已跳过添加 Mark 环节并继续输出大板 OAS）：{mark_stats["error"]}'
+                        merged_staged = stage / 'panel_merged.oas'
+                        merge_stats = merge_templates_into_oas(
+                            staged, post_tpls, merged_staged, self.stop,
+                            replace_package_cells=replace_cells,
+                            add_unmeasured_original_cells=unmeasured_sites,
+                            original_cell_builder=orig_builder,
+                            extra_common_injector=extra_common_injector,
+                            mark_injector=mark_injector,
+                            level=0, compact=False,
                         )
-                    if mark_stats.get('collision_reallocated'):
-                        self.progress(
-                            f'图层定义中 G_MARK 指定层 {mark_stats.get("requested_key")} 已被其他图形占用，'
-                            f'已自动改分配独立新层 {mark_stats.get("layer_key")}（层名：{mark_stats.get("layer_name")}）'
-                        )
-                    if mark_stats.get('skipped_count'):
-                        self.progress(f'Mark 表格中有 {mark_stats["skipped_count"]} 行缺少完整形状/坐标/有效尺寸，已跳过绘制')
-                    if mark_stats.get('modified'):
-                        self.progress(
-                            f'已输出独立 Mark 总单元 {mark_stats.get("cell_name", "G_MARK")}（共 {mark_stats.get("mark_count", 0)} 个 Mark，'
-                            f'合并为 {mark_stats.get("sub_cell_count", 0)} 个共享子 Cell，独立图层 {mark_stats.get("layer_name", "")} '
-                            f'({mark_stats.get("layer_key", "")})，圆弧精度 {mark_stats.get("arc_points", self._mark_arc_points)} 边）'
-                        )
-                    if merge_stats.get('empty_source_common_layers'):
-                        empty_names = '、'.join(merge_stats['empty_source_common_layers'])
-                        self.progress(
-                            f'图层定义中的以下过孔/线路层在源图纸内无有效图形，仅保留图层名元数据：{empty_names}'
-                        )
-                    if merge_stats.get('rewrote_oas', True):
-                        staged = merged_staged
+                        mark_stats = merge_stats.get('mark_info') if isinstance(merge_stats.get('mark_info'), dict) else {}
+                        if mark_stats.get('error'):
+                            self.progress(
+                                f'写入 G_MARK 失败（已跳过添加 Mark 环节并继续输出大板 OAS）：{mark_stats["error"]}'
+                            )
+                        if mark_stats.get('collision_reallocated'):
+                            self.progress(
+                                f'图层定义中 G_MARK 指定层 {mark_stats.get("requested_key")} 已被其他图形占用，'
+                                f'已自动改分配独立新层 {mark_stats.get("layer_key")}（层名：{mark_stats.get("layer_name")}）'
+                            )
+                        if mark_stats.get('skipped_count'):
+                            self.progress(f'Mark 表格中有 {mark_stats["skipped_count"]} 行缺少完整形状/坐标/有效尺寸，已跳过绘制')
+                        if mark_stats.get('modified'):
+                            self.progress(
+                                f'已输出独立 Mark 总单元 {mark_stats.get("cell_name", "G_MARK")}（共 {mark_stats.get("mark_count", 0)} 个 Mark，'
+                                f'合并为 {mark_stats.get("sub_cell_count", 0)} 个共享子 Cell，独立图层 {mark_stats.get("layer_name", "")} '
+                                f'({mark_stats.get("layer_key", "")})，圆弧精度 {mark_stats.get("arc_points", self._mark_arc_points)} 边）'
+                            )
+                        if merge_stats.get('empty_source_common_layers'):
+                            empty_names = '、'.join(merge_stats['empty_source_common_layers'])
+                            self.progress(
+                                f'图层定义中的以下过孔/线路层在源图纸内无有效图形，仅保留图层名元数据：{empty_names}'
+                            )
+                        if merge_stats.get('rewrote_oas', True):
+                            staged = merged_staged
+                        else:
+                            verified=gdstk.read_oas(staged)
+                            if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
+                                raise ValueError('输出 OAS 顶层验证失败')
+                            if len([r for r in verified.top_level()[0].references if r.cell_name.startswith('Package_')])!=emitted_count:
+                                raise ValueError('输出 OAS 封装数量验证失败')
+                        injected_common_layers = list(merge_stats.get('injected_common_layers') or [])
+                        if injected_common_layers:
+                            common_cname = merge_stats.get('injected_common_cell') or 'G_COMMON'
+                            self.progress(
+                                f'已按图层定义将未参与重构的 {len(injected_common_layers)} 个过孔/线路层'
+                                f'（{"、".join(injected_common_layers)}）写入共享 Cell {common_cname}'
+                            )
+                        unmeasured_added_count = int(merge_stats.get('added_unmeasured_original', 0) or 0)
+                        if unmeasured_added_count:
+                            self.progress(
+                                f'已按芯片理论位置坐标 Excel 为 {unmeasured_added_count} 个无量测封装'
+                                f'在理论位置摆放共享原始封装 Cell（{merge_stats.get("original_cell_name") or "G_ORIGINAL"}）'
+                            )
+                        if post_tpls:
+                            snapshot['template_digests'] = {str(p): sha256(p, self.stop) for p in post_tpls}
                     else:
                         verified=gdstk.read_oas(staged)
                         if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
                             raise ValueError('输出 OAS 顶层验证失败')
                         if len([r for r in verified.top_level()[0].references if r.cell_name.startswith('Package_')])!=emitted_count:
                             raise ValueError('输出 OAS 封装数量验证失败')
-                    injected_common_layers = list(merge_stats.get('injected_common_layers') or [])
-                    if injected_common_layers:
-                        common_cname = merge_stats.get('injected_common_cell') or 'G_COMMON'
-                        self.progress(
-                            f'已按图层定义将未参与重构的 {len(injected_common_layers)} 个过孔/线路层'
-                            f'（{"、".join(injected_common_layers)}）写入共享 Cell {common_cname}'
-                        )
-                    unmeasured_added_count = int(merge_stats.get('added_unmeasured_original', 0) or 0)
-                    if unmeasured_added_count:
-                        self.progress(
-                            f'已按芯片理论位置坐标 Excel 为 {unmeasured_added_count} 个无量测封装'
-                            f'在理论位置摆放共享原始封装 Cell（{merge_stats.get("original_cell_name") or "G_ORIGINAL"}）'
-                        )
-                    if post_tpls:
-                        snapshot['template_digests'] = {str(p): sha256(p, self.stop) for p in post_tpls}
-                else:
-                    verified=gdstk.read_oas(staged)
-                    if len(verified.top_level())!=1 or verified.top_level()[0].name!=panel.name:
-                        raise ValueError('输出 OAS 顶层验证失败')
-                    if len([r for r in verified.top_level()[0].references if r.cell_name.startswith('Package_')])!=emitted_count:
-                        raise ValueError('输出 OAS 封装数量验证失败')
                 if sha256(doc.path,self.stop)!=snapshot['source_sha256'] or sha256(self.project,self.stop)!=snapshot['project_sha256']:
                     raise ValueError('计算过程中输入图纸或工程发生变化，未发布结果')
                 # Unique reports are published before the final atomic OAS replacement.
@@ -666,8 +691,11 @@ class RigidRunner:
                             writer.writerow([r['package'],r['cell'],*r['position_um'],'PASS' if r['feasible'] else 'FAIL',name,p['dx'],p['dy'],direction*p['angle'],p['disabled'],r['bad_ports'],r['bad_edges'],r['min_actual_um'],r['min_edge_um'],r['reason']])
                 (report_dir/'packages.json').write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
                 failed=sum(not r['feasible'] for r in results)
-                manifest=dict(snapshot,run_id=run_id,database=str(self.database),output=str(self.output),
-                              output_sha256=sha256(staged,self.stop),packages=len(results),passed_packages=len(results)-failed,
+                manifest=dict(snapshot,run_id=run_id,database=str(self.database),
+                              output='' if self.no_layout_output else str(self.output),
+                              no_layout_output=bool(self.no_layout_output),
+                              output_sha256='' if self.no_layout_output else sha256(staged,self.stop),
+                              packages=len(results),passed_packages=len(results)-failed,
                               failed_packages=failed,skip_packages=ledger.get('skipped_packages',0),
                               unmeasured_original_packages=unmeasured_added_count,
                               injected_common_layers=injected_common_layers,
@@ -676,17 +704,18 @@ class RigidRunner:
                               checks='nominal-owner actual via enclosure and RDL package clearance; not full manufacturing DRC')
                 (report_dir/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
                 if self.stop.is_set():raise InterruptedError('已停止；原输出未替换')
-                if self.output.exists():
-                    history=cache/'History';history.mkdir(exist_ok=True)
-                    shutil.copy2(self.output,history/(self.output.stem+'_'+run_id[:10]+'.oas'))
-                # The temp file must share the destination volume for atomic replacement.
-                from die_shift_studio.worker_health import resilient_replace
-                fd,name=tempfile.mkstemp(prefix='.layer-',suffix='.oas',dir=self.output.parent);os.close(fd)
-                try:
-                    shutil.copyfile(staged,name);resilient_replace(name,self.output)
-                finally:
-                    try:Path(name).unlink(missing_ok=True)
-                    except OSError:pass
+                if not self.no_layout_output:
+                    if self.output.exists():
+                        history=cache/'History';history.mkdir(exist_ok=True)
+                        shutil.copy2(self.output,history/(self.output.stem+'_'+run_id[:10]+'.oas'))
+                    # The temp file must share the destination volume for atomic replacement.
+                    from die_shift_studio.worker_health import resilient_replace
+                    fd,name=tempfile.mkstemp(prefix='.layer-',suffix='.oas',dir=self.output.parent);os.close(fd)
+                    try:
+                        shutil.copyfile(staged,name);resilient_replace(name,self.output)
+                    finally:
+                        try:Path(name).unlink(missing_ok=True)
+                        except OSError:pass
                 with ledger.db:
                     ledger.db.execute("update packages set state=case when state='computed' then 'committed' else 'committed_with_issues' end")
                 self.progress(dict(phase=True,stage_index=5,stage_total=6,stage_fraction=0.5,
@@ -713,8 +742,11 @@ class RigidRunner:
                         log=lambda msg, level='INFO': self.progress(msg),
                     )
                 except Exception as exc:
+                    if self.no_layout_output:
+                        raise
                     self.progress(f'自动导出良率报表/芯片失效检查 Map 失败（最终 OAS 已成功保存）：{exc}')
                 map_image_path = ''
+                oas_saved_suffix = '' if self.no_layout_output else '（最终 OAS 已成功保存）'
                 if self.save_final_map:
                     try:
                         from .map_snapshot import export_final_map_image
@@ -727,9 +759,9 @@ class RigidRunner:
                         )
                         map_image_path = str(written_map) if written_map is not None else ''
                     except InterruptedError:
-                        self.progress('收到停止信号，已跳过最终状态 Map 截图保存（最终 OAS 已成功保存）')
+                        self.progress(f'收到停止信号，已跳过最终状态 Map 截图保存{oas_saved_suffix}')
                     except Exception as exc:
-                        self.progress(f'自动保存最终状态 Map 截图失败（最终 OAS 已成功保存）：{exc}')
+                        self.progress(f'自动保存最终状态 Map 截图失败{oas_saved_suffix}：{exc}')
                 else:
                     from .map_snapshot import archive_stale_final_map_image
                     archive_stale_final_map_image(
@@ -737,7 +769,9 @@ class RigidRunner:
                         log=lambda msg, level='INFO': self.progress(msg),
                     )
                 ledger.set('failed_packages',failed);ledger.set('state','completed')
-                ledger.set('publish',dict(path=str(self.output),sha256=manifest['output_sha256'],reports=str(report_dir),
+                ledger.set('publish',dict(path='' if self.no_layout_output else str(self.output),
+                                          no_layout_output=bool(self.no_layout_output),
+                                          sha256=manifest['output_sha256'],reports=str(report_dir),
                                           unmeasured_original_packages=unmeasured_added_count,
                                           injected_common_layers=injected_common_layers,
                                           mark_cell=str(mark_stats.get('cell_name') or ''),
@@ -752,10 +786,13 @@ class RigidRunner:
                                           map_image=map_image_path))
                 ledger.set('display_progress',[len(results),failed])
                 self.progress(dict(current=len(results),total=len(results),package_count=True,published=True,failed_packages=failed))
-                self.progress(f'已保存：{self.output}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}'
+                done_head = ('仅统计模式完成（未输出正式 OAS 图纸）' if self.no_layout_output else f'已保存：{self.output}')
+                self.progress(f'{done_head}；PASS {len(results)-failed} / FAIL {failed}；补偿明细：{report_dir}'
                               + (f'；良率报表：{panel_reports["yield_excel"]}（Map {len(panel_reports["txt_maps"])} 份）' if panel_reports is not None else '')
                               + (f'；最终Map截图：{map_image_path}' if map_image_path else ''))
-                return dict(state='completed',output=str(self.output),reports=str(report_dir),packages=len(results),
+                return dict(state='completed',output='' if self.no_layout_output else str(self.output),
+                            no_layout_output=bool(self.no_layout_output),
+                            reports=str(report_dir),packages=len(results),
                             failed_packages=failed,passed_packages=len(results)-failed,
                             unmeasured_original_packages=unmeasured_added_count,
                             injected_common_layers=injected_common_layers,

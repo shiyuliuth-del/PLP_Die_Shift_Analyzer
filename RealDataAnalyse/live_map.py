@@ -482,7 +482,7 @@ class PanelMapModel:
                     for k, v in conn.execute(
                         "select key, value from meta where key in "
                         "('run_id','count','theory_coords','nominal_geometry','server_info',"
-                        "'die_names','layer_compensation','state','supplement')"
+                        "'die_names','layer_compensation','state','supplement','no_layout_output','measurement')"
                     )
                 }
                 run_id = str(db_meta.get('run_id') or '')
@@ -498,6 +498,12 @@ class PanelMapModel:
 
         self.db_path = str(db_file) if (db_file is not None and conn is not None) else ''
         self.db_meta = db_meta
+
+        from .quadrants import is_partitions_only_measurement
+        if db_meta.get('no_layout_output') or is_partitions_only_measurement(db_meta.get('measurement')):
+            tc_file = None
+            tc_sig = None
+            has_db_theory = False
 
         db_theory_meta = db_meta.get('theory_coords') if isinstance(db_meta.get('theory_coords'), dict) else None
         use_db_theory = has_db_theory and (
