@@ -61,6 +61,7 @@ from .mark_info import (
     normalize_mark_list,
 )
 from .measurements import nominal_geometry
+from .pose_bin import normalize_pose_bin_limits
 from .projects import (
     format_templates_text,
     inside,
@@ -622,6 +623,7 @@ def example_headless_config() -> dict:
         },
         'bypass_limits': None,
         'skip_drc_limits': None,
+        'pose_bin_limits': None,
         'ws_gate': None,
         'save_final_map': True,
         'mark_arc_points': DEFAULT_MARK_ARC_POINTS,
@@ -711,6 +713,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument('--bypass-limits', default=None, help='「忽略重构」阈值 X,Y,角度（μm,μm,°），如 2.5,2.5,0.1')
     p.add_argument('--skip-drc-limits', default=None, help='「忽略DRC」阈值 X,Y,角度（μm,μm,°），如 5.0,5.0,0.2')
+    p.add_argument('--pose-bin-limits', default=None,
+                   help='启用「姿态量化分桶（Cell复用）」步长 X,Y,角度（μm,μm,°），如 2.0,2.0,0.2（最大单DIE偏差±步长/2）')
+    p.add_argument('--no-pose-bin', action='store_true', help='禁用项目/配置中的「姿态量化分桶（Cell复用）」')
     p.add_argument('--ws-gate-strategy', choices=(STRATEGY_NONE, STRATEGY_SPEC1_FILL_ORIGINAL), default=None,
                    help='启用「线宽/线距卡控策略」（none 或 spec1_fill_original）')
     p.add_argument('--no-ws-gate', action='store_true', help='禁用项目/配置中的「线宽/线距卡控策略」')
@@ -1229,9 +1234,11 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         marks_list = normalize_mark_list(proj_cfg.get('marks') or [])
         marks_explicit = bool(proj_cfg.get('marks_customized')) or bool(marks_list)
 
-    # Result / geometry options
+    # Result / geometry options (supports both top-level and nested cfg_raw['controls'] from startup/project JSON)
+    raw_cfg_controls = cfg_raw.get('controls') if isinstance(cfg_raw.get('controls'), dict) else {}
+    cfg_controls = _norm_dict_keys(raw_cfg_controls) if raw_cfg_controls else {}
     saved_ro = controls.get('result_options') if isinstance(controls.get('result_options'), dict) else {}
-    raw_cfg_ro = cfg_raw.get('result_options')
+    raw_cfg_ro = cfg_raw.get('result_options') if 'result_options' in cfg_raw else cfg_controls.get('result_options')
     if raw_cfg_ro is not None and not isinstance(raw_cfg_ro, dict):
         raise HeadlessConfigError('配置项 result_options 须为 JSON 对象')
     cfg_ro = _norm_dict_keys(raw_cfg_ro) if isinstance(raw_cfg_ro, dict) else {}
@@ -1300,27 +1307,57 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         geometry_settings(**ro)
     except (ValueError, TypeError) as exc:
         raise HeadlessConfigError(f'图纸优化/编码参数无效：{exc}') from exc
+    explicit_compress_false = (
+        args.compress_output is False
+        or (cfg_raw.get('compress_output') is False)
+        or (cfg_controls.get('compress_output') is False)
+    )
+    if (not compress_output and not explicit_compress_false
+            and (cfg_ro.get('optimize_drawing') is True or cfg_ro.get('compact') is True
+                 or args.optimize_drawing is True or args.compact is True)):
+        compress_output = True
 
-    # Bypass / skip DRC thresholds
-    if args.bypass_limits is not None:
-        bypass_limits = _parse_triple_floats(args.bypass_limits, '--bypass-limits')
-    elif 'bypass_limits' in cfg_raw and cfg_raw['bypass_limits'] is not None:
-        raw_bl = cfg_raw['bypass_limits']
-        bypass_limits = _parse_triple_floats(raw_bl, 'bypass_limits') if isinstance(raw_bl, str) else _safe_nominal_limits(raw_bl, 'bypass_limits')
-    elif controls.get('bypass_enabled') is True:
-        bypass_limits = _safe_nominal_limits(controls.get('bypass_limits', (0, 0, 0)), 'bypass_limits')
-    else:
-        bypass_limits = (0.0, 0.0, 0.0)
+    # Bypass / skip DRC / pose quantization binning thresholds
+    def _cfg_has(key: str) -> bool:
+        return key in cfg_raw or key in cfg_controls
 
-    if args.skip_drc_limits is not None:
-        skip_drc_limits = _parse_triple_floats(args.skip_drc_limits, '--skip-drc-limits')
-    elif 'skip_drc_limits' in cfg_raw and cfg_raw['skip_drc_limits'] is not None:
-        raw_sl = cfg_raw['skip_drc_limits']
-        skip_drc_limits = _parse_triple_floats(raw_sl, 'skip_drc_limits') if isinstance(raw_sl, str) else _safe_nominal_limits(raw_sl, 'skip_drc_limits')
-    elif controls.get('skip_drc_enabled') is True:
-        skip_drc_limits = _safe_nominal_limits(controls.get('skip_drc_limits', (0, 0, 0)), 'skip_drc_limits')
-    else:
-        skip_drc_limits = (0.0, 0.0, 0.0)
+    def _cfg_get(key: str, default=None):
+        return cfg_raw[key] if key in cfg_raw else cfg_controls.get(key, default)
+
+    def _resolve_triple_threshold(cli_val, *, cli_flag: str, en_key: str, lim_key: str,
+                                  disable_cli: bool = False, validator=_safe_nominal_limits):
+        if disable_cli:
+            return (0.0, 0.0, 0.0)
+        if cli_val is not None:
+            return _parse_triple_floats(cli_val, cli_flag)
+        cfg_en = None
+        if _cfg_has(en_key) and _cfg_get(en_key) is not None:
+            cfg_en = _parse_bool_strict(_cfg_get(en_key), en_key)
+        if cfg_en is False:
+            return (0.0, 0.0, 0.0)
+        if _cfg_has(lim_key) and _cfg_get(lim_key) is not None:
+            raw_lim = _cfg_get(lim_key)
+            return _parse_triple_floats(raw_lim, lim_key) if isinstance(raw_lim, str) else validator(raw_lim, lim_key)
+        if cfg_en is True or controls.get(en_key) is True:
+            return validator(controls.get(lim_key, (0, 0, 0)), lim_key)
+        return (0.0, 0.0, 0.0)
+
+    def _safe_pose_bin_limits(raw_val, name: str):
+        try:
+            return tuple(normalize_pose_bin_limits(raw_val))
+        except (ValueError, TypeError) as exc:
+            raise HeadlessConfigError(f'参数 {name} 无效：{exc}') from exc
+
+    bypass_limits = _resolve_triple_threshold(
+        args.bypass_limits, cli_flag='--bypass-limits', en_key='bypass_enabled', lim_key='bypass_limits',
+    )
+    skip_drc_limits = _resolve_triple_threshold(
+        args.skip_drc_limits, cli_flag='--skip-drc-limits', en_key='skip_drc_enabled', lim_key='skip_drc_limits',
+    )
+    pose_bin_limits = _resolve_triple_threshold(
+        args.pose_bin_limits, cli_flag='--pose-bin-limits', en_key='pose_bin_enabled', lim_key='pose_bin_limits',
+        disable_cli=bool(args.no_pose_bin), validator=_safe_pose_bin_limits,
+    )
 
     # W/S gate policy
     raw_cfg_ws = cfg_raw.get('ws_gate')
@@ -1702,6 +1739,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         result_options=ro,
         bypass_limits=bypass_limits,
         skip_drc_limits=skip_drc_limits,
+        pose_bin_limits=pose_bin_limits,
         ws_gate=ws_gate,
         save_final_map=save_final_map,
         marks=marks_list,
@@ -2234,7 +2272,10 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     # Seed initial resume counts for resumable backends (LayerRunner always recomputes from 0).
     live['total'] = int(meta.get('count', 0) or 0)
     if backend != BACKEND_LAYER:
-        prior_sealed = sum(seg.get('receipt', {}).get('cells', 0) for seg in (meta.get('sealed_segments') or []))
+        prior_sealed = int(meta.get('local_bypass_count', 0) or 0) + sum(
+            seg.get('logical_cells', seg.get('receipt', {}).get('cells', 0))
+            for seg in (meta.get('sealed_segments') or [])
+        )
         prior_disp = meta.get('display_progress') or [0, 0]
         live['sealed'] = max(live['sealed'], int(prior_sealed))
         live['completed'] = max(live['completed'], int(prior_disp[0]) if len(prior_disp) >= 1 else 0, live['sealed'])
@@ -2262,6 +2303,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         theory_coords=plan['theory_coords'],
         bypass_limits=plan['bypass_limits'],
         skip_drc_limits=plan['skip_drc_limits'],
+        pose_bin_limits=plan['pose_bin_limits'],
         ws_gate=plan['ws_gate'],
         save_final_map=plan.get('save_final_map', True),
         marks=(
@@ -2306,6 +2348,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                 runner_kwargs['result_options'] = frozen['result_options']
             runner_kwargs['bypass_limits'] = frozen.get('bypass_limits', (0, 0, 0))
             runner_kwargs['skip_drc_limits'] = frozen.get('skip_drc_limits', (0, 0, 0))
+            runner_kwargs['pose_bin_limits'] = frozen.get('pose_bin_limits', (0, 0, 0))
             runner_kwargs['ws_gate'] = frozen.get('ws_gate')
             if 'templates' in frozen:
                 runner_kwargs['templates'] = frozen['templates']
@@ -2330,6 +2373,8 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                 runner_kwargs['bypass_limits'] = frozen['bypass_limits']
             if 'skip_drc_limits' in frozen:
                 runner_kwargs['skip_drc_limits'] = frozen['skip_drc_limits']
+            if 'pose_bin_limits' in frozen:
+                runner_kwargs['pose_bin_limits'] = frozen['pose_bin_limits']
             if 'ws_gate' in frozen:
                 runner_kwargs['ws_gate'] = frozen['ws_gate']
             if 'templates' in frozen:
@@ -2373,14 +2418,21 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
     fail_pkgs = int(run_res.get('failed_packages', 0) or 0)
     spec1_pkgs = int(run_res.get('spec1_packages', 0) or 0)
     unm_pkgs = int(run_res.get('unmeasured_original_packages', 0) or 0)
+    bypass_orig_pkgs = int(run_res.get('bypass_original_packages', 0) or 0)
+    pb_summary = run_res.get('pose_bin_summary') if isinstance(run_res.get('pose_bin_summary'), dict) else None
     pass_pkgs = max(0, total_pkgs - err_pkgs)
     mw = run_res.get('min_width_um')
     ms = run_res.get('min_spacing_um')
     ws_note = f' · W/S:{mw:.2f}/{ms:.2f}' if mw is not None and ms is not None else ''
     unm_note = f' · 无量测原图 {unm_pkgs}' if unm_pkgs else ''
+    pb_note = (
+        f' · 姿态分桶 {pb_summary.get("eligible_packages", 0)}->{pb_summary.get("unique_bins", 0)} '
+        f'({pb_summary.get("compression_ratio", 1.0):.2f}x)'
+        if pb_summary and pb_summary.get('eligible_packages') else ''
+    )
     summary = (
         f'封装 {total_pkgs} · PASS {pass_pkgs} · ERROR {err_pkgs} · FAIL {fail_pkgs}'
-        f'{unm_note}{ws_note} · 耗时 {elapsed:.2f}s'
+        f'{unm_note}{pb_note}{ws_note} · 耗时 {elapsed:.2f}s'
     )
 
     outputs_map = {
@@ -2399,6 +2451,9 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         'error_packages': err_pkgs,
         'failed_packages': fail_pkgs,
         'spec1_packages': spec1_pkgs,
+        'nominal_packages': int(run_res.get('nominal_packages', 0) or 0),
+        'bypass_original_packages': bypass_orig_pkgs,
+        'pose_bin_summary': pb_summary,
         'unmeasured_original_packages': unm_pkgs,
         'layer_definition_source': resolved_run_ld_src,
         'required_via_route_layers': [r['layer_key'] for r in run_ld_sum['rows']],

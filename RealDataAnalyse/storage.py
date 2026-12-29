@@ -187,6 +187,12 @@ def completion_text(stats):
         f'原图直出 {stats["nominal_packages"]} 个封装，未做普通 DRC 检查 {stats["unchecked_dies"]} 颗芯片，'
         f'导入时跳过 {stats["skipped_packages"]} 个封装',
     ]
+    pb = stats.get('pose_bin_summary')
+    if isinstance(pb, dict) and pb.get('eligible_packages'):
+        lines.append(
+            f'姿态量化分桶：{pb["eligible_packages"]} 个待重构封装 → '
+            f'{pb.get("unique_bins", 0)} 个唯一共享桶 Cell（压缩比 {pb.get("compression_ratio", 1.0):.2f}x）'
+        )
     if stats['unknown_drc_packages'] or stats['unknown_failed_packages']:
         lines.append(f'无法归属到具体芯片的封装：DRC {stats["unknown_drc_packages"]}，'
                      f'连接失败 {stats["unknown_failed_packages"]}')
@@ -387,7 +393,8 @@ class Ledger:
                      failed_packages=eff_failed if eff_failed is not None else self.get('failed_packages', 0),
                      spec1_packages=self.get('spec1_packages', 0),
                      nominal_packages=self.get('nominal_packages', 0),
-                     skipped_packages=self.get('skipped_packages', 0))
+                     skipped_packages=self.get('skipped_packages', 0),
+                     pose_bin_summary=self.get('pose_bin_summary'))
         for compact, checked, legacy in self.db.execute("""
             select json_extract(result,'$.die_issue_summary'),
                    json_extract(result,'$.fixed_rdl_drc_checked'),

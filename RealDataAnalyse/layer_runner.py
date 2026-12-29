@@ -186,14 +186,18 @@ class LayerRunner:
     def __init__(self, database, endpoint, project, output, workers=0, memory_mb=0, retries=3, timeout=0,
                  stop=None, progress=lambda _: None, transport=None, trace=None, template=None,
                  expected_template_sha256=None, on_launch=None, app_dir=None, bypass_limits=(0,0,0), skip_drc_limits=(0,0,0),
+                 pose_bin_limits=(0,0,0),
                  templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
                  theory_coords=None, track_running_state=False, layer_definition=None, save_final_map=True,
                  marks=None, mark_arc_points=None, **unused):
+        from .pose_bin import is_pose_bin_active, normalize_pose_bin_limits
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
         skip_drc_limits = nominal_limits(skip_drc_limits)
         self.bypass = bypass_limits if all(bypass_limits) else None
         self.skip = skip_drc_limits if all(skip_drc_limits) else None
+        pb_norm = normalize_pose_bin_limits(pose_bin_limits)
+        self.pose_bin_limits = pb_norm if is_pose_bin_active(pb_norm) else None
         if type(omit_error_packages) is not bool:
             raise ValueError('不输出失效封装须为布尔值')
         if type(create_cells) is not bool:
@@ -206,6 +210,7 @@ class LayerRunner:
         self._pure_rigid_rdl_layers = False
         self._source_rdl_layers = ()
         opts = result_options if isinstance(result_options, dict) else {}
+        self.result_options = dict(opts) if opts else None
         self.compact = bool(opts.get('compact', False))
         raw_level = opts.get('level', 6)
         try:
@@ -618,6 +623,8 @@ class LayerRunner:
                     args['nominal_bypass'] = True
                 if self.skip and info['capabilities'].get('allow_drc_skip'):
                     args['allow_drc_skip'] = True
+                if self.pose_bin_limits:
+                    self.note('方案二已原生按物理层共享 RDA_LAYER_* Cell，无需额外执行姿态量化分桶')
                 supplement_meta = ledger.get('supplement')
                 is_supplement = isinstance(supplement_meta, dict) and supplement_meta.get('mode') == 'supplement'
                 from .theory_coords import format_alignment_note, resolve_run_theory_coords
@@ -969,6 +976,7 @@ class LayerRunner:
                             (lambda out_lib, used: build_original_cell_in_library(
                                 out_lib, self.project, info, used_names=used,
                                 layer_definition=self._layer_definition, project_root=self._project_root,
+                                result_options=self.result_options,
                             ))
                             if (spec1_orig_map or unmeasured_sites) else None
                         )
@@ -1031,6 +1039,7 @@ class LayerRunner:
                             extra_common_injector=extra_common_injector,
                             mark_injector=mark_injector,
                             flatten_packages=need_flatten,
+                            create_cells=self.create_cells,
                             level=self.compact_level if self.compact else 0,
                             compact=self.compact,
                             force_rewrite=self.compact,

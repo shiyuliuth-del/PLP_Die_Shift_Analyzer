@@ -1666,6 +1666,37 @@ _MISSING = object()
 _rewrite_heartbeat = None
 
 
+def optimize_single_cell(cell, grid, result_options, *, protected=(), stop=None):
+    """Run collinear vertex cleanup + boundary optimization with same-layer anti-touch protection on one Cell.
+
+    Designed for shared cells such as ``G_ORIGINAL`` so they benefit from the exact same tolerance,
+    Minimax arc/curve optimization, and same-layer spacing safeguards as reconstructed package cells.
+    """
+    import threading
+
+    if not cell or not getattr(cell, 'polygons', None) or not isinstance(result_options, dict):
+        return ()
+    if not result_options.get('optimize_drawing'):
+        return ()
+    if not grid or grid <= 0:
+        return ()
+    options = settings(**result_options)
+    if not options.get('optimize_drawing'):
+        return ()
+    opt_tol_dbu = max(0.0, float(options.get('tolerance_um', 0.05)) / float(grid))
+    corner_deg = float(options.get('corner_angle_deg', 20.0))
+    enable_arc = bool(options.get('enable_arc_uniform', True))
+    enable_curve = bool(options.get('enable_curve_uniform', True))
+    stop_ev = stop if stop is not None else threading.Event()
+
+    def _rel_opt(raw_rel):
+        return _cached_optimize_rel_ring(
+            float(grid), opt_tol_dbu, corner_deg, enable_arc, enable_curve, raw_rel,
+        )
+
+    return simplify(cell, float(grid), options, set(protected or ()), stop_ev, rel_cache=_rel_opt)
+
+
 def initialize_rewrite(stop, heartbeat=None):
     global _rewrite_stop, _rewrite_heartbeat
     _rewrite_stop = stop

@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V180 RealDataAnalyse 大板输出图纸深度压缩与 Cell 复用升级
+
+「姿态量化分桶（Cell 复用）」默认关闭，开启后每颗 DIE 的姿态量化偏差上限为 `±步长/2`，建议结合工艺过孔 overlap 与 RDL 线距余量谨慎设定步长；方案二（`LayerCompensation`）原生已按物理层共享 `RDA_LAYER_*` Cell，启用姿态量化分桶时仅提示并沿用原生分层共享机制。在真实 52k 双 DIE 大板上，结合 Minimax 圆弧重采样、共享 `G_ORIGINAL`（已清理冗余共线点）与可选姿态量化分桶，可在严格维持容差与 DRC 可靠性的前提下大幅削减最终 OAS 与下游拆分 GDS 体积。本轮新增 `tests/test_v180.py`（14 项含全部 8 项独立代码审计闭环回归），全部 RealDataAnalyse 关联回归套件（`V142`～`V180`、`test_realdata_errors`、`test_realdata_stability`）与 `tools/check_contribution.py` 均验证通过；Windows 实机大板端到端压测与最终 GDS 体积实测待用户侧与 CI 确认。
+
 ## V179 RealDataAnalyse「实时Map显示」防顶出屏幕与无 Mark 信息安全跳过容错加固
 
 在无 Mark 文件的项目中（无论是否传入含 `G_MARK` 行的工作台图层定义），RealDataAnalyse 会自动跳过 `G_MARK` 输出并在运行日志给出「未检测到 Mark 信息，已跳过添加 G_MARK 环节」提示，不影响量测导入、非重构过孔/线路层 `G_COMMON` 补层、理论坐标原始图形填充及最终 OAS/报表/终态 Map 截图输出；若项目内存在损坏或被其他软件锁定的 Mark 侧车文件，加载与计算同样会降级跳过 Mark 并以非致命警告继续运行。在 Windows 多屏与外部全屏抢占场景下，`LiveMapWindow` 已同时部署独立顶层窗口、多屏工作区标题栏钳制、DWM 延迟复核以及窗口内常驻「最小化」「关闭」按钮与 `Ctrl+W`/空选中 `Esc` 快捷键。本轮新增 `tests/test_v179.py`（8 项专项及全部 8 项独立审计闭环回归测试），全套 20 套 RealDataAnalyse 回归测试（190 项）+ `test_v175`/`test_v170`（9 项）+ 审计修复后 58 项核心复测与 `tools/check_contribution.py` 均验证通过；Windows 实机外部全屏抢占与多屏观感待 CI 及用户侧确认。

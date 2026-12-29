@@ -71,6 +71,13 @@ _CANCEL_FILE_KEYS = ('cancel_file',)
 _LOG_FILE_KEYS = ('log_file',)
 _WORKERS_KEYS = ('workers', 'max_workers')
 _MEMORY_MB_KEYS = ('memory_mb', 'max_memory_mb')
+_RESULT_OPTIONS_KEYS = ('result_options',)
+_BYPASS_ENABLED_KEYS = ('bypass_enabled',)
+_BYPASS_LIMITS_KEYS = ('bypass_limits',)
+_SKIP_DRC_ENABLED_KEYS = ('skip_drc_enabled',)
+_SKIP_DRC_LIMITS_KEYS = ('skip_drc_limits',)
+_POSE_BIN_ENABLED_KEYS = ('pose_bin_enabled',)
+_POSE_BIN_LIMITS_KEYS = ('pose_bin_limits',)
 _ROLES_KEYS = ('roles',)
 _LAYER_ORDER_KEYS = ('layer_order',)
 _VISIBILITY_KEYS = ('visibility',)
@@ -173,6 +180,13 @@ class StartupConfig:
     log_file: Path | None = None
     workers: int | None = None
     memory_mb: int | None = None
+    result_options: dict | None = None
+    bypass_enabled: bool | None = None
+    bypass_limits: list[float] | None = None
+    skip_drc_enabled: bool | None = None
+    skip_drc_limits: list[float] | None = None
+    pose_bin_enabled: bool | None = None
+    pose_bin_limits: list[float] | None = None
     explicit_disable: bool = False
     roles: dict[str, str] | None = None
     layer_order: list[str] | None = None
@@ -197,6 +211,144 @@ class StartupConfig:
                 self.layer_definition,
             )
         )
+
+    @property
+    def has_compute_overrides(self) -> bool:
+        return any(
+            val is not None
+            for val in (
+                self.result_options,
+                self.bypass_enabled,
+                self.bypass_limits,
+                self.skip_drc_enabled,
+                self.skip_drc_limits,
+                self.pose_bin_enabled,
+                self.pose_bin_limits,
+            )
+        )
+
+
+def _lookup_with_controls(section, top, keys):
+    """Look up keys across section, section['controls'], top, top['controls'] in priority order."""
+    sec_ctrl = section.get('controls') if isinstance(section, dict) else None
+    top_ctrl = top.get('controls') if isinstance(top, dict) else None
+    for mapping in (section, sec_ctrl, top, top_ctrl):
+        if isinstance(mapping, dict):
+            norm_map = {_norm_key(k): v for k, v in mapping.items()}
+            matches = _lookup_all(norm_map, keys)
+            if matches:
+                return matches
+    return []
+
+
+def _parse_optional_bool_any(section, top, keys, *, field, filename, warnings):
+    matches = _lookup_with_controls(section, top, keys)
+    if not matches:
+        return None
+    val = matches[0][1]
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return None
+    parsed, warn = _parse_bool(val, None, field=field, filename=filename)
+    if warn:
+        warnings.append(warn)
+        return None
+    return parsed
+
+
+def _parse_optional_triple_limits(section, top, keys, *, field, filename, warnings):
+    matches = _lookup_with_controls(section, top, keys)
+    if not matches:
+        return None
+    raw = matches[0][1]
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace('，', ',').split(',')]
+        if len(parts) != 3:
+            warnings.append(f'启动配置 {filename} 中 {field} 须为 3 个逗号分隔数值，已忽略。')
+            return None
+        try:
+            vals = [float(p) for p in parts]
+        except ValueError:
+            warnings.append(f'启动配置 {filename} 中 {field} 含有无效数值，已忽略。')
+            return None
+    elif isinstance(raw, (list, tuple)) and len(raw) == 3:
+        vals = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                warnings.append(f'启动配置 {filename} 中 {field} 须为 3 个非负有限数值，已忽略。')
+                return None
+            vals.append(float(item))
+    else:
+        warnings.append(f'启动配置 {filename} 中 {field} 须为 3 元列表 [X, Y, 角度]，已忽略。')
+        return None
+    for v, hi in zip(vals, (1e9, 1e9, 360.0)):
+        if not math.isfinite(v) or not (0.0 <= v <= hi):
+            warnings.append(f'启动配置 {filename} 中 {field} 超出有效范围，已忽略。')
+            return None
+    return [0.0 if v == 0.0 else v for v in vals]
+
+
+def _parse_result_options(section, top, *, filename, warnings):
+    matches = _lookup_with_controls(section, top, _RESULT_OPTIONS_KEYS)
+    if not matches:
+        return None
+    raw = matches[0][1]
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        warnings.append(f'启动配置 {filename} 中 result_options 须为 JSON 对象，已忽略。')
+        return None
+    norm = {_norm_key(k): v for k, v in raw.items()}
+    out = {}
+    for bkey in ('optimize_drawing', 'enable_arc_uniform', 'enable_curve_uniform', 'compact'):
+        if bkey in norm and norm[bkey] is not None:
+            parsed, warn = _parse_bool(norm[bkey], None, field=f'result_options.{bkey}', filename=filename)
+            if warn:
+                warnings.append(warn)
+            elif parsed is not None:
+                out[bkey] = parsed
+    for fkey, lo, hi, inclusive_hi in (('tolerance_um', 0.0, 100.0, True), ('corner_angle_deg', 0.0, 180.0, False)):
+        if fkey in norm and norm[fkey] is not None:
+            v = norm[fkey]
+            fv = float(v) if (not isinstance(v, bool) and isinstance(v, (int, float))) else float('nan')
+            ok_hi = (fv <= hi) if inclusive_hi else (fv < hi)
+            if not math.isfinite(fv) or not (fv > lo and ok_hi):
+                warnings.append(f'启动配置 {filename} 中 result_options.{fkey} 无效（{v!r}），已忽略。')
+            else:
+                out[fkey] = fv
+    if 'level' in norm and norm['level'] is not None:
+        lv = norm['level']
+        if isinstance(lv, bool) or not isinstance(lv, int) or not (1 <= lv <= 9):
+            warnings.append(f'启动配置 {filename} 中 result_options.level 须为 1～9 整数（{lv!r}），已忽略。')
+        else:
+            out['level'] = int(lv)
+    return out if out else None
+
+
+def _parse_real_data_compute_overrides(section, top, *, filename, warnings):
+    ro = _parse_result_options(section, top, filename=filename, warnings=warnings)
+    bypass_en = _parse_optional_bool_any(section, top, _BYPASS_ENABLED_KEYS, field='bypass_enabled', filename=filename, warnings=warnings)
+    bypass_lim = _parse_optional_triple_limits(section, top, _BYPASS_LIMITS_KEYS, field='bypass_limits', filename=filename, warnings=warnings)
+    if bypass_en is None and bypass_lim is not None:
+        bypass_en = all(v > 0.0 for v in bypass_lim)
+    skip_en = _parse_optional_bool_any(section, top, _SKIP_DRC_ENABLED_KEYS, field='skip_drc_enabled', filename=filename, warnings=warnings)
+    skip_lim = _parse_optional_triple_limits(section, top, _SKIP_DRC_LIMITS_KEYS, field='skip_drc_limits', filename=filename, warnings=warnings)
+    if skip_en is None and skip_lim is not None:
+        skip_en = all(v > 0.0 for v in skip_lim)
+    pb_en = _parse_optional_bool_any(section, top, _POSE_BIN_ENABLED_KEYS, field='pose_bin_enabled', filename=filename, warnings=warnings)
+    pb_lim = _parse_optional_triple_limits(section, top, _POSE_BIN_LIMITS_KEYS, field='pose_bin_limits', filename=filename, warnings=warnings)
+    if pb_en is None and pb_lim is not None:
+        pb_en = all(v > 0.0 for v in pb_lim)
+    return dict(
+        result_options=ro,
+        bypass_enabled=bypass_en,
+        bypass_limits=bypass_lim,
+        skip_drc_enabled=skip_en,
+        skip_drc_limits=skip_lim,
+        pose_bin_enabled=pb_en,
+        pose_bin_limits=pb_lim,
+    )
 
 
 def _norm_key(key):
@@ -1180,6 +1332,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         layer_fields = dict(
             layer_definition=parsed_def,
             layer_definition_path=effective_def_path,
+            **_parse_real_data_compute_overrides(section, top, filename=path.name, warnings=warnings),
         )
 
     # Determine enable flag: section overrides top-level; defaults to True when omitted.

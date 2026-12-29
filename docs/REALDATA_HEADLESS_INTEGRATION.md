@@ -101,8 +101,10 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 | `--opt-curve-uniform` / `--no-opt-curve-uniform` | 开关 | 曲线均匀化 |
 | `--compact` / `--no-compact` | 开关 | 对应界面「紧凑编码」 |
 | `--compression-level <1..9>` | 整数（默认 `6`） | 压缩等级 |
-| `--bypass-limits <X,Y,A>` | 例 `2.5,2.5,0.1` | 「忽略重构（原图直出）」阈值（μm, μm, °） |
+| `--bypass-limits <X,Y,A>` | 例 `2.5,2.5,0.1` | 「忽略重构（原图直出）」阈值（μm, μm, °）；方案一与方案三命中封装直接摆放单一共享 `G_ORIGINAL` Cell（无多边形展开） |
 | `--skip-drc-limits <X,Y,A>` | 例 `5.0,5.0,0.2` | 「忽略DRC」阈值（μm, μm, °） |
+| `--pose-bin-limits <X,Y,A>` | 例 `2.0,2.0,0.2` | 启用「姿态量化分桶（Cell 复用）」步长（μm, μm, °）；同桶封装仅提交后端计算 1 次并复用共享 `G_BIN_*` Cell（关闭 `create_cells` 亦不展开；最大单 DIE 姿态量化偏差 ±步长/2，默认关闭） |
+| `--no-pose-bin` | 开关 | 显式禁用项目/配置中的「姿态量化分桶（Cell 复用）」 |
 | `--ws-gate-strategy` | `none` / `spec1_fill_original` | 启用「线宽/线距卡控策略」（`none` 仅检查并记 ERROR；`spec1_fill_original` 超规格 1 自动摆放共享 `G_ORIGINAL`） |
 | `--no-ws-gate` | 开关 | 显式关闭项目/配置中的「线宽/线距卡控策略」 |
 | `--ws-gate-width` / `--ws-gate-spacing` | μm | 线宽/线距卡控下限 |
@@ -136,10 +138,10 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 可通过 `RealDataAnalyse --dump-config job.json` 直接生成标准模板。
 
 > **`null` 继承语义（重要）**：
-> - `templates: null`、`theory_coords: null`、`workers: null`、`memory_mb: null`、`bypass_limits: null`、`skip_drc_limits: null`、`ws_gate: null` 表示**自动继承**项目目录自动发现结果、已保存控件或 `PLP_WF_*` 环境变量预算；
-> - 仅当需要**显式禁用**模板或理论坐标自动发现时，才写 `"templates": []`（或 `"no_template": true`）或 `"theory_coords": ""`（或 `"no_theory_coords": true`）。
+> - `templates: null`、`theory_coords: null`、`workers: null`、`memory_mb: null`、`bypass_limits: null`、`skip_drc_limits: null`、`pose_bin_limits: null`、`ws_gate: null` 表示**自动继承**项目目录自动发现结果、已保存控件或 `PLP_WF_*` 环境变量预算；
+> - 仅当需要**显式禁用**模板、理论坐标或姿态量化分桶时，才写 `"templates": []`（或 `"no_template": true`）、`"theory_coords": ""`（或 `"no_theory_coords": true`）或 `"pose_bin_enabled": false`（CLI 对应 `--no-pose-bin`）。
 > - JSON 内相对路径统一相对 **JSON 文件所在目录** 解析（若模板/理论坐标/Excel 位于项目文件夹内，亦会自动优先匹配项目目录）。
-> - 支持直接复用 `DieShiftWorkbench` 生成的 `RealDataAnalyse.startup.json`（支持 `real_data` / `realdataanalyse` / `real_data_analyse` 等配置节以及 `max_workers`、`max_memory_mb`、`backend_directories`、`no_gui`、`auto_create_task`、`auto_compute_panel`、`layer_definition`、`layer_definition_file` 字段）；亦支持在 JSON 中配置 `files`、`dies`/`die_count`、`endpoint`、`backend_dir`、`log_format`、`quiet`、`no_template`、`no_theory_coords`。
+> - 支持直接复用 `DieShiftWorkbench` 生成的 `RealDataAnalyse.startup.json`（支持 `real_data` / `realdataanalyse` / `real_data_analyse` 等配置节与嵌套 `controls`，全通道透传 `result_options`、`bypass_enabled`/`bypass_limits`、`skip_drc_enabled`/`skip_drc_limits`、`pose_bin_enabled`/`pose_bin_limits`，以及 `max_workers`、`max_memory_mb`、`backend_directories`、`no_gui`、`auto_create_task`、`auto_compute_panel`、`layer_definition`、`layer_definition_file` 字段）；亦支持在 JSON 中配置 `files`、`dies`/`die_count`、`endpoint`、`backend_dir`、`log_format`、`quiet`、`no_template`、`no_theory_coords`。
 > - **图层定义接入（`DieShiftWorkbench`「图层定义 → RealDataAnalyse」连线契约，V176 增强）**：支持按优先级解析 `layer_definition`（`plp_layer_definition.v1`，同时兼容 `layers` 与 `spatial_stack.spatial_layers`、`/`/`:`/`,` 层键格式及多顶层/备用 `source_drawing` 回退）：① 命令行 `--layer-definition` / `--layer-def` 或 `RealDataAnalyse.startup.json` / `--config` 内联 `layer_definition`（别名 `layer_def` 对象）与 `layer_definition_file`（别名 `layerdef_path` / `layer_def_file` / `layer_definition_path` / `layerdef_file` / `layer_def` 路径）；② 工作台环境变量 `PLP_WF_LAYER_DEF_FILE` / `PLP_WF_LAYER_DEFINITION_FILE` / `PLP_WF_LAYER_DEFINITION` 及项目作用域内的 `PLP_WF_INPUT_DIR/layer_def/*.layerdef.json`（严格按 `PLP_WF_JOB_DIR` 隔离防跨工程泄漏）；③ `RealDataAnalyse.project.json` 已存 `layer_definition_file`；④ 项目目录自动发现 `*.layerdef.json`（依次查找 `RealDataAnalyse/LayerDef/`、`RealDataAnalyse/layer_def/`、`LayerDef/`、`layer_def/`、`RealDataAnalyse/`、项目根）；⑤ 工程 JSON（`.dshift.json` / `.dmethod.json` / `.re_gds.json` / `.lcomp.json` / `.dwarp.json`）内嵌的 `layer_definition`；⑥ 续算任务 SQLite 账本持久化快照。启动/工作台传入的图层定义会自动同步至 `RealDataAnalyse/LayerDef/workbench.layerdef.json` 与任务账本，并在 GUI「信息读取」页「图层定义」行实时展示。批量输出最终 OAS 时，图层定义中所有功能为「过孔」或「线路」的层（即使 `reconstruct == "不参与"`）都会自动写入 `G_COMMON`（无量测与超规格 1 位则同步写入 `G_ORIGINAL`），确保结果 OAS 必然包含全部过孔与线路层；若图层定义中包含功能列为 `G_MARK` 的行，输出 Mark 总单元 `G_MARK`（下挂按形状与尺寸去重的共享子 Cell）时将自动采用该行定义的层名（位于独立新层）。
 
 ```json
@@ -174,6 +176,7 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
   },
   "bypass_limits": null,
   "skip_drc_limits": null,
+  "pose_bin_limits": null,
   "ws_gate": null,
   "save_final_map": true,
   "templates": null,
