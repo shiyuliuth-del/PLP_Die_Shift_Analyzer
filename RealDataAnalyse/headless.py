@@ -235,6 +235,7 @@ class HeadlessRunLog:
         self._pending: list[tuple[str, str, bool]] = []
 
     def open(self, fallback_dir: Path | None = None) -> 'HeadlessRunLog':
+        pid = os.getpid()
         candidates: list[Path] = []
         if self.path is not None:
             candidates.append(self.path)
@@ -243,8 +244,8 @@ class HeadlessRunLog:
             if env_log and '\x00' not in env_log:
                 candidates.append(Path(os.path.expandvars(os.path.expanduser(env_log))).resolve())
             if fallback_dir is not None:
-                candidates.append((Path(fallback_dir).resolve() / 'logs' / 'RealDataAnalyse_headless.log').resolve())
-            candidates.append((Path(tempfile.gettempdir()) / 'RealDataAnalyse_headless.log').resolve())
+                candidates.append((Path(fallback_dir).resolve() / 'logs' / f'RealDataAnalyse_headless_{pid}.log').resolve())
+            candidates.append((Path(tempfile.gettempdir()) / f'RealDataAnalyse_headless_{pid}.log').resolve())
 
         for cand in candidates:
             try:
@@ -641,6 +642,7 @@ def example_headless_config() -> dict:
         'quiet': False,
         'keep_backends': False,
         'save_project': False,
+        'no_global_queue': None,
     }
 
 
@@ -730,7 +732,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--mark-arc-points', type=int, default=None,
                    help=f'Mark 圆弧精度（完整圆周多段线边数，{MIN_MARK_ARC_POINTS}～{MAX_MARK_ARC_POINTS}，默认 {DEFAULT_MARK_ARC_POINTS}）')
 
-    p.add_argument('--log', help='单文件实时运行日志路径（默认写入项目 logs/RealDataAnalyse_headless.log）')
+    p.add_argument('--log', help='单文件实时运行日志路径（默认写入项目 logs/RealDataAnalyse_headless_<pid>.log）')
+    p.add_argument('--no-global-queue', dest='no_global_queue', action='store_true', default=None,
+                   help='绕过机器级 GlobalRunQueue 串行锁（仍保留单任务 SQLite 租约锁和按 endpoint 隔离的后端锁）')
     p.add_argument('--log-format', choices=VALID_LOG_FORMATS, default=None,
                    help='stdout 日志格式：text（默认，可读且正则可解析）或 jsonl（JSON Lines）')
     p.add_argument('--json-events', action='store_true', help='等同于 --log-format jsonl')
@@ -1188,6 +1192,13 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
     create_cells = _pick_bool(args.create_cells, 'create_cells', 'create_cells', False)
     compress_output = _pick_bool(args.compress_output, 'compress_output', 'compress_output', True)
     save_final_map = _pick_bool(args.save_final_map, 'save_final_map', 'save_final_map', True)
+    no_global_queue = None
+    if args.no_global_queue is not None:
+        no_global_queue = bool(args.no_global_queue)
+    elif 'no_global_queue' in cfg_raw and cfg_raw['no_global_queue'] is not None:
+        no_global_queue = _parse_bool_strict(cfg_raw['no_global_queue'], 'no_global_queue')
+    elif 'disable_global_queue' in cfg_raw and cfg_raw['disable_global_queue'] is not None:
+        no_global_queue = _parse_bool_strict(cfg_raw['disable_global_queue'], 'disable_global_queue')
 
     def _is_blank_opt(val) -> bool:
         return val is None or (isinstance(val, str) and not val.strip())
@@ -1749,6 +1760,7 @@ def _resolve_plan(args: argparse.Namespace) -> dict:
         resume=resume,
         keep_backends=keep_backends,
         save_project=save_project,
+        no_global_queue=no_global_queue,
         log_file=log_file,
         log_format=log_format,
         status_file=status_file,
@@ -2353,6 +2365,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
         app_dir=plan['app_dir'],
         track_running_state=False,
         no_layout_output=True if no_layout_mode else None,
+        no_global_queue=plan.get('no_global_queue'),
     )
     if transport_override is not None:
         runner_kwargs['transport'] = transport_override
@@ -2836,5 +2849,11 @@ def run_cli(argv=None, *, transport_override=None, stdout_stream=None) -> int:
 
 if __name__ == '__main__':
     import multiprocessing
+    if any(arg == '--multiprocessing-fork' or arg.startswith('--multiprocessing-fork') for arg in sys.argv[1:]):
+        for _blas_var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+            if not str(os.environ.get(_blas_var, '')).strip():
+                os.environ[_blas_var] = '1'
     multiprocessing.freeze_support()
+    # Prevent spawned same-EXE ProcessPoolExecutor workers from re-extracting a fresh _MEI* temp dir.
+    os.environ.pop('PYINSTALLER_RESET_ENVIRONMENT', None)
     raise SystemExit(run_cli())

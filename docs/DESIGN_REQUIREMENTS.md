@@ -1,5 +1,12 @@
 # 当前设计合同
 
+## V183 DieShiftAnalyze & RealDataAnalyse 多实例并行防冲突与资源配额上限合同
+
+1. **RealDataAnalyse 全局串行锁可绕过且保留局部安全锁合同**：支持环境变量 `RDA_DISABLE_GLOBAL_QUEUE=1`、CLI `--no-global-queue`、启动 JSON `no_global_queue` 及自定义锁目录 `RDA_QUEUE_LOCK_DIR`。绕过机器级 `global-compute.lock` / `global-finalize.lock`（及关联全局锁探测）时，严禁绕过单任务 SQLite `Lease` 锁或按 IPC 入口隔离的 `<endpoint>.batch-run` 后端锁（`Runner` 与 `LayerRunner` 均须持有）。
+2. **PyInstaller Onefile 子进程免重复解压与 BLAS 单线程合同**：双软件入口调用 `multiprocessing.freeze_support()` 之后及全部内部 `ProcessPoolExecutor('spawn')`/`ctx.Process` 启动前须移除环境变量 `PYINSTALLER_RESET_ENVIRONMENT`（仅在 `clean_pyinstaller_env()` 启动外部独立后端或 KLayout 时向子进程环境副本按需重新注入）；所有内部 `spawn` 工作进程必须在反序列化或导入 `numpy`/`scipy`/`gdstk` 之前将未由外层显式覆盖的 `OMP_NUM_THREADS`、`OPENBLAS_NUM_THREADS`、`MKL_NUM_THREADS`、`NUMEXPR_NUM_THREADS` 固定为 `1`。
+3. **全链路工作台资源配额遵守合同**：`die_shift_studio/resources.py`、`die_shift_studio/startup_config.py`（同时涵盖 `app == 'die_shift'` 与 `app == 'real_data'`）、`die_shift_studio/gui.py`、`die_shift_studio/headless.py`、`die_shift_studio/measured_core.py`、`die_shift_studio/measured_ui.py`、`RealDataAnalyse/sealed_oas.py`（`compose_streamed`/`compose_cblock`）、`RealDataAnalyse/rigid_backend.py`、`RealDataAnalyse/runner.py` 与 `RealDataAnalyse/layer_runner.py` 均须统一受 `PLP_WF_WORKERS`/`PLP_WF_MEMORY_LIMIT_GB` 与启动 JSON `workers`/`memory_mb` 约束，且 GUI 后续修改设置或重开工程不得突破启动配额上限。
+4. **全局状态隔离、死 PID 入口清理与 PID 隔离默认日志合同**：当 `DIE_SHIFT_WORKBENCH=1` 时，`RealDataAnalyse/gui.py` 严禁向全局 `QSettings` 读写 `backend/selected`、`endpoint`、`backend/.../dir` 或表格高度；`RealDataAnalyse/instances.py` 须在检查 256 文件上限前经 `.startup` 租约双检安全清理已退出死 PID 的 `endpoint-project-*.json`（支持 UTF-8 BOM，Windows 禁止误用 `os.kill(pid, 0)`）；`die_shift_studio/headless.py` 与 `RealDataAnalyse/headless.py` 的默认无窗口日志路径须附带 `_<pid>.log` 后缀，且显式传入 `--log` 时严禁向固定 `%TEMP%/DieShiftAnalyze_headless.log` 写入。
+
 ## V182 DieShiftAnalyze 层叠用途全项多层合并与复杂多对多拓扑手动框选动区保真合同
 
 1. **层叠表格全部用途多层合并合同**：层叠表内任一用途（`封装边框`、`芯片边框`、`运动RDL`、`运动过孔`、`固定RDL`、`固定过孔`、`禁布区`、`网络信息`、`一并导出`）均须支持同时为多个图层指定并在全流程合并叠加生效：多个 `封装边框` 经 `union_all` 合并（支持 `Polygon`/`MultiPolygon`）；多个 `芯片边框` 经 `dedup_chip_borders()`（`STRtree`/流式 `limit`，`O(N log N)` 防密层阻塞）合并去重并拒收真实面积重叠；`Connections` 按 `(layer_num, role)` 分面、仅在 RDL 夹层区间内合并同类过孔层，禁止跨中间 `运动RDL` 桥接，连续 `运动RDL` 之间不得因交叉走线短路或串芯片归属，Fan-In `固定过孔` 不得抢占 `芯片边框` 内的运动芯片端根；`WidthAnalyzer` 须合并同平面接触叠加的同类过孔为单墙；GUI 切换 `芯片边框` 导致芯片数变化时须自动清理陈旧预演状态与标签防越界崩溃。

@@ -46,6 +46,8 @@ def enable_spawn():
 
 def _initialize(data, case, roles, order, cache, parameters, settings, plans, prepared, grid, bundles, classify_events, stop):
     global _worker
+    from .worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
     from .contact import ContactModel
     from .reconstruction import Reconstructor
     from .stack import Connections
@@ -189,6 +191,18 @@ def _parallel_processes(initialize,compute,inputs,visits,workers,idle):
         yield from lanes.run(visits,idle)
 
 
+def _init_packed_lane(initialize, raw_inputs, stop):
+    """Pin BLAS/OpenMP threads BEFORE unpickling numpy-heavy lane inputs in spawn workers."""
+    from .worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
+    if isinstance(raw_inputs, (bytes, bytearray)):
+        import pickle
+        inputs = pickle.loads(raw_inputs)
+    else:
+        inputs = raw_inputs
+    initialize(*inputs, stop)
+
+
 class _ProcessLanes:
     """Bounded native workers retain their caches across successive batches."""
     def __init__(self,initialize,compute,inputs,workers):
@@ -198,10 +212,17 @@ class _ProcessLanes:
     def __enter__(self):return self
     def __exit__(self,*_):self.close()
     def _start(self):
-        from .worker_health import register_pool
+        from .worker_health import clear_pyinstaller_reset_env, register_pool
+        import pickle
+        clear_pyinstaller_reset_env()
         self.stop=self.context.Event()
+        try:
+            packed_inputs=pickle.dumps(self.inputs,protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            packed_inputs=self.inputs
         self.executor=register_pool(ProcessPoolExecutor(self.workers,mp_context=self.context,
-                                          initializer=self.initialize,initargs=(*self.inputs,self.stop)))
+                                          initializer=_init_packed_lane,
+                                          initargs=(self.initialize,packed_inputs,self.stop)))
     def close(self):
         from .worker_health import stop_pool, unregister_pool
         executor=self.executor
@@ -254,6 +275,11 @@ class _ProcessLanes:
 
 def _background_analysis(output, stop, inputs):
     """A spawned coordinator owns the geometry, rule checks and sample banks."""
+    from .worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
+    if isinstance(inputs, (bytes, bytearray)):
+        import pickle
+        inputs = pickle.loads(inputs)
     import traceback
     from .contact import ContactModel
     from .core import build_case
@@ -381,10 +407,17 @@ def run_background(inputs, cancelled, publish, log, progress=None):
 
     if cancelled.is_set():
         raise InterruptedError('用户取消')
+    from .worker_health import clear_pyinstaller_reset_env
+    import pickle
+    clear_pyinstaller_reset_env()
+    try:
+        packed_inputs = pickle.dumps(inputs, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        packed_inputs = inputs
     context = multiprocessing.get_context('spawn')
     receiver, sender = context.Pipe(duplex=False)
     stop = context.Event()
-    process = context.Process(target=_background_analysis, args=(sender, stop, inputs), name='DSA-ReconstructionYield')
+    process = context.Process(target=_background_analysis, args=(sender, stop, packed_inputs), name='DSA-ReconstructionYield')
     stopping = None
     value = None
     received_any = False

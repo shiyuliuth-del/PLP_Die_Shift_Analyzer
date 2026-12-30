@@ -13,10 +13,13 @@ _over_budget = None
 
 
 def _initialize(inputs, stop, over_budget):
+    """Pin OMP_NUM_THREADS / OPENBLAS_NUM_THREADS / MKL_NUM_THREADS / NUMEXPR_NUM_THREADS unless overridden."""
     global _session, _stop, _over_budget
-    import os
-    for var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
-        os.environ[var] = '1'
+    from .worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
+    if isinstance(inputs, (bytes, bytearray)):
+        import pickle
+        inputs = pickle.loads(inputs)
     from .measured_core import Session
     _stop, _over_budget = stop, over_budget
     _session = Session(*inputs)
@@ -67,9 +70,14 @@ class BatchWorkers:
                 s = self.session
                 inputs = (s.data,s.case,s.roles,s.motions,s.p,s.settings,s.cache,s.plan_pool,
                           s.compensation,s.prepare_output(),s.export_layers)
-                from .worker_health import register_pool, stop_pool
+                from .worker_health import clear_pyinstaller_reset_env, register_pool, stop_pool
+                import pickle
+                clear_pyinstaller_reset_env()
+                # Serialize numpy-heavy inputs as plain bytes so spawn workers pin BLAS threads
+                # BEFORE unpickling/importing numpy.
+                packed_inputs = pickle.dumps(inputs, protocol=pickle.HIGHEST_PROTOCOL)
                 pool = register_pool(ProcessPoolExecutor(self.count,mp_context=self.context,initializer=_initialize,
-                                                initargs=(inputs,self.stop,self.over_budget)))
+                                                initargs=(packed_inputs,self.stop,self.over_budget)))
                 if self.stop.is_set():
                     stop_pool(pool)
                     cancel_check()

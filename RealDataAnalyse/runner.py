@@ -15,12 +15,13 @@ import time
 import uuid
 
 from die_shift_studio.worker_health import (
-    PoolWatch, is_memory_low, register_pool, safe_rmtree, stop_pool,
+    PoolWatch, bootstrap_spawn_worker, clear_pyinstaller_reset_env, init_spawn_worker,
+    is_memory_low, register_pool, safe_rmtree, stop_pool,
     terminate_process_tree, unregister_pool, wait_memory,
 )
 from .storage import (
     GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, completion_text, copy_and_sha256,
-    default_queue_lock_path, dumps, file_matches, file_stamp, is_lock_held, sha256,
+    default_queue_lock_path, dumps, file_matches, file_stamp, is_global_queue_disabled, is_lock_held, sha256,
 )
 from .transport import (
     BACKEND_DIE_SHIFT, BACKEND_DIE_WARP, BatchPoller, Transport, RemoteError, normalize_backend, stop_reason,
@@ -137,12 +138,14 @@ class _BackgroundPolisher:
         from die_shift_studio.resources import resource_profile
         from .result_geometry import initialize_rewrite
 
-        if is_lock_held(default_queue_lock_path('finalize')):
+        if not self.runner._global_queue_disabled() and is_lock_held(default_queue_lock_path('finalize')):
             # Another RealDataAnalyse instance is finalizing/saving OAS; defer polishing to Stage 5.
             return False
         profile = resource_profile()
         per_worker = max(192, math.ceil(largest_bytes * 20 / 1024**2))
         avail = profile['available_memory_mb']
+        if self.runner.memory_mb:
+            avail = min(avail, self.runner.memory_mb)
         if avail < max(1024, per_worker * 2):
             return False
         cpu_target = max(1, min(4, profile['cpu'] // 3)) if profile['cpu'] >= 6 else 1
@@ -151,14 +154,19 @@ class _BackgroundPolisher:
         if self.runner.workers:
             bg_lanes = min(bg_lanes, max(1, self.runner.workers))
         try:
+            clear_pyinstaller_reset_env()
             self.ctx = multiprocessing.get_context('spawn')
             self.cancel = self.ctx.Event()
             self.heartbeat = self.ctx.Value('q', 0)
             self.watch.heartbeat = self.heartbeat
             self.watch.reset()
             self.lanes = bg_lanes
-            self.pool = register_pool(ProcessPoolExecutor(bg_lanes, mp_context=self.ctx, initializer=initialize_rewrite,
-                                            initargs=(self.cancel, self.heartbeat)))
+            self.pool = register_pool(ProcessPoolExecutor(
+                bg_lanes,
+                mp_context=self.ctx,
+                initializer=bootstrap_spawn_worker,
+                initargs=('RealDataAnalyse.result_geometry', 'initialize_rewrite', (self.cancel, self.heartbeat)),
+            ))
             self.runner.note(f'已启动后台进程（{bg_lanes} 路），在批量计算期间并行优化已封存 OAS 段')
             return True
         except Exception as exc:
@@ -279,7 +287,7 @@ class Runner:
                  create_cells=True, compress_output=None, backend='DieShiftAnalyze', app_dir=None, result_options=None,
                  templates=None, omit_error_packages=False, ws_gate=None, theory_coords=None,
                  track_running_state=False, layer_definition=None, save_final_map=True,
-                 marks=None, mark_arc_points=None, no_layout_output=None):
+                 marks=None, mark_arc_points=None, no_layout_output=None, no_global_queue=None):
         backend = normalize_backend(backend)
         self.database = Path(database).resolve()
         self.output = Path(output).absolute()
@@ -340,9 +348,17 @@ class Runner:
                 elif len(self.templates) > 1:
                     self._post_merge_templates = True
         self.endpoint = str(Path(endpoint).resolve())
-        if not 0 <= workers <= 64 or (memory_mb != 0 and not 128 <= memory_mb <= 1048576) or not 0 <= retries <= 10 or timeout < 0:
+        if (isinstance(workers, bool) or not isinstance(workers, int) or not 0 <= workers <= 64
+                or isinstance(memory_mb, bool) or not isinstance(memory_mb, int)
+                or (memory_mb != 0 and not 128 <= memory_mb <= 1048576)
+                or isinstance(retries, bool) or not 0 <= retries <= 10 or timeout < 0):
             raise ValueError('并发、内存、重试或超时设置超出范围')
-        self.workers, self.memory_mb, self.retries, self.timeout = workers, memory_mb, retries, timeout
+        from die_shift_studio.resources import effective_resource_quota
+        quota_w, quota_mb = effective_resource_quota(workers=workers, memory_mb=memory_mb)
+        eff_workers = min(64, quota_w) if quota_w else workers
+        eff_memory_mb = max(128, min(1048576, quota_mb)) if quota_mb else memory_mb
+        self.workers, self.memory_mb, self.retries, self.timeout = eff_workers, eff_memory_mb, retries, timeout
+        self._no_global_queue_explicit = no_global_queue
         limits = nominal_limits(bypass_limits)
         self.bypass_limits = limits if all(limits) else None
         limits = nominal_limits(skip_drc_limits)
@@ -437,6 +453,9 @@ class Runner:
         self._stage = (1, 8, '核对配置与输入')
 
     TOTAL_STAGES = 8
+
+    def _global_queue_disabled(self):
+        return is_global_queue_disabled(self._no_global_queue_explicit)
 
     def _stage_impact(self):
         idx = self._stage[0]
@@ -1478,7 +1497,7 @@ class Runner:
         from die_shift_studio.resources import resource_profile
         # If another instance is concurrently finalizing/saving an OAS and free RAM is tight,
         # pause briefly before launching a new compute batch so neither process hits bad allocation.
-        if isinstance(self.transport, Transport):
+        if isinstance(self.transport, Transport) and not self._global_queue_disabled():
             finalize_lock = default_queue_lock_path('finalize')
             waited_mem = False
             while is_lock_held(finalize_lock) and resource_profile()['available_memory_mb'] < 1536:
@@ -2013,7 +2032,7 @@ class Runner:
         from die_shift_studio.resources import resource_profile
         profile = resource_profile()
         cpu = profile['cpu']
-        compute_active = is_lock_held(default_queue_lock_path('compute'))
+        compute_active = (not self._global_queue_disabled()) and is_lock_held(default_queue_lock_path('compute'))
         if compute_active:
             # Another RealDataAnalyse instance is computing packages in parallel;
             # leave generous CPU and RAM headroom so neither instance stalls or OOMs.
@@ -2132,9 +2151,14 @@ class Runner:
 
             frozen = bool(getattr(sys, 'frozen', False))
             rpool_workers = min(max_lanes, 6) if (frozen and len(jobs) == 1) else max_lanes
+            clear_pyinstaller_reset_env()
             ctx = multiprocessing.get_context('spawn')
             done_set = set()
-            rpool = register_pool(ProcessPoolExecutor(max_workers=rpool_workers, mp_context=ctx))
+            rpool = register_pool(ProcessPoolExecutor(
+                max_workers=rpool_workers,
+                mp_context=ctx,
+                initializer=init_spawn_worker,
+            ))
             completed_ok = False
             stopped = False
             try:
@@ -2178,12 +2202,17 @@ class Runner:
                 remaining = iter(todo)
                 pending = {}
                 completed_indices = set()
+                clear_pyinstaller_reset_env()
                 ctx = multiprocessing.get_context('spawn')
                 cancel = ctx.Event()
                 heartbeat = ctx.Value('q', 0)
                 try:
-                    pool = register_pool(ProcessPoolExecutor(lanes, mp_context=ctx, initializer=initialize_rewrite,
-                                             initargs=(cancel, heartbeat)))
+                    pool = register_pool(ProcessPoolExecutor(
+                        lanes,
+                        mp_context=ctx,
+                        initializer=bootstrap_spawn_worker,
+                        initargs=('RealDataAnalyse.result_geometry', 'initialize_rewrite', (cancel, heartbeat)),
+                    ))
                     pool_completed = False
                     pool_stopped = False
                     try:
@@ -2303,6 +2332,7 @@ class Runner:
         if not join and final and len(segments) < 2:
             return None
         if (not final and join is None and not getattr(self, '_holding_finalize', False)
+                and not self._global_queue_disabled()
                 and is_lock_held(default_queue_lock_path('finalize'))):
             # Another RealDataAnalyse instance is currently finalizing/saving OAS; defer background join until Stage 6.
             return None
@@ -2715,8 +2745,12 @@ class Runner:
                     will_post = True
             join_level = 1 if will_post else level
             seg_bytes = sum(Path(segment['stage']).stat().st_size for segment in segments)
-            avail_bytes = resource_profile()['available_memory_mb'] * 1024**2
-            ram_ratio = .35 if is_lock_held(default_queue_lock_path('compute')) else .45
+            prof_join = resource_profile()
+            avail_mb_join = prof_join['available_memory_mb']
+            if self.memory_mb:
+                avail_mb_join = min(avail_mb_join, self.memory_mb)
+            avail_bytes = avail_mb_join * 1024**2
+            ram_ratio = .35 if (not self._global_queue_disabled() and is_lock_held(default_queue_lock_path('compute'))) else .45
             use_fast_compose = (self.total <= DEFAULT_SHARD_LIMIT) or (seg_bytes * 48 <= avail_bytes * ram_ratio)
             # If 1-core background CBlockJoin still has most segments un-loaded AND multi-core
             # compose_cblock can actually use >=2 workers, prefer parallel compose_cblock.
@@ -2733,7 +2767,9 @@ class Runner:
                 prof = resource_profile()
                 largest_seg = max((Path(s['stage']).stat().st_size for s in segments), default=0)
                 est_per_worker = max(192, math.ceil(largest_seg * 18 / 1024**2))
-                cblock_can_parallel = (prof['cpu'] >= 3 and int(prof['available_memory_mb'] * 0.45) // est_per_worker >= 2)
+                cblock_avail_mb = min(prof['available_memory_mb'], self.memory_mb) if self.memory_mb else prof['available_memory_mb']
+                cblock_cpu_ok = (self.workers >= 2) if self.workers else (prof['cpu'] >= 3)
+                cblock_can_parallel = (cblock_cpu_ok and int(cblock_avail_mb * 0.45) // est_per_worker >= 2)
                 if cblock_can_parallel and len(segments) - bg_join.loaded >= 4 and bg_join.loaded < len(segments) // 2:
                     self._close_join()
                     self._join_disabled = True
@@ -2751,6 +2787,8 @@ class Runner:
                             segments, stage, self.stop, level=join_level, compact=compact,
                             template_text=template_text,
                             on_progress=lambda text: self.phase(text, stage_fraction=0.5),
+                            workers=self.workers, memory_mb=self.memory_mb,
+                            no_global_queue=self._global_queue_disabled(),
                         )
                         merged_ok = True
                     except InterruptedError:
@@ -2769,10 +2807,12 @@ class Runner:
                             gc.collect()
                             self.note(f'内存受限，自动切换流式低内存模式合并图纸：{exc}', 'WARNING')
                             compose_streamed(segments, stage, self.stop, join_level,
-                                             template_text=template_text, on_progress=self.phase)
+                                             template_text=template_text, on_progress=self.phase,
+                                             workers=self.workers, memory_mb=self.memory_mb)
                     else:
                         compose_streamed(segments, stage, self.stop, join_level,
-                                         template_text=template_text, on_progress=self.phase)
+                                         template_text=template_text, on_progress=self.phase,
+                                         workers=self.workers, memory_mb=self.memory_mb)
             if not stage.is_file() or stage.stat().st_size <= 0:
                 raise ValueError('整合后的最终 OAS 文件缺失或为空')
             digest = file_stamp(stage)
@@ -3408,12 +3448,14 @@ class Runner:
                     if self.no_layout_output:
                         if ledger.get('state') == 'completed':
                             return self.completed_result()
-                        finalize_guard = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
+                        finalize_guard = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress,
+                                                         disabled=self._global_queue_disabled())
                                           if isinstance(self.transport, Transport) else nullcontext())
                         with finalize_guard:
                             if self.publish_reports_only():
                                 return self.completed_result()
-                    finalize_guard = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
+                    finalize_guard = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress,
+                                                     disabled=self._global_queue_disabled())
                                       if isinstance(self.transport, Transport) else nullcontext())
                     with finalize_guard:
                         try:
@@ -3459,14 +3501,16 @@ class Runner:
                         self._pending_seals = []
                         if saved < self.total:
                             self.set_stage(2, '排队与连接后端', '等待计算队列并连接预演服务')
-                            compute_queue = (GlobalRunQueue(role='compute', stop=self.stop, progress=self.progress)
+                            compute_queue = (GlobalRunQueue(role='compute', stop=self.stop, progress=self.progress,
+                                                            disabled=self._global_queue_disabled())
                                              if isinstance(self.transport, Transport) else nullcontext())
                             backend_lock = nullcontext()
                             if isinstance(self.transport, Transport):
                                 endpoint = self.transport.endpoint
                                 endpoint.parent.mkdir(parents=True, exist_ok=True)
                                 backend_lock = GlobalRunQueue(str(endpoint) + '.batch-run', stop=self.stop,
-                                                              progress=self.progress, label='同一后端入口已有其他任务运行')
+                                                              progress=self.progress, label='同一后端入口已有其他任务运行',
+                                                              disabled=False)
                             with compute_queue, backend_lock:
                                 while saved + sum(s['completed'] for s in self._pending_seals) < self.total:
                                     self.set_stage(2, '排队与连接后端', '核对后端工程与任务身份')
@@ -3496,7 +3540,8 @@ class Runner:
                             # Compute queue lock is now RELEASED so the next waiting instance can
                             # start batch computing packages while this instance polishes & saves OAS.
                         segments = ledger.get('sealed_segments', [])
-                        finalize_queue = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress)
+                        finalize_queue = (GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress,
+                                                         disabled=self._global_queue_disabled())
                                           if isinstance(self.transport, Transport) else nullcontext())
                         with finalize_queue:
                             self._holding_finalize = True

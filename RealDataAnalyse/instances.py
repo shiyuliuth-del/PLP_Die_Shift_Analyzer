@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import time
 
-from .storage import Lease
+from .storage import Lease, is_lock_held
 from .transport import (
     BACKEND_DIE_SHIFT, BackendMismatch, Transport, backend_display_name, default_endpoint,
     match_backend_name, normalize_backend, update_linked_backend,
@@ -15,6 +15,129 @@ from .transport import (
 def project_endpoint(project, backend=BACKEND_DIE_SHIFT):
     key = hashlib.sha256(os.path.normcase(str(Path(project).resolve())).encode()).hexdigest()[:24]
     return default_endpoint(backend).parent / ('endpoint-project-' + key + '.json')
+
+
+def _descriptor_pid_alive(descriptor):
+    """Return True if descriptor's PID is alive (or conservatively unknown), False if definitely exited."""
+    if not isinstance(descriptor, dict):
+        return None
+    pid = descriptor.get('pid')
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        import psutil
+        try:
+            proc = psutil.Process(pid)
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return False
+            if 'process_created' in descriptor:
+                raw_created = descriptor['process_created']
+                if isinstance(raw_created, bool):
+                    return True
+                try:
+                    recorded = float(raw_created)
+                except (TypeError, ValueError):
+                    return True
+                if abs(proc.create_time() - recorded) >= 0.05:
+                    return False
+            return True
+        except psutil.NoSuchProcess:
+            return False
+        except psutil.AccessDenied:
+            return True
+    except ImportError:
+        if os.name == 'nt':
+            try:
+                import ctypes
+                kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                STILL_ACTIVE = 259
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+                if not handle:
+                    return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> conservatively alive
+                try:
+                    code = ctypes.c_ulong(0)
+                    if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                        return int(code.value) == STILL_ACTIVE
+                    return True
+                finally:
+                    kernel32.CloseHandle(handle)
+            except Exception:
+                return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+
+def cleanup_stale_project_endpoints(folder, *, protect=(), corrupt_age_seconds=60.0):
+    """Remove stale ``endpoint-project-*.json`` files belonging to exited PIDs so the 256-file cap never trips."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return 0
+    protected = set()
+    for item in protect or ():
+        try:
+            protected.add(Path(item).resolve())
+        except OSError:
+            continue
+    removed = 0
+    now = time.time()
+    for ep in list(folder.glob('endpoint-project-*.json')):
+        try:
+            if ep.is_symlink() or not ep.is_file():
+                continue
+            resolved = ep.resolve()
+            if resolved in protected:
+                continue
+            if is_lock_held(str(ep) + '.startup'):
+                continue
+            # Phase 1: non-intrusive peek so live endpoints never create extra .startup.lock files.
+            try:
+                desc = json.loads(ep.read_text(encoding='utf-8-sig'))
+            except (OSError, ValueError):
+                desc = None
+            alive = _descriptor_pid_alive(desc)
+            if alive is True:
+                continue
+            if alive is None:
+                try:
+                    if (now - ep.stat().st_mtime) < float(corrupt_age_seconds):
+                        continue
+                except OSError:
+                    continue
+            # Phase 2: hold the startup Lease and double-check before unlinking to prevent TOCTOU races.
+            try:
+                startup_lease = Lease(str(ep) + '.startup')
+            except (RuntimeError, OSError):
+                continue
+            with startup_lease:
+                if ep.is_symlink() or not ep.is_file():
+                    continue
+                try:
+                    desc2 = json.loads(ep.read_text(encoding='utf-8-sig'))
+                except (OSError, ValueError):
+                    desc2 = None
+                alive2 = _descriptor_pid_alive(desc2)
+                if alive2 is False:
+                    ep.unlink(missing_ok=True)
+                    removed += 1
+                elif alive2 is None:
+                    try:
+                        age2 = time.time() - ep.stat().st_mtime
+                    except OSError:
+                        continue
+                    if age2 >= float(corrupt_age_seconds):
+                        ep.unlink(missing_ok=True)
+                        removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def project_matches(info, project):
@@ -99,6 +222,7 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
     candidates = [preferred] if exact else [preferred, dedicated, base_default]
     if not exact:
         folder = base_default.parent
+        cleanup_stale_project_endpoints(folder, protect=(preferred, dedicated))
         others = list(folder.glob('endpoint*.json')) if folder.is_dir() else []
         if len(others) > 256:
             raise ValueError('IPC入口过多，请明确选择目标实例入口')

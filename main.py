@@ -34,6 +34,10 @@ def _quick_is_headless_hint(raw_argv) -> bool:
 
 
 if __name__=='__main__':
+    if any(arg == '--multiprocessing-fork' or arg.startswith('--multiprocessing-fork') for arg in sys.argv[1:]):
+        for _blas_var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+            if not str(os.environ.get(_blas_var, '')).strip():
+                os.environ[_blas_var] = '1'
     try:
         multiprocessing.freeze_support()
     except (PermissionError, OSError, EOFError):
@@ -45,6 +49,8 @@ if __name__=='__main__':
         if any(arg == '--multiprocessing-fork' or arg.startswith('--multiprocessing-fork') for arg in sys.argv[1:]):
             raise SystemExit(0)
         raise
+    # Prevent spawned same-EXE ProcessPoolExecutor workers from re-extracting a fresh _MEI* temp dir.
+    os.environ.pop('PYINSTALLER_RESET_ENVIRONMENT', None)
     try:
         from die_shift_studio.openssl_compat import disable_legacy_provider
         disable_legacy_provider()

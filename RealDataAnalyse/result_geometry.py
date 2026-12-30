@@ -1115,7 +1115,9 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
     import os
     from pathlib import Path
     import time
-    from die_shift_studio.worker_health import register_pool, stop_pool, tick_heartbeat, unregister_pool
+    from die_shift_studio.worker_health import (
+        clear_pyinstaller_reset_env, init_spawn_worker, register_pool, stop_pool, tick_heartbeat, unregister_pool,
+    )
     layout = gdstk.read_oas(source)
     tick_heartbeat(heartbeat)
     shared_pool = ring_pool
@@ -1126,7 +1128,12 @@ def rewrite(source, target, options, warp, layers, bounds, keep_cells, receipt, 
         from concurrent.futures import ProcessPoolExecutor
         import multiprocessing
         try:
-            shared_pool = register_pool(ProcessPoolExecutor(max_workers=int(ring_workers), mp_context=multiprocessing.get_context('spawn')))
+            clear_pyinstaller_reset_env()
+            shared_pool = register_pool(ProcessPoolExecutor(
+                max_workers=int(ring_workers),
+                mp_context=multiprocessing.get_context('spawn'),
+                initializer=init_spawn_worker,
+            ))
             owns_shared_pool = True
         except Exception:
             shared_pool = None
@@ -1158,7 +1165,10 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                   on_progress=None):
     import os
     from pathlib import Path
-    from die_shift_studio.worker_health import PoolWatch, SafeTemporaryDirectory, register_pool, stop_pool, tick_heartbeat, unregister_pool
+    from die_shift_studio.worker_health import (
+        PoolWatch, SafeTemporaryDirectory, clear_pyinstaller_reset_env, init_spawn_worker,
+        register_pool, stop_pool, tick_heartbeat, unregister_pool,
+    )
     ws_result = (None, None, {}) if ws_return_per_package else (None, None)
     if ws_rdl_layers:
         if on_progress is not None:
@@ -1233,8 +1243,13 @@ def _rewrite_body(layout, packages, target, options, warp, layers, bounds, keep_
                 owns_pool = ring_pool is None
                 try:
                     if owns_pool:
+                        clear_pyinstaller_reset_env()
                         ctx = multiprocessing.get_context('spawn')
-                        active_pool = register_pool(ProcessPoolExecutor(max_workers=workers, mp_context=ctx))
+                        active_pool = register_pool(ProcessPoolExecutor(
+                            max_workers=workers,
+                            mp_context=ctx,
+                            initializer=init_spawn_worker,
+                        ))
                     else:
                         active_pool = ring_pool
                     ring_completed_ok = False
@@ -1699,6 +1714,8 @@ def optimize_single_cell(cell, grid, result_options, *, protected=(), stop=None)
 
 def initialize_rewrite(stop, heartbeat=None):
     global _rewrite_stop, _rewrite_heartbeat
+    from die_shift_studio.worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
     _rewrite_stop = stop
     _rewrite_heartbeat = heartbeat
 

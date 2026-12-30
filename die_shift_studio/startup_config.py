@@ -71,6 +71,7 @@ _CANCEL_FILE_KEYS = ('cancel_file',)
 _LOG_FILE_KEYS = ('log_file',)
 _WORKERS_KEYS = ('workers', 'max_workers')
 _MEMORY_MB_KEYS = ('memory_mb', 'max_memory_mb')
+_NO_GLOBAL_QUEUE_KEYS = ('no_global_queue', 'disable_global_queue')
 _RESULT_OPTIONS_KEYS = ('result_options',)
 _BYPASS_ENABLED_KEYS = ('bypass_enabled',)
 _BYPASS_LIMITS_KEYS = ('bypass_limits',)
@@ -180,6 +181,7 @@ class StartupConfig:
     log_file: Path | None = None
     workers: int | None = None
     memory_mb: int | None = None
+    no_global_queue: bool | None = None
     result_options: dict | None = None
     bypass_enabled: bool | None = None
     bypass_limits: list[float] | None = None
@@ -1335,20 +1337,69 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             **_parse_real_data_compute_overrides(section, top, filename=path.name, warnings=warnings),
         )
 
+    no_global_queue = None
+    if app == 'real_data':
+        ngq_matches = _lookup_all(section, _NO_GLOBAL_QUEUE_KEYS) or _lookup_all(top, _NO_GLOBAL_QUEUE_KEYS)
+        if ngq_matches:
+            raw_ngq = ngq_matches[0][1]
+            if raw_ngq is not None:
+                parsed_ngq, ngq_warn = _parse_bool(raw_ngq, None, field='no_global_queue', filename=path.name)
+                if ngq_warn:
+                    warnings.append(ngq_warn)
+                else:
+                    no_global_queue = parsed_ngq
+
     # Determine enable flag: section overrides top-level; defaults to True when omitted.
     enabled = _resolve_bool_field(section, top, _ENABLE_KEYS, True, field='auto_open', filename=path.name, warnings=warnings)
     if not enabled:
+        ds_workers = None
+        ds_memory_mb = None
+        if app == 'die_shift':
+            ds_workers = _resolve_optional_int_limit(
+                section, top, _WORKERS_KEYS,
+                lo=MIN_WORKERS, hi=MAX_WORKERS,
+                field='workers', filename=path.name, warnings=warnings,
+                env_fallback=None,
+                allow_float=False,
+            )
+            ds_memory_mb = _resolve_optional_int_limit(
+                section, top, _MEMORY_MB_KEYS,
+                lo=MIN_MEMORY_MB, hi=MAX_MEMORY_MB,
+                field='memory_mb', filename=path.name, warnings=warnings,
+                env_fallback=None,
+                allow_float=True,
+            )
         return StartupConfig(
             config_path=path,
             enabled=False,
             raw_project=raw_project,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            workers=ds_workers,
+            memory_mb=ds_memory_mb,
+            no_global_queue=no_global_queue,
             **wf_common,
             explicit_disable=True,
             **layer_fields,
             warning='；'.join(warnings),
         )
+
+    # Parse resource quotas before project-presence early returns so quota-only startup JSONs
+    # paired with CLI --project still apply workers/memory_mb cleanly for both apps.
+    workers = _resolve_optional_int_limit(
+        section, top, _WORKERS_KEYS,
+        lo=MIN_WORKERS, hi=MAX_WORKERS,
+        field='workers', filename=path.name, warnings=warnings,
+        env_fallback=env_defaults['workers'],
+        allow_float=False,
+    )
+    memory_mb = _resolve_optional_int_limit(
+        section, top, _MEMORY_MB_KEYS,
+        lo=MIN_MEMORY_MB, hi=MAX_MEMORY_MB,
+        field='memory_mb', filename=path.name, warnings=warnings,
+        env_fallback=env_defaults['memory_mb'],
+        allow_float=True,
+    )
 
     # Determine target project: section overrides top-level (even empty string / null disables).
     if len(proj_matches) > 1:
@@ -1362,6 +1413,9 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             enabled=False,
             initial_tab=initial_tab,
             backend_dirs=backend_dirs,
+            workers=workers,
+            memory_mb=memory_mb,
+            no_global_queue=no_global_queue,
             **wf_common,
             **layer_fields,
             warning='；'.join(warnings),
@@ -1482,10 +1536,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
     auto_create_task = False
     auto_compute_panel = False
     auto_close_on_finish = False
-    workers = None
-    memory_mb = None
     if app == 'real_data':
-        env_defaults = load_env_automation_defaults()
         auto_create_task = _resolve_optional_bool_with_env(
             section, top, _AUTO_CREATE_TASK_KEYS,
             field='auto_create_task', filename=path.name, warnings=warnings,
@@ -1505,20 +1556,6 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
             section, top, _AUTO_CLOSE_ON_FINISH_KEYS,
             field='auto_close_on_finish', filename=path.name, warnings=warnings,
             env_fallback=finish_env_fallback, default=auto_compute_panel,
-        )
-        workers = _resolve_optional_int_limit(
-            section, top, _WORKERS_KEYS,
-            lo=MIN_WORKERS, hi=MAX_WORKERS,
-            field='workers', filename=path.name, warnings=warnings,
-            env_fallback=env_defaults['workers'],
-            allow_float=False,
-        )
-        memory_mb = _resolve_optional_int_limit(
-            section, top, _MEMORY_MB_KEYS,
-            lo=MIN_MEMORY_MB, hi=MAX_MEMORY_MB,
-            field='memory_mb', filename=path.name, warnings=warnings,
-            env_fallback=env_defaults['memory_mb'],
-            allow_float=True,
         )
     else:
         auto_close_on_finish = _resolve_bool_field(
@@ -1541,6 +1578,7 @@ def load_startup_config(app, base_dir=None, *, config_path=None):
         auto_close_on_finish=auto_close_on_finish,
         workers=workers,
         memory_mb=memory_mb,
+        no_global_queue=no_global_queue,
         **wf_common,
         **layer_fields,
         warning='；'.join(warnings),

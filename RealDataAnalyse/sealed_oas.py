@@ -380,7 +380,7 @@ def _encode_segment_worker(stage_path, idx, level, template_text):
     return signature, g_cells, other_cells, top_blocks
 
 
-def compose_streamed(segments, destination, stop, level=6, *, template_text=None, on_progress=None):
+def compose_streamed(segments, destination, stop, level=6, *, template_text=None, on_progress=None, workers=0, memory_mb=0):
     """Join writer-generated shards with bounded parallel encoding; spool only the top body on disk."""
     from concurrent.futures import ProcessPoolExecutor
     from concurrent.futures.process import BrokenProcessPool
@@ -391,15 +391,21 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
     import sys
     import zlib
     from die_shift_studio.oas_stream import real, string, uint
-    from die_shift_studio.resources import resource_profile
+    from die_shift_studio.resources import effective_resource_quota, resource_profile
 
     template_text = template_text or {}
     profile = resource_profile()
     cpu = profile['cpu']
+    quota_w, quota_mb = effective_resource_quota(workers=workers, memory_mb=memory_mb)
     largest = max((Path(s['stage']).stat().st_size for s in segments), default=0)
     per_worker = max(192, math.ceil(largest * 24 / 1024**2))
-    mem_cap = max(1, int(profile['available_memory_mb'] * .45) // per_worker)
-    max_workers = min(4, max(1, cpu - 2 if cpu >= 6 else cpu - 1), mem_cap, len(segments))
+    avail_mb = profile['available_memory_mb']
+    eff_mem_mb = min(avail_mb, quota_mb) if quota_mb else avail_mb
+    mem_cap = max(1, int(eff_mem_mb * .45) // per_worker)
+    cpu_cap = max(1, cpu - 2 if cpu >= 6 else cpu - 1)
+    if quota_w:
+        cpu_cap = max(1, min(cpu_cap, quota_w))
+    max_workers = max(1, min(4, cpu_cap, mem_cap, len(segments)))
     if getattr(sys, 'frozen', False):
         max_workers = min(max_workers, 3)
     use_pool = len(segments) >= 4 and max_workers >= 2
@@ -510,11 +516,19 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
 
             written_idx = 0
             if use_pool:
-                from die_shift_studio.worker_health import PoolWatch, register_pool, stop_pool, unregister_pool
+                from die_shift_studio.worker_health import (
+                    PoolWatch, clear_pyinstaller_reset_env, init_spawn_worker,
+                    register_pool, stop_pool, unregister_pool,
+                )
                 from concurrent.futures import wait
+                clear_pyinstaller_reset_env()
                 ctx = multiprocessing.get_context('spawn')
                 window = max_workers * 2
-                pool = register_pool(ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx))
+                pool = register_pool(ProcessPoolExecutor(
+                    max_workers=max_workers,
+                    mp_context=ctx,
+                    initializer=init_spawn_worker,
+                ))
                 pool_ok = False
                 pool_stopped = False
                 try:
@@ -597,6 +611,8 @@ def compose_streamed(segments, destination, stop, level=6, *, template_text=None
 
 def _incremental_writer_main(destination, level, template_text, cmd_q, ack_q, cancel_ev):
     """Dedicated background process that polishes (if requested) and streams sealed segments into the final OAS."""
+    from die_shift_studio.worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
     import gdstk
     import struct
     import zlib
@@ -736,7 +752,8 @@ class IncrementalOasWriter:
         if self._proc is not None or self.failed:
             return not self.failed
         try:
-            from die_shift_studio.worker_health import register_process
+            from die_shift_studio.worker_health import clear_pyinstaller_reset_env, register_process
+            clear_pyinstaller_reset_env()
             self.destination.parent.mkdir(parents=True, exist_ok=True)
             self._proc = register_process(self._ctx.Process(
                 target=_incremental_writer_main,
@@ -851,6 +868,8 @@ class IncrementalOasWriter:
 
 def _native_join_worker(commands, replies, stop, destination, level, compact, template_text, temp_path=None):
     """Read each verified segment once, retaining the native layout until finalization."""
+    from die_shift_studio.worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
     def segments():
         while True:
             path = commands.get()
@@ -875,7 +894,8 @@ class NativeJoin:
         import time
         import uuid
 
-        from die_shift_studio.worker_health import register_process
+        from die_shift_studio.worker_health import clear_pyinstaller_reset_env, register_process
+        clear_pyinstaller_reset_env()
         ctx = multiprocessing.get_context('spawn')
         self.commands = ctx.Queue()
         self.replies = ctx.Queue()
@@ -1354,28 +1374,37 @@ class _CBlockStreamAssembler:
             pass
 
 
-def compose_cblock(segments, destination, stop, *, level=6, compact=False, template_text=None, on_progress=None):
+def compose_cblock(segments, destination, stop, *, level=6, compact=False, template_text=None, on_progress=None, workers=0, memory_mb=0, no_global_queue=None):
     """Parallel C++ gdstk CBLOCK compression + zero-recompression streaming splice (O(1) RAM)."""
     from concurrent.futures import ProcessPoolExecutor, wait as cf_wait, FIRST_COMPLETED
     from concurrent.futures.process import BrokenProcessPool
     import math
     import multiprocessing
-    from die_shift_studio.resources import resource_profile
-    from die_shift_studio.worker_health import PoolWatch, register_pool, stop_pool, unregister_pool
-    from .storage import default_queue_lock_path, is_lock_held
+    from die_shift_studio.resources import effective_resource_quota, resource_profile
+    from die_shift_studio.worker_health import (
+        PoolWatch, clear_pyinstaller_reset_env, init_spawn_worker,
+        register_pool, stop_pool, unregister_pool,
+    )
+    from .storage import default_queue_lock_path, is_global_queue_disabled, is_lock_held
 
     profile = resource_profile()
+    quota_w, quota_mb = effective_resource_quota(workers=workers, memory_mb=memory_mb)
     largest = max((Path(s['stage']).stat().st_size for s in segments), default=0)
     per_worker = max(192, math.ceil(largest * 18 / 1024**2))
-    compute_active = is_lock_held(default_queue_lock_path('compute'))
+    compute_active = (not is_global_queue_disabled(no_global_queue)) and is_lock_held(default_queue_lock_path('compute'))
     mem_ratio = 0.30 if compute_active else 0.45
     cpu_cap = min(3, max(1, profile['cpu'] // 3)) if compute_active else min(8, max(1, profile['cpu'] - 1))
-    mem_cap = max(1, int(profile['available_memory_mb'] * mem_ratio) // per_worker)
+    if quota_w:
+        cpu_cap = max(1, min(cpu_cap, quota_w))
+    avail_mb = profile['available_memory_mb']
+    eff_mem_mb = min(avail_mb, quota_mb) if quota_mb else avail_mb
+    mem_cap = max(1, int(eff_mem_mb * mem_ratio) // per_worker)
     lanes = max(1, min(len(segments), cpu_cap, mem_cap))
     total = len(segments)
     assembler = _CBlockStreamAssembler(destination, level, template_text)
     try:
         if lanes >= 2 and total >= 2:
+            clear_pyinstaller_reset_env()
             ctx = multiprocessing.get_context('spawn')
             in_flight_limit = lanes + 1
             next_submit = 0
@@ -1383,7 +1412,11 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
             futures = {}
             ready = {}
             watch = PoolWatch(label='并行 CBLOCK 合图进程')
-            pool = register_pool(ProcessPoolExecutor(max_workers=lanes, mp_context=ctx))
+            pool = register_pool(ProcessPoolExecutor(
+                max_workers=lanes,
+                mp_context=ctx,
+                initializer=init_spawn_worker,
+            ))
             completed_ok = False
             stopped = False
             try:
@@ -1457,6 +1490,8 @@ def compose_cblock(segments, destination, stop, *, level=6, compact=False, templ
 
 def _cblock_join_worker(commands, replies, stop, destination, level, compact, template_text, temp_path=None):
     """Background O(1)-RAM OASIS assembler that compresses and streams each segment as soon as ready."""
+    from die_shift_studio.worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
     assembler = _CBlockStreamAssembler(destination, level, template_text, temp_path=temp_path)
     try:
         while True:
@@ -1489,8 +1524,9 @@ class CBlockJoin:
         import multiprocessing
         import time
         import uuid
-        from die_shift_studio.worker_health import register_process
+        from die_shift_studio.worker_health import clear_pyinstaller_reset_env, register_process
 
+        clear_pyinstaller_reset_env()
         ctx = multiprocessing.get_context('spawn')
         self.commands = ctx.Queue()
         self.replies = ctx.Queue()

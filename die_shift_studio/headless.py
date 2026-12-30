@@ -178,6 +178,7 @@ class HeadlessLog:
         self._lock = threading.Lock()
 
     def open(self, fallback_dir: Path | None = None) -> 'HeadlessLog':
+        pid = os.getpid()
         candidates: list[Path] = []
         if self.path is not None:
             candidates.append(self.path)
@@ -186,8 +187,8 @@ class HeadlessLog:
             if env_log and '\x00' not in env_log:
                 candidates.append(Path(os.path.expandvars(env_log)).expanduser().resolve())
             if fallback_dir is not None:
-                candidates.append((Path(fallback_dir).resolve() / 'logs' / 'DieShiftAnalyze_headless.log').resolve())
-            candidates.append((Path(tempfile.gettempdir()) / 'DieShiftAnalyze_headless.log').resolve())
+                candidates.append((Path(fallback_dir).resolve() / 'logs' / f'DieShiftAnalyze_headless_{pid}.log').resolve())
+            candidates.append((Path(tempfile.gettempdir()) / f'DieShiftAnalyze_headless_{pid}.log').resolve())
         for cand in candidates:
             try:
                 cand.parent.mkdir(parents=True, exist_ok=True)
@@ -456,6 +457,24 @@ def run_headless(argv=None, *, base_dir=None, stdout_stream=None) -> int:
     result_file = _opt_path(args.result, None, (ENV_RESULT_FILE,))
     cancel_file = _opt_path(args.cancel_file, None, ENV_CANCEL_FILES)
     log_path = _opt_path(args.log, None, (ENV_LOG_PATH,))
+    if log_path is None:
+        peek_cfg = args.config or (os.environ.get('PLP_WF_STARTUP_CONFIG') or '').strip()
+        if peek_cfg and '\x00' not in peek_cfg:
+            try:
+                peek_p = Path(os.path.expandvars(peek_cfg)).expanduser().resolve()
+                if peek_p.is_file():
+                    peek_loaded = load_startup_config('die_shift', config_path=peek_p)
+                    if peek_loaded.log_file is not None:
+                        log_path = peek_loaded.log_file
+            except (OSError, ValueError):
+                pass
+        elif not (base_dir is None and str(os.environ.get('DIE_SHIFT_WORKBENCH', '')).strip().lower() in ('1', 'true', 'yes', 'on')):
+            try:
+                peek_loaded = load_startup_config('die_shift', base_dir=base_dir)
+                if peek_loaded.log_file is not None:
+                    log_path = peek_loaded.log_file
+            except (OSError, ValueError):
+                pass
 
     temp_files: set[Path] = set()
     log = HeadlessLog(log_path, stream=stdout_stream)
@@ -466,6 +485,7 @@ def run_headless(argv=None, *, base_dir=None, stdout_stream=None) -> int:
     watcher = None
     result_payload: dict | None = None
     exit_code = EXIT_RUNTIME_ERROR
+    prev_limits = None
 
     def _on_cancel(reason: str) -> None:
         if not cancel_reason[0]:
@@ -548,6 +568,19 @@ def run_headless(argv=None, *, base_dir=None, stdout_stream=None) -> int:
 
         if cfg is not None and cfg.warning:
             log.warn(cfg.warning)
+
+        from .resources import configure_limits, get_configured_limits
+        from .startup_config import load_env_automation_defaults
+        env_auto = load_env_automation_defaults()
+        use_cfg_quota = (cfg is not None and cfg.config_path is not None and not cfg.fatal_error)
+        eff_workers = cfg.workers if use_cfg_quota else env_auto['workers']
+        eff_memory_mb = cfg.memory_mb if use_cfg_quota else env_auto['memory_mb']
+        prev_limits = get_configured_limits()
+        if eff_workers is not None or eff_memory_mb is not None:
+            configure_limits(int(eff_workers or 0), int(eff_memory_mb or 0))
+            log.info(
+                f'已应用资源配额限制：workers={eff_workers or "自动"}，memory_mb={eff_memory_mb or "自动"}'
+            )
 
         # Install lock-free POSIX SIGTERM / SIGINT handlers in main thread.
         if threading.current_thread() is threading.main_thread():
@@ -851,6 +884,12 @@ def run_headless(argv=None, *, base_dir=None, stdout_stream=None) -> int:
             cleanup_registered_resources()
         except Exception:
             pass
+        if prev_limits is not None:
+            try:
+                from .resources import configure_limits
+                configure_limits(prev_limits[0], prev_limits[1])
+            except Exception:
+                pass
         for tmp_path in list(temp_files):
             try:
                 tmp_path.unlink(missing_ok=True)

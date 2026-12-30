@@ -20,6 +20,42 @@ _ACTIVE_POOLS = set()
 _ACTIVE_PROCS = set()
 _DLL_DIR_LOCK = threading.Lock()
 
+BLAS_THREAD_ENV_VARS = (
+    'OMP_NUM_THREADS',
+    'OPENBLAS_NUM_THREADS',
+    'MKL_NUM_THREADS',
+    'NUMEXPR_NUM_THREADS',
+)
+
+
+def clear_pyinstaller_reset_env():
+    """Remove PYINSTALLER_RESET_ENVIRONMENT so spawned same-EXE workers reuse _MEIPASS."""
+    return os.environ.pop('PYINSTALLER_RESET_ENVIRONMENT', None)
+
+
+def pin_worker_blas_threads(env=None):
+    """Pin BLAS/OpenMP worker thread counts to 1 unless already explicitly set by outer env."""
+    target = os.environ if env is None else env
+    for var in BLAS_THREAD_ENV_VARS:
+        if not str(target.get(var, '')).strip():
+            target[var] = '1'
+    return target
+
+
+def init_spawn_worker():
+    """Default ProcessPoolExecutor('spawn') worker initializer preventing BLAS thread storms."""
+    pin_worker_blas_threads()
+
+
+def bootstrap_spawn_worker(module_name, func_name, initargs=()):
+    """Pin BLAS/OpenMP threads BEFORE importing heavy numpy/scipy/gdstk worker modules."""
+    pin_worker_blas_threads()
+    if module_name and func_name:
+        import importlib
+        mod = importlib.import_module(module_name)
+        fn = getattr(mod, func_name)
+        fn(*initargs)
+
 
 def _refresh_atexit():
     """Keep cleanup_registered_resources at the top of Python's LIFO atexit stack."""
@@ -234,9 +270,20 @@ def dll_directory_reset_context():
             set_dll(str(meipass))
 
 
+def is_global_queue_disabled(explicit=None):
+    """Return True when machine-wide GlobalRunQueue should be bypassed."""
+    if explicit is not None:
+        return bool(explicit)
+    return str(os.environ.get('RDA_DISABLE_GLOBAL_QUEUE', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def default_queue_lock_path(role='compute'):
-    base = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state'))
-    folder = base / 'RealDataAnalyse' / 'locks'
+    custom_dir = (os.environ.get('RDA_QUEUE_LOCK_DIR') or '').strip()
+    if custom_dir and '\x00' not in custom_dir:
+        folder = Path(os.path.expandvars(custom_dir)).expanduser()
+    else:
+        base = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state'))
+        folder = base / 'RealDataAnalyse' / 'locks'
     folder.mkdir(parents=True, exist_ok=True)
     name = 'global-finalize' if role == 'finalize' else 'global-compute'
     return folder / name

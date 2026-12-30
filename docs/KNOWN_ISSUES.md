@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V183 DieShiftAnalyze & RealDataAnalyse 多实例并行防冲突与资源配额上限适配
+
+在 `DieShiftWorkbench` V40 多工作区并行运行时，建议由工作台向每个 `RealDataAnalyse` 实例传入 `RDA_DISABLE_GLOBAL_QUEUE=1`（或 `--no-global-queue` / 启动 JSON `"no_global_queue": true`），并统一通过 `PLP_WF_WORKERS` / `PLP_WF_MEMORY_LIMIT_GB`（或启动 JSON `workers` / `memory_mb`）分配单实例资源配额；如需保留工作区内排队而非全局排队，可传入按工作区隔离的 `RDA_QUEUE_LOCK_DIR`。当外部环境显式设置了 `OMP_NUM_THREADS` / `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` / `NUMEXPR_NUM_THREADS` 时，内部 `spawn` 工作进程会尊重外层显式覆盖，未设置时默认固定为 `1`。独立非工作台启动时（未设 `DIE_SHIFT_WORKBENCH=1` 与 `RDA_DISABLE_GLOBAL_QUEUE=1`），原有机器级排队、`QSettings` 记忆与单实例资源策略 100% 保持不变。说明：回归自查时确认 `tests/test_v59.py:test_crashed_lane_retries_only_unreturned_pose_results` 存在既有 mock 参数签名不匹配（V182 基线即如此，与 V183 无关）。本轮新增 `tests/test_v183.py`（9 项含全部 13 项独立审计回归），全部关联回归套件、`bash -n BUILD_LINUX.sh` 与 `tools/check_contribution.py` 均验证通过；Windows 10 Onefile PyInstaller 实机多实例并发压测与 `DieShiftWorkbench` V40 联调观感待 CI 及用户侧确认。
+
 ## V182 DieShiftAnalyze 层叠用途全项多层合并与复杂多对多拓扑手动框选动区保真
 
 多层堆叠合并中，同类过孔层仅在相邻 RDL 平面之间合并，跨越中间 `运动RDL` 的上下过孔仍保持独立堆叠层级；多个 `芯片边框` 层的完全相同轮廓自动去重，若两层芯片边框存在真实部分面积重叠仍严格报错提示修正图纸；多个 `封装边框` 层合并后允许为连续或分块 `MultiPolygon`，要求所有芯片均完全位于合并后的封装边框内。在复杂多对多带孔拓扑中，若用户绘制的手动选框本身包住孤立内部小孔洞或未切断运动-固定连通路径，系统仍会按既有严格规则拒绝静默吞洞并标记诊断；当两条用户手动选框存在真实几何冲突时，算法优先保持首条精确选框不动，仅对冲突选框按 `2%～10%` 最小单侧局部微调。说明：回归自查时确认 `tests/test_v114_branch_and_yield.py` 的 `test_sh22_shrinking_bounds_to_3_5_preserves_partition_and_geometry`（`('2/0', 7)` 48 vs 47）为 V181 基线既有行为（A/B 对照 `HEAD` 完全一致），未在本轮越界改写 `paired_vias` 既有合同。本轮新增 `tests/test_v182.py`（21 项含全部两轮 17 项审计回归与 `XD46_SC9211` 真图验算），关联回归套件与 `tools/check_contribution.py` 均在 Linux `QT_QPA_PLATFORM=offscreen` 验证通过；Windows 实机交互框选与层叠表操作观感待 CI 及用户侧确认。
