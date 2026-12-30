@@ -61,25 +61,43 @@ def partition(plan,polygon,span=None):
     a,b=span
     moving=[];fixed=[];ambiguous=False;terminals=getattr(plan,'terminal_vias',((plan.land,),tuple(plan.anchors)))
     moving_terminal=shapely.union_all(terminals[0]);anchors=shapely.union_all(terminals[1])
-    for g in parts(plan.source.difference(active)):
-        m=g.intersection(moving_terminal).area>plan.tolerance**2;f=g.intersection(anchors).area>plan.tolerance**2
-        if getattr(plan,'floating_span',False):
-            goes_near=plan.stations([g.representative_point().coords[0]])[0]<(a+b)/2
-        else:
-            if m and f:ambiguous=True
-            goes_near=m or (not f and plan.route.project(g.representative_point())<(a+b)/2)
-        if goes_near:moving.append(g)
-        else:fixed.append(g)
+    rest_parts=parts(plan.source.difference(active))
+    eps2=plan.tolerance**2
+    use_local=False
+    if (not getattr(plan,'floating_span',False) and getattr(plan,'cluster_moving',None) is None
+            and not plan.land.is_empty and plan.anchors
+            and (len(terminals[0])>1 or len(terminals[1])>1) and len(rest_parts)>=2):
+        route_f=shapely.union_all(plan.anchors)
+        if not route_f.is_empty:
+            local_flags=[(g.intersection(plan.land).area>eps2,g.intersection(route_f).area>eps2) for g in rest_parts]
+            if (not any(lm and lf for lm,lf in local_flags)
+                    and any(lf for _,lf in local_flags)
+                    and (any(lm for lm,_ in local_flags) or plan.land.difference(active).area<=eps2)):
+                use_local=True
+                for g,(lm,lf) in zip(rest_parts,local_flags):
+                    goes_near=lm or (not lf and plan.route.project(g.representative_point())<(a+b)/2)
+                    if goes_near:moving.append(g)
+                    else:fixed.append(g)
+    if not use_local:
+        for g in rest_parts:
+            m=g.intersection(moving_terminal).area>eps2;f=g.intersection(anchors).area>eps2
+            if getattr(plan,'floating_span',False):
+                goes_near=plan.stations([g.representative_point().coords[0]])[0]<(a+b)/2
+            else:
+                if m and f:ambiguous=True
+                goes_near=m or (not f and plan.route.project(g.representative_point())<(a+b)/2)
+            if goes_near:moving.append(g)
+            else:fixed.append(g)
     c=shapely.union_all(moving);d=shapely.union_all(fixed)
     # Rectangular box edges are the authoritative cut lines. Never line-merge
     # different box sides into an L-shaped or zig-zag reconstruction boundary.
-    def seam(material,s):
+    def box_seams(material):
         edges=[]
         segments=[(u,v) for part in shapely.get_parts(polygon) if part.geom_type=='Polygon' for xy in [np.asarray(part.exterior.coords)] for u,v in zip(xy[:-1],xy[1:])]
         # Boolean intersections may round a rotated side by a few ulps. Do
         # not substitute a pad point merely because two nominal lines miss.
         rings=[np.asarray(r.coords) for g in parts(material) for r in (g.exterior,*g.interiors)]
-        if not rings:return shapely.LineString()
+        if not rings:return []
         starts=np.concatenate([r[:-1] for r in rings]);ends=np.concatenate([r[1:] for r in rings])
         eps=max(plan.tolerance*1e-5,32*np.spacing(max(1.,float(np.max(np.abs(starts))))))
         for u,v in segments:
@@ -95,6 +113,9 @@ def partition(plan,polygon,span=None):
                 if runs and lo<=runs[-1][1]+eps:runs[-1][1]=max(hi,runs[-1][1])
                 else:runs.append([lo,hi])
             edges.extend(shapely.LineString([u+lo*axis,u+hi*axis]) for lo,hi in runs if hi-lo>plan.tolerance)
+        return edges
+    def seam(material,s):
+        edges=box_seams(material)
         return min(edges,key=lambda g:(g.distance(shapely.Point(plan._point_at(s))),-g.length)) if edges else shapely.LineString()
     near=seam(c,a) if not c.is_empty else shapely.LineString()
     far=seam(d,b) if not d.is_empty else shapely.LineString()
@@ -106,9 +127,25 @@ def partition(plan,polygon,span=None):
         u=np.asarray(edge.coords[-1])-edge.coords[0];v=plan.tangent(s);normal=np.array([-v[1],v[0]])
         angle=math.atan2(u[1],u[0])-math.atan2(normal[1],normal[0])
         return (angle+math.pi/2)%math.pi-math.pi/2
+    has_holes=any(g.interiors for g in parts(plan.source))
     allow_pad_point=getattr(plan,'allows_pad_point',True)
     whole_moving_pad=(not allow_pad_point and not plan.crosses_vias(0) and not plan.land.is_empty
                      and plan.land.difference(active).area<=plan.tolerance**2)
+    if (has_holes and active.geom_type=='Polygon' and not active.interiors
+            and not whole_moving_pad and rest_parts and (c.is_empty or d.is_empty or ambiguous) and a<b):
+        rest_union=shapely.union_all(rest_parts)
+        loop_edges=box_seams(rest_union)
+        if len(loop_edges)==2 and loop_edges[0].distance(loop_edges[1])>plan.tolerance:
+            eps=plan.tolerance
+            interface=active.boundary.intersection(rest_union.boundary.buffer(eps))
+            if interface.difference(shapely.union_all(loop_edges).buffer(eps*4)).length<=eps*8:
+                pt_a=shapely.Point(plan._point_at(a));pt_b=shapely.Point(plan._point_at(b))
+                e0,e1=loop_edges
+                if e0.distance(pt_a)+e1.distance(pt_b)>e1.distance(pt_a)+e0.distance(pt_b):
+                    e0,e1=e1,e0
+                return dict(A=active,B=rest_union,C=shapely.Polygon(),near=e0,far=e1,a=a,b=b,
+                            angles=(blade_angle(e0,a),blade_angle(e1,b)),manual_angles=(True,True),
+                            strict_box=polygon,loop_cut=True,box_invalid=False,box_complex=False)
     if near.is_empty or whole_moving_pad:
         if not allow_pad_point:
             # The selection covered the moving endpoint. Re-establish the nearest
@@ -232,6 +269,13 @@ def usable_partition(plan, polygon, span=None):
         # of an L-shaped contact left behind by the unexpanded rectangle.
         eps=plan.tolerance
         active=part['A'].boundary
+        if part.get('loop_cut'):
+            if part['near'].geom_type!='LineString' or part['far'].geom_type!='LineString' or part['B'].is_empty:
+                return False
+            interface=active.intersection(part['B'].boundary.buffer(eps))
+            if interface.difference(shapely.union_all([part['near'],part['far']]).buffer(eps*4)).length>eps*8:
+                return False
+            return not part['A'].is_empty
         for side,face in (('C',part['near']),('B',part['far'])):
             if face.geom_type!='LineString' or part[side].is_empty:continue
             interface=active.intersection(part[side].boundary.buffer(eps))
@@ -258,7 +302,7 @@ def usable_partition(plan, polygon, span=None):
     # entire connected plane. Grow length only if the selection cannot split
     # that source with a transverse cut alone.
     base = max(float(getattr(plan, 'width', 0.)), min(dimensions)*.5, plan.tolerance*8)
-    for across, along in ((.5,0),(1,0),(2,0),(4,0),(2,.5),(4,1),(8,2)):
+    for across, along in ((.25,0),(.5,0),(1,0),(2,0),(4,0),(2,.5),(4,1),(8,2)):
         pad = np.array([along,across])*base
         a,b = lo-pad,hi+pad
         grown = shapely.Polygon(np.array([[a[0],a[1]],[b[0],a[1]],[b[0],b[1]],[a[0],b[1]]])@basis.T+center)
@@ -269,7 +313,7 @@ def usable_partition(plan, polygon, span=None):
             if local_span is None:continue
         result = partition(plan, grown, local_span)
         if good(result):
-            return result
+            return dict(result,box_expanded=True,box_shifted_along=bool(along>0))
     return initial
 
 
@@ -293,6 +337,16 @@ def aligned_partition(plan,polygon,span=None):
     from .reconstruction_route import parts
     has_holes=any(g.interiors for g in parts(plan.source))
     _,limit=plan.cut_limits()
+    # Keep the user's exact longitudinal box span before snapping away from
+    # corners or expanding by guard, unless the exact span cannot partition.
+    a0=plan.snap(lo,0,limit,allow_pad=True,corner_snap=0.)
+    b0=plan.snap(hi,1,a0,allow_pad=False,corner_snap=0.)
+    if b0>a0:
+        exact=plan.partition(a0,b0) or plan.partition(a0,b0,tight=True)
+        if exact is not None:
+            from .zone_limits import attached_faces
+            if attached_faces(exact,plan.tolerance) and (not exact.get('loop_cut') or has_holes):
+                return exact
     for expansion in (0.,plan.guard,plan.guard*4):
         a=plan.snap(lo-expansion,0,limit,allow_pad=True)
         b=plan.snap(hi+expansion,1,a,allow_pad=False)

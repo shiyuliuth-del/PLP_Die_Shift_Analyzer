@@ -60,7 +60,8 @@ class BoundGeometry:
         for key in self.keys:
             q=cache.layers[key];mode=default_motion(case.get('roles',{}).get(key));n=len(q['centers'])
             if case.get('roles',{}).get(key)=='芯片边框':
-                own=np.array([next(i for i,d in enumerate(case['dies']) if d.equals(poly)) for poly in q['geometry']],np.int32)
+                from .core import match_die_index
+                own=np.array([match_die_index(poly,case['dies'],cache.data.dbu_um) for poly in q['geometry']],np.int32)
             elif mode=='fixed':own=np.full(n,-1,np.int32)
             elif key in case.get('ownership',{}):
                 own=np.asarray(case['ownership'][key],np.int32).copy()
@@ -125,19 +126,21 @@ def check_frame(bound,roles,p,result,states,layers,scheme,connections=None,check
             if die.distance(moved[j])<=p.min_die_gap_um+tol:fail(f'DIE {j+1}/{i+1}触碰芯片净距边界',[np.mean([die.centroid.coords[0],moved[j].centroid.coords[0]],axis=0)])
     obstacle_keys=[k for k in layers if roles.get(k)=='禁布区'] if enabled(settings,'keepout') else []
     if obstacle_keys:
-        obstacles=np.concatenate([polygons_from_arrays(layers[k]['polygons']) for k in obstacle_keys]);tree=STRtree(obstacles)
-        for key,layer in layers.items():
-            if roles.get(key) not in ('运动过孔','固定过孔','运动RDL','固定RDL'):continue
-            indices=np.arange(len(bound.owners[key]))
-            if active_owners is not None:indices=indices[np.isin(bound.owners[key],list(active_owners))]
-            if not len(indices):continue
-            polygons=polygons_from_arrays([layer['polygons'][i] for i in indices])
-            if not np.all(shapely.is_valid(polygons)):raise ValueError(f'图层{key}含无效几何，无法检查禁布区')
-            pairs=tree.query(polygons,predicate='intersects')
-            if pairs.size:
-                inside=shapely.relate_pattern(polygons[pairs[0]],obstacles[pairs[1]],'T********')
-                hits=indices[np.unique(pairs[0,inside])]
-                if len(hits):fail(f'图层{key}侵入禁布区',layer['centers'][hits],bound.owners[key][hits])
+        obstacles=np.concatenate([polygons_from_arrays(layers[k]['polygons']) for k in obstacle_keys])
+        if len(obstacles):
+            tree=STRtree(obstacles)
+            for key,layer in layers.items():
+                if roles.get(key) not in ('运动过孔','固定过孔','运动RDL','固定RDL'):continue
+                indices=np.arange(len(bound.owners[key]))
+                if active_owners is not None:indices=indices[np.isin(bound.owners[key],list(active_owners))]
+                if not len(indices):continue
+                polygons=polygons_from_arrays([layer['polygons'][i] for i in indices])
+                if not np.all(shapely.is_valid(polygons)):raise ValueError(f'图层{key}含无效几何，无法检查禁布区')
+                pairs=tree.query(polygons,predicate='intersects')
+                if pairs.size:
+                    inside=shapely.relate_pattern(polygons[pairs[0]],obstacles[pairs[1]],'T********')
+                    hits=indices[np.unique(pairs[0,inside])]
+                    if len(hits):fail(f'图层{key}侵入禁布区',layer['centers'][hits],bound.owners[key][hits])
     if check_interfaces:
         connections=connections or case.get('connections')
         from .contact import ContactModel

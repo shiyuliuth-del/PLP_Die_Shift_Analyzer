@@ -331,7 +331,7 @@ class Reconstructor:
         self._die_mean_bounds=tuple(mean_and_bounds(parameters.for_die(owner),die_count) for owner in range(die_count))
         self.active_dies=frozenset(owner for owner in range(die_count)
                                    if np.any(self._die_mean_bounds[owner][1]>0.))
-        self.auto_ignored={};self.auto_following=set();self.safe_vias={};self.die_internal={}
+        self.auto_ignored={};self.auto_following=set();self.auto_ignored_boxed=set();self.safe_vias={};self.die_internal={}
         self.vias=[];self.stays=[];self._stays_by_net=defaultdict(list);self.vias_by_target={};self._plans=None;self.manual_quality={};self.manual_masses={}
         self.plan_pool=plan_pool if plan_pool is not None else {}
         self._last_raw_frames={}
@@ -354,7 +354,9 @@ class Reconstructor:
         self.second_cuts=settings.reconstruction_second_cuts
         self.dropped={(str(l),int(i),normalize_via_refs(v)) for l,i,v in settings.reconstruction_dropped_cuts}
         if reference is not None:
-            self.vias=reference.vias;self.stays=reference.stays;self._stays_by_net=reference._stays_by_net;self.vias_by_target=reference.vias_by_target.copy()
+            self.vias=reference.vias;self.stays=reference.stays;self._stays_by_net=reference._stays_by_net
+            self.vias_by_target=reference.vias_by_target.copy()
+            self._all_vias_by_target=getattr(reference,'_all_vias_by_target',reference.vias_by_target)
             if reference.rules.identity==self.rules.identity and reference.rules._nominal_rows is not None:
                 self.rules._nominal_rows=reference.rules._nominal_rows
             return
@@ -372,6 +374,7 @@ class Reconstructor:
                 item.update(targets=targets,land=poly.buffer(annulus,quad_segs=16),land_diameter=2*np.sqrt(poly.area/np.pi)+2*annulus)
                 self.vias.append(item)
                 for ref in targets:self.vias_by_target.setdefault(tuple(ref),[]).append(item)
+        self._all_vias_by_target=self.vias_by_target
 
     def construction(self,ref):
         from .drc_rules import construction_rules
@@ -450,7 +453,8 @@ class Reconstructor:
             if source.geom_type!='Polygon' or any(v['net']==ref_net and source.intersection(v['poly']).area>self.tol**2 for v in self.stays):continue
             if not all(source.intersection(v['poly']).area>self.tol**2 for v in vias):continue
             if len(vias)==2:
-                paired[ref]=tuple(((v['key'],v['index']),v['owner']) for v in vias)
+                if vias[0]['owner']!=vias[1]['owner'] or vias[0]['poly'].distance(vias[1]['poly'])>self.tol:
+                    paired[ref]=tuple(((v['key'],v['index']),v['owner']) for v in vias)
                 continue
             by_owner={}
             for v in vias:by_owner.setdefault(v['owner'],[]).append(v)
@@ -471,6 +475,15 @@ class Reconstructor:
                       self.settings.reconstruction_extra_cuts,self.settings.reconstruction_deleted) for row in name}
         manual_edits.update(self.settings.reconstruction_forced)
         manual_edits.update(self.box_refs)
+        non_box_manual={tuple(row[:2]) for name in (self.settings.reconstruction_added,
+                        self.settings.reconstruction_cuts,self.settings.reconstruction_second_cuts,
+                        self.settings.reconstruction_extra_cuts) for row in name}
+        non_box_manual.update(self.settings.reconstruction_forced)
+        for name in (self.settings.reconstruction_intervals,self.settings.reconstruction_deleted):
+            for row in name:
+                ref=tuple(row[:2])
+                if ref not in self.box_refs or '~box' not in str(row[4]):
+                    non_box_manual.add(ref)
         from collections import defaultdict
         manual_routes=defaultdict(set)
         manual_roots=defaultdict(set)
@@ -505,9 +518,10 @@ class Reconstructor:
         manual_roots=dict(manual_roots)
         added_roots=dict(added_roots)
 
+        self.auto_ignored_boxed=set()
         def classify(item):
             ref,vias=item
-            if ref in paired or ref in manual_edits or ref in self.settings.reconstruction_ignored:return ref,[],None,None
+            if ref in paired or ref in non_box_manual or ref in self.settings.reconstruction_ignored:return ref,[],None,None
             source=self.model.cache.layers[ref[0]]['geometry'][ref[1]]
             if any(layer==ref[0] and source.intersects(shapely.box(*bounds)) for layer,bounds,mode in self.settings.reconstruction_regions):return ref,[],None,None
             from .drc_rules import effective_clearances
@@ -520,6 +534,8 @@ class Reconstructor:
             mode=complex_mode(self,ref,vias,cert)
             if mode is not None:cert=dict(certified=True,scope='完整输入盒刚体包围及邻网/封装空间比较',following=mode)
             else:cert=None;safe=[]
+            if ref in self.box_refs:
+                return ref,[],(dict(cert,boxed_override=True) if cert else None),None
             return ref,safe,cert,mode
         mode=self.settings.reconstruction_die_mode
         if mode!='auto':
@@ -532,18 +548,25 @@ class Reconstructor:
                 groups_by_ref={}
                 for i,owner in zip(source,owners):
                     groups_by_ref.setdefault(refs[int(i)],[]).append(int(owner))
-                manual=manual_edits|set(self.settings.reconstruction_ignored)
+                manual_non_box=non_box_manual|set(self.settings.reconstruction_ignored)
                 for ref,who in groups_by_ref.items():
                     if len(who)!=1 or ref in paired:continue
                     rdl_net=int(self.model.nodes[self.model.ids[ref]]['net'])
                     src=self.model.cache.layers[ref[0]]['geometry'][ref[1]]
                     if any(v['net']==rdl_net and src.intersects(v['poly']) for v in self.stays):continue
                     self.die_internal[ref]=who[0]
-                    if ref in manual:continue
+                    if ref in manual_non_box:continue
+                    if ref in self.box_refs:
+                        self.auto_ignored_boxed.add(ref)
+                        continue
                     self.auto_ignored[ref]=dict(certified=False,scope='DIE内动区判断',following=(mode=='follow'))
                     if mode=='follow':self.auto_following.add(ref)
         candidates=[item for item in self.vias_by_target.items() if item[0] not in self.die_internal and item[0] not in imported_refs]
         for ref,safe,cert,mode in parallel_map(classify,candidates):
+            if cert and cert.get('boxed_override'):
+                self.auto_ignored_boxed.add(ref)
+                self.safe_vias[ref]=[]
+                continue
             self.safe_vias[ref]=safe
             if cert:self.auto_ignored[ref]=cert
             if mode:self.auto_following.add(ref)

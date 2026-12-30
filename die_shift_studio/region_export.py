@@ -214,22 +214,6 @@ def layer_contours(task):
     polygons=[p for blob in raw for p in shapely.get_parts(shapely.from_wkb(blob)) if not p.is_empty]
     if any(p.geom_type!='Polygon' or not p.is_valid for p in polygons):raise ValueError(f'图层 {key} 的输出几何无效')
     inputs=len(polygons)
-    if role=='芯片边框':
-        dies=sorted(polygons,key=lambda p:(p.centroid.x,p.centroid.y))
-        groups=[]
-        for i,poly in enumerate(dies):
-            if amount:
-                from .output_compensation import sized
-                from .short_edges import contract
-                adjusted,=sized([(poly,)],amount,dbu)
-                adjusted=contract(adjusted,minimum_edge)
-                out_polys=[p for p in shapely.get_parts(adjusted) if not p.is_empty]
-            else:
-                out_polys=[poly]
-            layer_name=die_layer_name(i)
-            for p in out_polys:
-                groups.append(ContourGroup(layer_name,[np.asarray(ring.coords)*options.scale for ring in (p.exterior,*p.interiors)],True))
-        return groups, inputs, len(groups)
     nominal=shapely.union_all(polygons) if amount else None
     if amount and not nominal.is_empty:
         from .output_compensation import sized
@@ -237,10 +221,6 @@ def layer_contours(task):
         adjusted,=sized([(nominal,)],amount,dbu)
         adjusted=contract(adjusted,minimum_edge)
         polygons=[p for p in shapely.get_parts(adjusted) if not p.is_empty]
-    if role=='封装边框':
-        return [ContourGroup(PACKAGE_LAYER,
-                             [np.asarray(ring.coords) * options.scale for ring in (p.exterior, *p.interiors)],
-                             True) for p in polygons], inputs, inputs
 
     polygons=list(shapely.get_parts(shapely.union_all(polygons)))
     base='L'+key.replace('/','_D');groups=[]
@@ -461,11 +441,40 @@ def _join_block_paths(paths):
     return out
 
 
+def _pkg_reference_groups(pkg_entries,options,dbu,minimum_edge):
+    """Merge all package-border layers (with per-layer compensation) into clean PKG_REF contours."""
+    from .output_compensation import sized
+    from .short_edges import contract
+    merged_polys=[];inputs=0
+    for key,raw,amount in pkg_entries:
+        cancel_check()
+        polygons=[p for blob in raw for p in shapely.get_parts(shapely.from_wkb(blob)) if not p.is_empty]
+        if any(p.geom_type!='Polygon' or not p.is_valid for p in polygons):
+            raise ValueError(f'图层 {key} 的输出几何无效')
+        inputs+=len(polygons)
+        if amount and polygons:
+            nominal=shapely.union_all(polygons)
+            if not nominal.is_empty:
+                adjusted,=sized([(nominal,)],amount,dbu)
+                adjusted=contract(adjusted,minimum_edge)
+                polygons=[p for p in shapely.get_parts(adjusted) if p.geom_type=='Polygon' and not p.is_empty]
+        merged_polys.extend(polygons)
+    if not merged_polys:
+        return [],inputs,0
+    unioned=shapely.union_all(merged_polys)
+    if not unioned.is_valid:
+        unioned=unioned.buffer(0)
+    out_polys=[p for p in shapely.get_parts(unioned) if p.geom_type=='Polygon' and not p.is_empty]
+    groups=[ContourGroup(PACKAGE_LAYER,[np.asarray(ring.coords)*options.scale for ring in (p.exterior,*p.interiors)],True)
+            for p in out_polys]
+    return groups,inputs,len(groups)
+
+
 def _die_reference_groups(die_entries,options,dbu,minimum_edge,*,die_centroids=None):
     """Split all chip borders across chip layers into DIE1, DIE2, ... matching build_case order."""
     from .output_compensation import sized
     from .short_edges import contract
-    unique=[];inputs=0
+    unique=[];inputs=0;eps_area=max(float(dbu)**2,1e-8)
     for key,raw,amount in die_entries:
         cancel_check()
         polygons=[p for blob in raw for p in shapely.get_parts(shapely.from_wkb(blob)) if not p.is_empty]
@@ -473,7 +482,7 @@ def _die_reference_groups(die_entries,options,dbu,minimum_edge,*,die_centroids=N
             raise ValueError(f'图层 {key} 的输出几何无效')
         inputs+=len(polygons)
         for poly in polygons:
-            if any(poly.equals(prev) for prev,_ in unique):continue
+            if any(poly.equals(prev) or poly.symmetric_difference(prev).area<=eps_area for prev,_ in unique):continue
             unique.append((poly,amount))
     unique.sort(key=lambda item:(item[0].centroid.x,item[0].centroid.y))
     assigned_indices=list(range(len(unique)))
@@ -507,18 +516,23 @@ def _die_reference_groups(die_entries,options,dbu,minimum_edge,*,die_centroids=N
 
 
 def _prepare(snapshot,reconstruction,roles,options,progress,compensation=None,dbu=.001):
-    tasks=[];die_entries=[]
+    tasks=[];die_entries=[];pkg_entries=[]
     compensation=compensation or {}
     pieces=defaultdict(list);between=defaultdict(list);endpoint=defaultdict(list)
     for piece in reconstruction.get('pieces',()):pieces[piece['layer']].append(piece)
     for block in reconstruction.get('between_blocks',()):between[block['ref'][0]].append(block)
     for block in reconstruction.get('endpoint_blocks',()):endpoint[block['ref'][0]].append(block)
-    for key,raw in sorted(snapshot.layers.items()):
+    for key,raw in snapshot.layers.items():
         role=roles.get(key)
         if role=='芯片边框':
             amount=round(compensation.get(key,0.)/dbu)*dbu
             die_entries.append((key,raw,amount))
-        elif role in EXPORT_ROLES:
+        elif role=='封装边框':
+            amount=round(compensation.get(key,0.)/dbu)*dbu
+            pkg_entries.append((key,raw,amount))
+    for key,raw in sorted(snapshot.layers.items()):
+        role=roles.get(key)
+        if role in EXPORT_ROLES and role not in ('芯片边框','封装边框'):
             amount=round(compensation.get(key,0.)/dbu)*dbu
             tasks.append((key,raw,pieces[key],between[key],role,
                           options,amount,dbu,snapshot.minimum_edge_um,endpoint[key]))
@@ -526,6 +540,9 @@ def _prepare(snapshot,reconstruction,roles,options,progress,compensation=None,db
     largest=max((sum(map(len,task[1])) for task in tasks),default=1)
     profile=dict(profile,workers=min(len(tasks) or 1,geometry_budget(profile,largest)))
     groups=[];inputs=merged=0
+    if pkg_entries:
+        pkg_groups,pi,pm=_pkg_reference_groups(pkg_entries,options,dbu,snapshot.minimum_edge_um)
+        groups.extend(pkg_groups);inputs+=pi;merged+=pm
     if die_entries:
         die_groups,di,dm=_die_reference_groups(die_entries,options,dbu,snapshot.minimum_edge_um,
                                                die_centroids=reconstruction.get('die_centroids'))

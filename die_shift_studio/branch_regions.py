@@ -238,7 +238,7 @@ def _nominal_graph(r,source,rows):
         if not imported and not m and not f and g.area<=sliver_area and not supports_handle(g) and 2.*g.area/max(g.length,1e-6)<=sliver_width and active.boundary.intersection(g.boundary.buffer(r.tol*.1)).length>r.tol*4:
             active=shapely.union_all([active,g]);continue
         kept_rigid.append((g,m,f))
-    keep_loop=imported or any(q.get('strict_box') is not None or q.get('loop_cut') for q in rows)
+    keep_loop=imported or any(q.get('strict_box') is not None or q.get('loop_cut') or q.get('boxed') for q in rows)
     for g,m,f in kept_rigid:
         # Enclosure masks may overlap a cut by a sub-DBU sliver. Only actual
         # terminal bodies decide ownership; those masks cannot swallow a fork.

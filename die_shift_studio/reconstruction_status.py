@@ -184,10 +184,17 @@ class ConstraintFeedback:
                 rebuilt=Reconstructor(self.context[1].model,p,cfg,plan_pool=pool)
                 try:
                     if not changed or cfg.links_fixed_vias:return rebuilt.frame(frame['states'],progress=progress)
-                    if local_pool is not None:
+                    have_local={(q['layer'],q['index']) for q in local_pool['local']} if local_pool is not None else set()
+                    prev_boxed=set(getattr(current,'auto_ignored_boxed',()))
+                    needs_rebuild=any((ref in rebuilt.box_refs and ref not in have_local) or (ref in prev_boxed and ref not in rebuilt.box_refs) for ref in changed)
+                    if local_pool is not None and not needs_rebuild:
                         from .reconstruction_zones import expand
                         rebuilt.auto_following=set(current.auto_following);rebuilt.auto_ignored=dict(current.auto_ignored);rebuilt.safe_vias=dict(current.safe_vias)
+                        rebuilt.auto_ignored_boxed=prev_boxed
                         rebuilt._envelopes=current._envelopes;rebuilt._plans=expand(rebuilt,local_pool['local'])
+                    elif needs_rebuild:
+                        rebuilt.vias_by_target={ref:rebuilt.vias_by_target[ref] for ref in changed if ref in rebuilt.vias_by_target}
+                        rebuilt._envelopes=current._envelopes
                     local=rebuilt.frame(frame['states'],targets=changed,diagnostics=False,progress=progress,_raw=True)
                     frame_data=frame['reconstruction'];refs=set(changed)
                     copper={k:[v for v in rows if not any((k,i) in refs for i in v['indices'])] for k,rows in frame_data['replacements'].items()}

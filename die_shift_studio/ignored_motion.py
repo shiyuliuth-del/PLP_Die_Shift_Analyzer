@@ -72,7 +72,7 @@ def complex_mode(r,ref,vias,stationary_certificate):
         for node in r.model.nodes:
             key=node['key'];role=r.model.roles[key]
             if role!='固定RDL' or key.split('/')[0]!=ref[0].split('/')[0] or node['net']==rdl_net:continue
-            other=r.vias_by_target.get((key,node['index']),())
+            other=getattr(r,'_all_vias_by_target',r.vias_by_target).get((key,node['index']),())
             expansion=reach(node['poly'],{v['owner'] for v in other})
             space=r.rules.separation(net,(plane,node['net']))
             gap=swept.distance(node['poly'])-expansion-space
@@ -103,6 +103,11 @@ def linked_fixed_vias(r,entries):
             for via in links[item]-seen:
                 if r.model.roles.get(via[0])!='固定过孔':continue
                 seen.add(via);queue.append(via);attached[via].update(owners)
+                if via in r.model.connections.ids:
+                    for peer_id in r.model.connections.components[r.model.connections.component(*via)]:
+                        peer=r.model.connections.nodes[peer_id][:2]
+                        if r.model.roles.get(peer[0])=='固定过孔' and peer not in seen:
+                            seen.add(peer);queue.append(peer);attached[peer].update(owners)
     return {ref:tuple(sorted(owners)) for ref,owners in sorted(attached.items())}
 
 

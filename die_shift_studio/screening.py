@@ -147,7 +147,8 @@ def scheme_metrics(model,p):
         # evidence; each independent geometry net is counted once per side.
         terminals=[]
         if model.connections.groups:
-            terminal_keys=set(model.connections.groups[-1])
+            by_die=getattr(model.connections,'terminal_planes_by_die',())
+            terminal_keys=set(by_die[i]['layers']) if i<len(by_die) and by_die[i].get('layers') else set(model.connections.groups[-1])
             terminals=[n for n in model.nodes if n['key'] in terminal_keys and n['owner']==i and n['poly'].intersects(case['dies'][i])]
         pre=band_ratio(terminals or records,info,moving_layers,p.wafer_line_width_um,p.wafer_line_space_um,0.,dimensions=moving if override else None)
         cap=[dict(die=c['die'],layer=c['key'],index=c['index'],need_um=c['need_um'],free_um=c['free_um'],
