@@ -1,5 +1,10 @@
 # 当前设计合同
 
+## V182 DieShiftAnalyze 层叠用途全项多层合并与复杂多对多拓扑手动框选动区保真合同
+
+1. **层叠表格全部用途多层合并合同**：层叠表内任一用途（`封装边框`、`芯片边框`、`运动RDL`、`运动过孔`、`固定RDL`、`固定过孔`、`禁布区`、`网络信息`、`一并导出`）均须支持同时为多个图层指定并在全流程合并叠加生效：多个 `封装边框` 经 `union_all` 合并（支持 `Polygon`/`MultiPolygon`）；多个 `芯片边框` 经 `dedup_chip_borders()`（`STRtree`/流式 `limit`，`O(N log N)` 防密层阻塞）合并去重并拒收真实面积重叠；`Connections` 按 `(layer_num, role)` 分面、仅在 RDL 夹层区间内合并同类过孔层，禁止跨中间 `运动RDL` 桥接，连续 `运动RDL` 之间不得因交叉走线短路或串芯片归属，Fan-In `固定过孔` 不得抢占 `芯片边框` 内的运动芯片端根；`WidthAnalyzer` 须合并同平面接触叠加的同类过孔为单墙；GUI 切换 `芯片边框` 导致芯片数变化时须自动清理陈旧预演状态与标签防越界崩溃。
+2. **复杂多对多拓扑手动框选动区保真与最小微调合同**：在过孔多对多、带孔多臂及分支铜皮上，草稿预演与正式重构计算须严格保持同一条最优路径与同一组用户选框边界，严禁正式计算将单个选框喷洒到多条冗余路径、随意将用户精确选框外扩/重拟合或令自动动区覆盖/顶走用户选框；跨路由自动动区抑制仅允许作用于被用户有效手动选框实际切断路径的同芯片兄弟路由，严禁误删未切断的邻近分支；二次 `floating_span` 路径严禁在死端桩或单缝擦边碎片上生成虚假动区或破坏双 DIE `mirrored` 识别；`auto_ignored`/`auto_following` 图形被框选时，草稿与正式计算须统一构建真实路由并经 `auto_ignored_boxed` 隔离自动动区（不永久污染 `reconstruction_ignored`，清除选框后无损恢复原自动忽略/随动状态）；`loop_cut` 不得静默吞并选框内部小孔洞；`zone_limits.resolve()` 须优先保护用户精确手动选框，仅在存在真实几何冲突时才允许保持用户刀角执行最小单侧局部微调。
+
 ## V181 RealDataAnalyse 无 TransInfo 多 Partition 仅统计良率与失效分布合同
 
 1. **无 TransInfo 多 Partition 自动发现与导入合同**：当输入目录缺少 `TransInfo.txt` 且包含 2 个及以上含有效测量表的 `Partition*` 目录（至少 1 个正分区 `Partition1+`）时，`RealDataAnalyse/quadrants.py` 与 `projects.py` 须自动识别为 `format='partitions_only'`、`no_layout_output=True`（跳过 `Partition0` 参照与 `*Tolerance*.csv`，支持 `.csv`/`.xlsx` 含浮点 `1.0`/`0.0` 成功标志、机台 TXT Map `@@@` 掩膜及跨象限有效位推断、安全拦截越界符号链接与重复分区目录，同时 100% 保持单 `Partition0` 归档外层目录与标准四象限模式不变）。

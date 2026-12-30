@@ -385,14 +385,29 @@ class WidthAnalyzer:
                     sources[con.component(*ref)].append((ref,n['poly']))
                 else:
                     static[nets.find(i)].append((ref,n['poly']))
-            via_count = defaultdict(int)
-            for _,targets in landings[plane]:
-                for target in targets:
-                    via_count[target['key'],target['index']]+=1
+            via_comps_by_target = defaultdict(set)
+            grouped_landings = {}
             for i,targets in landings[plane]:
                 n = m.nodes[i]
                 ref = (n['key'],n['index'])
-                via = n['poly']
+                comp = con.component(*ref)
+                role = m.roles[n['key']]
+                for target in targets:
+                    via_comps_by_target[target['key'],target['index']].add(comp)
+                gkey = (comp,role)
+                if gkey not in grouped_landings:
+                    grouped_landings[gkey] = [i,[n],dict(((t['key'],t['index']),t) for t in targets)]
+                else:
+                    grouped_landings[gkey][1].append(n)
+                    for t in targets:
+                        grouped_landings[gkey][2].setdefault((t['key'],t['index']),t)
+            via_count = {tref:len(comps) for tref,comps in via_comps_by_target.items()}
+            for i,group_nodes,target_map in grouped_landings.values():
+                targets = list(target_map.values())
+                n = group_nodes[0]
+                refs = tuple(sorted((gn['key'],gn['index']) for gn in group_nodes))
+                ref = refs[0]
+                via = group_nodes[0]['poly'] if len(group_nodes)==1 else shapely.union_all([gn['poly'] for gn in group_nodes])
                 from .drc_rules import clearance
                 annulus=clearance(for_net(m,self.parameters,n['net']).annulus_um,self.settings)
                 pad=via.buffer(annulus,quad_segs=24) if annulus else via
@@ -409,12 +424,13 @@ class WidthAnalyzer:
                     elif g.geom_type=='Polygon':
                         pad=embedded_pad(via,g,pad,m.data.dbu_um)
                 if nets.find(i) not in moving:
-                    static[nets.find(i)].append((ref,pad))
-                    fixed_pads[ref]=pad
+                    for r_ref in refs:
+                        static[nets.find(i)].append((r_ref,pad))
+                        fixed_pads[r_ref]=pad
                 else:
                     kind = m.roles[n['key']]+'孔盘'
-                    contacts=frozenset(ref for q in targets for ref,_ in sources.get(con.component(q['key'],q['index']),()))
-                    walls.append(Wall(f'{kind} {ref[0]} #{ref[1]+1}',kind,pad,(ref,),n['owner'],
+                    contacts=frozenset(r_ref for q in targets for r_ref,_ in sources.get(con.component(q['key'],q['index']),()))
+                    walls.append(Wall(f'{kind} {ref[0]} #{ref[1]+1}',kind,pad,refs,n['owner'],
                                       tuple(sorted({q['key'] for q in targets})),nets.find(i),contacts))
             for net,members in static.items():
                 for g in shapely.get_parts(shapely.union_all([g for _,g in members])):

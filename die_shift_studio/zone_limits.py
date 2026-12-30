@@ -91,20 +91,43 @@ def _fit_shared(plan, part):
     return plan.partition(a,b,(_relative(plan,a,c),_relative(plan,b,d)),tight=True)
 
 
-def _alternates(plan, part, peers):
+def _alternates(plan, part, peers, *, preserve_manual=False):
     """Keep the route traversal and try straighter or shorter physical cuts."""
     a,b=part['a'],part['b'];length=b-a
     near,far=part['near'],part['far']
+    near_axis=_axis(near) if near.geom_type=='LineString' else None
+    far_axis=_axis(far) if far.geom_type=='LineString' else None
     axes=[]
-    if near.geom_type=='LineString':axes.append(_axis(near))
-    if far.geom_type=='LineString':axes.append(_axis(far))
+    if near_axis is not None:axes.append(near_axis)
+    if far_axis is not None:axes.append(far_axis)
     axes.extend(_axis(line) for peer in peers for line in faces(peer))
     axes=list(dict.fromkeys(round(axis%math.pi,10) for axis in axes))
-    for lo,hi in ((a,b),(a,b-length*.15),(a+length*.15,b),
-                  (a+length*.12,b-length*.12),(a,b-length*.35),(a+length*.35,b),
-                  (a+length*.2,b-length*.35),(a+length*.35,b-length*.2),
-                  (a-length*.2,b-length*.2),(a+length*.2,b+length*.2)):
-        for ls,rs in [(None,None),*((angle,angle) for angle in axes)]:
+    if preserve_manual:
+        # Preserve user's blade angles first and try minimal local trims before
+        # larger adjustments, so manual boundaries only shift locally when needed.
+        angle_pairs=[]
+        if near_axis is not None or far_axis is not None:
+            angle_pairs.append((near_axis if near_axis is not None else far_axis,
+                                far_axis if far_axis is not None else near_axis))
+        angle_pairs.append((None,None))
+        for angle in axes:
+            pair=(angle,angle)
+            if pair not in angle_pairs:angle_pairs.append(pair)
+        spans=((a,b),(a,b-length*.02),(a+length*.02,b),
+               (a,b-length*.05),(a+length*.05,b),(a+length*.03,b-length*.03),
+               (a,b-length*.10),(a+length*.10,b),
+               (a,b-length*.15),(a+length*.15,b),(a+length*.12,b-length*.12),
+               (a,b-length*.35),(a+length*.35,b),
+               (a+length*.2,b-length*.35),(a+length*.35,b-length*.2),
+               (a-length*.2,b-length*.2),(a+length*.2,b+length*.2))
+    else:
+        angle_pairs=[(None,None),*((angle,angle) for angle in axes)]
+        spans=((a,b),(a,b-length*.15),(a+length*.15,b),
+               (a+length*.12,b-length*.12),(a,b-length*.35),(a+length*.35,b),
+               (a+length*.2,b-length*.35),(a+length*.35,b-length*.2),
+               (a-length*.2,b-length*.2),(a+length*.2,b+length*.2))
+    for lo,hi in spans:
+        for ls,rs in angle_pairs:
             cancel_check()
             angles=(_relative(plan,lo,ls),_relative(plan,hi,rs)) if ls is not None else (0.,0.)
             section=plan.partition(lo,hi,angles,tight=True)
@@ -123,6 +146,7 @@ def resolve(r, entries):
     for i,entry in enumerate(entries):
         if entry['plan'] is not None:groups[entry['layer'],entry['index']].append(i)
     output=list(entries)
+    dropped=set()
     for indices in groups.values():
         if len(indices)<2:continue
         rows=[]
@@ -134,27 +158,54 @@ def resolve(r, entries):
         detached={i for i,part,_ in rows if not attached_faces(part,r.tol)}
         if not detached and first_conflict([q[1] for q in rows],r.tol,aliases=True) is None:continue
         accepted=[];changed=False
-        for i,part,explicit in sorted(rows,key=lambda v:(v[0] in detached,not v[2],-v[1]['A'].area,key(output[v[0]]['plan']))):
+        def _priority(v):
+            idx,part,explicit=v
+            exact_manual=bool(explicit and not part.get('box_refitted') and not part.get('box_shifted_along') and not part.get('box_expanded'))
+            unshifted_manual=bool(explicit and not part.get('box_refitted') and not part.get('box_shifted_along'))
+            return (not explicit,idx in detached,not exact_manual,not unshifted_manual,
+                    bool(part.get('box_refitted')),-part['A'].area,key(output[idx]['plan']))
+        for i,part,explicit in sorted(rows,key=_priority):
             cancel_check()
             index=LimitIndex([q[1] for q in accepted],r.tol)
             if i not in detached and not index.conflicts(part,aliases=True):
-                accepted.append((i,part));continue
+                accepted.append((i,part,explicit));continue
             entry=output[i];plan=entry['plan']
-            replacement=None
+            replacement=None;redundant=False
             # Separate branch records on the same motion path may use one
             # common real pair of boundaries; the graph emits only one handle.
-            for other,shared in accepted:
+            for other,shared,peer_explicit in accepted:
                 peer=output[other]
-                if peer['owner']!=entry['owner'] or not entry.get('graph_branch') or explicit:continue
-                if not shared['A'].intersects(part['A']):continue
+                if peer['owner']!=entry['owner']:continue
+                overlap_area=shared['A'].intersection(part['A']).area if shared['A'].intersects(part['A']) else 0.
+                same_explicit_cut=bool(
+                    explicit and peer_explicit and entry.get('graph_branch')
+                    and overlap_area>max(r.tol**2,.5*min(shared['A'].area,part['A'].area))
+                    and (bool(set(entry.get('box_groups',()))&set(peer.get('box_groups',())))
+                         or overlap_area>.9*max(shared['A'].area,part['A'].area))
+                )
+                if not same_explicit_cut and (not entry.get('graph_branch') or explicit):continue
+                if overlap_area<=0.:continue
                 candidate=_fit_shared(plan,shared)
                 if candidate is not None:candidate=dict(candidate,zone_owner=entry['owner'])
                 if candidate is not None and same_zone(shared,candidate,r.tol) and not index.conflicts(candidate,aliases=True):
                     replacement=shared.copy()
                     replacement.update(a=candidate['a'],b=candidate['b'],angles=candidate['angles'])
                     break
+                if same_explicit_cut and plan.route.intersection(shared['A']).length>r.tol:
+                    redundant=True;break
+            if replacement is None and not redundant and not explicit:
+                # If an accepted manual zone already cuts this automatic route,
+                # drop the redundant automatic row rather than spawning a shifted
+                # automatic zone beside the user's manual cut.
+                for other,shared,peer_explicit in accepted:
+                    peer=output[other]
+                    if peer_explicit and peer['owner']==entry['owner'] and plan.route.intersection(shared['A']).length>r.tol:
+                        redundant=True;break
+            if redundant:
+                dropped.add(i);changed=True;continue
             if replacement is None:
-                replacements=(dict(candidate,zone_owner=entry['owner']) for candidate in _alternates(plan,part,[q[1] for q in accepted]))
+                replacements=(dict(candidate,zone_owner=entry['owner'])
+                              for candidate in _alternates(plan,part,[q[1] for q in accepted],preserve_manual=explicit))
                 replacement=next((candidate for candidate in replacements
                                   if attached_faces(candidate,r.tol) and not index.conflicts(candidate,aliases=True)),None)
             if replacement is None:
@@ -163,9 +214,10 @@ def resolve(r, entries):
                 replacement=dict(replacement,guard_aligned=True,
                                  manual_angles=tuple(abs(angle)>1.e-8 for angle in replacement['angles']))
                 output[i]=dict(entry,merged_part=replacement,serial_explicit=explicit,independent_cut=True)
-                accepted.append((i,replacement))
+                accepted.append((i,replacement,explicit))
             changed=True
         if changed:
             for i in indices:
-                if output[i]['plan'] is not None:output[i]=dict(output[i],graph_branch=True,independent_cut=True)
-    return output
+                if i not in dropped and output[i]['plan'] is not None:
+                    output[i]=dict(output[i],graph_branch=True,independent_cut=True)
+    return [row for i,row in enumerate(output) if i not in dropped] if dropped else output

@@ -34,11 +34,30 @@ class Connections:
             from .fast_preview import compiled_polygons
             geometries=dict(parallel_map(lambda item:(item[0],compiled_polygons(data,item[0],item[1])),data.layers.items()))
         self.geometry=geometries
+        via_roles={'运动过孔','固定过孔'};rdl_roles={'运动RDL','固定RDL'}
         planes={}
         for key in self.order:
-            if self.roles.get(key) in PHYSICAL:planes.setdefault(key.split('/')[0],[]).append(key)
+            role=self.roles.get(key)
+            if role not in PHYSICAL:continue
+            planes.setdefault((key.split('/')[0],role),[]).append(key)
         self.empty_metal_layers=[k for group in planes.values() for k in group if len(self.geometry[k])==0]
-        self.groups=[group for group in planes.values() if any(len(self.geometry[k]) for k in group)];self.ids={};self.nodes=[];self.plane_nodes=[]
+        non_empty=[group for group in planes.values() if any(len(self.geometry[k]) for k in group)]
+        # Merge multiple layers sharing the same via role within each inter-RDL
+        # via zone so overlaid/multi-layer vias act together without bridging
+        # across an intermediate RDL plane.
+        self.groups=[];zone=[]
+        def flush_zone():
+            if not zone:return
+            merged={}
+            for grp in zone:
+                merged.setdefault(self.roles[grp[0]],[]).extend(grp)
+            self.groups.extend(merged.values());zone.clear()
+        for grp in non_empty:
+            if all(self.roles[k] in via_roles for k in grp):zone.append(grp)
+            else:flush_zone();self.groups.append(grp)
+        flush_zone()
+        self._group_of={k:rank for rank,grp in enumerate(self.groups) for k in grp}
+        self.ids={};self.nodes=[];self.plane_nodes=[]
         for group in self.groups:
             ids=[]
             for key in group:
@@ -57,6 +76,12 @@ class Connections:
         for i in range(len(self.nodes)):self.components.setdefault(self.same_plane.find(i),[]).append(i)
         def between(pair):
             up,down=pair
+            # Consecutive 运动RDL planes are distinct moving routing layers;
+            # vias above/below already connect across locally-empty rows, so
+            # crossing traces on different 运动RDL layers must not short or
+            # flip DIE ownership.
+            if all(self.roles[k]=='运动RDL' for k in up) and all(self.roles[k]=='运动RDL' for k in down):
+                return []
             lower=[(k,i,g) for k in down for i,g in enumerate(self.geometry[k])]
             if not lower:return []
             lp=np.array([q[2] for q in lower],object);tree=STRtree(lp);found=[]
@@ -74,71 +99,66 @@ class Connections:
             return found
         for links in parallel_map(between,list(zip(self.groups,self.groups[1:]))):self.links.extend(links)
         # Moving/fixed via drawings can occupy consecutive functional rows at
-        # disjoint XY positions. An empty local via row must not disconnect a
-        # fixed landing from the nearest actual RDL plane on the other side.
+        # disjoint XY positions, and multiple consecutive same-role RDL layers
+        # can cover different regions. Walk symmetrically in both directions
+        # across locally-empty via rows and consecutive same-role RDL rows,
+        # never crossing into a different RDL role or past an RDL plane to a
+        # via plane on the other side.
         self.inferred_interfaces=[]
         known={(q['upper'],q['upper_index'],q['lower'],q['lower_index']) for q in self.links}
-        via_roles={'运动过孔','固定过孔'};rdl_roles={'运动RDL','固定RDL'}
         eps=max(1e-12,data.dbu_um**2*.01)
-        def overlaps(key,geometry):
-            tree=self._layer_tree(key)
-            if tree is None:return []
-            return [int(i) for i in tree.query(geometry,predicate='intersects')
-                    if geometry.intersection(self.geometry[key][int(i)]).area>eps]
         for rank,group in enumerate(self.groups):
             for key in group:
-                if self.roles[key]!='固定过孔':continue
+                if self.roles[key] not in via_roles:continue
                 via_geos=self.geometry[key]
                 if not len(via_geos):continue
                 for direction in (-1,1):
+                    active=np.ones(len(via_geos),bool)
+                    rdl_role_entered=None
                     at=rank+direction
-                    while 0<=at<len(self.groups):
-                        other_group=self.groups[at];rdls=[k for k in other_group if self.roles[k] in rdl_roles]
+                    while 0<=at<len(self.groups) and np.any(active):
+                        other_group=self.groups[at]
+                        rdls=[k for k in other_group if self.roles[k] in rdl_roles]
+                        active_ids=np.flatnonzero(active)
+                        sub_geos=via_geos[active_ids]
                         if rdls:
+                            grp_roles=frozenset(self.roles[k] for k in rdls)
+                            if rdl_role_entered is None:
+                                rdl_role_entered=grp_roles
+                            elif grp_roles!=rdl_role_entered:
+                                break
+                            landed=np.zeros(len(active_ids),bool)
                             for other in rdls:
                                 tree=self._layer_tree(other)
                                 if tree is None:continue
-                                pairs=tree.query(via_geos,predicate='intersects')
+                                pairs=tree.query(sub_geos,predicate='intersects')
                                 if not pairs.size:continue
                                 other_geos=self.geometry[other]
-                                valid=shapely.area(shapely.intersection(via_geos[pairs[0]],other_geos[pairs[1]]))>eps
+                                valid=shapely.area(shapely.intersection(sub_geos[pairs[0]],other_geos[pairs[1]]))>eps
                                 for idx_pos in np.flatnonzero(valid):
-                                    index=int(pairs[0,idx_pos]);j=int(pairs[1,idx_pos])
+                                    local_i=int(pairs[0,idx_pos]);index=int(active_ids[local_i]);j=int(pairs[1,idx_pos])
+                                    landed[local_i]=True
                                     ref=(other,j,key,index) if direction<0 else (key,index,other,j)
                                     if ref not in known:
                                         row=dict(upper=ref[0],upper_index=ref[1],lower=ref[2],lower_index=ref[3])
                                         self.links.append(row);self.inferred_interfaces.append(row);known.add(ref)
-                            break  # a real RDL plane is never jumped
-                        # Check which vias are blocked by an intermediate via/non-via plane
+                            if np.any(landed):
+                                active[active_ids[landed]]=False
+                            at+=direction
+                            continue
+                        if rdl_role_entered is not None:break
                         if any(self.roles[k] not in via_roles for k in other_group):break
-                        blocked=np.zeros(len(via_geos),bool)
+                        blocked=np.zeros(len(active_ids),bool)
                         for k in other_group:
                             tree=self._layer_tree(k)
                             if tree is None:continue
-                            pairs=tree.query(via_geos,predicate='intersects')
+                            pairs=tree.query(sub_geos,predicate='intersects')
                             if pairs.size:
                                 k_geos=self.geometry[k]
-                                valid=shapely.area(shapely.intersection(via_geos[pairs[0]],k_geos[pairs[1]]))>eps
+                                valid=shapely.area(shapely.intersection(sub_geos[pairs[0]],k_geos[pairs[1]]))>eps
                                 if np.any(valid):blocked[pairs[0,valid]]=True
-                        if np.all(blocked):break
-                        # Only unblocked vias continue walking in this direction; handle partially blocked via subset
                         if np.any(blocked):
-                            for index in np.flatnonzero(~blocked):
-                                geometry=via_geos[index]
-                                sub_at=at+direction
-                                while 0<=sub_at<len(self.groups):
-                                    og=self.groups[sub_at];s_rdls=[k for k in og if self.roles[k] in rdl_roles]
-                                    if s_rdls:
-                                        for other in s_rdls:
-                                            for j in overlaps(other,geometry):
-                                                ref=(other,j,key,int(index)) if direction<0 else (key,int(index),other,j)
-                                                if ref not in known:
-                                                    row=dict(upper=ref[0],upper_index=ref[1],lower=ref[2],lower_index=ref[3])
-                                                    self.links.append(row);self.inferred_interfaces.append(row);known.add(ref)
-                                        break
-                                    if any(self.roles[k] not in via_roles or overlaps(k,geometry) for k in og):break
-                                    sub_at+=direction
-                            break
+                            active[active_ids[blocked]]=False
                         at+=direction
         for link in self.links:
             self.outgoing[link['upper']].setdefault(link['upper_index'],[]).append(link)
@@ -174,7 +194,10 @@ class Connections:
                     other=link[side];other_index=link[side+'_index'];role=self.roles.get(other)
                     if role=='固定RDL':out.append((other,other_index))
                     elif role=='固定过孔' and (other,other_index) not in seen:
-                        seen.add((other,other_index));walk(other,other_index,depth+1)
+                        for peer_id in self.components[self.component(other,other_index)]:
+                            p_layer,p_index,_=self.nodes[peer_id]
+                            if self.roles.get(p_layer)=='固定过孔' and (p_layer,p_index) not in seen:
+                                seen.add((p_layer,p_index));walk(p_layer,p_index,depth+1)
         walk(key,index,0)
         if out:return list(dict.fromkeys(out))
         return self._fixed_below(key,index)
@@ -196,11 +219,17 @@ class Connections:
         try:start=self.order.index(key)
         except ValueError:return []
         geometry=self.geometry[key][index]
+        own_group=self._group_of.get(key)
+        saw_fixed_rdl=False
         for other in self.order[start+1:]:
             role=self.roles.get(other)
             if role not in PHYSICAL:continue
+            if own_group is not None and self._group_of.get(other)==own_group:continue
             tree=self._layer_tree(other)
             if tree is None:continue
+            if role=='运动RDL':return []
+            if saw_fixed_rdl and role!='固定RDL':return []
+            if role=='固定RDL':saw_fixed_rdl=True
             hits=tree.query(geometry,predicate='intersects')
             if not len(hits):continue
             eps=max(1e-12,self.data.dbu_um**2*.01)
@@ -236,11 +265,15 @@ class Connections:
         tree=STRtree(dies_arr);eps=max(1e-12,self.data.dbu_um**2*.01)
         candidates={i:[] for i in range(len(case['dies']))}
         leaf_meta=[];leaf_polys=[]
+        group_roles=[frozenset(self.roles[k] for k in grp) for grp in self.groups]
+        block_ranks=[]
+        for rank,gr in enumerate(group_roles):
+            block_ranks.append(block_ranks[-1] if rank>0 and gr==group_roles[rank-1] else len(block_ranks))
         for rank,ids in enumerate(self.plane_nodes):
             for node in ids:
                 component=uf.find(node)
                 if down[component]:continue
-                leaf_meta.append((rank,component,self.nodes[node][0]))
+                leaf_meta.append((block_ranks[rank],component,self.nodes[node][0]))
                 leaf_polys.append(self.nodes[node][2])
         if leaf_polys:
             poly_arr=np.asarray(leaf_polys,object)
@@ -256,8 +289,10 @@ class Connections:
                     candidates[int(di[k])].append(leaf_meta[int(pi[k])])
         self.terminal_planes_by_die=[]
         for owner,choices in candidates.items():
-            rank=max((r for r,_,_ in choices),default=-1)
-            roots=[(component,key) for r,component,key in choices if r==rank]
+            moving_choices=[c for c in choices if self.roles[c[2]] in MOVING]
+            pool=moving_choices or choices
+            rank=max((r for r,_,_ in pool),default=-1)
+            roots=[(component,key) for r,component,key in pool if r==rank]
             for component,_ in roots:sets[component].add(owner)
             self.terminal_planes_by_die.append(dict(die=owner+1,layers=sorted({k for _,k in roots}),components=sorted({c for c,_ in roots})))
         for ids in reversed(self.plane_nodes):

@@ -82,10 +82,11 @@ def expand(r,entries):
     # A box crossing their ownership seam still defines just one physical cut.
     mirrored={}
     for ref,peers in by_source.items():
-        if len(peers)!=2 or not all(e.get('paired_vias') for e in peers):continue
-        a,b=(e['plan'] for e in peers)
+        paired_peers=[e for e in peers if e.get('paired_vias') and not getattr(e['plan'],'floating_span',False)]
+        if len(paired_peers)!=2:continue
+        a,b=(e['plan'] for e in paired_peers)
         if abs(a.length-b.length)<=r.tol and a.route.equals_exact(b.route.reverse(),r.tol):
-            mirrored[ref]=peers
+            mirrored[ref]=paired_peers
     box_parts={}
     crossed_routes={}
     unrestricted={}
@@ -116,22 +117,79 @@ def expand(r,entries):
             if part is not None:yield dict(part,via_policy=inferred_via_crossing(plan,part['a'],part['b']))
 
     def assigned_boxes(entry,plan,ref):
+        from .reconstruction_route import parts as _parts
         peers=mirrored.get(ref)
         for box_idx,(is_free,polygon,sequence) in enumerate(boxes.get(ref,())):
             if not peers:
-                if not r._box_applies(plan,polygon):continue
-                if entry.get('graph_branch'):
-                    cache_key=(ref,box_idx)
-                    if cache_key not in crossed_routes:
-                        crossed_routes[cache_key]={id(peer) for peer in by_source[ref]
-                                                   if peer['plan'].route.intersection(polygon).length>r.tol}
-                        if not crossed_routes[cache_key] and by_source[ref]:
-                            dists={id(peer):peer['plan'].route.distance(polygon) for peer in by_source[ref]}
-                            best_d=min(dists.values())
-                            crossed_routes[cache_key]={pid for pid,d in dists.items() if d<=best_d+r.tol*4}
-                    crossed=crossed_routes[cache_key]
-                    if crossed and id(entry) not in crossed:continue
-                for part in parts_for(entry,plan,is_free,polygon):yield is_free,polygon,part,sequence
+                source_peers=by_source.get(ref,())
+                is_branched=len(source_peers)>1 and any(p.get('graph_branch') for p in source_peers)
+                if not is_branched:
+                    if not r._box_applies(plan,polygon):continue
+                    for part in parts_for(entry,plan,is_free,polygon):yield is_free,polygon,part,sequence
+                    continue
+                cache_key=(ref,box_idx)
+                if cache_key not in box_parts:
+                    crossed={id(peer) for peer in source_peers
+                             if peer['plan'].route.intersection(polygon).length>r.tol}
+                    if not crossed:
+                        dists={id(peer):peer['plan'].route.distance(polygon) for peer in source_peers}
+                        best_d=min(dists.values())
+                        crossed={pid for pid,d in dists.items() if d<=best_d+r.tol*4}
+                    clipped_cache={}
+                    candidates=[]
+                    for peer in source_peers:
+                        if crossed and id(peer) not in crossed:continue
+                        route=peer['plan']
+                        if not r._box_applies(route,polygon):continue
+                        src_wkb=route.source.wkb
+                        if src_wkb not in clipped_cache:
+                            clipped=route.source.intersection(polygon)
+                            clipped_cache[src_wkb]=(clipped,tuple(g for g in _parts(clipped) if g.area>r.tol**2))
+                        clipped_all,clipped_parts=clipped_cache[src_wkb]
+                        prefix=route.identity.split('~')[0]+'~box'
+                        saved_ids={row[4] for row in stored_intervals if row[:4]==route.key and row[4].startswith(prefix)}
+                        box_slot_count=len(boxes.get(ref,()))
+                        for part in parts_for(peer,route,is_free,polygon):
+                            has_saved=bool(saved_ids) and any(
+                                prefix+sha256(repr((route.identity,round(float(part['a']),4),round(float(part['b']),4),int(is_free),k)).encode()).hexdigest()[:10] in saved_ids
+                                for k in range(box_slot_count))
+                            area_a=part['A'].area
+                            if area_a>r.tol**2 and clipped_parts:
+                                hits=[g for g in clipped_parts if g.intersection(part['A']).area>r.tol**2]
+                                target=shapely.union_all(hits) if hits else clipped_all
+                            else:
+                                target=clipped_all
+                            dev=part['A'].symmetric_difference(target).area if area_a>r.tol**2 else float('inf')
+                            rank=(
+                                bool(part.get('box_invalid',False)),
+                                bool(part.get('box_complex',False)),
+                                bool(part.get('box_refitted',False)),
+                                bool(part.get('box_shifted_along',False)),
+                                bool(part.get('box_expanded',False)),
+                                dev>max(r.tol**2*16,target.area*.02),
+                                not has_saved,
+                                round(dev,2),
+                                bool(peer.get('alternate_path',False)),
+                                bool(getattr(route,'floating_span',False)),
+                                key(route),
+                            )
+                            candidates.append((rank,peer,part))
+                    candidates.sort(key=lambda item:item[0])
+                    chosen=defaultdict(list);picked_by_owner=defaultdict(list)
+                    for _,peer,part in candidates:
+                        owner_id=peer['owner'];a_geom=part['A'];a_area=a_geom.area
+                        prevs=picked_by_owner[owner_id]
+                        if a_area<=r.tol**2:
+                            if prevs:continue
+                        else:
+                            if any(a_geom.intersection(prev).area>max(r.tol**2*4,.05*min(a_area,prev.area))
+                                   for prev in prevs if prev.area>r.tol**2):
+                                continue
+                        picked_by_owner[owner_id].append(a_geom)
+                        chosen[id(peer)].append(part)
+                    box_parts[cache_key]=dict(chosen)
+                for part in box_parts[cache_key].get(id(entry),()):
+                    yield is_free,polygon,part,sequence
                 continue
             cache_key=(ref,box_idx)
             if cache_key not in box_parts:
@@ -262,7 +320,7 @@ def expand(r,entries):
         split_extras=[ex for ex in extras if ex not in local_extras]
         # Step 1: Collect existing zones on this plan (unless ref was ignored before boxes).
         rows=[]
-        had_only_boxes=(ref in ignored_set and ref in r.box_refs and ref not in box_excluded) or (ref in seeded_refs and not seed and not split_extras)
+        had_only_boxes=((ref in ignored_set or ref in getattr(r,'auto_ignored_boxed',())) and ref in r.box_refs and ref not in box_excluded) or (ref in seeded_refs and not seed and not split_extras)
         if not had_only_boxes and (not entry.get('alternate_path') or seed or split_extras or key(plan) in stored_intervals):
             if not split_extras:
                 if key(plan) not in deleted_set:
@@ -405,6 +463,36 @@ def expand(r,entries):
         if (e['layer'],e['index']) in hinged:e['graph_branch']=True
         if (policy:=(e.get('merged_part') or {}).get('via_policy')) is not None:
             e['plan']=apply_via_crossing(e['plan'].with_via_crossing(policy),via_policies)
+    # Cross-route equivalent of Step 2: when a user's manual box cuts a sibling
+    # route of the same (ref, owner) and conflicts with its automatic zone,
+    # suppress that redundant automatic zone so it does not fight the user's box.
+    from .zone_limits import LimitIndex,faces as zone_faces
+    manual_boxes_by_owner=defaultdict(list)
+    for e in result:
+        if e['plan'] is None or not e.get('boxed'):continue
+        mp=e.get('merged_part')
+        if mp is not None and not mp.get('box_invalid') and not mp['A'].is_empty:
+            manual_boxes_by_owner[(e['layer'],e['index'],e['owner'])].append(dict(mp,zone_owner=e['owner']))
+    if manual_boxes_by_owner:
+        manual_indices={k:LimitIndex(v,r.tol) for k,v in manual_boxes_by_owner.items()}
+        filtered=[]
+        for e in result:
+            plan=e.get('plan')
+            owner_key=(e['layer'],e['index'],e['owner'])
+            if (plan is not None and owner_key in manual_indices
+                    and not e.get('boxed') and not e.get('serial_explicit') and not e.get('seeded')
+                    and key(plan) not in stored_intervals):
+                part,_=r.interval(e)
+                if part is not None:
+                    p_check=dict(part,zone_owner=e['owner'])
+                    idx_obj=manual_indices[owner_key]
+                    blades=zone_faces(p_check)
+                    if any(idx_obj.pair_conflicts(p_check,blades,j,False)
+                           and plan.route.intersection(idx_obj.zones[j]['A']).length>r.tol
+                           for j in idx_obj.candidates(p_check,blades)):
+                        continue
+            filtered.append(e)
+        result=filtered
     from .zone_limits import resolve
     return resolve(r,result)
 
@@ -470,9 +558,17 @@ def live_serial(original,settings,old,ref,draft=False):
     rebuilt._envelopes=getattr(original,'_envelopes',None)
     if base is not None:
         rebuilt.auto_following=set(original.auto_following);rebuilt.auto_ignored=dict(original.auto_ignored);rebuilt.safe_vias=dict(original.safe_vias)
+        rebuilt.auto_ignored_boxed=set(getattr(original,'auto_ignored_boxed',()))
         if ref in settings.reconstruction_ignored and ref not in rebuilt.box_refs:
             from .ignored_motion import entries as ignored_entries
             rebuilt._base_plans=[];rebuilt._plans=ignored_entries(rebuilt)
+        elif (not pool['local'] and ref in rebuilt.box_refs) or (ref in rebuilt.auto_ignored_boxed and ref not in rebuilt.box_refs):
+            # Previously auto-ignored ref has no cached real routes (or just
+            # had its last box removed); build real routes for this single ref
+            # via _plans_for_all_poses() so draft matches formal 1-to-1.
+            rebuilt.auto_ignored.pop(ref,None);rebuilt.auto_following.discard(ref)
+            rebuilt.auto_ignored_boxed.discard(ref);rebuilt.safe_vias.pop(ref,None)
+            rebuilt.plan_pool={}
         elif not draft or ref not in settings.reconstruction_ignored or ref in rebuilt.box_refs:
             rebuilt._base_plans=list(pool['local']);rebuilt._plans=expand(rebuilt,pool['local'])
     try:

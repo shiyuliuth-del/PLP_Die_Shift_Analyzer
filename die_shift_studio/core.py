@@ -344,6 +344,86 @@ def _polygons(data,roles,role):
     return out
 
 
+def _iter_polygons(data,roles,target_role):
+    from .gds_merge import filled_polygon
+    for key,values in data.layers.items():
+        if roles.get(key)==target_role:
+            for value in values:
+                yield filled_polygon(value,True)
+
+
+def dedup_chip_borders(data,roles,*,limit=None):
+    """Return deduplicated chip-border polygons across all 芯片边框 layers."""
+    eps=max(float(data.dbu_um)**2,1e-8)
+    tol=max(float(data.dbu_um),1e-6)
+    if limit is not None:
+        unique=[];bounds=[]
+        for poly in _iter_polygons(data,roles,"芯片边框"):
+            bx0,by0,bx1,by1=poly.bounds
+            dup=False
+            for prev,(px0,py0,px1,py1) in zip(unique,bounds):
+                if bx1<px0-tol or bx0>px1+tol or by1<py0-tol or by0>py1+tol:
+                    continue
+                if poly.equals(prev) or poly.symmetric_difference(prev).area<=eps:
+                    dup=True
+                    break
+            if dup:
+                continue
+            unique.append(poly);bounds.append((bx0,by0,bx1,by1))
+            if len(unique)>=limit:
+                break
+        return unique
+    raw=_polygons(data,roles,"芯片边框")
+    if len(raw)<=1:
+        return raw
+    from shapely import STRtree
+    tree=STRtree(raw)
+    dropped=set();unique=[]
+    for idx,poly in enumerate(raw):
+        if idx in dropped:
+            continue
+        unique.append(poly)
+        for j in tree.query(poly,predicate='dwithin',distance=tol):
+            j=int(j)
+            if j<=idx or j in dropped:
+                continue
+            other=raw[j]
+            if poly.equals(other) or poly.symmetric_difference(other).area<=eps:
+                dropped.add(j)
+    return unique
+
+
+def match_die_index(poly,dies,dbu_um=0.001):
+    """Find the canonical DIE index matching a chip-border polygon across multi-layer borders."""
+    eps=max(float(dbu_um)**2,1e-8)
+    candidate=poly
+    if not candidate.is_valid:
+        from shapely import make_valid
+        if candidate.geom_type=='Polygon' and not candidate.is_empty:
+            from .gds_merge import filled_polygon
+            try:candidate=filled_polygon(np.asarray(candidate.exterior.coords),True)
+            except ValueError:candidate=make_valid(candidate)
+        else:
+            candidate=make_valid(candidate)
+    if candidate.is_empty:
+        return -2
+    for i,d in enumerate(dies):
+        if d.equals(candidate):
+            return i
+    for i,d in enumerate(dies):
+        if d.symmetric_difference(candidate).area<=eps:
+            return i
+    if candidate is poly and poly.geom_type=='Polygon' and not poly.is_empty:
+        from shapely import make_valid
+        from .gds_merge import filled_polygon
+        try:filled=filled_polygon(np.asarray(poly.exterior.coords),True)
+        except ValueError:filled=make_valid(poly)
+        for i,d in enumerate(dies):
+            if d.equals(filled) or d.symmetric_difference(filled).area<=eps:
+                return i
+    return -2
+
+
 def build_case(data,roles,geometry=None,layer_order=None,connections=None):
     from .geometry_errors import sanitize_data
     sanitize_data(data);roles=canonical_roles(roles)
@@ -356,24 +436,35 @@ def build_case(data,roles,geometry=None,layer_order=None,connections=None):
         raise ValueError("封装边框层须恰有一个有效区域")
     board=boards[0]
     if len(boards)>1:
-        # GDS cut-lines through holes can be repaired into abutting fragments.
-        # Reassemble one physical package, preserving its internal edges.
-        from shapely import union_all
-        board=union_all(boards)
-        if board.geom_type!='Polygon' or sum(p.area for p in boards)-board.area>max(1.e-8,board.area*1.e-10):
-            raise ValueError("封装边框层须构成一个无重叠的连通区域")
-    dies=_polygons(data,roles,"芯片边框")
+        # Merge multiple package-border polygons/layers (abutting fragments,
+        # overlapping/duplicate outlines across layers, or multi-region outlines).
+        import shapely
+        board=shapely.union_all(boards)
+        if not board.is_valid:
+            board=board.buffer(0)
+        parts=[p for p in shapely.get_parts(board) if p.geom_type=='Polygon' and not p.is_empty and p.area>0]
+        if not parts:
+            raise ValueError("封装边框层须恰有一个有效区域")
+        board=parts[0] if len(parts)==1 else shapely.MultiPolygon(parts)
+    dies=dedup_chip_borders(data,roles,limit=257)
     if not dies:
         raise ValueError("请指定芯片边框层")
     if len(dies)>256:
         raise ValueError("每个评估案例最多256颗芯片，请裁出单封装")
+    eps_area=max(data.dbu_um**2,1e-8)
     dies=sorted(dies,key=lambda p:(p.centroid.x,p.centroid.y))
     infos=[rectangle_info(d) for d in dies]
+    die_bounds=[d.bounds for d in dies]
+    board_buf=board.buffer(max(data.dbu_um,1e-7))
     for i,d in enumerate(dies):
-        if not board.buffer(max(data.dbu_um,1e-7)).covers(d):
+        if not board_buf.covers(d):
             raise ValueError(f"DIE {i+1}不在封装边框内")
-        for other in dies[:i]:
-            if d.intersection(other).area>max(data.dbu_um**2,1e-8):
+        dx0,dy0,dx1,dy1=die_bounds[i]
+        for j in range(i):
+            ox0,oy0,ox1,oy1=die_bounds[j]
+            if dx1<=ox0 or dx0>=ox1 or dy1<=oy0 or dy0>=oy1:
+                continue
+            if d.intersection(dies[j]).area>eps_area:
                 raise ValueError("芯片边框存在面积重叠")
     from .stack import Connections
     con=connections or Connections(data,roles,layer_order)

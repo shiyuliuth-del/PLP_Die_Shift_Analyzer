@@ -307,12 +307,15 @@ def figure_geometry_hashes(data, project):
 def _die_summaries_from_data(data, roles):
     """Return sorted die centroid/bounds records matching build_case ordering."""
     from .fast_preview import compiled_polygons
+    eps_area = max(float(getattr(data, 'dbu_um', 0.001)) ** 2, 1e-8)
     dies = []
     for key, role in roles.items():
         if role != '芯片边框' or key not in data.layers:
             continue
         for poly in compiled_polygons(data, key, data.layers[key]):
             if poly is not None and not poly.is_empty and poly.geom_type == 'Polygon':
+                if any(poly.equals(prev) or poly.symmetric_difference(prev).area <= eps_area for prev in dies):
+                    continue
                 dies.append(poly)
     dies.sort(key=lambda p: (p.centroid.x, p.centroid.y))
     return [[round(float(p.centroid.x), 4), round(float(p.centroid.y), 4),

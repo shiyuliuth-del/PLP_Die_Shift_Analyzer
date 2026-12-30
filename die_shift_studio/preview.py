@@ -26,7 +26,9 @@ def layer_owners(data,case,motions,keys=None):
     for key in (keys if keys is not None else data.layers):
         if default_motion(roles.get(key))=='fixed':result[key]=np.full(len(data.layers[key]),-1,dtype=int)
         elif roles[key]=='芯片边框':
-            result[key]=np.array([next(i for i,d in enumerate(case['dies']) if d.equals(Polygon(a))) for a in data.layers[key]],int)
+            from .core import match_die_index
+            from .gds_merge import filled_polygon
+            result[key]=np.array([match_die_index(filled_polygon(a,True),case['dies'],data.dbu_um) for a in data.layers[key]],int)
         else:result[key]=case.get('ownership',{}).get(key,np.full(len(data.layers[key]),-2,dtype=int)).copy()
     return result
 

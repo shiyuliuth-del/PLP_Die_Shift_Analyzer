@@ -365,6 +365,8 @@ class MainWindow(W.QMainWindow):
         self.open_gds_button=W.QPushButton('打开图纸');self.open_gds_button.setStyleSheet('QPushButton {background:#e5f2ee;color:#245e52;border:1px solid #a5c9bd;border-radius:4px;padding:5px;} QPushButton:hover {background:#d3e9e1;}');self.open_gds_button.clicked.connect(self.open_gds);page.addWidget(self.open_gds_button)
         self.layer_split=W.QSplitter(VERTICAL);self.layer_split.setChildrenCollapsible(False);page.addWidget(self.layer_split)
         self.layer_table=table(['显示','选中','导出','层 / 类型','用途','补偿']);self.layer_table.setMinimumHeight(110);self.layer_split.addWidget(self.layer_table)
+        role_hdr=self.layer_table.horizontalHeaderItem(4)
+        if role_hdr is not None:role_hdr.setToolTip('每种用途均允许同时指定多层，同用途图层将合并叠加参与分析。')
         self.compensation_boxes={}
         below=W.QWidget();below_layout=W.QVBoxLayout(below);below_layout.setContentsMargins(0,0,0,0);self.layer_split.addWidget(below)
         page=below_layout;self.layer_split.setSizes([300,300])
@@ -1013,13 +1015,24 @@ class MainWindow(W.QMainWindow):
         return [self._layer_keys[header.logicalIndex(i)] for i in range(header.count())] if len(self._layer_keys)==header.count() else self._layer_keys.copy()
     def layer_moved(self,*_):
         if self.loading or self._reordering:return
+        old_count=len(self.case['dies']) if self.case else 0
         self.case=None;self.connections=None
         try:self.case=build_case(self.data,self.roles(),layer_order=self.ordered_layers())
         except ValueError:pass
+        new_count=len(self.case['dies']) if self.case else 0
+        if new_count!=old_count or self.case is None:
+            self._reset_stale_die_state()
         self.apply_automatic();self.invalidate();self.plot_layout(preserve=True)
+    def _reset_stale_die_state(self):
+        self.clear_preview()
+        self.manual_states=None;self.active_preview=None;self.extremes=None
+        if self.case is None and self.die_labels:
+            for label_ in self.die_labels:label_.remove()
+            self.die_labels=[]
     def apply_stackup(self,target_roles,target_order,target_compensation=None,*,case=None):
         """Synchronize layer table roles, row order and output compensation without erroring on mismatch."""
         if self.data is None:return
+        old_count=len(self.case['dies']) if self.case else 0
         self.loading=True;self._reordering=True
         try:
             for key,role in target_roles.items():
@@ -1045,6 +1058,9 @@ class MainWindow(W.QMainWindow):
             if self.case is None:
                 try:self.case=build_case(self.data,self.roles(),layer_order=self.ordered_layers())
                 except ValueError:pass
+            new_count=len(self.case['dies']) if self.case else 0
+            if new_count!=old_count or self.case is None:
+                self._reset_stale_die_state()
             self.connections=None;self.engine=None;self.revision+=1
             self.apply_automatic()
         finally:
@@ -1115,7 +1131,9 @@ class MainWindow(W.QMainWindow):
         self.per_die_pivots[i]=value;self.per_die_table.resizeRowsToContents()
         if not self.loading:self.invalidate()
     def rotation_centers(self):
-        if self.current_frame is not None and "rotation_centers" in self.current_frame:return self.current_frame["rotation_centers"]
+        if (self.current_frame is not None and "rotation_centers" in self.current_frame
+                and (self.case is None or len(self.current_frame["rotation_centers"])==len(self.case['dies']))):
+            return self.current_frame["rotation_centers"]
         return rotation_centers(self.case,self.params())
     def marker_size(self,prefix):
         size=getattr(self.view_settings,prefix+'_marker_size')
@@ -1778,9 +1796,13 @@ class MainWindow(W.QMainWindow):
         self.visible_boxes[key].blockSignals(True);self.visible_boxes[key].setChecked(role not in NON_PARTICIPATING);self.visible_boxes[key].blockSignals(False)
         if key in self.selectable_boxes:
             self.selectable_boxes[key].blockSignals(True);self.selectable_boxes[key].setChecked(role=='固定RDL');self.selectable_boxes[key].blockSignals(False)
+        old_count=len(self.case['dies']) if self.case else 0
         old=self.motions();old[key]=default_motion(self.roles()[key]);self.case=None
         try:self.case=build_case(self.data,self.roles(),layer_order=self.ordered_layers())
         except ValueError:pass
+        new_count=len(self.case['dies']) if self.case else 0
+        if new_count!=old_count or self.case is None:
+            self._reset_stale_die_state()
         self.loading=True
         try:self.apply_automatic()
         finally:self.loading=False
@@ -1799,12 +1821,19 @@ class MainWindow(W.QMainWindow):
             if row_label:row_label.setVisible(key not in values)
             if key in values:
                 widget.setValue(values[key]);widget.setToolTip('自动：'+sources[key])
-        single=sum(len(v) for k,v in self.data.layers.items() if self.roles().get(k)=='芯片边框')==1
+        if self.case:
+            count=len(self.case['dies'])
+        else:
+            from .core import dedup_chip_borders
+            try:
+                count=len(dedup_chip_borders(self.data,self.roles(),limit=2))
+            except ValueError:
+                count=0
+        single=(count==1)
         for key in ('single_bound_x_um','single_bound_y_um','multi_bound_x_um','multi_bound_y_um'):
             widget=self.fields[key];visible=key.startswith('single')==single;widget.setVisible(visible)
             label_widget=widget.parentWidget().layout().labelForField(widget)
             if label_widget:label_widget.setVisible(visible)
-        count=len(self.case['dies']) if self.case else sum(len(v) for k,v in self.data.layers.items() if self.roles().get(k)=='芯片边框')
         self.manual_preview.rebuild()
         self.sync_per_die();self.sync_per_die_sigma()
         profile=resource_profile()
@@ -2601,9 +2630,10 @@ class MainWindow(W.QMainWindow):
             self.geometry_cache=self.geometry_cache or GeometryCache(self.data)
             self.viewport_index=ViewportIndex(self.geometry_cache,self.case,motions,self.params());self._viewport_stamp=vstamp
             if self.viewport_index.bound is not None:self.viewport_index.bound.centers=self.rotation_centers()
-        states=frame['states'] if frame else None
+        frame_states=frame['states'] if frame and (self.case is None or len(frame['states'])==len(self.case['dies'])) else None
+        states=frame_states
         self.rendered_layers={}
-        self.preview_applied=frame is not None;self.shown_states=frame['states'] if frame else None
+        self.preview_applied=frame is not None and (frame_states is not None or self.case is None);self.shown_states=frame_states
         analysis=frame.get('width_analysis') if frame and self.width_toggle.isChecked() else None
         modes=self.view_settings.width_display if analysis is not None else {}
         self.width_hidden_sources={k for k,r in roles.items() if modes.get(r if r in modes else '其他')=='hide'}
@@ -2664,8 +2694,13 @@ class MainWindow(W.QMainWindow):
             if len(self.die_labels)!=len(self.case['dies']):
                 for label_ in self.die_labels:label_.remove()
                 self.die_labels=[self.ax.text(0,0,f'DIE{i+1}',ha='center',va='center',fontsize=10,color='#3c5169',weight='medium',zorder=12,clip_on=True) for i in range(len(self.case['dies']))]
+            centers=self.rotation_centers()
+            valid_states=self.shown_states if self.shown_states is not None and len(self.shown_states)==len(self.case['dies']) else None
             for i,(label_,info) in enumerate(zip(self.die_labels,self.case['infos'])):
-                point=np.array([info['cx'],info['cy']]);point=rigid_transform(point,self.rotation_centers()[i],self.shown_states[i]) if self.shown_states is not None else point;label_.set_position(point)
+                point=np.array([info['cx'],info['cy']]);point=rigid_transform(point,centers[i],valid_states[i]) if valid_states is not None else point;label_.set_position(point)
+        elif self.die_labels:
+            for label_ in self.die_labels:label_.remove()
+            self.die_labels=[]
         if not preserve or self._default_view is None:self.fit_plot()
         self.refresh_legend();self.update_die_label_visibility()
         if hasattr(self,'width_overlay'):self.width_overlay.draw()
@@ -2969,7 +3004,9 @@ class MainWindow(W.QMainWindow):
         except ValueError as exc:
             if not self.rollback_reconstruction_edit(traceback.format_exc(),settings.reconstruction_key()):self.error(exc)
             return
-        origin=self.shown_states.copy() if self.shown_states is not None else np.zeros((len(case['dies']),3))
+        die_count=len(case['dies'])
+        if state is not None and len(state)!=die_count:state=None
+        origin=self.shown_states.copy() if self.shown_states is not None and len(self.shown_states)==die_count else np.zeros((die_count,3))
         show_frame=state is not None
         state=np.zeros_like(origin) if state is None else np.array(state,float,copy=True)
         state[state==0]=0.

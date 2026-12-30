@@ -159,12 +159,34 @@ def add_explicit_paths(r, entries):
             cancel_check()
             if box is None:
                 if scope=='seed' and complete:continue
-                choices=[p for p in parts(original) if p.dwithin(point,r.tol*8)]
+                targets=[(p,point if p.covers(point) else shapely.shortest_line(p,point).interpolate(0.))
+                         for p in parts(original) if p.dwithin(point,r.tol*8)]
             else:
-                if any(e['plan'].route.intersection(box).length>r.tol for e in (*complete,*made)):continue
-                choices=[p for p in parts(original) if p.intersection(box).area>r.tol*r.tol]
-            for source in choices:
-                site=point if source.covers(point) else (source.intersection(box).representative_point() if box is not None else shapely.shortest_line(source,point).interpolate(0.))
+                any_crossed=any(e['plan'].route.intersection(box).length>r.tol for e in (*complete,*made))
+                targets=[]
+                for p in parts(original):
+                    clipped=p.intersection(box)
+                    if clipped.area<=r.tol*r.tol:continue
+                    p_vias=[v['poly'] for v in (*moving,*fixed) if p.intersects(v['poly'])]
+                    for comp in parts(clipped):
+                        if comp.area<=r.tol*r.tol:continue
+                        if any(e['plan'].route.intersection(comp).length>r.tol for e in (*complete,*made)):
+                            continue
+                        if any_crossed:
+                            # When the box already crosses an existing route elsewhere,
+                            # only spawn an extra floating route on a secondary component
+                            # if it cleanly spans across a live branch (>=2 disjoint cut
+                            # seams and no via-less dead-stub piece).
+                            rem=p.difference(comp)
+                            rem_parts=[g for g in parts(rem) if g.area>r.tol*r.tol]
+                            if not rem_parts:continue
+                            seam_parts=[g for g in shapely.get_parts(comp.boundary.intersection(rem.boundary.buffer(r.tol*2))) if g.length>r.tol*2]
+                            seam_clusters=list(shapely.get_parts(shapely.union_all([g.buffer(r.tol*2) for g in seam_parts]))) if seam_parts else []
+                            if len(seam_clusters)<2:continue
+                            if p_vias and any(not any(rp.intersects(vp) for vp in p_vias) for rp in rem_parts):
+                                continue
+                        targets.append((p,comp.representative_point()))
+            for source,site in targets:
                 local=[v for v in moving if source.intersects(v['poly'])]
                 local_fixed=[v for v in fixed if source.intersects(v['poly'])]
                 if local:

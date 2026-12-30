@@ -28,6 +28,8 @@ class V21Tests(unittest.TestCase):
    np.testing.assert_allclose(f['layers']['5/0']['polygons'][1],d.layers['5/0'][1]);self.assertFalse(f['motion_issues'])
   finally:e.close()
  def test_missing_local_via_is_not_bridged_and_via_to_via_remains_connected(self):
+  # V182: multiple 运动过孔 layers in the same inter-RDL via zone merge together:
+  # overlapping vias share a same-plane component and all vias in both layers connect to 2/0.
   arrays=lambda *bounds:[np.asarray(box(*b).exterior.coords) for b in bounds]
   layers={'9/0':arrays((-1500,-900,1500,900)),'8/0':arrays((-1300,-300,-700,300),(700,-300,1300,300)),
    '4/0':arrays((-1010,-10,-990,10),(990,-10,1010,10)),
@@ -35,9 +37,13 @@ class V21Tests(unittest.TestCase):
    '2/0':arrays((-1030,-30,-970,30),(970,-30,1030,30))}
   roles={'9/0':'封装边框','8/0':'芯片边框','4/0':'运动过孔','3/0':'运动过孔','2/0':'运动RDL'}
   d=GDSData('local.gds','local','TOP',['TOP'],.001,layers,roles);c=build_case(d,roles)
+  con=c['connections']
   np.testing.assert_array_equal(c['ownership']['4/0'],[0,1])
-  self.assertTrue(any(v['upper']=='4/0' and v['lower']=='3/0' and v['upper_index']==0 for v in c['connections'].links))
-  self.assertFalse(any(v['upper']=='4/0' and v['lower']=='2/0' for v in c['connections'].links))
+  np.testing.assert_array_equal(c['ownership']['3/0'],[0])
+  self.assertEqual(con.component('4/0',0),con.component('3/0',0))
+  self.assertTrue(any(v['upper']=='4/0' and v['lower']=='2/0' and v['upper_index']==0 for v in con.links))
+  self.assertTrue(any(v['upper']=='4/0' and v['lower']=='2/0' and v['upper_index']==1 for v in con.links))
+  self.assertTrue(any(v['upper']=='3/0' and v['lower']=='2/0' and v['upper_index']==0 for v in con.links))
  def test_empty_metal_is_ignored_and_unconnected_motion_follows_the_nearest_die(self):
   d,q,c,p,e=example('示例M_不同芯片底层与Pad随动');e.close()
   d.layers['1/0']=[];roles=dict(q['roles'],**{'1/0':'运动过孔'});order=q['layer_order']+['1/0'];c=build_case(d,roles,layer_order=order)
