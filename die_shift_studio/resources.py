@@ -1,5 +1,7 @@
 """Hardware-aware bounded concurrency; native geometry/FFT jobs release the GIL."""
+import math
 import os
+import re
 import sys
 import threading
 from functools import lru_cache
@@ -70,12 +72,56 @@ def serial_scope():
 
 
 _limits=(0,0)
+_INT_STR_RE=re.compile(r'^[+-]?\d+$')
+_ENV_MIN_WORKERS=1
+_ENV_MAX_WORKERS=64
+_ENV_MIN_MEMORY_MB=128
+_ENV_MAX_MEMORY_MB=1048576
 
 def configure_limits(threads=0,memory_mb=0):
     global _limits
     if any(type(x) is not int or x<0 for x in (threads,memory_mb)):
         raise ValueError('资源上限必须为非负整数')
     _limits=(threads,memory_mb)
+
+def get_configured_limits():
+    return _limits
+
+def env_resource_quota():
+    """Return ``(workers, memory_mb)`` parsed from ``PLP_WF_WORKERS`` and ``PLP_WF_MEMORY_LIMIT_GB``."""
+    workers=None
+    raw_w=os.environ.get('PLP_WF_WORKERS')
+    if raw_w is not None:
+        text=str(raw_w).strip()
+        if text and _INT_STR_RE.match(text):
+            try:
+                val=int(text)
+                if _ENV_MIN_WORKERS<=val<=_ENV_MAX_WORKERS:
+                    workers=val
+            except ValueError:
+                pass
+    memory_mb=None
+    raw_gb=os.environ.get('PLP_WF_MEMORY_LIMIT_GB')
+    if raw_gb is not None:
+        text=str(raw_gb).strip()
+        if text:
+            try:
+                gb=float(text)
+                if math.isfinite(gb) and gb>0.0:
+                    mb=int(round(gb*1024.0))
+                    if _ENV_MIN_MEMORY_MB<=mb<=_ENV_MAX_MEMORY_MB:
+                        memory_mb=mb
+            except ValueError:
+                pass
+    return workers,memory_mb
+
+def effective_resource_quota(*,workers=0,memory_mb=0):
+    """Return strict positive ceilings ``(workers_cap, memory_mb_cap)`` across explicit args, configured limits, and PLP_WF_* env."""
+    cfg_w,cfg_mb=_limits
+    env_w,env_mb=env_resource_quota()
+    w_caps=[int(v) for v in (workers,cfg_w,env_w) if v and int(v)>0]
+    m_caps=[int(v) for v in (memory_mb,cfg_mb,env_mb) if v and int(v)>0]
+    return (min(w_caps) if w_caps else None),(min(m_caps) if m_caps else None)
 
 def serial_active():
     return getattr(_local,'nested',False)
@@ -112,7 +158,9 @@ def _memory_snapshot(_epoch):
 def resource_profile(*,process_memory_mb=768):
     cpu=_cpu_capacity()
     available,total=_memory_snapshot(int(monotonic()))
-    threads,cap_mb=_limits
+    eff_threads,eff_cap_mb=effective_resource_quota()
+    threads=eff_threads or 0
+    cap_mb=eff_cap_mb or 0
     budget=max(1,min(int(available/1024**2) if cap_mb else int(available*.35/1024**2),cap_mb or 2**31))
     workers=max(1,min(cpu,threads or max(1,cpu-max(2,(cpu+9)//10)),budget//384))
     profile=dict(cpu=cpu,total_memory_mb=round(total/1024**2),available_memory_mb=round(available/1024**2),workers=workers,worker_capacity=workers,
@@ -170,9 +218,12 @@ def parallel_map(fn,items,profile=None,progress=None,process=False):
             with _slots:
                 _active_threads-=1;_slots.notify_all()
     options=dict(max_workers=workers)
-    if process:options['mp_context']=multiprocessing.get_context('spawn')
+    from .worker_health import clear_pyinstaller_reset_env, init_spawn_worker, register_pool, stop_pool, unregister_pool
+    if process:
+        clear_pyinstaller_reset_env()
+        options['mp_context']=multiprocessing.get_context('spawn')
+        options['initializer']=init_spawn_worker
     else:options['thread_name_prefix']='die-shift'
-    from .worker_health import register_pool, stop_pool, unregister_pool
     executor=(register_pool(ProcessPoolExecutor(**options)) if process else ThreadPoolExecutor(**options))
     futures={};result=[None]*len(items)
     completed_ok=False

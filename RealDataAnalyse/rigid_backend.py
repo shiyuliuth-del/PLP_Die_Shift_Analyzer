@@ -23,7 +23,7 @@ import uuid
 import gdstk
 import numpy as np
 
-from .storage import GlobalRunQueue, Ledger, Lease, dumps, sha256
+from .storage import GlobalRunQueue, Ledger, Lease, dumps, is_global_queue_disabled, sha256
 from .re_project_format import is_project as is_re_project,manufacturing_settings
 from .rigid_engine.core import Document, Pose, center, move
 from .rigid_engine.dual import DualConfig, analyze_dual, prepare, solve_dual, origins, body_pose
@@ -142,6 +142,8 @@ class LocalTransport:
 _worker = None
 def _init_worker(project, frozen, marker):
     global _worker
+    from die_shift_studio.worker_health import pin_worker_blas_threads
+    pin_worker_blas_threads()
     settings,doc,cfg = load_config(project,frozen)
     raw = gdstk.read_gds(doc.path)
     top = next(c for c in raw.top_level() if c.name==doc.top_name)
@@ -304,15 +306,29 @@ def engine_hashes():
 
 
 class RigidRunner:
-    def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,template=None,
+    def __init__(self,database,project,output,stop=None,progress=lambda _:None,workers=0,memory_mb=0,template=None,
                  bypass_limits=(0,0,0),skip_drc_limits=(0,0,0),create_cells=True,templates=None,
                  omit_error_packages=False,theory_coords=None,track_running_state=False,layer_definition=None,
-                 save_final_map=True,marks=None,mark_arc_points=None,no_layout_output=None,**kwargs):
+                 save_final_map=True,marks=None,mark_arc_points=None,no_layout_output=None,no_global_queue=None,**kwargs):
         from .layer_def_common import extract_required_via_route_layers, resolve_layer_definition
         from .mark_info import DEFAULT_MARK_ARC_POINTS, normalize_mark_arc_points, normalize_mark_list
+        from die_shift_studio.resources import effective_resource_quota, resource_profile
         self.database=Path(database).resolve(); self.project=str(Path(project).resolve())
         self.output=Path(output).resolve(); self.stop=stop if stop is not None else threading.Event()
-        self.progress=progress; self.workers=min(8,workers or min(4,os.cpu_count() or 1))
+        self.progress=progress
+        if (isinstance(workers,bool) or not isinstance(workers,int) or not 0<=workers<=64
+                or isinstance(memory_mb,bool) or not isinstance(memory_mb,int)
+                or (memory_mb!=0 and not 128<=memory_mb<=1048576)):
+            raise ValueError('并发或内存设置超出范围')
+        quota_w,quota_mb=effective_resource_quota(workers=workers,memory_mb=memory_mb)
+        self.memory_mb=int(quota_mb) if quota_mb else 0
+        base_workers=int(quota_w) if quota_w else min(4,os.cpu_count() or 1)
+        profile=resource_profile()
+        avail_mb=profile['available_memory_mb']
+        eff_mem_mb=min(avail_mb,self.memory_mb) if self.memory_mb else avail_mb
+        mem_cap=max(1,int(eff_mem_mb*0.75)//256)
+        self.workers=max(1,min(8,base_workers,mem_cap))
+        self._no_global_queue_explicit=no_global_queue
         self.template=template;self.templates=templates;self.create_cells=create_cells
         if type(omit_error_packages) is not bool:raise ValueError('不输出失效封装须为布尔值')
         self.omit_error_packages=omit_error_packages
@@ -345,6 +361,9 @@ class RigidRunner:
         if self.output.suffix.lower()!='.oas':raise ValueError('制造图纸输出须为 .oas')
         if any(bypass_limits) or any(skip_drc_limits):raise ValueError('分层补偿逐封装完整校核，不支持原图直出或跳过校核阈值')
 
+    def _global_queue_disabled(self):
+        return is_global_queue_disabled(self._no_global_queue_explicit)
+
     def _should_track_running(self):
         flag = self._track_running_state
         if isinstance(flag, threading.Event):
@@ -364,7 +383,7 @@ class RigidRunner:
         raw_templates = self.templates if self.templates is not None else self.template
         cache=Path(self.project).parent/'RealDataAnalyse'/'Cache'/'LayerCompensation'
         cache.mkdir(parents=True,exist_ok=True)
-        with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),GlobalRunQueue(stop=self.stop,progress=self.progress),closing(Ledger(self.database)) as ledger:
+        with Lease(str(self.database)+'.layer-lock'),Lease(str(self.output)+'.layer-lock'),GlobalRunQueue(stop=self.stop,progress=self.progress,disabled=self._global_queue_disabled()),closing(Ledger(self.database)) as ledger:
             from .quadrants import is_partitions_only_measurement
             self.no_layout_output = bool(
                 self._no_layout_output_explicit
@@ -476,11 +495,19 @@ class RigidRunner:
             with ledger.db:
                 ledger.db.execute("update packages set state='pending',task=null,result=null")
             self.progress(f'分层刚体补偿 · {len(jobs)} 个封装 · {self.workers} 个计算进程 · 0.05 μm / 0.05° 网格')
-            from die_shift_studio.worker_health import SafeTemporaryDirectory, register_pool, stop_pool, unregister_pool
+            from die_shift_studio.worker_health import (
+                SafeTemporaryDirectory, bootstrap_spawn_worker, clear_pyinstaller_reset_env,
+                register_pool, stop_pool, unregister_pool,
+            )
             with SafeTemporaryDirectory(prefix='run-',dir=cache) as scratch:
                 stage=Path(scratch);marker=stage/'cancel';results=[];pending={};index=0
-                pool=register_pool(ProcessPoolExecutor(max_workers=self.workers,mp_context=multiprocessing.get_context('spawn'),
-                                         initializer=_init_worker,initargs=(self.project,settings,str(marker))))
+                clear_pyinstaller_reset_env()
+                pool=register_pool(ProcessPoolExecutor(
+                    max_workers=self.workers,
+                    mp_context=multiprocessing.get_context('spawn'),
+                    initializer=bootstrap_spawn_worker,
+                    initargs=('RealDataAnalyse.rigid_backend','_init_worker',(self.project,settings,str(marker))),
+                ))
                 completed_ok=False
                 running_buf=[]
                 last_running_flush=time.monotonic()

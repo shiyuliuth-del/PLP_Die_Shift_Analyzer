@@ -23,11 +23,13 @@ class Options:
         return out
 
     def memory_budget_mb(self,profile=None,*,measured=False):
+        from .resources import effective_resource_quota
         profile=profile or resource_profile()
         available=max(128,int(profile['available_memory_mb']*(.65 if measured else .35)))
-        if self.max_memory_mb:
+        _,quota_mb=effective_resource_quota(memory_mb=self.max_memory_mb)
+        if quota_mb:
             ceiling=max(128,int(profile['available_memory_mb']*.85)) if measured else profile.get('memory_budget_mb',available)
-            return min(self.max_memory_mb,ceiling)
+            return min(quota_mb,ceiling)
         return available if measured else profile.get('memory_budget_mb',available)
 
 

@@ -85,6 +85,11 @@ from .instances import connect as connect_instance, project_matches
 from .widgets import table_frame, ConversationColors, LoadingOverlay
 
 
+def _is_workbench_session():
+    """Return True when DIE_SHIFT_WORKBENCH=1 (or truthy) is set for isolated parallel sessions."""
+    return str(os.environ.get('DIE_SHIFT_WORKBENCH', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def _launched_from_workbench():
     """Detect whether RealDataAnalyse was launched by DieShiftWorkbench."""
     if any(
@@ -354,7 +359,7 @@ class ProgressBar(W.QProgressBar):
 
 
 class Window(W.QMainWindow):
-    def __init__(self):
+    def __init__(self, *, no_global_queue=None):
         super().__init__()
         from die_shift_studio.app_icon import window_icon
         self.setWindowIcon(window_icon(green=True))
@@ -364,6 +369,8 @@ class Window(W.QMainWindow):
         self.completion_dialog = None
         self.pending_close = False
         self._closed = False
+        self._no_global_queue = no_global_queue
+        self._workbench_isolated = _is_workbench_session()
         self._backend_spinner_active = False
         self._backend_spinner_depth = 0
         self._create_cells_by_backend = {
@@ -426,7 +433,10 @@ class Window(W.QMainWindow):
         self.backend_combo = _BackendComboBox()
         for backend_id in BACKEND_DISPLAY_ORDER:
             self.backend_combo.addItem(backend_display_name(backend_id), backend_id)
-        saved_backend = normalize_backend(os.environ.get('RDA_BACKEND') or self.settings.value('backend/selected', BACKEND_DIE_SHIFT))
+        if self._workbench_isolated:
+            saved_backend = normalize_backend(os.environ.get('RDA_BACKEND') or BACKEND_DIE_SHIFT)
+        else:
+            saved_backend = normalize_backend(os.environ.get('RDA_BACKEND') or self.settings.value('backend/selected', BACKEND_DIE_SHIFT))
         self.backend_combo.setCurrentText(saved_backend)
         self.backend_dir_label = W.QLabel()
         self.backend_dir_label.setMinimumWidth(180)
@@ -607,7 +617,8 @@ class Window(W.QMainWindow):
         self.file_view.setSelectionBehavior(getattr(W.QAbstractItemView, 'SelectionBehavior', W.QAbstractItemView).SelectRows)
         self.file_view.setMinimumHeight(100)
         self.file_view.setMaximumHeight(160)
-        self.file_frame = table_frame(self.file_view, 135, self.settings, 'excel')
+        _table_settings = None if self._workbench_isolated else self.settings
+        self.file_frame = table_frame(self.file_view, 135, _table_settings, 'excel')
         excel_files.addWidget(self.file_frame)
         self.mapping_section, profile_layout = self.input_section(batch_layout, 'Excel列映射', False)
         self.mapping_shared = W.QCheckBox('所有 Excel 共用列映射')
@@ -629,7 +640,7 @@ class Window(W.QMainWindow):
         self.set_profile(DEFAULT_PROFILE)
         self.profile.setMinimumHeight(150)
         self.profile.setMaximumHeight(220)
-        self.profile_frame = table_frame(self.profile, 230, self.settings, 'mapping')
+        self.profile_frame = table_frame(self.profile, 230, _table_settings, 'mapping')
         profile_layout.addWidget(self.profile_frame)
         self.mark_section, marks = self.input_section(batch_layout, 'Mark信息', True)
         mark_form = W.QFormLayout()
@@ -685,7 +696,7 @@ class Window(W.QMainWindow):
             self.mark_table.setColumnWidth(_col_idx, _col_w)
         self.mark_table.setMinimumHeight(95)
         self.mark_table.setMaximumHeight(200)
-        marks.addWidget(table_frame(self.mark_table, 115, self.settings, 'marks'))
+        marks.addWidget(table_frame(self.mark_table, 115, _table_settings, 'marks'))
         batch_layout.addStretch(1)
 
         self.task_tab = W.QWidget()
@@ -944,7 +955,12 @@ class Window(W.QMainWindow):
 
     def path_row(self, form, label, default, pattern, key, save=False, readonly=False, on_pick=None, multi=False):
         row = W.QHBoxLayout()
-        edit = W.QLineEdit(str(self.settings.value(key, default) if key == 'endpoint' else default))
+        initial_value = (
+            str(self.settings.value(key, default))
+            if (key == 'endpoint' and not (getattr(self, '_workbench_isolated', False) or _is_workbench_session()))
+            else str(default)
+        )
+        edit = W.QLineEdit(initial_value)
         edit.setReadOnly(readonly)
         button = W.QPushButton('浏览…')
         def browse():
@@ -968,7 +984,10 @@ class Window(W.QMainWindow):
         form.addRow(label, row)
         if key == 'endpoint':
             self.endpoint_widgets = [edit,button,form.labelForField(row)]
-            edit.editingFinished.connect(lambda: self.settings.setValue(key, edit.text()))
+            edit.editingFinished.connect(
+                lambda: None if (getattr(self, '_workbench_isolated', False) or _is_workbench_session())
+                else self.settings.setValue(key, edit.text())
+            )
         return edit
 
     @staticmethod
@@ -1490,7 +1509,8 @@ class Window(W.QMainWindow):
 
     def _current_backend_dir_with_source(self, backend=None):
         name = normalize_backend(backend or self.current_backend())
-        manual = str(self.settings.value(f'backend/{self.installation_key}/{name}/dir', '') or '').strip()
+        isolated = getattr(self, '_workbench_isolated', False) or _is_workbench_session()
+        manual = '' if isolated else str(self.settings.value(f'backend/{self.installation_key}/{name}/dir', '') or '').strip()
         if manual and self._is_valid_backend_dir(name, manual):
             return manual, '手动目录'
         startup_dir = str(self._startup_backend_dirs.get(name, '') or '').strip()
@@ -1499,7 +1519,7 @@ class Window(W.QMainWindow):
         env_dir = env_backend_dir(name)
         if env_dir and self._is_valid_backend_dir(name, env_dir):
             return env_dir, '工作台目录'
-        if not manual and name != BACKEND_DIE_SHIFT:
+        if not isolated and not manual and name != BACKEND_DIE_SHIFT:
             # Older installations allowed choosing a separately installed
             # DieWarpStudio. Keep that preference when no sibling is present.
             try:
@@ -1616,7 +1636,8 @@ class Window(W.QMainWindow):
 
     def on_backend_changed(self, text):
         backend = normalize_backend(self.backend_combo.currentData() or text)
-        self.settings.setValue('backend/selected', backend)
+        if not (getattr(self, '_workbench_isolated', False) or _is_workbench_session()):
+            self.settings.setValue('backend/selected', backend)
         self.endpoint.setText(str(default_endpoint(backend)))
         self.connect_button.setStyleSheet('')
         self.start_button.setStyleSheet('')
@@ -1635,7 +1656,10 @@ class Window(W.QMainWindow):
         except FileNotFoundError as exc:
             self.log(exc)
             return
-        self.settings.setValue(f'backend/{self.installation_key}/{backend}/dir', str(app.parent))
+        if getattr(self, '_workbench_isolated', False) or _is_workbench_session():
+            self._startup_backend_dirs[backend] = str(app.parent)
+        else:
+            self.settings.setValue(f'backend/{self.installation_key}/{backend}/dir', str(app.parent))
         self.endpoint.setText(str(default_endpoint(backend)))
         self.connect_button.setStyleSheet('')
         self.start_button.setStyleSheet('')
@@ -2944,6 +2968,7 @@ class Window(W.QMainWindow):
                       create_cells=self.create_cells.isChecked(),compress_output=self.compress_output.isChecked(),
                       result_options=self.geometry_options(),
                       layer_definition=self._active_explicit_layer_definition(),
+                      no_global_queue=getattr(self, '_no_global_queue', None),
                       backend=self.current_backend(), app_dir=self.current_backend_dir() or None)
         if self.current_backend() == 'LayerCompensation':
             kwargs.update(
@@ -3679,6 +3704,8 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
         cancel_file=eff_cancel_file,
         auto_close_on_error=eff_auto_close_err,
     )
+    if getattr(cfg, 'no_global_queue', None) is not None and getattr(window, '_no_global_queue', None) is None:
+        window._no_global_queue = cfg.no_global_queue
 
     def _startup_layer_def_matches(target_folder):
         if not cfg.layer_definition:
@@ -3758,9 +3785,16 @@ def apply_startup_config(window, *, project=None, base_dir=None, layer_definitio
                 )
         elif not cfg.explicit_disable:
             env_auto = load_env_automation_defaults()
+            cli_workers = cfg.workers if (cfg.config_path is not None and not cfg.fatal_error) else env_auto['workers']
+            cli_memory_mb = cfg.memory_mb if (cfg.config_path is not None and not cfg.fatal_error) else env_auto['memory_mb']
             if (env_auto['auto_create_task'] or env_auto['auto_compute_panel'] or eff_auto_close_err
-                    or env_auto['workers'] is not None or env_auto['memory_mb'] is not None):
-                cli_auto = dict(env_auto, auto_close_on_error=eff_auto_close_err)
+                    or cli_workers is not None or cli_memory_mb is not None):
+                cli_auto = dict(
+                    env_auto,
+                    auto_close_on_error=eff_auto_close_err,
+                    workers=cli_workers,
+                    memory_mb=cli_memory_mb,
+                )
         QtCore.QTimer.singleShot(
             0,
             lambda p=str(target), auto=cli_auto: (not window.pending_close and not getattr(window, '_closed', False))
@@ -3942,7 +3976,7 @@ def _install_posix_signal_bridge(window):
     return _cleanup
 
 
-def launch(project=None, *, layer_definition=None):
+def launch(project=None, *, layer_definition=None, no_global_queue=None):
     for _stream_name in ('stdout', 'stderr'):
         _s = getattr(sys, _stream_name, None)
         if _s is not None and hasattr(_s, 'reconfigure'):
@@ -3955,7 +3989,7 @@ def launch(project=None, *, layer_definition=None):
     _apply_linux_cjk_font(app)
     from die_shift_studio.app_icon import window_icon
     app.setWindowIcon(window_icon(green=True))
-    window = Window()
+    window = Window(no_global_queue=no_global_queue)
     cleanup_signals = _install_posix_signal_bridge(window)
     try:
         window.show()

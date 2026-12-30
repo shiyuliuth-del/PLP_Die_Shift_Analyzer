@@ -230,9 +230,20 @@ class Lease:
         self.close()
 
 
+def is_global_queue_disabled(explicit=None):
+    """Return True when machine-wide GlobalRunQueue should be bypassed."""
+    if explicit is not None:
+        return bool(explicit)
+    return str(os.environ.get('RDA_DISABLE_GLOBAL_QUEUE', '')).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def default_queue_lock_path(role='compute'):
-    base = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state'))
-    folder = base / 'RealDataAnalyse' / 'locks'
+    custom_dir = (os.environ.get('RDA_QUEUE_LOCK_DIR') or '').strip()
+    if custom_dir and '\x00' not in custom_dir:
+        folder = Path(os.path.expandvars(custom_dir)).expanduser()
+    else:
+        base = Path(os.environ.get('LOCALAPPDATA', Path.home() / '.local' / 'state'))
+        folder = base / 'RealDataAnalyse' / 'locks'
     folder.mkdir(parents=True, exist_ok=True)
     name = 'global-finalize' if role == 'finalize' else 'global-compute'
     return folder / name
@@ -247,17 +258,28 @@ def is_lock_held(path):
     try:
         with Lease(target):
             return False
-    except RuntimeError:
+    except (RuntimeError, PermissionError):
         return True
     except OSError:
         return False
 
 
 class GlobalRunQueue:
-    """Machine-wide staged cooperative OS file lock so compute and finalize phases can overlap safely."""
-    def __init__(self, path=None, *, role='compute', stop=None, progress=None, label=None):
+    """Machine-wide staged cooperative OS file lock so compute and finalize phases can overlap safely.
+
+    When ``path`` is ``None`` (the machine-wide queue), setting ``RDA_DISABLE_GLOBAL_QUEUE=1`` or
+    ``disabled=True`` bypasses the global lock so parallel Workbench workspaces run concurrently.
+    Explicit lock paths (such as per-endpoint ``<endpoint>.batch-run`` locks) are never bypassed by
+    ``RDA_DISABLE_GLOBAL_QUEUE`` unless ``disabled=True`` is passed explicitly.
+    """
+    def __init__(self, path=None, *, role='compute', stop=None, progress=None, label=None, disabled=None):
         self.role = role
-        self.path = Path(path) if path is not None else default_queue_lock_path(role)
+        is_global = path is None
+        if is_global:
+            self._bypass = is_global_queue_disabled(disabled)
+        else:
+            self._bypass = bool(disabled) if disabled is not None else False
+        self.path = None if self._bypass else (Path(path) if path is not None else default_queue_lock_path(role))
         self.stop = stop
         self.progress = progress
         if label is None:
@@ -267,6 +289,10 @@ class GlobalRunQueue:
         self._lease = None
 
     def __enter__(self):
+        if self.stop is not None and self.stop.is_set():
+            raise InterruptedError('用户停止')
+        if self._bypass:
+            return self
         self.path.parent.mkdir(parents=True, exist_ok=True)
         notified = False
         while True:

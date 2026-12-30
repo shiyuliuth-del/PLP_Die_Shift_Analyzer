@@ -120,7 +120,8 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 | `--memory-mb <0 \| 128..1048576>` | 内存上限 MB，`0` 为自动（兜底读取 `PLP_WF_MEMORY_LIMIT_GB`） |
 | `--retries <0..10>` | 异常自动重试次数（默认 `3`） |
 | `--timeout <int>` | 计算超时秒数（`0` 为不限制计算超时） |
-| `--log <path>` | 单文件截断式 UTF-8 运行日志路径（兜底读取 `REALDATA_LOG_PATH`，默认 `<项目>/RealDataAnalyse/logs/RealDataAnalyse_headless.log`） |
+| `--log <path>` | 单文件截断式 UTF-8 运行日志路径（兜底读取 `REALDATA_LOG_PATH`，默认 `<项目>/RealDataAnalyse/logs/RealDataAnalyse_headless_<pid>.log`） |
+| `--no-global-queue` / `--global-queue` | 跳过/强制启用机器级 `global-compute.lock`/`global-finalize.lock` 全局串行队列（支持多工作区并行；始终保留单任务 SQLite 租约锁与按入口隔离的 `<endpoint>.batch-run` 后端锁；兜底读取 `RDA_DISABLE_GLOBAL_QUEUE=1`） |
 | `--log-format <text \| jsonl>` | `stdout` 格式：`text`（默认）或 `jsonl`（每行一个 JSON 对象）；`--json-events` 为 `jsonl` 简写 |
 | `--status-file <path>` | 原子 `status.json` 输出路径（兜底读取 `PLP_WF_STATUS_FILE`） |
 | `--result <path>` | 最终完整结果 JSON 输出路径（原子写入） |
@@ -191,7 +192,8 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
   "cancel_file": "D:/Workspaces/JobA/02_RealData/cancel.flag",
   "quiet": false,
   "keep_backends": false,
-  "save_project": false
+  "save_project": false,
+  "no_global_queue": null
 }
 ```
 
@@ -209,8 +211,11 @@ RealDataAnalyse_V165.exe --dump-config headless_template.json
 | `REALDATA_LOG_PATH` | 单文件运行日志路径（未传 `--log` 时读取） |
 | `PLP_WF_STATUS_FILE` | 原子 `status.json` 路径（未传 `--status-file` 时读取） |
 | `REALDATA_CANCEL_FILE` | 外部取消文件路径（未传 `--cancel-file` 时读取） |
-| `PLP_WF_WORKERS` | 正整数并发上限（`1～64`） |
-| `PLP_WF_MEMORY_LIMIT_GB` | 正浮点内存上限（GB，自动换算为 MB） |
+| `PLP_WF_WORKERS` | 正整数并发上限（`1～64`，全链路作用于 `Runner`/`LayerRunner`/`RigidRunner`/`sealed_oas.py` 及 `DieShiftAnalyze`） |
+| `PLP_WF_MEMORY_LIMIT_GB` | 正浮点内存上限（GB，自动换算为 MB，全链路约束并发估算与进程预算） |
+| `RDA_DISABLE_GLOBAL_QUEUE` | 设为 `"1"` / `"true"` 时绕过机器级 `global-compute.lock` / `global-finalize.lock` 串行队列（仍严格保留单任务 SQLite 租约锁与 `<endpoint>.batch-run` 后端锁） |
+| `RDA_QUEUE_LOCK_DIR` | 自定义全局队列锁文件目录（按工作区隔离队列锁而不完全关闭排队） |
+| `DIE_SHIFT_WORKBENCH` | 设为 `"1"` 时隔离 GUI 全局 `QSettings` 读写，防止多实例并行相互覆写后端选择/入口/目录 |
 | `PLP_WF_INPUT_DIR` | 工作台暂存输入目录（含 `layer_def/*.layerdef.json`，严格按当前工作台工程作用域隔离读取） |
 | `PLP_WF_LAYER_DEF_FILE` / `PLP_WF_LAYER_DEFINITION_FILE` / `PLP_WF_LAYER_DEFINITION` | 工作台传入的图层定义 `.layerdef.json` 路径或内联 JSON 字符串 |
 | `PLP_WF_BACKEND_DIR_DIESHIFT` | `[方案一]DieShiftAnalyze` 目录兜底 |

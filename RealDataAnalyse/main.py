@@ -118,6 +118,8 @@ def _run_legacy_json(args) -> int:
             )
         else:
             configure_logging(measured_workspace(config['project']))
+            if getattr(args, 'no_global_queue', None) is not None:
+                config['no_global_queue'] = args.no_global_queue
             from RealDataAnalyse.runner import Runner
             result = Runner(**config).run()
         code = 0 if result.get('state', 'completed') == 'completed' else 1
@@ -172,11 +174,21 @@ def main(argv=None):
     args = parser.parse_args(raw_argv)
     # NoLock branch: skip all license and MachineID checks in both source and frozen modes.
     from RealDataAnalyse.gui import launch
-    return launch(project=args.project, layer_definition=args.layer_definition)
+    return launch(
+        project=args.project,
+        layer_definition=args.layer_definition,
+        no_global_queue=args.no_global_queue,
+    )
 
 
 if __name__ == '__main__':
+    if any(arg == '--multiprocessing-fork' or arg.startswith('--multiprocessing-fork') for arg in sys.argv[1:]):
+        for _blas_var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
+            if not str(os.environ.get(_blas_var, '')).strip():
+                os.environ[_blas_var] = '1'
     multiprocessing.freeze_support()
+    # Prevent spawned same-EXE ProcessPoolExecutor workers from re-extracting a fresh _MEI* temp dir.
+    os.environ.pop('PYINSTALLER_RESET_ENVIRONMENT', None)
     try:
         raise SystemExit(main())
     except Exception:

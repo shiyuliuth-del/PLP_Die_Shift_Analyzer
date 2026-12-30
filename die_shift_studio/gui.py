@@ -224,7 +224,7 @@ class MainWindow(W.QMainWindow):
         self.space_data=None;self.space_artists=[];self.space_stamp=None;self.space_colorbar=None;self._resizing=False
         self._issue_table_stamp=None;self.dirty=False;self.manual_states=None;self.evaluation_motions={};self.probability_data=None;self.probability_artists=[];self.probability_stamp=None;self.legend=None;self.zone_artists=[];self.invalid_artists=[]
         from .dxf_settings import DxfSettings
-        self.dxf_settings=DxfSettings();self.ignored_width_lines=frozenset();self.dxf_directory='';self.apd_options={};self.view_settings=ViewSettings(reconstruction_auto=False);self.setting_fields={};self.layer_styles={};self.layer_definition=None;self._pending_startup_layer_overrides=None;self.histogram_dirty=False
+        self.dxf_settings=DxfSettings();self.ignored_width_lines=frozenset();self.dxf_directory='';self.apd_options={};self.view_settings=ViewSettings(reconstruction_auto=False);self.setting_fields={};self.layer_styles={};self.layer_definition=None;self._pending_startup_layer_overrides=None;self._startup_workers=None;self._startup_memory_mb=None;self.histogram_dirty=False
         self.coverage_timer=QtCore.QTimer(self);self.coverage_timer.setSingleShot(True);self.coverage_timer.setInterval(180);self.coverage_timer.timeout.connect(self.refresh_coverage)
         self._coverage_pending=False;self._evaluation_requested=False;self._motion_intent=None;self.motion_worker=None;self.motion_pending=None;self.motion_generation=0;self.replacement_artists={};self._plotting=False;self.viewport_index=None;self._viewport_stamp=None
         self.issue_navigation=QtCore.QTimer(self);self.issue_navigation.setSingleShot(True);self.issue_navigation.setInterval(0);self.issue_navigation.timeout.connect(lambda:self.locate_issue(self.issue_table.currentRow(),0))
@@ -834,9 +834,32 @@ class MainWindow(W.QMainWindow):
                 self.authorization=dialog.authorization
             dialog.deleteLater()
 
+    def _effective_configured_limits(self,max_threads=None,max_memory_mb=None):
+        t=self.view_settings.max_threads if max_threads is None else int(max_threads)
+        m=self.view_settings.max_memory_mb if max_memory_mb is None else int(max_memory_mb)
+        sw=getattr(self,'_startup_workers',None)
+        sm=getattr(self,'_startup_memory_mb',None)
+        eff_t=min(t,sw) if (t and sw) else (t or sw or 0)
+        eff_m=min(m,sm) if (m and sm) else (m or sm or 0)
+        return int(eff_t),int(eff_m)
+
+    def apply_startup_resource_limits(self,workers=None,memory_mb=None):
+        self._startup_workers=int(workers) if workers and int(workers)>0 else None
+        self._startup_memory_mb=int(memory_mb) if memory_mb and int(memory_mb)>0 else None
+        from .resources import configure_limits,resource_profile
+        eff_t,eff_m=self._effective_configured_limits()
+        configure_limits(eff_t,eff_m)
+        if hasattr(self,'hardware_label'):
+            p=resource_profile()
+            self.hardware_label.setText(f"{p['cpu']} 逻辑CPU · 工作预算 {p['memory_budget_mb']} MB · 最多 {p['workers']} 路并行")
+
     def load_view_settings(self):
-        from .resources import configure_limits
-        configure_limits(self.view_settings.max_threads,self.view_settings.max_memory_mb)
+        from .resources import configure_limits,resource_profile
+        eff_t,eff_m=self._effective_configured_limits()
+        configure_limits(eff_t,eff_m)
+        if hasattr(self,'hardware_label'):
+            p=resource_profile()
+            self.hardware_label.setText(f"{p['cpu']} 逻辑CPU · 工作预算 {p['memory_budget_mb']} MB · 最多 {p['workers']} 路并行")
         for key,widget in self.setting_fields.items():
             widget.blockSignals(True);value=getattr(self.view_settings,key)
             if isinstance(widget,W.QComboBox):widget.setCurrentIndex(max(0,widget.findData(value)))
@@ -926,7 +949,8 @@ class MainWindow(W.QMainWindow):
             return
         if (updated.max_threads,updated.max_memory_mb)!=(self.view_settings.max_threads,self.view_settings.max_memory_mb):
             from .resources import configure_limits
-            configure_limits(updated.max_threads,updated.max_memory_mb);p=resource_profile()
+            eff_t,eff_m=self._effective_configured_limits(updated.max_threads,updated.max_memory_mb)
+            configure_limits(eff_t,eff_m);p=resource_profile()
             self.hardware_label.setText(f"{p['cpu']} 逻辑CPU · 工作预算 {p['memory_budget_mb']} MB · 最多 {p['workers']} 路并行")
             self.view_settings=updated;return
         if not updated.reconstruction_auto and self.reconstruction_toggle.isChecked():
@@ -4451,6 +4475,10 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
     if (measured or ipc_endpoint or getattr(window,'remote_locked',False)
             or getattr(window,'requested_measured',False)
             or getattr(window,'requested_ipc_endpoint',None)):
+        from .startup_config import load_env_automation_defaults
+        env_defaults=load_env_automation_defaults()
+        if env_defaults['workers'] is not None or env_defaults['memory_mb'] is not None:
+            window.apply_startup_resource_limits(env_defaults['workers'],env_defaults['memory_mb'])
         if project:
             QtCore.QTimer.singleShot(0,lambda p=project: (not getattr(window,'_closing',False)) and window.load_project(p))
         return None
@@ -4492,6 +4520,11 @@ def apply_startup_config(window,*,project=None,measured=False,ipc_endpoint=None,
     window._wf_status_file=wf_status_file
     _clear_stale_workbench_status_file(wf_status_file)
     env_defaults=load_env_automation_defaults()
+    use_cfg_quota=(cfg.config_path is not None and not cfg.fatal_error)
+    eff_workers=cfg.workers if use_cfg_quota else env_defaults['workers']
+    eff_memory_mb=cfg.memory_mb if use_cfg_quota else env_defaults['memory_mb']
+    if eff_workers is not None or eff_memory_mb is not None:
+        window.apply_startup_resource_limits(eff_workers,eff_memory_mb)
     eff_close_on_err=(
         bool(cfg.auto_close_on_error)
         if cfg.config_path is not None

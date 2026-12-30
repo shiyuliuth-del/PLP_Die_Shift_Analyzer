@@ -116,8 +116,10 @@ class MeasuredOutput(QtCore.QObject):
         if hasattr(w,'reconstruction_overlay'):w.reconstruction_overlay.pulse_timer.stop()
         self.endpoint.setText(str(self.server.endpoint));w.remote_locked=True;w.progress.hide();self.ready=False;self.last_error=None;self.current=None
         w.set_runtime_recording(False)
+        from .resources import effective_resource_quota
         profile=resource_profile();cpu=profile['cpu']
-        cpu_target=min(cpu,self.options.max_threads) if self.options.max_threads else max(1,cpu-1 if cpu>=4 else cpu)
+        quota_w,_=effective_resource_quota(workers=self.options.max_threads)
+        cpu_target=min(cpu,quota_w) if quota_w else max(1,cpu-1 if cpu>=4 else cpu)
         self.pool=ThreadPoolExecutor(max_workers=max(2,min(32,cpu_target)),thread_name_prefix='dsa-measured')
         self.transition={'job':self.new_job('session.freeze'),'phase':'freeze'} if w.data is not None else None;self.apply_lock(force=True)
     def new_job(self,command):
@@ -489,21 +491,23 @@ class MeasuredOutput(QtCore.QObject):
             error_layer=choose_error_layer(occupied)
             error2_layer=choose_error_layer(occupied,reserved=[error_layer])
             failure_layer=choose_error_layer(occupied,reserved=[error_layer,error2_layer])
+            from .resources import effective_resource_quota
             profile=resource_profile();memory=self.options.memory_budget_mb(profile,measured=True)
             cpu=profile['cpu']
+            quota_w,_=effective_resource_quota(workers=self.options.max_threads)
             # If another RealDataAnalyse instance is concurrently finalizing/saving OAS,
             # reserve CPU/RAM headroom so the two heavy jobs do not starve or OOM each other.
             finalize_busy=False
             try:
-                from .worker_health import default_queue_lock_path, is_lock_held
-                finalize_busy=is_lock_held(default_queue_lock_path('finalize'))
+                from .worker_health import default_queue_lock_path, is_global_queue_disabled, is_lock_held
+                finalize_busy=(not is_global_queue_disabled()) and is_lock_held(default_queue_lock_path('finalize'))
             except Exception:
                 finalize_busy=False
             if finalize_busy:
-                memory=max(512,int(memory*.65))
-                cpu_target=min(max(2,cpu//2),self.options.max_threads) if self.options.max_threads else max(1,cpu//2)
+                memory=min(memory,max(128,int(memory*.65)))
+                cpu_target=min(max(2,cpu//2),quota_w) if quota_w else max(1,cpu//2)
             else:
-                cpu_target=min(cpu,self.options.max_threads) if self.options.max_threads else max(1,cpu-1 if cpu>=4 else cpu)
+                cpu_target=min(cpu,quota_w) if quota_w else max(1,cpu-1 if cpu>=4 else cpu)
             per_lane=max(96,int(self.session.cache.bytes*24/1024**2))
             lanes=max(1,min(cpu_target,int(memory*.85)//per_lane))
             if per_lane>memory:raise MemoryError(f'此图纸估计单任务需{per_lane} MB，超过批次内存限额{memory} MB')

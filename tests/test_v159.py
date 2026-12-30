@@ -331,8 +331,9 @@ class TestV159StartupConfigParsing(unittest.TestCase):
                 self.assertFalse(cfg.auto_create_task)
                 self.assertFalse(cfg.auto_compute_panel)
                 self.assertFalse(cfg.auto_close_on_finish)
-                self.assertIsNone(cfg.workers)
-                self.assertIsNone(cfg.memory_mb)
+                # V183+: app=='die_shift' also honors PLP_WF_WORKERS / PLP_WF_MEMORY_LIMIT_GB quotas.
+                self.assertEqual(cfg.workers, 4)
+                self.assertEqual(cfg.memory_mb, 4096)
 
 
 class TestV159GuiStartupAutomation(unittest.TestCase):

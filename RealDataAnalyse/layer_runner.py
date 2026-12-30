@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 
-from .storage import GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, dumps, file_matches, file_stamp, sha256
+from .storage import GlobalRunQueue, Ledger, Lease, archive_file, atomic_replace, dumps, file_matches, file_stamp, is_global_queue_disabled, sha256
 from .instances import connect
 from .layer_def_common import (
     extract_required_via_route_layers,
@@ -204,7 +204,7 @@ class LayerRunner:
                  pose_bin_limits=(0,0,0),
                  templates=None, omit_error_packages=False, create_cells=True, result_options=None, ws_gate=None,
                  theory_coords=None, track_running_state=False, layer_definition=None, save_final_map=True,
-                 marks=None, mark_arc_points=None, no_layout_output=None, **unused):
+                 marks=None, mark_arc_points=None, no_layout_output=None, no_global_queue=None, **unused):
         from .pose_bin import is_pose_bin_active, normalize_pose_bin_limits
         from .runner import nominal_limits
         bypass_limits = nominal_limits(bypass_limits)
@@ -246,7 +246,17 @@ class LayerRunner:
             raise ValueError('分层 Cell 输出不能覆盖工程或任务数据库文件')
         if self.output.exists() and not self.output.is_file():
             raise ValueError('目标输出路径已被同名文件夹占用')
-        self.workers, self.memory_mb, self.retries, self.timeout = workers, memory_mb, retries, timeout
+        if (isinstance(workers, bool) or not isinstance(workers, int) or not 0 <= workers <= 64
+                or isinstance(memory_mb, bool) or not isinstance(memory_mb, int)
+                or (memory_mb != 0 and not 128 <= memory_mb <= 1048576)
+                or isinstance(retries, bool) or not 0 <= retries <= 10 or timeout < 0):
+            raise ValueError('并发、内存、重试或超时设置超出范围')
+        from die_shift_studio.resources import effective_resource_quota
+        quota_w, quota_mb = effective_resource_quota(workers=workers, memory_mb=memory_mb)
+        eff_workers = min(64, quota_w) if quota_w else workers
+        eff_memory_mb = max(128, min(1048576, quota_mb)) if quota_mb else memory_mb
+        self.workers, self.memory_mb, self.retries, self.timeout = eff_workers, eff_memory_mb, retries, timeout
+        self._no_global_queue_explicit = no_global_queue
         self.stop = stop if stop is not None else threading.Event()
         self.progress = progress
         self.transport = transport
@@ -326,6 +336,9 @@ class LayerRunner:
         self._stage = (1, 6, '核对配置与输入')
 
     TOTAL_STAGES = 6
+
+    def _global_queue_disabled(self):
+        return is_global_queue_disabled(self._no_global_queue_explicit)
 
     def _update_ws(self, width_um, spacing_um):
         import math
@@ -624,7 +637,10 @@ class LayerRunner:
             self.set_stage(2, '排队与连接后端', '等待计算队列并连接分层补偿服务')
             finished = False
             abort = threading.Event()
-            with GlobalRunQueue(role='compute', stop=self.stop, progress=self.progress):
+            from contextlib import ExitStack
+            with ExitStack() as run_stack:
+                run_stack.enter_context(GlobalRunQueue(role='compute', stop=self.stop, progress=self.progress,
+                                                       disabled=self._global_queue_disabled()))
                 t, info, launched = connect(self.project, self.endpoint, self.stop, self.progress, self.timeout,
                                             trace=self.trace, backend='LayerCompensation', app_dir=self.app_dir,
                                             on_launch=self.on_launch)
@@ -633,6 +649,17 @@ class LayerRunner:
                 from .transport import Transport, adopt_linked_backend
                 if isinstance(t, Transport):
                     adopt_linked_backend(t, info)
+                    ep_path = Path(t.endpoint)
+                    ep_path.parent.mkdir(parents=True, exist_ok=True)
+                    run_stack.enter_context(GlobalRunQueue(
+                        str(ep_path) + '.batch-run',
+                        stop=self.stop,
+                        progress=self.progress,
+                        label='同一后端入口已有其他任务运行',
+                        disabled=False,
+                    ))
+                    if info.get('batch'):
+                        info = t.request('info', stop=self.stop)['result']
                 if not info.get('capabilities', {}).get('native_layer_cells'):
                     raise ValueError('请重启分层补偿外部服务以启用分层 Cell 整板输出')
                 if info['die_count'] != ledger.get('die_count'):
@@ -1173,7 +1200,8 @@ class LayerRunner:
                     raise
             # Compute queue lock released; publish under finalize lock so the next instance can compute!
             try:
-                with GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress):
+                with GlobalRunQueue(role='finalize', stop=self.stop, progress=self.progress,
+                                    disabled=self._global_queue_disabled()):
                     if self.no_layout_output:
                         self.set_stage(5, '报告发布（不输出图纸）', '缺少 TransInfo 信息，跳过正式 OAS 图纸保存并发布统计报告')
                         if self.stop.is_set():
