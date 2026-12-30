@@ -383,7 +383,13 @@ class Runner:
         self.stop = stop if stop is not None else threading.Event()
         self.progress = progress
         self.transport = transport or Transport(endpoint, timeout=min(15, timeout) if timeout else 15, trace=trace,
-                                                backend=backend, app_dir=app_dir)
+                                                backend=backend, app_dir=app_dir,
+                                                workers=self.workers, memory_mb=self.memory_mb)
+        if isinstance(self.transport, Transport):
+            if self.workers:
+                self.transport.workers = min(self.transport.workers, self.workers) if self.transport.workers else self.workers
+            if self.memory_mb:
+                self.transport.memory_mb = min(self.transport.memory_mb, self.memory_mb) if self.transport.memory_mb else self.memory_mb
         self._is_diewarp = getattr(self.transport, 'backend', backend) == BACKEND_DIE_WARP
         self._needs_post_package_cells = bool(
             self.omit_error_packages or self._ws_spec1 or self.pose_bin_limits
@@ -830,7 +836,8 @@ class Runner:
                 info = {}
                 if isinstance(t, Transport):
                     from .instances import prepare
-                    info = prepare(t, self.project, self.stop, self.progress, self.timeout, self.on_launch)
+                    info = prepare(t, self.project, self.stop, self.progress, self.timeout, self.on_launch,
+                                   workers=self.workers, memory_mb=self.memory_mb)
                 else:
                     info = t.wait_ready(self.stop, self.timeout)
             finally:
@@ -838,7 +845,8 @@ class Runner:
         if not info.get('ready'):
             if isinstance(t, Transport):
                 from .instances import prepare
-                info = prepare(t, self.project, self.stop, self.progress, self.timeout, self.on_launch)
+                info = prepare(t, self.project, self.stop, self.progress, self.timeout, self.on_launch,
+                               workers=self.workers, memory_mb=self.memory_mb)
             else:
                 info = t.wait_ready(self.stop, self.timeout)
         if Path(info.get('project') or '').resolve() != Path(self.project):

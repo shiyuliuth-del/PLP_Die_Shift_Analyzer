@@ -346,6 +346,10 @@ class MeasuredOutput(QtCore.QObject):
             self.transition=None
         self.w.task_control.cancel();self.stopping=True
         if disable:
+            if hasattr(self.w,'_effective_configured_limits'):
+                from .resources import configure_limits
+                eff_t,eff_m=self.w._effective_configured_limits()
+                configure_limits(eff_t,eff_m)
             if self.server:self.server.close();self.server=None
             if self.pool:
                 old_pool=self.pool;self.pool=None
@@ -424,9 +428,18 @@ class MeasuredOutput(QtCore.QObject):
             if self.batch or any(v[2]!='batch.seal' for v in self.running.values()):raise RuntimeError('任务执行期间不能修改输出配置')
             if set(args)-Options.__dataclass_fields__.keys():raise ValueError('未知输出选项')
             options=Options.from_dict({**asdict(self.options),**args})
-            if options.output_directory and not Path(options.output_directory).is_dir():raise ValueError('输出目录不存在')
+            if 'output_directory' in args and options.output_directory and not Path(options.output_directory).is_dir():raise ValueError('输出目录不存在')
             self.options=options
             self.restore(asdict(self.options),force=True)
+            from .resources import configure_limits
+            vs=getattr(w,'view_settings',None)
+            base_t=int(getattr(vs,'max_threads',0) or 0)
+            base_m=int(getattr(vs,'max_memory_mb',0) or 0)
+            req_t=min(options.max_threads,base_t) if (options.max_threads and base_t) else (options.max_threads or base_t)
+            req_m=min(options.max_memory_mb,base_m) if (options.max_memory_mb and base_m) else (options.max_memory_mb or base_m)
+            eff_t,eff_m=(w._effective_configured_limits(req_t,req_m)
+                         if hasattr(w,'_effective_configured_limits') else (req_t,req_m))
+            configure_limits(eff_t,eff_m)
             if w.data and w.project_path:w.write_project(w.project_path)
             return dict(status='completed',result=asdict(self.options))
         if command=='session.prepare':

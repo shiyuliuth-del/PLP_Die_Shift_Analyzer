@@ -1,5 +1,11 @@
 # 当前设计合同
 
+## V184 多实例并行 OAS 线程池配额、全口径过期 endpoint 清理与预热前 CLI 配额转发合同
+
+1. **OAS 线程池配额钳制合同**：`die_shift_studio/resources.py:effective_resource_quota()` 返回兼容二元组解包的 `ResourceQuota`（含 `.max_threads`/`.max_memory_mb`）；`die_shift_studio/oas_stream.py`（`Store.compressed_layout`）与 `die_shift_studio/oas_fixed_copper.py`（`FixedCopper.shared`）创建线程池时严禁绕过 `effective_resource_quota().max_threads`，须严格受 `PLP_WF_WORKERS` / `configure_limits` 钳制（配额为 1 时零线程池纯串行）。
+2. **过期 endpoint 全口径清理合同**：`RealDataAnalyse/instances.py:cleanup_stale_project_endpoints()` 须覆盖全部自动生成的死 PID 入口文件（`endpoint-project-*.json`、`endpoint-plan-*.json` 与 `endpoint-<pid>(-*)?.json`），与 `connect()` 256 文件上限检查口径一致，同时在删除前双检 `.startup` 租约锁与 `local_ipc.Server` 的 `.lock` 锁，严禁误删默认 `endpoint.json`、活进程入口或未超时的 mid-write 文件。
+3. **独立 CLI 配额在 `session.prepare` 前转发合同**：未设置外层 `PLP_WF_*` 环境变量而仅通过 CLI `--workers`/`--memory-mb` 启动时，`RealDataAnalyse/transport.py:_clean_child_env()` 须按 `effective_resource_quota()` 向后端子进程注入 `PLP_WF_WORKERS`/`PLP_WF_MEMORY_LIMIT_GB`（不放松已有更严外层环境），`RealDataAnalyse/instances.py:prepare()` 须在 `project.open` 与 `session.prepare` 之前先行发送 `output.configure`，且 `die_shift_studio/measured_ui.py` 须在收到 `output.configure` 时立即更新 `configure_limits()`（不被历史陈旧 `output_directory` 阻断，关闭实测输出时恢复基准限制）。
+
 ## V183 DieShiftAnalyze & RealDataAnalyse 多实例并行防冲突与资源配额上限合同
 
 1. **RealDataAnalyse 全局串行锁可绕过且保留局部安全锁合同**：支持环境变量 `RDA_DISABLE_GLOBAL_QUEUE=1`、CLI `--no-global-queue`、启动 JSON `no_global_queue` 及自定义锁目录 `RDA_QUEUE_LOCK_DIR`。绕过机器级 `global-compute.lock` / `global-finalize.lock`（及关联全局锁探测）时，严禁绕过单任务 SQLite `Lease` 锁或按 IPC 入口隔离的 `<endpoint>.batch-run` 后端锁（`Runner` 与 `LayerRunner` 均须持有）。

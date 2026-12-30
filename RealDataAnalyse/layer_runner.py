@@ -643,7 +643,7 @@ class LayerRunner:
                                                        disabled=self._global_queue_disabled()))
                 t, info, launched = connect(self.project, self.endpoint, self.stop, self.progress, self.timeout,
                                             trace=self.trace, backend='LayerCompensation', app_dir=self.app_dir,
-                                            on_launch=self.on_launch)
+                                            on_launch=self.on_launch, workers=self.workers, memory_mb=self.memory_mb)
                 self.transport = t
                 self.endpoint = str(t.endpoint)
                 from .transport import Transport, adopt_linked_backend

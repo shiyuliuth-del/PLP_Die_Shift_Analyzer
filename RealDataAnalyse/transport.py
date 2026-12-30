@@ -539,8 +539,9 @@ _WORKBENCH_SESSION_ENV_VARS = (
 )
 
 
-def _clean_child_env(backend):
+def _clean_child_env(backend, *, workers=0, memory_mb=0):
     """Build an isolated child environment free of parent PyInstaller _MEIPASS and Workbench session leakage."""
+    from die_shift_studio.resources import effective_resource_quota
     from die_shift_studio.worker_health import clean_pyinstaller_env
     backend = normalize_backend(backend)
     frozen = bool(getattr(sys, 'frozen', False))
@@ -548,6 +549,11 @@ def _clean_child_env(backend):
     if backend != BACKEND_DIE_SHIFT or frozen:
         extra_pop.append('PYTHONPATH')
     env = clean_pyinstaller_env(os.environ, extra_pop=tuple(extra_pop))
+    eff_w, eff_mb = effective_resource_quota(workers=workers, memory_mb=memory_mb)
+    if eff_w:
+        env['PLP_WF_WORKERS'] = str(int(eff_w))
+    if eff_mb:
+        env['PLP_WF_MEMORY_LIMIT_GB'] = f'{int(eff_mb) / 1024.0:.12g}'
     no_display = (
         sys.platform != 'win32'
         and not (env.get('DISPLAY') or '').strip()
@@ -1300,7 +1306,7 @@ def shutdown_linked_backends(*, graceful_timeout=10.0, force_timeout=3.0, log=No
 
 class Transport:
     def __init__(self, endpoint, timeout=15, capacity=128, trace=None, expected_instance=None,
-                 backend=BACKEND_DIE_SHIFT, app_dir=None):
+                 backend=BACKEND_DIE_SHIFT, app_dir=None, workers=0, memory_mb=0):
         self.trace = trace
         self.expected_instance = expected_instance
         self.endpoint = Path(endpoint).resolve()
@@ -1312,6 +1318,8 @@ class Transport:
         self._cached_descriptor = None
         self.backend = normalize_backend(backend)
         self.app_dir = str(Path(app_dir).expanduser().resolve()) if app_dir else ''
+        self.workers = int(workers) if (workers and not isinstance(workers, bool) and int(workers) > 0) else 0
+        self.memory_mb = int(memory_mb) if (memory_mb and not isinstance(memory_mb, bool) and int(memory_mb) > 0) else 0
 
     def read_descriptor(self):
         st = self.endpoint.stat()
@@ -1508,7 +1516,7 @@ class Transport:
         command += ['--measured-output', '--ipc-endpoint', str(self.endpoint), '--project', str(project)]
         logs = measured_workspace(project) / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
-        env = _clean_child_env(self.backend)
+        env = _clean_child_env(self.backend, workers=self.workers, memory_mb=self.memory_mb)
         popen_kwargs = dict(
             cwd=app.parent,
             env=env,

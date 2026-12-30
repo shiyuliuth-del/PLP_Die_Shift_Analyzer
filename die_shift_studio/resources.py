@@ -7,6 +7,7 @@ import threading
 from functools import lru_cache
 from time import monotonic, sleep
 from pathlib import Path
+from typing import NamedTuple
 from concurrent.futures import FIRST_COMPLETED,ThreadPoolExecutor,ProcessPoolExecutor,as_completed,wait
 import multiprocessing
 from contextlib import contextmanager
@@ -115,13 +116,27 @@ def env_resource_quota():
                 pass
     return workers,memory_mb
 
+class ResourceQuota(NamedTuple):
+    """Positive resource ceilings across explicit args, configured limits, and PLP_WF_* env."""
+    workers: int | None
+    memory_mb: int | None
+
+    @property
+    def max_threads(self) -> int | None:
+        return self.workers
+
+    @property
+    def max_memory_mb(self) -> int | None:
+        return self.memory_mb
+
+
 def effective_resource_quota(*,workers=0,memory_mb=0):
-    """Return strict positive ceilings ``(workers_cap, memory_mb_cap)`` across explicit args, configured limits, and PLP_WF_* env."""
+    """Return strict positive ceilings ``ResourceQuota(workers, memory_mb)`` across explicit args, configured limits, and PLP_WF_* env."""
     cfg_w,cfg_mb=_limits
     env_w,env_mb=env_resource_quota()
     w_caps=[int(v) for v in (workers,cfg_w,env_w) if v and int(v)>0]
     m_caps=[int(v) for v in (memory_mb,cfg_mb,env_mb) if v and int(v)>0]
-    return (min(w_caps) if w_caps else None),(min(m_caps) if m_caps else None)
+    return ResourceQuota(min(w_caps) if w_caps else None,min(m_caps) if m_caps else None)
 
 def serial_active():
     return getattr(_local,'nested',False)
