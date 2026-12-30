@@ -2177,6 +2177,7 @@ def _run_plan(plan: dict, runlog: HeadlessRunLog, reporter: HeadlessStatusReport
                 t, info, _ = connect(
                     project, plan['endpoint'], stop, on_progress, plan['timeout'],
                     backend=backend, app_dir=plan['app_dir'],
+                    workers=plan['workers'], memory_mb=plan['memory_mb'],
                 )
                 adopt_linked_backend(t, info)
                 geometry = nominal_geometry(info)
@@ -2631,6 +2632,7 @@ def run_cli(argv=None, *, transport_override=None, stdout_stream=None) -> int:
     watcher = None
     result_payload = None
     exit_code = EXIT_RUNTIME_ERROR
+    prev_limits = None
 
     def _request_stop_from_thread(reason: str) -> None:
         if not cancel_reason[0]:
@@ -2686,6 +2688,13 @@ def run_cli(argv=None, *, transport_override=None, stdout_stream=None) -> int:
 
         watcher = _CancelFileWatcher(plan['cancel_file'], stop_event, _request_stop_from_thread)
         watcher.start()
+
+        from die_shift_studio.resources import configure_limits, get_configured_limits
+        prev_limits = get_configured_limits()
+        if plan['workers'] or plan['memory_mb']:
+            eff_w = min(prev_limits[0], int(plan['workers'])) if (prev_limits[0] and plan['workers']) else int(plan['workers'] or prev_limits[0] or 0)
+            eff_mb = min(prev_limits[1], int(plan['memory_mb'])) if (prev_limits[1] and plan['memory_mb']) else int(plan['memory_mb'] or prev_limits[1] or 0)
+            configure_limits(eff_w, eff_mb)
 
         result_payload, exit_code = _run_plan(
             plan, runlog, reporter, stop_event, transport_override=transport_override,
@@ -2790,6 +2799,12 @@ def run_cli(argv=None, *, transport_override=None, stdout_stream=None) -> int:
             force=True,
         )
     finally:
+        if prev_limits is not None:
+            try:
+                from die_shift_studio.resources import configure_limits
+                configure_limits(prev_limits[0], prev_limits[1])
+            except Exception:
+                pass
         if watcher is not None:
             watcher.stop()
         for sig, prev in installed_signals.items():

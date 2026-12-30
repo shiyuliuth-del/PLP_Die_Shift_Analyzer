@@ -360,7 +360,10 @@ class FixedCopper:
         items = sorted((self.common or {}).items())
         if not items:
             return b''
-        workers = min(4, max(1, (os.cpu_count() or 1) // 2))
+        from .resources import effective_resource_quota
+        quota_w = effective_resource_quota().max_threads
+        default_workers = min(4, max(1, (os.cpu_count() or 1) // 2))
+        workers = max(1, min(default_workers, quota_w)) if quota_w else default_workers
         pkg_count = self.db.execute('select count(*) from packages').fetchone()[0]
         if workers < 2 or len(items) < 6 or pkg_count > 2000:
             records = bytearray()

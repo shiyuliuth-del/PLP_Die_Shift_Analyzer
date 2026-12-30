@@ -1673,12 +1673,14 @@ class Window(W.QMainWindow):
                      lambda reply: self.accept_info(reply['result']),
                      lambda error: self.button_status(self.connect_button, False), '查询连接状态')
 
-    def linked_project(self, endpoint, project, stop, progress, timeout, output=None, *, exact=False):
+    def linked_project(self, endpoint, project, stop, progress, timeout, output=None, *, exact=False,
+                       workers=0, memory_mb=0):
         backend, app_dir = self.current_backend(), self.current_backend_dir() or None
         progress(dict(backend_busy='starting', text=f'正在启动并连接 {backend_display_name(backend)}，请稍候…'))
         try:
             transport, info, launched = connect_instance(project, endpoint, stop, progress, timeout, self.conversation,
-                                                         exact=exact, backend=backend, app_dir=app_dir)
+                                                         exact=exact, backend=backend, app_dir=app_dir,
+                                                         workers=workers, memory_mb=memory_mb)
             from .transport import adopt_linked_backend
             adopt_linked_backend(transport, info)
             if output is not None and not info.get('batch') and not info.get('running'):
@@ -1697,13 +1699,16 @@ class Window(W.QMainWindow):
             self.button_status(self.start_button, False)
             return
         endpoint, project, timeout, output = self.endpoint.text(), self.project.text(), self.timeout.value(), self.output.text()
+        workers, memory_mb = self.workers.value(), self.memory.value()
         def done(info):
             self.accept_info(info)
             self.button_status(self.start_button, True)
         def failed(error):
             self.button_status(self.start_button, False)
             self.button_status(self.connect_button, False)
-        self.execute(lambda stop, progress: self.linked_project(endpoint, project, stop, progress, timeout, output), done, failed, '启动 / 联动预演工程')
+        self.execute(lambda stop, progress: self.linked_project(endpoint, project, stop, progress, timeout, output,
+                                                                workers=workers, memory_mb=memory_mb),
+                     done, failed, '启动 / 联动预演工程')
 
     def edit_layer_settings(self):
         if self.worker is not None:return
@@ -2026,6 +2031,7 @@ class Window(W.QMainWindow):
                 self.log(exc)
                 return
         endpoint, timeout = self.endpoint.text(), self.timeout.value()
+        open_workers, open_memory = self.workers.value(), self.memory.value()
         backend = self.current_backend()
         self.folder.setText(str(folder))
         accepted = False
@@ -2071,8 +2077,13 @@ class Window(W.QMainWindow):
             if link:
                 try:
                     resume_endpoint = config.get('resume_endpoint')
+                    auto_cfg = automation if isinstance(automation, dict) else {}
+                    proj_ctrl = config.get('controls') if isinstance(config.get('controls'), dict) else {}
+                    link_workers = int(auto_cfg.get('workers') or proj_ctrl.get('workers') or open_workers or 0)
+                    link_memory = int(auto_cfg.get('memory_mb') or proj_ctrl.get('memory_mb') or open_memory or 0)
                     config['info'] = self.linked_project(resume_endpoint or endpoint, config['project'], stop,
-                                                         progress, timeout, config['output'], exact=bool(resume_endpoint))
+                                                         progress, timeout, config['output'], exact=bool(resume_endpoint),
+                                                         workers=link_workers, memory_mb=link_memory)
                 except Exception as exc:
                     config['connection_error'] = str(exc)
             return config
@@ -2889,7 +2900,7 @@ class Window(W.QMainWindow):
             return False
         profiles = self.import_profiles(files)
         files = [entry['path'] for entry in files if entry['enabled']]
-        dies, workers = self.dies.value(), self.workers.value()
+        dies, workers, memory_mb = self.dies.value(), self.workers.value(), self.memory.value()
         def done(value):
             if value.get('info'):
                 self.accept_info(value.pop('info'))
@@ -2913,7 +2924,8 @@ class Window(W.QMainWindow):
             geometry = None
             info = None
             if measurement or eff_supplement:
-                info = self.linked_project(endpoint, project, stop, progress, timeout, str(output))
+                info = self.linked_project(endpoint, project, stop, progress, timeout, str(output),
+                                           workers=workers, memory_mb=memory_mb)
                 geometry = nominal_geometry(info)
             result = import_files(files, target, dies, workers, stop, progress, profile, profiles,
                                   measurement=measurement, project=project, endpoint=endpoint,

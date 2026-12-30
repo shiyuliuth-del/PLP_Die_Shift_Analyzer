@@ -507,7 +507,10 @@ class Store:
         # Parallelize GIL-releasing C zlib CBLOCK compression across threads while writing in exact order.
         from concurrent.futures import ThreadPoolExecutor
         from collections import deque
-        z_workers = min(4, max(1, (os.cpu_count() or 1) // 2))
+        from .resources import effective_resource_quota
+        quota_w = effective_resource_quota().max_threads
+        default_z = min(4, max(1, (os.cpu_count() or 1) // 2))
+        z_workers = max(1, min(default_z, quota_w)) if quota_w else default_z
         use_zpool = self.count >= 16 and z_workers >= 2
         zpool = ThreadPoolExecutor(max_workers=z_workers, thread_name_prefix='oas-zlib') if use_zpool else None
         pending_blocks = deque()

@@ -1,5 +1,9 @@
 # 已知边界与后续重点
 
+## V184 DieShiftAnalyze & RealDataAnalyse 多实例并行剩余 3 处并发问题定向修复
+
+本版本闭环修复了 V183 后排查出的 3 处多工作区并发遗留问题：`oas_stream.py` 与 `oas_fixed_copper.py` 线程池现严格遵循 `effective_resource_quota().max_threads`；`instances.py` 死 PID 清理已完整覆盖 `endpoint-project-*.json`、`endpoint-plan-*.json` 与 `endpoint-<pid>(-*)?.json`；独立 CLI `--workers`/`--memory-mb` 在启动子进程与 `session.prepare` 之前即完成配额注入与 `output.configure` 转发。说明：在独立外部后端（如旧版 `DieWarpStudio`）若拒绝未携带 `output_directory` 的前置 `output.configure`，`instances.py` 会安全降级依赖启动时注入的 `PLP_WF_*` 环境变量并在 `Runner.batch()` 阶段补发完整 `output.configure`。本轮新增 `tests/test_v184.py`（5 项专项回归），全部关联回归套件、`bash -n BUILD_LINUX.sh` 与 `tools/check_contribution.py` 均验证通过。
+
 ## V183 DieShiftAnalyze & RealDataAnalyse 多实例并行防冲突与资源配额上限适配
 
 在 `DieShiftWorkbench` V40 多工作区并行运行时，建议由工作台向每个 `RealDataAnalyse` 实例传入 `RDA_DISABLE_GLOBAL_QUEUE=1`（或 `--no-global-queue` / 启动 JSON `"no_global_queue": true`），并统一通过 `PLP_WF_WORKERS` / `PLP_WF_MEMORY_LIMIT_GB`（或启动 JSON `workers` / `memory_mb`）分配单实例资源配额；如需保留工作区内排队而非全局排队，可传入按工作区隔离的 `RDA_QUEUE_LOCK_DIR`。当外部环境显式设置了 `OMP_NUM_THREADS` / `OPENBLAS_NUM_THREADS` / `MKL_NUM_THREADS` / `NUMEXPR_NUM_THREADS` 时，内部 `spawn` 工作进程会尊重外层显式覆盖，未设置时默认固定为 `1`。独立非工作台启动时（未设 `DIE_SHIFT_WORKBENCH=1` 与 `RDA_DISABLE_GLOBAL_QUEUE=1`），原有机器级排队、`QSettings` 记忆与单实例资源策略 100% 保持不变。说明：回归自查时确认 `tests/test_v59.py:test_crashed_lane_retries_only_unreturned_pose_results` 存在既有 mock 参数签名不匹配（V182 基线即如此，与 V183 无关）。本轮新增 `tests/test_v183.py`（9 项含全部 13 项独立审计回归），全部关联回归套件、`bash -n BUILD_LINUX.sh` 与 `tools/check_contribution.py` 均验证通过；Windows 10 Onefile PyInstaller 实机多实例并发压测与 `DieShiftWorkbench` V40 联调观感待 CI 及用户侧确认。

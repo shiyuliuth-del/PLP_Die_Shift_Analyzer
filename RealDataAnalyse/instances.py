@@ -3,13 +3,23 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from .storage import Lease, is_lock_held
 from .transport import (
-    BACKEND_DIE_SHIFT, BackendMismatch, Transport, backend_display_name, default_endpoint,
+    BACKEND_DIE_SHIFT, BackendMismatch, RemoteError, Transport, backend_display_name, default_endpoint,
     match_backend_name, normalize_backend, update_linked_backend,
 )
+
+_CLEANABLE_ENDPOINT_RE = re.compile(
+    r'^endpoint-(?:project-.+|plan-.+|\d+(?:-.+)?)\.json$',
+    re.IGNORECASE,
+)
+
+
+def _is_cleanable_endpoint_name(name):
+    return bool(_CLEANABLE_ENDPOINT_RE.match(str(name or '')))
 
 
 def project_endpoint(project, backend=BACKEND_DIE_SHIFT):
@@ -76,7 +86,8 @@ def _descriptor_pid_alive(descriptor):
 
 
 def cleanup_stale_project_endpoints(folder, *, protect=(), corrupt_age_seconds=60.0):
-    """Remove stale ``endpoint-project-*.json`` files belonging to exited PIDs so the 256-file cap never trips."""
+    """Remove stale ``endpoint-project-*.json``, ``endpoint-plan-*.json``, and ``endpoint-<pid>-*.json`` files
+    belonging to exited PIDs so the 256-file cap never trips."""
     folder = Path(folder)
     if not folder.is_dir():
         return 0
@@ -88,14 +99,16 @@ def cleanup_stale_project_endpoints(folder, *, protect=(), corrupt_age_seconds=6
             continue
     removed = 0
     now = time.time()
-    for ep in list(folder.glob('endpoint-project-*.json')):
+    for ep in list(folder.glob('endpoint-*.json')):
         try:
+            if not _is_cleanable_endpoint_name(ep.name):
+                continue
             if ep.is_symlink() or not ep.is_file():
                 continue
             resolved = ep.resolve()
             if resolved in protected:
                 continue
-            if is_lock_held(str(ep) + '.startup'):
+            if is_lock_held(str(ep) + '.startup') or is_lock_held(ep):
                 continue
             # Phase 1: non-intrusive peek so live endpoints never create extra .startup.lock files.
             try:
@@ -117,7 +130,7 @@ def cleanup_stale_project_endpoints(folder, *, protect=(), corrupt_age_seconds=6
             except (RuntimeError, OSError):
                 continue
             with startup_lease:
-                if ep.is_symlink() or not ep.is_file():
+                if ep.is_symlink() or not ep.is_file() or is_lock_held(ep):
                     continue
                 try:
                     desc2 = json.loads(ep.read_text(encoding='utf-8-sig'))
@@ -144,11 +157,44 @@ def project_matches(info, project):
     return bool(info.get('project')) and Path(info['project']).resolve() == Path(project).resolve()
 
 
-def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
+def _quota_configure_args(transport, workers=0, memory_mb=0):
+    from die_shift_studio.resources import effective_resource_quota
+    t_w = getattr(transport, 'workers', 0) if transport is not None else 0
+    t_mb = getattr(transport, 'memory_mb', 0) if transport is not None else 0
+    req_w = int(workers) if (workers and not isinstance(workers, bool) and int(workers) > 0) else int(t_w or 0)
+    req_mb = int(memory_mb) if (memory_mb and not isinstance(memory_mb, bool) and int(memory_mb) > 0) else int(t_mb or 0)
+    eff_w, eff_mb = effective_resource_quota(workers=req_w, memory_mb=req_mb)
+    args = {}
+    if eff_w:
+        args['max_threads'] = int(eff_w)
+    if eff_mb:
+        args['max_memory_mb'] = int(eff_mb)
+    return args
+
+
+def _apply_pre_prepare_quota(transport, info, quota_args, stop):
+    if not quota_args or info.get('batch') or info.get('running'):
+        return False
+    cfg_extra = {'timeout': min(max(transport.timeout, 15), 60)} if isinstance(transport, Transport) else {}
+    try:
+        transport.request('output.configure', dict(quota_args), stop=stop, **cfg_extra)
+        return True
+    except (RemoteError, ValueError, RuntimeError):
+        return False
+
+
+def prepare(transport, project, stop, progress, timeout=0, on_launch=None, *, workers=0, memory_mb=0):
     from die_shift_studio.worker_health import STALL_SECONDS
+    if isinstance(transport, Transport):
+        if workers and not isinstance(workers, bool) and int(workers) > 0:
+            transport.workers = min(transport.workers, int(workers)) if transport.workers else int(workers)
+        if memory_mb and not isinstance(memory_mb, bool) and int(memory_mb) > 0:
+            transport.memory_mb = min(transport.memory_mb, int(memory_mb)) if transport.memory_mb else int(memory_mb)
+    quota_args = _quota_configure_args(transport, workers=workers, memory_mb=memory_mb)
     until = time.monotonic() + (timeout or STALL_SECONDS)
     requested = False
     opened = False
+    quota_configured = False
     empty_since = None
     restarts = 0
     emitted_busy = False
@@ -173,6 +219,7 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
                     if on_launch: on_launch(transport)
                     requested = False
                     opened = False
+                    quota_configured = False
                     empty_since = None
                     continue
                 if stop.wait(.2):
@@ -181,6 +228,9 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
             if info.get('project') and not project_matches(info, project):
                 raise ValueError('IPC入口属于其他工程，未发送切换或计算指令')
             if project_matches(info, project) and info.get('ready'):
+                if quota_args and not quota_configured:
+                    _apply_pre_prepare_quota(transport, info, quota_args, stop)
+                    quota_configured = True
                 transport.expected_instance = info.get('instance_id')
                 update_linked_backend(transport, info)
                 return info
@@ -192,6 +242,9 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
                     empty_since = time.monotonic()
                 grace = .5 if info.get('backend') == 'DieWarpStudio' else 1.5
                 if not opened and time.monotonic() - empty_since >= grace:
+                    if quota_args and not quota_configured:
+                        _apply_pre_prepare_quota(transport, info, quota_args, stop)
+                        quota_configured = True
                     reply = transport.request('project.open', {'path': str(Path(project).resolve())}, stop=stop)
                     opened = True
                     if reply.get('task_id'):
@@ -200,6 +253,9 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
                     continue
             # V47 may enable IPC without automatically preparing geometry.
             if project_matches(info, project) and not requested and not info.get('running') and not info.get('preparing_task'):
+                if quota_args and not quota_configured:
+                    _apply_pre_prepare_quota(transport, info, quota_args, stop)
+                    quota_configured = True
                 prep_extra = {'timeout': max(transport.timeout, 60)} if isinstance(transport, Transport) else {}
                 transport.request('session.prepare', stop=stop, **prep_extra)
                 requested = True
@@ -211,7 +267,7 @@ def prepare(transport, project, stop, progress, timeout=0, on_launch=None):
 
 
 def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=False, on_launch=None,
-            backend=BACKEND_DIE_SHIFT, app_dir=None):
+            backend=BACKEND_DIE_SHIFT, app_dir=None, *, workers=0, memory_mb=0):
     backend = normalize_backend(backend)
     project = Path(project).resolve()
     if not project.is_file():
@@ -234,7 +290,8 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
             raise InterruptedError('已停止查找实例')
         if not endpoint.is_file():
             continue
-        transport = Transport(endpoint, timeout=2, trace=trace, backend=backend, app_dir=app_dir)
+        transport = Transport(endpoint, timeout=2, trace=trace, backend=backend, app_dir=app_dir,
+                              workers=workers, memory_mb=memory_mb)
         if not transport.alive():
             continue
         try:
@@ -263,22 +320,26 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
     if chosen:
         transport, info = chosen
         transport.timeout = 15
-        return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
+        return transport, prepare(transport, project, stop, progress, timeout, on_launch,
+                                  workers=workers, memory_mb=memory_mb), transport.process is not None
     custom_new = preferred != base_default and preferred.parent != base_default.parent and not preferred.exists()
     endpoint = preferred if exact or custom_new else dedicated
     endpoint.parent.mkdir(parents=True, exist_ok=True)
     # A lifetime file lock covers the descriptor's startup gap across clients.
     with Lease(str(endpoint) + '.startup'):
-        transport = Transport(endpoint, trace=trace, backend=backend, app_dir=app_dir)
+        transport = Transport(endpoint, trace=trace, backend=backend, app_dir=app_dir,
+                              workers=workers, memory_mb=memory_mb)
         if transport.alive():
             info = transport.request('info', stop=stop)['result']
             if not project_matches(info, project):
                 raise ValueError('项目专用入口已被其他工程占用，未重复启动')
-            return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
+            return transport, prepare(transport, project, stop, progress, timeout, on_launch,
+                                      workers=workers, memory_mb=memory_mb), transport.process is not None
         if transport.find_starting(project):
             progress(dict(backend_busy='starting', text=f'正在等待 {backend_display_name(backend)} 启动就绪，请稍候…'))
             try:
-                return transport, prepare(transport, project, stop, progress, timeout, on_launch), transport.process is not None
+                return transport, prepare(transport, project, stop, progress, timeout, on_launch,
+                                          workers=workers, memory_mb=memory_mb), transport.process is not None
             finally:
                 progress(dict(backend_busy=None))
         if stop.is_set():
@@ -287,7 +348,8 @@ def connect(project, preferred, stop, progress, timeout=0, trace=None, exact=Fal
         try:
             transport.launch(project)
             if on_launch: on_launch(transport)
-            info = prepare(transport, project, stop, progress, timeout, on_launch)
+            info = prepare(transport, project, stop, progress, timeout, on_launch,
+                           workers=workers, memory_mb=memory_mb)
         finally:
             progress(dict(backend_busy=None))
         return transport, info, True
